@@ -208,6 +208,10 @@ struct PmCtx {
     double       *d_yscale           = nullptr;
     int          *d_hist             = nullptr;
     PmSampleRec  *d_samp             = nullptr;
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+    unsigned char *d_walked          = nullptr;
+    size_t         d_walked_cap      = 0u;
+#endif
     std::vector<PmPredRec> h_pred;
 
     /* Telemetry */
@@ -1472,6 +1476,35 @@ static bool pm_run_synced_tidal_audit(double sig_tidal, bool use_gpu, double &ti
         if(TimeBinActive[b]) {active_bins_mask |= (1ULL << b);}
     }
 
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+    /* Exact frozen walk-candidacy mask mapped through ActiveParticleList (zero clock heuristics). */
+    std::vector<unsigned char> h_walked((size_t)std::max(1, n_p), 0u);
+    const int n_act_frz = (int)ActiveParticleList.size();
+    for(int ii = 0; ii < n_act_frz; ii++) {
+        const int idx = ActiveParticleList[ii];
+        if(idx >= 0 && idx < n_p && gravity_treeforce_candidate_frozen(ii)) {
+            h_walked[(size_t)idx] = 1u;
+        }
+    }
+    bool gpu_walked_ok = false;
+    if(n_p > 0 && use_gpu) {
+        if((size_t)n_p > g_pm.d_walked_cap) {
+            if(g_pm.d_walked) {gizmo_gpu_free_device(g_pm.d_walked); g_pm.d_walked = nullptr; g_pm.d_walked_cap = 0u;}
+            const size_t ncap = std::max((size_t)n_p, (size_t)1024u);
+            g_pm.d_walked = (unsigned char *)gizmo_gpu_alloc_device(ncap * sizeof(unsigned char), "ml_pm_walked");
+            if(g_pm.d_walked) {g_pm.d_walked_cap = ncap;}
+        }
+        if(g_pm.d_walked && g_pm.d_walked_cap >= (size_t)n_p) {
+            const Kokkos::DefaultExecutionSpace ex_w{};
+            Kokkos::deep_copy(ex_w,
+                Kokkos::View<unsigned char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_pm.d_walked, (size_t)n_p),
+                Kokkos::View<const unsigned char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_walked.data(), (size_t)n_p));
+            gpu_walked_ok = true;
+        }
+    }
+    const unsigned char *d_wlk = gpu_walked_ok ? g_pm.d_walked : nullptr;
+#endif
+
     long long loc_ht[ML_PM_HIST_BINS] = {0};
     if(n_p > 0 && use_gpu && g_pm.d_pred != nullptr && g_pm.d_pred_cap >= (size_t)n_p && g_pm.d_hist != nullptr) {
         GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -1490,10 +1523,11 @@ static bool pm_run_synced_tidal_audit(double sig_tidal, bool use_gpu, double &ti
                 const double dt3 = (double)d_pr[i].t[3] - (double)kp[i].tidal_tensorpsPM[0][1];
                 const double dt4 = (double)d_pr[i].t[4] - (double)kp[i].tidal_tensorpsPM[0][2];
                 const double dt5 = (double)d_pr[i].t[5] - (double)kp[i].tidal_tensorpsPM[1][2];
-                const int tb = (int)kp[i].TimeBin;
-                bool fresh_tot = (tb >= 0 && tb < TIMEBINS && tb < 64 && (((active_bins_mask >> tb) & 1ULL) != 0ULL));
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
-                if(kp[i].time_since_last_treeforce > 0) {fresh_tot = false;}
+                const bool fresh_tot = (d_wlk != nullptr && d_wlk[i] != 0u);
+#else
+                const int tb = (int)kp[i].TimeBin;
+                const bool fresh_tot = (tb >= 0 && tb < TIMEBINS && tb < 64 && (((active_bins_mask >> tb) & 1ULL) != 0ULL));
 #endif
                 double t_den = sig_t_eff;
                 if(fresh_tot) {
@@ -1520,10 +1554,11 @@ static bool pm_run_synced_tidal_audit(double sig_tidal, bool use_gpu, double &ti
             const double dt3 = (double)g_pm.h_pred[(size_t)i].t[3] - (double)P[i].tidal_tensorpsPM[0][1];
             const double dt4 = (double)g_pm.h_pred[(size_t)i].t[4] - (double)P[i].tidal_tensorpsPM[0][2];
             const double dt5 = (double)g_pm.h_pred[(size_t)i].t[5] - (double)P[i].tidal_tensorpsPM[1][2];
-            const int tb = (int)P[i].TimeBin;
-            bool fresh_tot = (tb >= 0 && tb < TIMEBINS && tb < 64 && (((active_bins_mask >> tb) & 1ULL) != 0ULL));
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
-            if(P[i].time_since_last_treeforce > 0) {fresh_tot = false;}
+            const bool fresh_tot = (h_walked[(size_t)i] != 0u);
+#else
+            const int tb = (int)P[i].TimeBin;
+            const bool fresh_tot = (tb >= 0 && tb < TIMEBINS && tb < 64 && (((active_bins_mask >> tb) & 1ULL) != 0ULL));
 #endif
             double t_den = sig_t_eff;
             if(fresh_tot) {
@@ -2265,6 +2300,9 @@ void ml_pm_finalize(void)
     if(g_pm.d_yscale) {gizmo_gpu_free_device(g_pm.d_yscale); g_pm.d_yscale = nullptr;}
     if(g_pm.d_hist)   {gizmo_gpu_free_device(g_pm.d_hist);   g_pm.d_hist   = nullptr;}
     if(g_pm.d_samp)   {gizmo_gpu_free_device(g_pm.d_samp);   g_pm.d_samp   = nullptr;}
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+    if(g_pm.d_walked) {gizmo_gpu_free_device(g_pm.d_walked); g_pm.d_walked = nullptr; g_pm.d_walked_cap = 0u;}
+#endif
 
     double max_oh_ms = 0.0;
     long long tot_split = 0;
