@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <mutex>
 #include <new>
+#include <unordered_set>
 #include <vector>
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
@@ -174,9 +175,10 @@ int force_tree_is_allocated(void) {return tree_allocated_flag;}
 static long long remembered_foreign_slots = 0;
 static int       remembered_foreign_low_streak = 0;
 static int building_gravity_tree = 0;   /* set only for the duration of force_treebuild_gravity */
+static int g_let_force_full_horizon = 1; /* 1 => cover all timebins (fail-closed default); 0 => active-horizon cover */
 static int node_arrays_foreign_slots = 0;   /* foreign slots the node arrays were allocated with (the sidecars can lack them) */
 int force_tree_remembered_foreign_slots(void) {return (int) ((remembered_foreign_slots < (long long) INT_MAX) ? remembered_foreign_slots : INT_MAX);}
-int force_treebuild_gravity(void)
+int force_treebuild_gravity(bool full_horizon)
 {
 #ifdef TRANSPORT_SUBCYCLE
     /* Headroom-gated trim: reclaim idle retained transport HBM pool only when free HBM is
@@ -186,8 +188,10 @@ int force_treebuild_gravity(void)
     (void) gizmo_device_has_room(tree_need_b, 0.5);
 #endif
     building_gravity_tree = 1;
+    g_let_force_full_horizon = full_horizon ? 1 : 0;
     const int status = force_treebuild(NumPart, NULL);
     building_gravity_tree = 0;
+    g_let_force_full_horizon = 1;
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
     hermite_local_sources_rebuild();   /* the Hermite-type particles this tree exports, listed while the build has visited every particle */
 #endif
@@ -505,10 +509,12 @@ static const double LET_FOREIGN_PAD_FRACTION = 0.5;
 static integertime g_tree_lifetime_dti = 0;
 static int g_tree_lifetime_valid = 0;     /* computed for the current tree */
 static double g_tree_lifetime_drift = 0;   /* undilated drift factor over that horizon, from now */
+static uint64_t g_tree_horizon_bin_mask = ~0ULL; /* bitmask of timebins covered by this tree's LET receiver cover (~0ULL = all bins) */
 
 void tree_lifetime_compute(void)
 {
     g_tree_lifetime_valid = 1;
+    g_tree_horizon_bin_mask = ~0ULL;
     long long local_bin_count[TIMEBINS], global_bin_count[TIMEBINS];
     for(int bin = 0; bin < TIMEBINS; bin++) {local_bin_count[bin] = (long long) TimeBinCount[bin];}
     MPI_Allreduce(local_bin_count, global_bin_count, TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
@@ -533,6 +539,51 @@ void tree_lifetime_compute(void)
      * the interval that matters.  Taken from the counts just reduced, not from global state. */
     if(trigger_bin < 0) {trigger_bin = highest_occupied;}
 
+#if !defined(HERMITE_INTEGRATION)
+    /* Active-horizon LET receiver cover: on normal post-sync gravity builds, exclude coarse timebins
+     * that are not active now and are not scheduled to become active before the next cadence-triggered
+     * rebuild. To account for currently active particles migrating up to the coarsest bin aligned with
+     * All.Ti_Current, compute a conservative lower bound on the next-sync active count: inactive bins
+     * up to B always count, while currently active particles count only once B >= max_aligned_bin.
+     * Any rare woken particle that later opens an omitted subtree is caught and patched in place by
+     * let_patch_shortfalls() (with full-horizon rebuild fallback). */
+    if(building_gravity_tree && !g_let_force_full_horizon && All.Ti_Current > 0)
+    {
+        int max_aligned_bin = -1;
+        long long active_total = 0;
+        for(int b = 0; b < TIMEBINS; b++)
+        {
+            if(TimeBinActive[b])
+            {
+                max_aligned_bin = b;
+                active_total += global_bin_count[b];
+            }
+        }
+        if(max_aligned_bin >= 0)
+        {
+            const double eff_frac = DMIN(All.TreeRebuild_ActiveFraction, All.DomainBuild_ActiveFraction);
+            const double hor_thresh = 1.05 * eff_frac * (double) All.TotNumPart;
+            long long inactive_cum = 0;
+            int hor_trigger_bin = -1;
+            for(int b = 0; b < TIMEBINS; b++)
+            {
+                if(!TimeBinActive[b]) {inactive_cum += global_bin_count[b];}
+                const long long guaranteed_cum = inactive_cum + ((b >= max_aligned_bin) ? active_total : 0LL);
+                if((double) guaranteed_cum > hor_thresh) {hor_trigger_bin = b; break;}
+            }
+            if(hor_trigger_bin >= 0)
+            {
+                uint64_t mask = 0ULL;
+                for(int b = 0; b < TIMEBINS && b < 64; b++)
+                {
+                    if(b < hor_trigger_bin || TimeBinActive[b]) {mask |= (1ULL << b);}
+                }
+                g_tree_horizon_bin_mask = mask;
+            }
+        }
+    }
+#endif
+
     /* The horizon is only ever used as an offset from the current time, so it must not run off the
      * end of the integer timeline: get_drift_factor maps time1 into the drift table and clamps the
      * index only after forming it.  The clamp is tested before the multiplication so that a large
@@ -550,6 +601,7 @@ void tree_lifetime_compute(void)
 void tree_lifetime_ensure(void) {if(!g_tree_lifetime_valid) {tree_lifetime_compute();}}
 integertime tree_lifetime_dti(void) {return g_tree_lifetime_dti;}
 double tree_lifetime_drift(void) {return g_tree_lifetime_drift;}
+uint64_t tree_horizon_bin_mask(void) {return g_tree_horizon_bin_mask;}
 
 
 static int force_exchange_pseudodata_total_leaves(int segments);
@@ -797,6 +849,7 @@ let_build_attempt:
      * while every rank meets at the single collective treebuild:after_leaf_materialize
      * poll below before any downstream host/pseudo/LET work. */
     g_tree_lifetime_valid = 0;   /* one rank-uniform horizon per new tree */
+    g_tree_horizon_bin_mask = ~0ULL;
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
     tree_lifetime_compute();
 #endif
@@ -3017,15 +3070,15 @@ static int    IncompleteImportNode = -1, IncompleteImportType = -1;
 static int    IncompleteImportHaveExample = 0;
 static unsigned long long IncompleteImportID = 0;
 static double IncompleteImportLen = 0, IncompleteImportMass = 0;
-#define GRAVITY_SHORTFALL_NODE_CAP 512
 static int    IncompleteImportNodes[GRAVITY_SHORTFALL_NODE_CAP];
 static int    IncompleteImportNodeCount = 0;
 static int    IncompleteImportNodeOverflow = 0;
+static std::unordered_set<int> IncompleteImportNodeSet;
 
 static void gravity_record_shortfall_node_locked(int node)
 {
     if(node < 0) {return;}
-    for(int k = 0; k < IncompleteImportNodeCount; k++) {if(IncompleteImportNodes[k] == node) {return;}}
+    if(!IncompleteImportNodeSet.insert(node).second) {return;}
     if(IncompleteImportNodeCount < GRAVITY_SHORTFALL_NODE_CAP) {IncompleteImportNodes[IncompleteImportNodeCount++] = node;}
     else {IncompleteImportNodeOverflow = 1;}
 }
@@ -3120,6 +3173,7 @@ void gravity_clear_incomplete_import(void)
     IncompleteImportHaveExample = 0;
     IncompleteImportNodeCount = 0;
     IncompleteImportNodeOverflow = 0;
+    IncompleteImportNodeSet.clear();
 }
 
 /* How many accepted elements a walk holds between traversal and evaluation. The run lives
@@ -6222,7 +6276,10 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
             const long long geometric_headroom = IMAX(65536LL, IMIN(foreign_needed / 2LL, 1048576LL));
             const long long pref = req + geometric_headroom;
             const bool is_first_step = All.Ti_Current == 0 && RestartFlag != 1;
-            const long long local_target = IMAX(req * 7 / 4, is_first_step ? req * 5 / 2 : 0LL);
+            const bool is_first_substantial = (old_foreign < 65536 && req >= 65536);
+            const long long init_target = is_first_substantial ? IMAX(req * 5 / 2, (long long) NumPart * 2LL)
+                                        : (is_first_step ? req * 5 / 2 : 0LL);
+            const long long local_target = IMAX(req * 7 / 4, init_target);
             const long long targets[] = {piggyback ? IMAX(local_target, global_max_foreign) : local_target,
                                          local_target, req * 7 / 4, req * 27 / 20, req * 5 / 4};
             for(long long t : targets) {

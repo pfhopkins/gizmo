@@ -155,6 +155,12 @@ const unsigned char *gpu_gravtree_borrow_frozen_device(const StepActiveDeviceVie
 void gpu_gravtree_note_frozen_device_use(void);
 /* Release only device_work at the end of gravity_tree(), keeping device_frozen for selfshield. */
 void gpu_gravtree_end_work_receipt(void);
+/* Per-target GPU shortfall subset replay (Stage 124 OTH-04+02):
+ * After let_patch_shortfalls() patches truncated subtrees in place, replay ONLY the targets
+ * that encountered a truncated aggregate on GPU without host bounce or full active-set rewalk. */
+bool gpu_gravtree_shortfall_replay_ready(int *n_targets_out);
+bool gpu_gravtree_prepare_shortfall_replay(StepActiveDeviceView *sf_view_out, double *costtotal_delta_out);
+int  gpu_gravtree_walk_shortfall_subset(int *host_candidates_left, const StepActiveDeviceView *subset);
 #ifdef STELLAR_DILATION_LOCAL_FRAME
 /* Device-resident StellarDilationCandidate evaluation after analytic/PM forces. */
 bool gpu_gravtree_compute_stellar_dilation_candidate(void);

@@ -307,6 +307,7 @@ void   tree_lifetime_compute(void);
 void   tree_lifetime_ensure(void);
 integertime tree_lifetime_dti(void);
 double tree_lifetime_drift(void);
+uint64_t tree_horizon_bin_mask(void);
 long   force_hmax_refresh_generation(void);
 void   force_bump_hmax_refresh_generation(void);   /* called by force_update_hmax (separate TU) */
 
@@ -325,7 +326,7 @@ void   force_bump_hmax_refresh_generation(void);   /* called by force_update_hma
 #define FORCE_TREE_NEEDS_DOMAIN_REBUILD (-4)
 
 int    force_treebuild(int npart, struct unbind_data *mp);
-int    force_treebuild_gravity(void);   /* the whole gravity tree: the one build whose import sizes the next one's foreign storage */
+int    force_treebuild_gravity(bool full_horizon = true);   /* the whole gravity tree: the one build whose import sizes the next one's foreign storage */
 
 /* Whether the standing tree's Father[] links still describe the particles they were built for, which
    is what a whole-tree rebuild without a decomposition needs in order to keep a drifted particle under

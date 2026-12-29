@@ -60,6 +60,11 @@
                                              * sees it: that is local tree corruption, and the pack stops
                                              * the run collectively once every rank has packed. */
 
+/* Single source of truth for per-rank distinct truncated foreign-node shortfall capture
+ * (shared across forcetree.cc host ledger, gpu_gravtree.cc device hash table, and let_pack.cc
+ * targeted shortfall repair). Sized for Active-Horizon LET wakeup bursts without 0x3 overflow. */
+#define GRAVITY_SHORTFALL_NODE_CAP 4096
+
 typedef enum {
     GRAV_NODE_LOCAL = 0,        /* not imported: ordinary local tree node */
     GRAV_NODE_FOREIGN_OPENABLE, /* imported with its children -> may be descended */

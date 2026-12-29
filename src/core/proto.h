@@ -159,7 +159,7 @@ integertime find_timesteps(void);
 void compute_stellar_feedback(void);
 #endif
 void compute_hydro_densities_and_forces(bool allow_defer_hf_final = false);
-void compute_grav_accelerations(void);
+void compute_grav_accelerations(bool allow_active_horizon = false);
 
 GIZMO_GPU_FUNCTION void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
 void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
@@ -2010,7 +2010,7 @@ GIZMO_GPU_FUNCTION double get_physical_timestep_from_timebin(int bin, int i, str
 GIZMO_GPU_FUNCTION double get_particle_timestep_in_physical(int i, struct particle_data *pp);
 GIZMO_GPU_FUNCTION double get_particle_feedback_timestep_in_physical(int i, struct particle_data *pp);
 
-void gravity_tree(void);
+void gravity_tree(bool allow_active_horizon = false);
 void gravity_note_prepolled_moments_stale(int stale_global);
 void refresh_old_acceleration_for_tree_opening(void);
 bool gpu_gravtree_promote_old_acceleration();

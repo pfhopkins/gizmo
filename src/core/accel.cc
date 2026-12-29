@@ -32,7 +32,7 @@
  * added) by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 
-void compute_grav_accelerations(void)
+void compute_grav_accelerations(bool allow_active_horizon)
 {
   cpu_charge(CPU_MISC, measure_time());
   PRINT_STATUS("Start gravity force computation...");
@@ -51,7 +51,7 @@ void compute_grav_accelerations(void)
 #ifdef KETJU_REGULARIZATION
     ketju_refresh_partner_copies(); /* the copies of the members on other tasks, where the integration put them */
 #endif
-    gravity_tree();		/* computes gravity accel. */
+    gravity_tree(allow_active_horizon);		/* computes gravity accel. */
 
     /* For the first timestep, we redo it to allow usage of relative opening criterion for consistent accuracy.
        The estimator this seeds is refreshed only when the tree is built, and the import is pruned against it,

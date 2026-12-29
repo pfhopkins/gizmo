@@ -339,6 +339,7 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
     const int max_nodes  = MaxNodes;
     const int n_nodes    = Numnodestree;
     const double lifetime_drift = tree_lifetime_drift();
+    const uint64_t horizon_mask = tree_horizon_bin_mask();
 
     const Vec3<MyFloat> *soa_center = soa->center;
     const MyFloat       *soa_len    = soa->len;
@@ -469,6 +470,14 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                 acc.n_unbucketable++;
                 if(i < acc.first_unbucketable) {acc.first_unbucketable = i;}
                 return;
+            }
+            if(horizon_mask != ~0ULL && ptype != 5) {
+                const int tb = (int) Pp[i].TimeBin;
+                if(tb >= 0 && tb < 64 && (((horizon_mask >> tb) & 1ULL) == 0ULL)) {
+                    d_part_key[i] = LET_KEY_NONE;
+                    d_part_tl[i]  = -1;
+                    return;
+                }
             }
 
             const double oa   = let_canon_zero((double) Pp[i].OldAcc);

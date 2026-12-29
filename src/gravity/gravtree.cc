@@ -406,7 +406,7 @@ void hermite_ghost_table_release(void)
 }
 #endif
 
-void gravity_tree(void)
+void gravity_tree(bool allow_active_horizon)
 {
     gravity_call_count++;
     bool have_prepolled_moments = false;
@@ -503,7 +503,8 @@ void gravity_tree(void)
         rearrange_particle_sequence(1);   /* the tree is rebuilt just below */
         refresh_old_acceleration_for_tree_opening();
         gizmo_exit_bad_stop_if_requested("gravtree:before_treebuild"); cpu_charge(CPU_DRIFT, measure_time()); /* sync before we do the treebuild */
-        int build_status = force_treebuild_gravity();
+        const bool full_horizon = !allow_active_horizon;
+        int build_status = force_treebuild_gravity(full_horizon);
         if(build_status == FORCE_TREE_NEEDS_DOMAIN_REBUILD)
         {
             /* A particle has left the extent the domain was built on.  A full decomposition re-measures
@@ -511,7 +512,7 @@ void gravity_tree(void)
              * suppressed: this is a recovery, not the step's merge/split. */
             domain_Decomposition(0, 0, 0, 1, /*prefer_host_rearrange=*/false, /*preserve_work_history=*/true);
             gravity_clear_pending_motion_bounds();   /* noted against the top tree just replaced */
-            build_status = force_treebuild_gravity();
+            build_status = force_treebuild_gravity(full_horizon);
             if(build_status == FORCE_TREE_NEEDS_DOMAIN_REBUILD) {endrun(91572);}
         }
         if(build_status == FORCE_TREE_NEEDS_OWNERSHIP_RESTORE)
@@ -524,7 +525,7 @@ void gravity_tree(void)
              * recovery, not the step's merge/split, and running it here would refine twice. */
             if(ThisTask == 0) {printf("Tree build: restoring geometric particle ownership before rebuilding.\n"); fflush(stdout);}
             domain_Decomposition_light(0, 0, /*preserve_work_history=*/true);
-            const int retry_status = force_treebuild_gravity();
+            const int retry_status = force_treebuild_gravity(full_horizon);
             if(retry_status < 0)
             {
                 if(ThisTask == 0) {printf("Tree build still failed (status %d) after restoring particle ownership. Stopping.\n", retry_status); fflush(stdout);}
@@ -802,8 +803,12 @@ void gravity_tree(void)
     bool grav_walk_retried = false;
     long long fused_shortfall_total[3] = {0, 0, 0};
     bool have_fused_shortfall = false;
+    bool used_host_walk_this_pass = false;
+    bool pass_gpu_walk_ok = false;
 gravity_walk_attempt:
     have_fused_shortfall = false;
+    used_host_walk_this_pass = false;
+    pass_gpu_walk_ok = false;
 #ifdef GRAVTREE_STELLAR_SOURCE_CACHE
     force_treewalk_begin_stellar_source_cache();
 #endif
@@ -858,6 +863,7 @@ gravity_walk_attempt:
         if(Ewald_iter == 0) {
             gpu_walk_succeeded = gpu_gravtree_walk_primary(&host_candidates, walk_resident ? &walk_active : nullptr, &processed_zeroed);
             gpu_gravtree_s3_node_finish();
+            pass_gpu_walk_ok = (host_candidates == 0);
         } else {
             gravity_frozen_require_host();
             gpu_ewald_walk_primary();
@@ -920,6 +926,7 @@ gravity_walk_attempt:
                 NextParticle = GravPrimaryLoopLen;
             }
             if(NextParticle < GravPrimaryLoopLen) {
+                used_host_walk_this_pass = true;
                 gpu_gravtree_flush_pending_fence("grav_softening_host_loop");
                 /* Both host walks can read the coherent shadow and compact host-DRAM gravity mirror before any leaf is drifted. */
                 host_walk_shadow_ensure_built();
@@ -1046,6 +1053,130 @@ gravity_walk_attempt:
             long long tally[3] = {shortfall_local, (shortfall_local > 0) ? 1 : 0, unshippable_local};
             MPI_Allreduce(tally, total, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         }
+        static long long s_sf_subset_replays = 0;
+        static long long s_sf_subset_targets = 0;
+        static long long s_sf_subset_fallbacks = 0;
+        while(total[0] > 0 && total[2] == 0 && gravity_let_repair_attempts == 0
+              && gravity_let_patch_attempts < gravity_let_patch_max)
+        {
+            const double t_patch_start = my_second();
+            const double child0_patch = CPU_ChildCharged;
+            int n_sf_local = 0;
+            int local_can_subset =
+#ifdef HERMITE_INTEGRATION
+                0;
+#else
+                (ewald_max == 0 && !used_host_walk_this_pass && pass_gpu_walk_ok
+                 && gpu_gravtree_shortfall_replay_ready(&n_sf_local)) ? 1 : 0;
+#endif
+            int global_can_subset = 0;
+            MPI_Allreduce(&local_can_subset, &global_can_subset, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            gpu_gravtree_pin_active_receipt(global_can_subset != 0);
+            long long patched_nodes = 0, patched_roots = 0;
+            const int patched_ok = let_patch_shortfalls(&patched_nodes, &patched_roots);
+            if(!patched_ok)
+            {
+                gpu_gravtree_pin_active_receipt(false);
+                break;
+            }
+            gravity_let_patch_attempts++;
+            if(global_can_subset)
+            {
+                /* Charge LET patch time before launching the targeted GPU subset replay. */
+                cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_patch_start, my_second()), child0_patch));
+                StepActiveDeviceView sf_view;
+                double cost_delta = 0.0;
+                int sub_host_candidates = 0;
+                const bool prep_ok = gpu_gravtree_prepare_shortfall_replay(&sf_view, &cost_delta);
+                gravity_clear_incomplete_import();
+                if(prep_ok)
+                {
+                    Costtotal -= cost_delta;
+                    if(Costtotal < 0.0) {Costtotal = 0.0;}
+                    const double t_sub = my_second();
+                    Ewald_iter = 0;
+                    gpu_gravtree_walk_shortfall_subset(&sub_host_candidates, &sf_view);
+                    timetree1 += timediff(t_sub, my_second());
+                }
+                else
+                {
+                    sub_host_candidates = 1;
+                }
+                gpu_gravtree_pin_active_receipt(false);
+                const long long sub_sf_local = gravity_incomplete_import_count();
+                const long long sub_unship_local = gravity_unshippable_import_count();
+                long long sub_red[5] = {
+                    (long long) sub_host_candidates,
+                    sub_sf_local,
+                    (sub_sf_local > 0) ? 1LL : 0LL,
+                    sub_unship_local,
+                    (long long) n_sf_local
+                };
+                long long sub_glob[5] = {0, 0, 0, 0, 0};
+                const double t_sub_wait = my_second();
+                MPI_Allreduce(sub_red, sub_glob, 5, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+                timewait2 += timediff(t_sub_wait, my_second());
+                if(sub_glob[0] == 0)
+                {
+                    s_sf_subset_replays++;
+                    s_sf_subset_targets += sub_glob[4];
+                    if(ThisTask == 0)
+                    {
+                        printf("LET targeted patch (%d/%d): patched %lld truncated node(s) (%lld encounter(s)) across %lld of %d ranks in place (+%lld imported nodes; subset_replay=%lld targets, cum=%lld/%lld fb=%lld).\n",
+                               gravity_let_patch_attempts, gravity_let_patch_max, patched_roots, total[0], total[1], NTask, patched_nodes,
+                               sub_glob[4], s_sf_subset_replays, s_sf_subset_targets, s_sf_subset_fallbacks);
+                        fflush(stdout);
+                    }
+                    total[0] = sub_glob[1];
+                    total[1] = sub_glob[2];
+                    total[2] = sub_glob[3];
+                    continue;
+                }
+                /* Rare collective fallback if any rank could not complete subset replay on GPU. */
+                s_sf_subset_fallbacks++;
+                ensure_host_prewalk_snapshots();
+                gpu_gravtree_end_active_receipt();
+                if(ThisTask == 0)
+                {
+                    printf("LET targeted patch (%d/%d): subset replay fallback (host_cand=%lld); redoing full active pass.\n",
+                           gravity_let_patch_attempts, gravity_let_patch_max, sub_glob[0]);
+                    fflush(stdout);
+                }
+                gravity_clear_incomplete_import();
+                Costtotal = 0; Ewaldcount = 0; N_nodesinlist = 0;
+                step_materialize_active();
+                for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].GravWork = grav_work_at_call_start[ii]; P[ActiveParticleList[ii]].MinGravWorkBin = grav_work_bin_at_call_start[ii];}
+#if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+                for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].Min_Sink_FeedbackTime = feedback_time_at_call_start[ii];}
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].StellarDilationRadius = stellar_r_at_call_start[ii]; P[ActiveParticleList[ii]].StellarDilationCandidate = stellar_cand_at_call_start[ii];}
+#endif
+                goto gravity_walk_attempt;
+            }
+            gpu_gravtree_pin_active_receipt(false);
+            /* Full active-set replay fallback (CPU/host-routed/Ewald/Hermite/target-cap overflow). */
+            ensure_host_prewalk_snapshots();
+            gpu_gravtree_end_active_receipt();
+            if(ThisTask == 0)
+            {
+                printf("LET targeted patch (%d/%d): patched %lld truncated node(s) (%lld encounter(s)) across %lld of %d ranks in place (+%lld imported nodes).\n",
+                       gravity_let_patch_attempts, gravity_let_patch_max, patched_roots, total[0], total[1], NTask, patched_nodes);
+                fflush(stdout);
+            }
+            gravity_clear_incomplete_import();
+            Costtotal = 0; Ewaldcount = 0; N_nodesinlist = 0;
+            step_materialize_active();
+            for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].GravWork = grav_work_at_call_start[ii]; P[ActiveParticleList[ii]].MinGravWorkBin = grav_work_bin_at_call_start[ii];}
+#if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+            for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].Min_Sink_FeedbackTime = feedback_time_at_call_start[ii];}
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+            for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].StellarDilationRadius = stellar_r_at_call_start[ii]; P[ActiveParticleList[ii]].StellarDilationCandidate = stellar_cand_at_call_start[ii];}
+#endif
+            cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_patch_start, my_second()), child0_patch));
+            goto gravity_walk_attempt;
+        }
         if(total[0] > 0)
         {
             /* A shortfall is worth a rebuild only if a rebuild could answer it.  Where the walk
@@ -1054,37 +1185,6 @@ gravity_walk_attempt:
              * repair would cost a full tree and exchange and then stop here anyway.  Say so at the
              * first pass instead of at the second. */
             int all_unrepairable = (total[2] >= total[0]);
-            /* Fast path: patch only the missing foreign subtrees in place from their owning ranks
-             * before falling back to a global full-drift + full-tree rebuild. Skip patching whenever
-             * any rank encountered an unshippable subtree (total[2] > 0), which patching cannot fix. */
-            if(total[2] == 0 && gravity_let_repair_attempts == 0 && gravity_let_patch_attempts < gravity_let_patch_max)
-            {
-                const double t_patch_start = my_second();
-                const double child0_patch = CPU_ChildCharged;
-                long long patched_nodes = 0, patched_roots = 0;
-                if(let_patch_shortfalls(&patched_nodes, &patched_roots))
-                {
-                    gravity_let_patch_attempts++;
-                    /* P0-3: materialize device-only snapshots BEFORE ending the receipt. */
-                    ensure_host_prewalk_snapshots();
-                    gpu_gravtree_end_active_receipt();
-                    if(ThisTask == 0)
-                    {
-                        printf("LET targeted patch (%d/%d): patched %lld truncated node(s) (%lld encounter(s)) across %lld of %d ranks in place (+%lld imported nodes).\n",
-                               gravity_let_patch_attempts, gravity_let_patch_max, patched_roots, total[0], total[1], NTask, patched_nodes);
-                        fflush(stdout);
-                    }
-                    gravity_clear_incomplete_import();
-                    Costtotal = 0; Ewaldcount = 0; N_nodesinlist = 0;
-                    step_materialize_active();
-                    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].GravWork = grav_work_at_call_start[ii]; P[ActiveParticleList[ii]].MinGravWorkBin = grav_work_bin_at_call_start[ii];}
-#ifdef STELLAR_DILATION_LOCAL_FRAME
-                    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].StellarDilationRadius = stellar_r_at_call_start[ii]; P[ActiveParticleList[ii]].StellarDilationCandidate = stellar_cand_at_call_start[ii];}
-#endif
-                    cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_patch_start, my_second()), child0_patch));
-                    goto gravity_walk_attempt;
-                }
-            }
             int repairing = (gravity_let_repair_attempts < gravity_let_repair_max) && !all_unrepairable;
             /* One line for the whole repair, not one per rank: the decision is collective and every
              * rank that saw a shortfall would otherwise say the same thing about it.  Pick the

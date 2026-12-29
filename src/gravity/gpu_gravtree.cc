@@ -154,26 +154,42 @@ double gpu_get_ags_zeta(const struct particle_data *Pp, int p)
  * gpu_device_error_sentinel.h; on the Mac OpenMP build (no GPU compiler) a plain host static suffices
  * (the Kokkos lambda runs on host threads).  Plain `static long long` here built on Mac but failed the
  * Vista nvcc compile (#20096-D: address of a host variable in device code). */
-#define GPU_GRAV_SHORTFALL_CAP 512
-#define GPU_GRAV_SHORTFALL_HT_CAP 1024
+#define GPU_GRAV_SHORTFALL_CAP GRAVITY_SHORTFALL_NODE_CAP
+#define GPU_GRAV_SHORTFALL_HT_CAP 8192
 static_assert((GPU_GRAV_SHORTFALL_HT_CAP & (GPU_GRAV_SHORTFALL_HT_CAP - 1)) == 0
               && GPU_GRAV_SHORTFALL_HT_CAP >= GPU_GRAV_SHORTFALL_CAP,
               "GPU_GRAV_SHORTFALL_HT_CAP must be a power of 2 >= GPU_GRAV_SHORTFALL_CAP");
+#define GPU_GRAV_SHORTFALL_TARGET_CAP 8192
+#define GPU_GRAV_SHORTFALL_TARGET_HT_CAP 16384
+static_assert((GPU_GRAV_SHORTFALL_TARGET_HT_CAP & (GPU_GRAV_SHORTFALL_TARGET_HT_CAP - 1)) == 0
+              && GPU_GRAV_SHORTFALL_TARGET_HT_CAP >= GPU_GRAV_SHORTFALL_TARGET_CAP,
+              "GPU_GRAV_SHORTFALL_TARGET_HT_CAP must be a power of 2 >= GPU_GRAV_SHORTFALL_TARGET_CAP");
 #if defined(GIZMO_GPU_COMPILER)
 static __managed__ long long g_inv_fterm_aggregate = 0;   /* predicate-OPEN foreign terminal, NOT a leaf -> illegal */
 static __managed__ long long g_unship_aggregate = 0;      /* ... of which the sender could never have shipped */
 static __managed__ int g_shortfall_nodes[GPU_GRAV_SHORTFALL_HT_CAP];
 static __managed__ int g_shortfall_count = 0;
+static __managed__ int g_shortfall_targets_ht[GPU_GRAV_SHORTFALL_TARGET_HT_CAP];
+static __managed__ int g_shortfall_target_count = 0;
 #else
 static long long g_inv_fterm_aggregate = 0;
 static long long g_unship_aggregate = 0;
 static int g_shortfall_nodes[GPU_GRAV_SHORTFALL_HT_CAP];
 static int g_shortfall_count = 0;
+static int g_shortfall_targets_ht[GPU_GRAV_SHORTFALL_TARGET_HT_CAP];
+static int g_shortfall_target_count = 0;
 #endif
+static bool g_shortfall_nodes_inited = false;
+static bool g_shortfall_nodes_dirty = true;
+static bool g_shortfall_targets_inited = false;
+static bool g_shortfall_targets_dirty = true;
+static int *g_sf_replay_ids_d = nullptr;
+static int *g_sf_replay_cnt_d = nullptr;
 
 static KOKKOS_INLINE_FUNCTION void gpu_grav_record_shortfall_node(int no)
 {
     if(no < 0) {return;}
+    if(Kokkos::atomic_load(&g_shortfall_count) > GPU_GRAV_SHORTFALL_CAP) {return;}
     unsigned int slot = ((unsigned int) no * 2654435761u) & (GPU_GRAV_SHORTFALL_HT_CAP - 1);
     for(int probe = 0; probe < GPU_GRAV_SHORTFALL_HT_CAP; probe++) {
         const int cur = Kokkos::atomic_load(&g_shortfall_nodes[slot]);
@@ -188,16 +204,81 @@ static KOKKOS_INLINE_FUNCTION void gpu_grav_record_shortfall_node(int no)
     Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);
 }
 
+static KOKKOS_INLINE_FUNCTION void gpu_grav_record_shortfall_target(int target)
+{
+    if(target < 0) {return;}
+    if(Kokkos::atomic_load(&g_shortfall_target_count) > GPU_GRAV_SHORTFALL_TARGET_CAP) {return;}
+    unsigned int slot = ((unsigned int) target * 2654435761u) & (GPU_GRAV_SHORTFALL_TARGET_HT_CAP - 1);
+    for(int probe = 0; probe < GPU_GRAV_SHORTFALL_TARGET_HT_CAP; probe++) {
+        const int cur = Kokkos::atomic_load(&g_shortfall_targets_ht[slot]);
+        if(cur == target) {return;}
+        if(cur == -1) {
+            const int prev = Kokkos::atomic_compare_exchange(&g_shortfall_targets_ht[slot], -1, target);
+            if(prev == -1) {Kokkos::atomic_inc(&g_shortfall_target_count); return;}
+            if(prev == target) {return;}
+        }
+        slot = (slot + 1u) & (GPU_GRAV_SHORTFALL_TARGET_HT_CAP - 1);
+    }
+    Kokkos::atomic_store(&g_shortfall_target_count, GPU_GRAV_SHORTFALL_TARGET_CAP + 1);
+}
+
+static KOKKOS_INLINE_FUNCTION bool gpu_grav_shortfall_target_contains(int target)
+{
+    if(target < 0) {return false;}
+    unsigned int slot = ((unsigned int) target * 2654435761u) & (GPU_GRAV_SHORTFALL_TARGET_HT_CAP - 1);
+    for(int probe = 0; probe < GPU_GRAV_SHORTFALL_TARGET_HT_CAP; probe++) {
+        const int cur = g_shortfall_targets_ht[slot];
+        if(cur == target) {return true;}
+        if(cur == -1) {return false;}
+        slot = (slot + 1u) & (GPU_GRAV_SHORTFALL_TARGET_HT_CAP - 1);
+    }
+    return false;
+}
+
 static void gpu_grav_reset_shortfall_nodes(void)
 {
+    const bool need_clear = !g_shortfall_nodes_inited || g_shortfall_nodes_dirty
+        || g_shortfall_count != 0 || g_inv_fterm_aggregate != 0;
     g_inv_fterm_aggregate = 0;
     g_unship_aggregate = 0;
     g_shortfall_count = 0;
-    for(int s = 0; s < GPU_GRAV_SHORTFALL_HT_CAP; s++) {g_shortfall_nodes[s] = -1;}
+    if(need_clear) {
+        if(!gizmo_gpu_default_space_is_host()) {
+            int *ht = g_shortfall_nodes;
+            Kokkos::parallel_for("grav_sf_nodes_clear",
+                                 Kokkos::RangePolicy<>(0, GPU_GRAV_SHORTFALL_HT_CAP),
+                                 KOKKOS_LAMBDA(const int s) { ht[s] = -1; });
+        } else {
+            for(int s = 0; s < GPU_GRAV_SHORTFALL_HT_CAP; s++) {g_shortfall_nodes[s] = -1;}
+        }
+        g_shortfall_nodes_inited = true;
+        g_shortfall_nodes_dirty = false;
+    }
+}
+
+static void gpu_grav_reset_shortfall_targets(void)
+{
+    const bool need_clear = !g_shortfall_targets_inited || g_shortfall_targets_dirty
+        || g_shortfall_target_count != 0;
+    g_shortfall_target_count = 0;
+    if(need_clear) {
+        if(!gizmo_gpu_default_space_is_host()) {
+            int *ht = g_shortfall_targets_ht;
+            Kokkos::parallel_for("grav_sf_targets_clear",
+                                 Kokkos::RangePolicy<>(0, GPU_GRAV_SHORTFALL_TARGET_HT_CAP),
+                                 KOKKOS_LAMBDA(const int s) { ht[s] = -1; });
+        } else {
+            for(int s = 0; s < GPU_GRAV_SHORTFALL_TARGET_HT_CAP; s++) {g_shortfall_targets_ht[s] = -1;}
+        }
+        g_shortfall_targets_inited = true;
+        g_shortfall_targets_dirty = false;
+    }
 }
 
 static void gpu_grav_flush_shortfall_nodes(void)
 {
+    if(g_shortfall_count != 0 || g_inv_fterm_aggregate != 0) {g_shortfall_nodes_dirty = true;}
+    if(g_shortfall_target_count != 0) {g_shortfall_targets_dirty = true;}
     gravity_note_incomplete_import_count(g_inv_fterm_aggregate);
     gravity_note_unshippable_import(g_unship_aggregate);
     if(g_shortfall_count > 0) {
@@ -1578,6 +1659,12 @@ extern "C" int gpu_gravtree_hbm_trim_if_idle(void)
             grav_means_scratch_release_unfenced(/*free_pinned_host=*/false);
             trimmed = 1;
         }
+        if(!r.valid_work && (g_sf_replay_ids_d != nullptr || g_sf_replay_cnt_d != nullptr)) {
+            if(!trimmed) {Kokkos::fence("grav_sf_replay_trim");}
+            if(g_sf_replay_ids_d) {gizmo_gpu_free_device_unfenced(g_sf_replay_ids_d); g_sf_replay_ids_d = nullptr;}
+            if(g_sf_replay_cnt_d) {gizmo_gpu_free_device_unfenced(g_sf_replay_cnt_d); g_sf_replay_cnt_d = nullptr;}
+            trimmed = 1;
+        }
     }
     if(tu_grav_walk_dev_scratch_in_use == 0 && tu_grav_walk_dev_scratch_buf != NULL) {
         if(!trimmed) {Kokkos::fence("grav_walk_dev_scratch_trim");}
@@ -1666,6 +1753,8 @@ extern "C" void gpu_gravtree_tables_release(void)
     }
     grav_receipt_free_work_slabs_unfenced();
     grav_means_scratch_release_unfenced(/*free_pinned_host=*/true);
+    if(g_sf_replay_ids_d) {gizmo_gpu_free_device_unfenced(g_sf_replay_ids_d); g_sf_replay_ids_d = nullptr;}
+    if(g_sf_replay_cnt_d) {gizmo_gpu_free_device_unfenced(g_sf_replay_cnt_d); g_sf_replay_cnt_d = nullptr;}
     if(g_gravity_active_receipt.frozen_user_event) {
         gizmo_gpu_stream_event_destroy(g_gravity_active_receipt.frozen_user_event);
         g_gravity_active_receipt.frozen_user_event = nullptr;
@@ -3315,7 +3404,8 @@ gpu_grav_member_finish(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_member_inp
 static KOKKOS_INLINE_FUNCTION int
 gpu_gravtree_walk_loop(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_member_inputs_t &in,
                        grav_pair_core_acc_t &core, grav_pair_optional_acc_t &pair,
-                       gpu_grav_member_optional_sums_t &optional, int max_steps)
+                       gpu_grav_member_optional_sums_t &optional, int max_steps,
+                       int shortfall_target_id = -1)
 {
     const struct gpu_gravity_tree_soa_t *tree_soa = &ctx.tree_soa;
     const int treeBase = ctx.treeBase, treeParticleSlots = ctx.treeParticleSlots;
@@ -3348,7 +3438,10 @@ gpu_gravtree_walk_loop(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_member_inp
         int note;
         const gravtree_open_t pred = gpu_grav_node_member_decide(ctx, nd, in.open, mass_node, r2, note);
         if(note != GPU_GRAV_NOTE_NONE) {
-            if(note == GPU_GRAV_NOTE_TRUNCATED) {gpu_grav_record_shortfall_node(no);}
+            if(note == GPU_GRAV_NOTE_TRUNCATED) {
+                gpu_grav_record_shortfall_node(no);
+                if(shortfall_target_id >= 0) {gpu_grav_record_shortfall_target(shortfall_target_id);}
+            }
             gpu_grav_note_commit(1, (note == GPU_GRAV_NOTE_UNSHIPPABLE) ? 1 : 0);
         }
         if(pred == GRAV_SKIP_NODE) {no = nd.sibling; continue;}
@@ -3373,7 +3466,7 @@ gpu_gravtree_walk_one(const gpu_grav_walk_ctx_t &ctx, int target, grav_pair_opti
     grav_pair_optional_acc_init(pair);
     gpu_grav_member_optional_sums_init(optional);
     if(!gpu_grav_member_inputs_init(ctx, target, in)) {acc_out = Vec3<double>{0,0,0}; ninter_out = 0; pot_out = 0.0; return 1;}
-    const int rc = gpu_gravtree_walk_loop(ctx, in, core, pair, optional, max_steps);
+    const int rc = gpu_gravtree_walk_loop(ctx, in, core, pair, optional, max_steps, target);
     if(rc != 1) {return rc;}
     gpu_grav_member_finish(ctx, in, core, pair, optional, acc_out, ninter_out, pot_out);
     return 1;
@@ -3687,7 +3780,7 @@ struct GravPacketMaskedPolicy {
      * for the accepting ones.  `open_mask` is the engine's: it decides the continuation from it. */
     template <class Engine, class Open, class MaskWord>
     KOKKOS_INLINE_FUNCTION gpu_grav_packet_step_t
-    visit_node(const Engine &e, int no, const gpu_grav_node_prelude_t &nd, const Open *open,
+    visit_node(const Engine &e, int first, int no, const gpu_grav_node_prelude_t &nd, const Open *open,
                const MaskWord *mask, MaskWord *accept_mask,
                MaskWord *open_mask, int *ctr, int *records,
                MaskWord *rmasks, int &n_note, int &n_unship, int &has_trunc) const
@@ -3703,7 +3796,12 @@ struct GravPacketMaskedPolicy {
             const gravtree_open_t pred = gpu_grav_node_member_decide(e.ctx, nd, e.open_at(open, m), mass_node, r2, note);
             if(note != GPU_GRAV_NOTE_NONE) {
                 n_note++;
-                if(note == GPU_GRAV_NOTE_TRUNCATED) {has_trunc = 1;}
+                if(note == GPU_GRAV_NOTE_TRUNCATED) {
+                    has_trunc = 1;
+                    if constexpr (!Engine::is_s3) {
+                        gpu_grav_record_shortfall_target(e.d_idx[first + m]);
+                    }
+                }
                 if(note == GPU_GRAV_NOTE_UNSHIPPABLE) {n_unship++;}
             }
             if(pred == GRAV_SKIP_NODE) {continue;}
@@ -3763,6 +3861,7 @@ static_assert(std::is_trivially_copyable<GravS3ResultOut>::value, "GravS3ResultO
 template <class Policy, bool IsS3 = false>
 struct GpuGravPacketWalk {
     using TeamMember = Kokkos::TeamPolicy<>::member_type;
+    static constexpr bool is_s3 = IsS3;
     /* Member inputs published to team scratch: needed by a team whose lanes share a member's
        evaluation, and by a policy that keeps its sums out of registers (which also allocates one
        slot of sums per thread; register-sums team policies instead overlay <= team_size/2 post-walk
@@ -3882,7 +3981,7 @@ struct GpuGravPacketWalk {
      *
      * Running out of work is not the end of the traversal -- another walker may be about to
      * publish -- so the walker simply comes back idle and the round boundary decides. */
-    KOKKOS_INLINE_FUNCTION void walk(int &no, int &exit, MaskWord *mask, int &item_live,
+    KOKKOS_INLINE_FUNCTION void walk(int first, int &no, int &exit, MaskWord *mask, int &item_live,
                                      MaskWord *accept_mask, MaskWord *open_mask,
                                      int &local_head, int &local_count,
                                      device_packet_item_t *local, MaskWord *lmasks,
@@ -3924,7 +4023,7 @@ struct GpuGravPacketWalk {
             /* the flavour judges the node and records what it accepts; the engine owns only
                what the resulting open mask means for the traversal */
             int n_note = 0, n_unship = 0, has_trunc = 0;
-            if(policy.visit_node(*this, no, nd, open, mask, accept_mask, open_mask, ctr, records, rmasks,
+            if(policy.visit_node(*this, first, no, nd, open, mask, accept_mask, open_mask, ctr, records, rmasks,
                                  n_note, n_unship, has_trunc) == GRAV_PACKET_STEP_YIELD) {break;}
             if(n_note)   {trav.ctr_add(&ctr[GRAV_PACKET_CTR_NOTE_INCOMPLETE], n_note);}
             if(n_unship) {trav.ctr_add(&ctr[GRAV_PACKET_CTR_NOTE_UNSHIPPABLE], n_unship);}
@@ -4049,7 +4148,7 @@ struct GpuGravPacketWalk {
         while(1)
         {
             if(is_walker) {
-                walk(no, exit, mask, item_live, accept_mask, open_mask, local_head, local_count, local, lmasks, open, frontier, fmasks, records, rmasks, ctr);
+                walk(first, no, exit, mask, item_live, accept_mask, open_mask, local_head, local_count, local, lmasks, open, frontier, fmasks, records, rmasks, ctr);
                 if(item_live || local_count > 0) {trav.ctr_add(&ctr[DEVICE_PACKET_CTR_WORKING], 1);}
             }
             /* the round boundary: the team meets, the frontier is compacted, the done verdict taken */
@@ -5140,6 +5239,9 @@ struct GpuGravPbfsWalk {
                                             if(note == GPU_GRAV_NOTE_TRUNCATED && (!MultiWg || split_done || g == 0)) {
                                                 /* Shortfall ids are pure idempotent repair set members. */
                                                 gpu_grav_record_shortfall_node(no);
+                                                if constexpr (!IsS3) {
+                                                    gpu_grav_record_shortfall_target(d_idx[p]);
+                                                }
                                             }
                                         }
                                         if(pred == GRAV_OPEN_NODE) {
@@ -7656,12 +7758,14 @@ static inline void gpu_grav_read_time_fault(const struct gpu_grav_time_fault_t *
     Kokkos::deep_copy(h_v, d_v);
 }
 
-extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepActiveDeviceView *active,
-                                         int *processed_zeroed)
+static int gpu_gravtree_walk_primary_impl(int *host_candidates_left, const StepActiveDeviceView *active,
+                                          int *processed_zeroed, bool is_shortfall_replay)
 {
-    g_gpu_gravity_walk_s = 0.0;
-    g_gpu_gravity_walk_work = 0.0;
-    g_gpu_gravity_walk_active = 0;
+    if(!is_shortfall_replay) {
+        g_gpu_gravity_walk_s = 0.0;
+        g_gpu_gravity_walk_work = 0.0;
+        g_gpu_gravity_walk_active = 0;
+    }
     GIZMO_GPU_ENSURE_ALL_FRESH();
     const int num_active_total = active ? active->count : (int) ActiveParticleList.size();
     /* Cleared before any early return, so the shape reported for THIS call is this call's: a
@@ -7669,16 +7773,25 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
      * The give-up tally is cleared with it and for the same reason -- it was cleared only where
      * the engine runs, so a host-routed step re-reported, and re-reduced, the previous device
      * call's counts against gpu_gravtree.h's promise that they read zero on such a call. */
-    {struct gpu_grav_packet_shape_t cleared = {GRAV_PACKET_MODE_NONE, 0, 0, 0, 0, 0, 0, -1, -1, 0, -1, 0}; g_packet_shape = cleared;}
-    for(int r = 0; r < GRAV_PACKET_FAIL_REASONS; r++) {g_packet_fail[r] = 0;}
-    g_grav_host_cand_pos.clear();
+    if(!is_shortfall_replay) {
+        struct gpu_grav_packet_shape_t cleared = {GRAV_PACKET_MODE_NONE, 0, 0, 0, 0, 0, 0, -1, -1, 0, -1, 0};
+        g_packet_shape = cleared;
+        for(int r = 0; r < GRAV_PACKET_FAIL_REASONS; r++) {g_packet_fail[r] = 0;}
+        g_grav_host_cand_pos.clear();
+    }
     /* How many candidates this walk leaves to the host loop: every active until this walk has
      * selected and taken some. The host loop sizes its per-thread packet workspace from it. */
     if(host_candidates_left) {*host_candidates_left = (num_active_total > 0) ? num_active_total : 0;}
-    if(Ewald_iter > 0) {return 0;}
+    if(!is_shortfall_replay && Ewald_iter > 0) {return 0;}
+    if(is_shortfall_replay && num_active_total <= 0) {
+        gpu_grav_reset_shortfall_nodes();
+        gpu_grav_reset_shortfall_targets();
+        if(host_candidates_left) {*host_candidates_left = 0;}
+        return 0;
+    }
     if(num_active_total <= 0
        || (!gizmo_gpu_default_space_is_host() && !gizmo_particle_storage_device_reads_in_place())) {
-        gpu_gravtree_sync_active_ranks_on_gpu(nullptr, 0);
+        if(!is_shortfall_replay) {gpu_gravtree_sync_active_ranks_on_gpu(nullptr, 0);}
         return 0;
     }
 
@@ -7693,7 +7806,9 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
      * bare All.Ti_Current read, so the host-snapshot intent at this call
      * site stays correct even when the device-pass redirect is active. */
     integertime ti_curr_host = gizmo_host_ti_current();
-    move_particles(ti_curr_host); /* drifts the ACTIVE set; every other particle is still at its own Ti_current */
+    if(!is_shortfall_replay) {
+        move_particles(ti_curr_host); /* drifts the ACTIVE set; every other particle is still at its own Ti_current */
+    }
     /* The SoA must exist before anything below reads or repairs the node mirror. */
     gpu_gravity_tree_acquire(MaxNodes + 1, Nodes_base, Extnodes_base);
 
@@ -7709,21 +7824,22 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
     #if !defined(HERMITE_INTEGRATION)
     // The ordinary prewalk predicate is positive mass (and resident frozen candidacy under
     // ADAPTIVE_TREEFORCE_UPDATE). Recheck Mass > 0 after drift, since an outflow boundary may
-    // have removed some of the published targets.
+    // have removed some of the published targets. For shortfall subset replay, all ids in `active`
+    // already passed frozen candidacy in pass 0 (Claude P0-3) and bypass host routing (Claude P0-2).
     const unsigned char *d_frz_sel = nullptr;
     #ifdef ADAPTIVE_TREEFORCE_UPDATE
-    if(active) {
+    if(active && !is_shortfall_replay) {
         const auto &sel_rcpt = g_gravity_active_receipt;
         if(sel_rcpt.valid_frozen && sel_rcpt.device_frozen && sel_rcpt.matches(*active)
            && sel_rcpt.valid_count >= num_active_total) {
             d_frz_sel = sel_rcpt.device_frozen;
         }
     }
-    const bool adaptive_sel_ready = (d_frz_sel != nullptr);
+    const bool adaptive_sel_ready = is_shortfall_replay || (d_frz_sel != nullptr);
     #else
     const bool adaptive_sel_ready = true;
     #endif
-    if(active && adaptive_sel_ready && !gravity_walk_route_to_host(num_active_total)) {
+    if(active && adaptive_sel_ready && (is_shortfall_replay || !gravity_walk_route_to_host(num_active_total))) {
         const auto plan = grav_walk_scratch_plan_for(num_active_total, 1);
         char *storage = nullptr;
         if(gravtree_discrete_device_storage()) {
@@ -7747,7 +7863,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
                         const int i = ids[k];
                         const bool keep = (p[i].Mass > 0)
                         #ifdef ADAPTIVE_TREEFORCE_UPDATE
-                            && (d_frz_sel[k] != 0u)
+                            && (!d_frz_sel || d_frz_sel[k] != 0u)
                         #endif
                             ;
                         if(keep) {
@@ -7759,10 +7875,15 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
                 if(!gizmo_gpu_check_last_error("gravtree_select_active_device", num_active_total)) {
                     if(num_active == 0) {
                         if(host_candidates_left) {*host_candidates_left = 0;}
-                        gpu_gravtree_sync_active_ranks_on_gpu(nullptr, 0);
+                        if(is_shortfall_replay) {
+                            gpu_grav_reset_shortfall_nodes();
+                            gpu_grav_reset_shortfall_targets();
+                        } else {
+                            gpu_gravtree_sync_active_ranks_on_gpu(nullptr, 0);
+                        }
                         return 0;
                     }
-                    if(!gravity_walk_route_to_host(num_active)) {
+                    if(is_shortfall_replay || !gravity_walk_route_to_host(num_active)) {
                         int *d_failed_s = reinterpret_cast<int *>(storage + plan.failed);
                         int *d_fbr_s    = reinterpret_cast<int *>(storage + plan.fail_by_reason);
                         int *d_strag_s  = reinterpret_cast<int *>(storage + plan.strag_count);
@@ -7863,6 +7984,12 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
     }
     #endif
     if(scratch_rows == 0) {
+    if(is_shortfall_replay) {
+        /* Never fall into host ActiveParticleList selection during subset replay; signal
+         * host_candidates_left > 0 so gravtree.cc triggers clean collective full-replay fallback. */
+        if(host_candidates_left) {*host_candidates_left = num_active_total;}
+        return 0;
+    }
     grav_fin_flush_pending_fence("gpu_grav_softening_host_sel");
     scratch_zeroed_on_device = false;
     scratch_is_device_only = false;
@@ -8190,7 +8317,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
     }
 
     } else {
-        gpu_gravtree_sync_active_ranks_on_gpu(nullptr, num_active);
+        if(!is_shortfall_replay) {gpu_gravtree_sync_active_ranks_on_gpu(nullptr, num_active);}
     }
     if(host_candidates_left) {*host_candidates_left = num_active;}
 
@@ -8703,8 +8830,9 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
 #endif
 #endif
 
-    /* Invariant guard: reset the per-walk counter and deduplicated shortfall set. */
+    /* Invariant guard: reset the per-walk counter and deduplicated shortfall node/target sets. */
     gpu_grav_reset_shortfall_nodes();
+    gpu_grav_reset_shortfall_targets();
 
     /* The rest of the context: the source payload arrays and the Hermite and Ewald state.  The
      * pointers it holds are SharedSpace / captured-snapshot addresses valid for the launch. */
@@ -8926,7 +9054,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
     int s3_walk_mode = -1;
     bool s3_donor_active = false;
 #ifdef GIZMO_GRAV_S3_LEASE_ENABLED
-    if(grav_s3_is_current_donor()) {
+    if(!is_shortfall_replay && grav_s3_is_current_donor()) {
         const int s3_cap_steps = (!gizmo_gpu_default_space_is_host()) ? GRAV_FLAT_STRAGGLER_STEP_CAP : 0;
         s3_donor_active = gpu_gravtree_s3_donor_launch(ctx, idx_host, d_idx, num_active, s3_cap_steps, &s3_kept_n, &s3_walk_mode);
     }
@@ -9171,8 +9299,12 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
         dev_has_time_fault = sum.has_time_fault;
         fast_commit_done = true;
     }
-    g_gpu_gravity_walk_s = timediff(gpu_walk_start, my_second());
-    g_gpu_gravity_walk_active = num_active;
+    if(is_shortfall_replay) {
+        g_gpu_gravity_walk_s += timediff(gpu_walk_start, my_second());
+    } else {
+        g_gpu_gravity_walk_s = timediff(gpu_walk_start, my_second());
+        g_gpu_gravity_walk_active = num_active;
+    }
 #ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
     g_grav_leaf_pack_in_use = 0;
 #endif
@@ -9375,7 +9507,11 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
         }
     }
     Costtotal += (double)costtotal_added_ll;
-    g_gpu_gravity_walk_work = (double)costtotal_added_ll;
+    if(is_shortfall_replay) {
+        g_gpu_gravity_walk_work += (double)costtotal_added_ll;
+    } else {
+        g_gpu_gravity_walk_work = (double)costtotal_added_ll;
+    }
 
     /* mark_clean (not invalidate): the per-active-i
      * P_dev[i]=P[i] mirror in the scatter loop above keeps arena coherent
@@ -9391,6 +9527,143 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
 
     if(host_candidates_left) {*host_candidates_left = num_active - nsucceeded;}
     return nsucceeded;
+}
+
+extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepActiveDeviceView *active,
+                                         int *processed_zeroed)
+{
+    return gpu_gravtree_walk_primary_impl(host_candidates_left, active, processed_zeroed, false);
+}
+
+bool gpu_gravtree_shortfall_replay_ready(int *n_targets_out)
+{
+    if(n_targets_out) {*n_targets_out = 0;}
+    if(gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_is_device_resident()
+       || !gravtree_discrete_device_storage()) {return false;}
+    const long long local_inc = gravity_incomplete_import_count();
+    const int n_sf = g_shortfall_target_count;
+    if(n_sf < 0 || n_sf > GPU_GRAV_SHORTFALL_TARGET_CAP) {return false;}
+    /* Permanent fail-closed invariant: never skip subset replay on a rank that observed any shortfall. */
+    if((local_inc > 0 || g_shortfall_count > 0) && n_sf == 0) {return false;}
+    if(n_sf == 0) {return true;}
+    const auto &r = g_gravity_active_receipt;
+    if(r.gen == 0 || !r.active.ids || r.active.count <= 0
+       || !r.valid_work || !r.valid_bin || !r.device_work || !r.device_bin
+       || r.valid_count < r.active.count) {return false;}
+#if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    if(!r.valid_fb || !r.device_fb) {return false;}
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(!r.valid_st || !r.device_sr || !r.device_sc) {return false;}
+#endif
+    /* Pre-allocate persistent subset replay buffers BEFORE the collective vote so OOM
+     * triggers a clean collective fallback rather than a post-vote abort. */
+    if(!g_sf_replay_ids_d) {
+        const size_t bytes = (size_t) GPU_GRAV_SHORTFALL_TARGET_CAP * sizeof(int);
+        if(!gizmo_device_has_room(bytes + 64u, 0.70)) {return false;}
+        g_sf_replay_ids_d = (int *) gizmo_gpu_alloc_device(bytes, "grav_sf_replay_ids");
+        if(!g_sf_replay_ids_d) {return false;}
+    }
+    if(!g_sf_replay_cnt_d) {
+        if(!gizmo_device_has_room(64u, 0.70)) {return false;}
+        g_sf_replay_cnt_d = (int *) gizmo_gpu_alloc_device(sizeof(int), "grav_sf_replay_cnt");
+        if(!g_sf_replay_cnt_d) {return false;}
+    }
+    if(n_targets_out) {*n_targets_out = n_sf;}
+    return true;
+}
+
+bool gpu_gravtree_prepare_shortfall_replay(StepActiveDeviceView *sf_view_out, double *costtotal_delta_out)
+{
+    if(costtotal_delta_out) {*costtotal_delta_out = 0.0;}
+    if(!sf_view_out) {return false;}
+    *sf_view_out = StepActiveDeviceView{};
+    int n_sf = 0;
+    if(!gpu_gravtree_shortfall_replay_ready(&n_sf)) {return false;}
+    if(n_sf == 0) {
+        sf_view_out->residency = StepActiveResidency::DiscreteDevice;
+        return true;
+    }
+    const auto &r = g_gravity_active_receipt;
+    const int n_act = r.active.count;
+    const int *d_act = r.active.ids;
+    const float *d_wrk = r.device_work;
+    const signed char *d_bin = r.device_bin;
+#if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    const MyFloat *d_fb = r.device_fb;
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    const MyFloat *d_sr = r.device_sr;
+    const MyFloat *d_sc = r.device_sc;
+#endif
+    int *d_out_ids = g_sf_replay_ids_d;
+    int *d_out_cnt = g_sf_replay_cnt_d;
+    struct particle_data *kp = P;
+    const Kokkos::DefaultExecutionSpace exec;
+    double removed_work = 0.0;
+    int h_out_cnt = 0;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_out_cnt, 1),
+                          0);
+        Kokkos::parallel_reduce("grav_sf_restore_and_compact",
+                                Kokkos::RangePolicy<>(exec, 0, n_act),
+                                KOKKOS_LAMBDA(const int ii, double &loc_removed) {
+            const int i = d_act[ii];
+            if(!gpu_grav_shortfall_target_contains(i)) {return;}
+            const double prev_w = (double) d_wrk[ii];
+            const double cur_w  = (double) kp[i].GravWork;
+            loc_removed += (cur_w - prev_w);
+            kp[i].GravWork = d_wrk[ii];
+            kp[i].MinGravWorkBin = d_bin[ii];
+#if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+            kp[i].Min_Sink_FeedbackTime = d_fb[ii];
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+            kp[i].StellarDilationRadius = d_sr[ii];
+            kp[i].StellarDilationCandidate = d_sc[ii];
+#endif
+            const int slot = Kokkos::atomic_fetch_add(d_out_cnt, 1);
+            if(slot < GPU_GRAV_SHORTFALL_TARGET_CAP) {d_out_ids[slot] = i;}
+        }, removed_work);
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_out_cnt, 1),
+                          Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_out_cnt, 1));
+        exec.fence("grav_sf_restore_and_compact");
+        if(gizmo_gpu_check_last_error("grav_sf_restore_and_compact", n_act)
+           || h_out_cnt != n_sf) {
+            return false;
+        }
+        /* Clear ProcessedFlag for ONLY the replayed targets so host state stays coherent. */
+        if(ProcessedFlag) {
+            std::vector<int> h_ids((size_t) h_out_cnt);
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_ids.data(), (size_t) h_out_cnt),
+                              Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_out_ids, (size_t) h_out_cnt));
+            exec.fence("grav_sf_clear_pflag");
+            if(gizmo_gpu_check_last_error("grav_sf_clear_pflag", h_out_cnt)) {return false;}
+            for(int k = 0; k < h_out_cnt; k++) {ProcessedFlag[h_ids[(size_t) k]] = 0;}
+        }
+    } catch(const std::exception &) {
+        try {exec.fence("grav_sf_restore_err");}
+        catch(...) {gravity_require_recovery_drain();}
+        return false;
+    }
+    g_shortfall_targets_dirty = true;
+    sf_view_out->ids = d_out_ids;
+    sf_view_out->count = h_out_cnt;
+    sf_view_out->layout = r.active.layout;
+    sf_view_out->time = r.active.time;
+    sf_view_out->step = r.active.step;
+    sf_view_out->residency = StepActiveResidency::DiscreteDevice;
+    if(costtotal_delta_out) {*costtotal_delta_out = removed_work;}
+    return true;
+}
+
+int gpu_gravtree_walk_shortfall_subset(int *host_candidates_left, const StepActiveDeviceView *subset)
+{
+    return gpu_gravtree_walk_primary_impl(host_candidates_left, subset, nullptr, true);
 }
 
 

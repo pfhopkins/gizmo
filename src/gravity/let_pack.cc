@@ -251,7 +251,8 @@ enum {LET_TARGET_NONE = -1, LET_TARGET_UNBUCKETABLE = -2};
 /* One local particle as a target of the receiver cover: the top-leaf whose box contains it (owned or not), or
  * LET_TARGET_NONE when it is no target of this tree, or LET_TARGET_UNBUCKETABLE when its Father chain reaches no
  * top-leaf.  For a top-leaf, *oa, *soft and *disp are its opening scalars. */
-static inline int let_target_classify(int i, const int *tl_lookup, int pre_tl, double *oa, double *soft, double *disp)
+static inline int let_target_classify(int i, const int *tl_lookup, int pre_tl, uint64_t horizon_mask,
+                                      double *oa, double *soft, double *disp)
 {
     if(P[i].Mass <= 0) {return LET_TARGET_NONE;}
     const int t = P[i].Type;
@@ -295,6 +296,15 @@ static inline int let_target_classify(int i, const int *tl_lookup, int pre_tl, d
     /* No topleaf on the Father chain at all -> genuine tree-topology corruption (NOT mere drift): the target has no
      * geometry in ANY cover; the caller counts it for the collective controlled stop in let_run_exchange. */
     if(tl < 0) {return LET_TARGET_UNBUCKETABLE;}
+
+    /* Exclude coarse-bin particles that are inactive through this tree's predicted rebuild horizon
+     * (after verifying Father[] -> top-leaf integrity above). Sinks (Type == 5) and out-of-range
+     * bin indices are always retained; rare woken particles are patched by let_patch_shortfalls(). */
+    if(horizon_mask != ~0ULL && t != 5)
+    {
+        const int tb = (int) P[i].TimeBin;
+        if(tb >= 0 && tb < 64 && (((horizon_mask >> tb) & 1ULL) == 0ULL)) {return LET_TARGET_NONE;}
+    }
 
     *oa = (double) P[i].OldAcc;
     *soft = (double) ForceSoftening_KernelRadius(i);
@@ -444,6 +454,7 @@ static void let_payload_targets(struct LETPerRankPayload *out)
     }
 
     /* 1. classify every local particle; whole-rank scalars and the unbucketable count by reduction */
+    const uint64_t horizon_mask = tree_horizon_bin_mask();
     double min_oa = DBL_MAX, min_soft = DBL_MAX, max_soft_t[6] = {0, 0, 0, 0, 0, 0};
     int has_sink = 0, first_unbucketable = INT_MAX, any_orphan = 0;
     long long n_unbucketable = 0;
@@ -452,7 +463,7 @@ static void let_payload_targets(struct LETPerRankPayload *out)
     {
         double oa = 0, soft = 0, disp = 0;
         const int pre_tl = have_fast_pt ? fast_pt_src[i] : -1;
-        const int tl = let_target_classify(i, tl_lookup, pre_tl, &oa, &soft, &disp);
+        const int tl = let_target_classify(i, tl_lookup, pre_tl, horizon_mask, &oa, &soft, &disp);
         g_lp_tl[i] = tl;
         if(tl == LET_TARGET_UNBUCKETABLE) {n_unbucketable++; if(i < first_unbucketable) first_unbucketable = i; continue;}
         if(tl < 0) continue;
@@ -10560,14 +10571,22 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     int local_ok = (MaxForeignNodes > 0 && mirror && mirror->center) ? 1 : 0;
     unsigned int decline_mask = 0u;
 
-    int local_nodes[512];
+    std::vector<int> local_nodes_vec;
     int overflow = 0;
-    const int n_local = gravity_get_incomplete_import_nodes(local_nodes, 512, &overflow);
+    int n_local = 0;
+    try {
+        local_nodes_vec.resize(GRAVITY_SHORTFALL_NODE_CAP);
+        n_local = gravity_get_incomplete_import_nodes(local_nodes_vec.data(), GRAVITY_SHORTFALL_NODE_CAP, &overflow);
+    } catch(const std::bad_alloc &) {
+        local_ok = 0;
+        decline_mask |= (1u << 10);
+    }
+    const int *local_nodes = local_nodes_vec.data();
     if(overflow) {local_ok = 0; decline_mask |= (1u << 0);}
     if(gravity_incomplete_import_count() > 0 && n_local == 0) {local_ok = 0; decline_mask |= (1u << 1);}
 
     /* Phase 1 (OTH-03 SoA-native): on GPU backends where local AoS is stale and/or foreign AoS
-     * is lazy, inspect ONLY the <=512 shortfall slots from HBM mirror without materializing
+     * is lazy, inspect ONLY the <=GRAVITY_SHORTFALL_NODE_CAP shortfall slots from HBM mirror without materializing
      * whole-tree local or foreign host AoS. Always enter let_require_host_aos_scoped collectively
      * on every rank so collective order can never diverge across ranks with mixed AoS state. */
     const bool has_local_sf = (local_ok && n_local > 0);
@@ -10991,7 +11010,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                                 auto cit = soa_children.find(child);
                                 if(cit == soa_children.end())
                                 {
-                                    if(++miss_gathers > 8) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                                    if(++miss_gathers > 64) {sender_ok = 0; decline_mask |= (1u << 6); break;}
                                     struct NODE tmp_nd;
                                     struct extNODE tmp_ex;
                                     int tmp_ok = 0;

@@ -973,7 +973,7 @@ void run(void)
 #endif
         }
 
-        compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
+        compute_grav_accelerations(/*allow_active_horizon=*/true);	/* compute gravitational accelerations for synchronous particles */
 
 #ifdef DM_DISPERSION_LOOP_ACTIVE
 /*
