@@ -1411,7 +1411,7 @@ int ml_op_cooling_get_mode(void)
     return g_ml_cooling_op_mode_param;
 }
 
-#if defined(RT_CHEM_PHOTOION) && !defined(COOLING)
+#ifdef ML_RTCHEM_STANDALONE_COMPILED
 static bool rtchem_init_op(void);
 static void rtchem_reset_published(void);
 static void rtchem_finalize_and_report(void);
@@ -1420,38 +1420,40 @@ static void rtchem_finalize_and_report(void);
 bool ml_op_cooling_init(void)
 {
     g_cool_ctx.mode = g_ml_cooling_op_mode_param;
-#if defined(RT_CHEM_PHOTOION) && !defined(COOLING)
-    /* Register photoionization-only operator BEFORE ml_engine_init_runtime() so its Engine 1
-     * slot pool is preallocated cleanly at startup (never dropped mid-run with q=0). */
-    return rtchem_init_op();
-#elif defined(COOLING)
-    if(g_cool_ctx.op_id >= 0) {return true;}
-    MlOperatorSpec op{};
-    snprintf(op.name, sizeof(op.name), "ml_op_cooling_19d");
-    op.n_slots            = 3;
-    op.topology_invariant = 1;
-    op.arch.in_dim        = ML_COOL_TOT_IN;
-    op.arch.raw_out_dim   = ML_COOL_TOT_OUT;
-    op.arch.val_target_dim  = ML_COOL_TOT_OUT;
-    op.arch.grad_target_dim = 0;
-    op.arch.head_kind     = ML_HEAD_VECTOR;
-    op.arch.n_layers      = 3;
-    op.arch.layers[0]     = {ML_LAYER_DENSE, ML_COOL_TOT_IN, ML_COOL_H_DIM,   ML_ACT_TANH,   0, 0, 0, 0};
-    op.arch.layers[1]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_H_DIM,   ML_ACT_TANH,   0, 0, 0, 0};
-    op.arch.layers[2]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_TOT_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
-    /* Huber delta=0.50 keeps full quadratic gradient across |dxi| <= 0.50 (25x faster convergence on
-     * stiff multi-band RT/FIRE cooling than delta=0.02!) while clipping extreme shock outliers. */
-    op.loss               = {ML_LOSS_HUBER_ABS, 0.50, 0.0, 1.0, 0.0};
-    op.opt                = {ML_OPT_ADAM, 0.006, 0.0, 10.0};
-    /* Coarse non-divergence pre-gate in Engine 1; strict per-stratum physical holdout certification
-     * (rmse <= 0.045, max <= 0.30, ne <= 0.06, hi <= 0.05, nn_aux & joint_dE <= 0.03) runs in
-     * cool_poll_certify_slot_impl() so 1 outlier stratum never discards 15 accurate strata! */
-    op.gate               = {2.00, 4.00, 12.0, 0.05, 0.05};
-    g_cool_ctx.op_id      = ml_engine_register_operator(op, false);
-    return (g_cool_ctx.op_id >= 0);
-#else
-    return true;
+    bool ok = true;
+#ifdef ML_RTCHEM_STANDALONE_COMPILED
+    /* Register standalone photoionization chemistry operator BEFORE ml_engine_init_runtime() so its
+     * Engine 1 slot pool is preallocated cleanly at startup (never dropped mid-run with q=0). */
+    ok = rtchem_init_op() && ok;
 #endif
+#ifdef COOLING
+    if(g_cool_ctx.op_id < 0) {
+        MlOperatorSpec op{};
+        snprintf(op.name, sizeof(op.name), "ml_op_cooling_19d");
+        op.n_slots            = 3;
+        op.topology_invariant = 1;
+        op.arch.in_dim        = ML_COOL_TOT_IN;
+        op.arch.raw_out_dim   = ML_COOL_TOT_OUT;
+        op.arch.val_target_dim  = ML_COOL_TOT_OUT;
+        op.arch.grad_target_dim = 0;
+        op.arch.head_kind     = ML_HEAD_VECTOR;
+        op.arch.n_layers      = 3;
+        op.arch.layers[0]     = {ML_LAYER_DENSE, ML_COOL_TOT_IN, ML_COOL_H_DIM,   ML_ACT_TANH,   0, 0, 0, 0};
+        op.arch.layers[1]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_H_DIM,   ML_ACT_TANH,   0, 0, 0, 0};
+        op.arch.layers[2]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_TOT_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
+        /* Huber delta=0.50 keeps full quadratic gradient across |dxi| <= 0.50 (25x faster convergence on
+         * stiff multi-band RT/FIRE cooling than delta=0.02!) while clipping extreme shock outliers. */
+        op.loss               = {ML_LOSS_HUBER_ABS, 0.50, 0.0, 1.0, 0.0};
+        op.opt                = {ML_OPT_ADAM, 0.006, 0.0, 10.0};
+        /* Coarse non-divergence pre-gate in Engine 1; strict per-stratum physical holdout certification
+         * (rmse <= 0.045, max <= 0.30, ne <= 0.06, hi <= 0.05, nn_aux & joint_dE <= 0.03) runs in
+         * cool_poll_certify_slot_impl() so 1 outlier stratum never discards 15 accurate strata! */
+        op.gate               = {2.00, 4.00, 12.0, 0.05, 0.05};
+        g_cool_ctx.op_id      = ml_engine_register_operator(op, false);
+    }
+    ok = (g_cool_ctx.op_id >= 0) && ok;
+#endif
+    return ok;
 }
 
 void ml_op_cooling_reset_published(void)
@@ -1474,7 +1476,7 @@ void ml_op_cooling_reset_published(void)
     cool_cancel_async_slot(1);
     cool_cancel_async_slot(2);
 #endif
-#if defined(RT_CHEM_PHOTOION) && !defined(COOLING)
+#ifdef ML_RTCHEM_STANDALONE_COMPILED
     rtchem_reset_published();
 #endif
 }
@@ -1488,7 +1490,7 @@ void ml_op_cooling_finalize(void)
     cool_cancel_async_slot(1);
     cool_cancel_async_slot(2);
 #endif
-#if defined(RT_CHEM_PHOTOION) && !defined(COOLING)
+#ifdef ML_RTCHEM_STANDALONE_COMPILED
     rtchem_finalize_and_report();
 #endif
     if(g_cool_ctx.d_ood_flag)    {gizmo_gpu_free_device(g_cool_ctx.d_ood_flag);    g_cool_ctx.d_ood_flag    = nullptr;}
@@ -4107,22 +4109,35 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
 }
 #endif /* COOLING */
 
-#if defined(RT_CHEM_PHOTOION) && !defined(COOLING)
+#ifdef ML_RTCHEM_STANDALONE_COMPILED
 /* ============================================================================
- * Independent Photoionization-Only Thermochemistry Owner (`RT_CHEM_PHOTOION && !COOLING`,
- * e.g. test/iliev_test1): Zero-Refusal live (state1 -> state2) Engine 1 async learner.
+ * Independent Photoionization Chemistry Owner (`ML_RTCHEM_STANDALONE_COMPILED`,
+ * matching run.cc's rt_update_chemistry() guard: RT_CHEM_PHOTOION && (!COOLING ||
+ * (COOL_GRACKLE && !(COOL_GRACKLE_CHEMISTRY > 0)))):
+ * GPU-resident HBM3e batched inference & bounded O(512) capture, logit-residual
+ * parameterization with empirical y_scale standardization, balanced active/quiet
+ * reservoir, and iterated-map stability holdout certification.
  * ============================================================================ */
 namespace {
 
-constexpr int ML_RTCHEM_IN_DIM  = 9; /* [ln(nH), ln(T), ln(k_HI), ln(dt), HII, HeII, HeIII, ln(k_HeI), ln(k_HeII)] */
-constexpr int ML_RTCHEM_H_DIM   = 24;
-constexpr int ML_RTCHEM_OUT_DIM = 3; /* [HII_1, HeII_1, HeIII_1] */
-constexpr int ML_RTCHEM_STRIDE  = ML_RTCHEM_IN_DIM + ML_RTCHEM_OUT_DIM + 1; /* 13 <= 16 */
+constexpr int    ML_RTCHEM_IN_DIM   = 9; /* [ln(nH), ln(T), ln(k_HI), ln(dt), logit(HII), logit(HeII/y), logit(HeIII/y), ln(k_HeI), ln(k_HeII)] */
+constexpr int    ML_RTCHEM_H_DIM    = 24;
+constexpr int    ML_RTCHEM_OUT_DIM  = 3; /* standardized logit residuals [d_logit_HII, d_logit_HeII, d_logit_HeIII] */
+constexpr int    ML_RTCHEM_STRIDE   = ML_RTCHEM_IN_DIM + ML_RTCHEM_OUT_DIM + 1; /* 13 <= 16 */
+constexpr int    ML_RTCHEM_CAP_MAX  = 512;
+constexpr double ML_RTCHEM_LOGIT_EPS = 1.0e-7;
+
+struct MlRtChemNormBox {
+    double mid[ML_RTCHEM_IN_DIM];
+    double half[ML_RTCHEM_IN_DIM];
+    double y_scale[ML_RTCHEM_OUT_DIM];
+    double max_abs_dlogit[ML_RTCHEM_OUT_DIM];
+};
 
 struct MlRtChemRow {
     int    idx;
     double xraw[ML_RTCHEM_IN_DIM];
-    double y1[ML_RTCHEM_OUT_DIM];
+    double y1[ML_RTCHEM_OUT_DIM]; /* physical post-step fractions: [HII, HeII/y_fac, HeIII/y_fac] */
 };
 
 struct MlRtChemCtx {
@@ -4133,21 +4148,53 @@ struct MlRtChemCtx {
     int                  retrains       = 0;
     int                  cooldown_steps = 0;
     int                  backoff_steps  = 8;
+    int                  poll_tick      = 0;
+    int                  cap_active_cnt = 0;
+    int                  cap_quiet_cnt  = 0;
     double               audit_se_loc   = 0.0;
     long long            audit_nev_loc  = 0LL;
     uint64_t             tgen           = 0ULL;
     uint64_t             dag_tok        = 0ULL;
-    double               mid[ML_RTCHEM_IN_DIM]{};
-    double               half[ML_RTCHEM_IN_DIM]{};
-    std::vector<double>  val_recs;
+    MlRtChemNormBox      norm{};
+    std::vector<double>  val_recs;      /* normalized inputs + physical y1 + weight */
+    std::vector<double>  val_x0_lin;    /* physical pre-step fractions for val_recs (ML_RTCHEM_OUT_DIM each) */
     std::vector<MlRtChemRow> cap_pending;
     std::vector<MlRtChemRow> cap_samples;
     uint64_t             stat_tot = 0ULL, stat_ml = 0ULL, stat_ood = 0ULL;
     long long            prev_loc_tot = 0LL, prev_loc_ood = 0LL;
+    /* Persistent GPU scratch buffers (freed cleanly in rtchem_finalize_and_report before Kokkos::finalize) */
+    uint8_t             *d_ood_flag     = nullptr;
+    int                 *d_ood_map      = nullptr;
+    int                  d_buf_cap      = 0;
+    int                 *d_cap_idx      = nullptr;
+    double              *d_cap_xraw     = nullptr;
+    uint8_t             *d_cap_valid    = nullptr;
+    double              *d_cap_y1       = nullptr;
+    int                  d_cap_pending_n = 0;
 };
 static MlRtChemCtx g_rtchem_ctx{};
 
-static void rtchem_eval_mlp(const double *par, const double xin[ML_RTCHEM_IN_DIM], double yout[ML_RTCHEM_OUT_DIM])
+KOKKOS_INLINE_FUNCTION
+double rtchem_logit(double f)
+{
+    const double fc = (f < ML_RTCHEM_LOGIT_EPS) ? ML_RTCHEM_LOGIT_EPS
+                    : ((f > 1.0 - ML_RTCHEM_LOGIT_EPS) ? (1.0 - ML_RTCHEM_LOGIT_EPS) : f);
+    return log(fc / (1.0 - fc));
+}
+
+KOKKOS_INLINE_FUNCTION
+double rtchem_sigmoid(double z)
+{
+    if(z >= 0.0) {
+        const double ez = exp(-z);
+        return 1.0 / (1.0 + ez);
+    }
+    const double ez = exp(z);
+    return ez / (1.0 + ez);
+}
+
+KOKKOS_INLINE_FUNCTION
+void rtchem_eval_mlp_impl(const double *par, const double xin[ML_RTCHEM_IN_DIM], double yout[ML_RTCHEM_OUT_DIM])
 {
     double h0[ML_RTCHEM_H_DIM], h1[ML_RTCHEM_H_DIM];
     const double *w0 = par;
@@ -4173,29 +4220,45 @@ static void rtchem_eval_mlp(const double *par, const double xin[ML_RTCHEM_IN_DIM
     }
 }
 
-static bool rtchem_extract_xraw(int i, double xraw[ML_RTCHEM_IN_DIM])
+KOKKOS_INLINE_FUNCTION
+bool rtchem_extract_xraw_impl(int i, const struct particle_data *kp, const struct gas_cell_data *kc,
+                              int n_gas_lim, double xraw[ML_RTCHEM_IN_DIM])
 {
-    if(i < 0 || i >= N_gas || P[i].Type != 0 || !(CellP[i].Mass > 0.0)) {return false;}
-    const double dtime = get_particle_timestep_in_physical(i, P);
-    if(!(dtime > 0.0) || !std::isfinite(dtime)) {return false;}
-    const double rho = (double)CellP[i].Density * All.cf_a3inv;
+    if(i < 0 || i >= n_gas_lim || kp[i].Type != 0 || !(kc[i].Mass > 0.0)) {return false;}
+    double dtime = get_particle_timestep_in_physical(i, const_cast<struct particle_data *>(kp));
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
+    dtime *= All.Transport_Subcycle_dt_fraction;
+#endif
+    if(!(dtime > 0.0) || !isfinite(dtime)) {return false;}
+    const double rho = (double)kc[i].Density * All.cf_a3inv;
     const double nH  = HYDROGEN_MASSFRAC * rho / PROTONMASS_CGS * UNIT_MASS_IN_CGS;
-    if(!(nH > 0.0) || !std::isfinite(nH)) {return false;}
+    if(!(nH > 0.0) || !isfinite(nH)) {return false;}
 #ifdef RT_ILIEV_TEST1
     const double temp = 1.0e4;
 #else
-    const double temp = std::max(1.0, (double)CellP[i].gas_temperature_at_u((double)CellP[i].InternalEnergyPred));
+    const double t_raw = (double)const_cast<struct gas_cell_data &>(kc[i]).gas_temperature_at_u((double)kc[i].InternalEnergyPred);
+    const double temp  = (t_raw > 1.0) ? t_raw : 1.0;
 #endif
-    double k_hi = 0.0, k_he1 = 0.0, k_he2 = 0.0;
-#ifndef RT_PHOTOION_MULTIFREQUENCY
-    k_hi = C_LIGHT_CODE * std::max(0.0, (double)CellP[i].rt_photon_number_density(RT_FREQ_BIN_H0)) * All.rt_ion_sigma_HI[RT_FREQ_BIN_H0];
+    if(!isfinite(temp)) {return false;}
+    double k_hi = 0.0;
 #ifdef RT_CHEM_PHOTOION_HE
-    k_he1 = C_LIGHT_CODE * std::max(0.0, (double)CellP[i].rt_photon_number_density(RT_FREQ_BIN_He0)) * All.rt_ion_sigma_HeI[RT_FREQ_BIN_He0];
-    k_he2 = C_LIGHT_CODE * std::max(0.0, (double)CellP[i].rt_photon_number_density(RT_FREQ_BIN_He1)) * All.rt_ion_sigma_HeII[RT_FREQ_BIN_He1];
+    double k_he1 = 0.0, k_he2 = 0.0;
+#endif
+#ifndef RT_PHOTOION_MULTIFREQUENCY
+    const double np_h0 = (double)const_cast<struct gas_cell_data &>(kc[i]).rt_photon_number_density(RT_FREQ_BIN_H0);
+    if(!isfinite(np_h0) || np_h0 < 0.0) {return false;}
+    k_hi = C_LIGHT_CODE * np_h0 * All.rt_ion_sigma_HI[RT_FREQ_BIN_H0];
+#ifdef RT_CHEM_PHOTOION_HE
+    const double np_he0 = (double)const_cast<struct gas_cell_data &>(kc[i]).rt_photon_number_density(RT_FREQ_BIN_He0);
+    const double np_he1 = (double)const_cast<struct gas_cell_data &>(kc[i]).rt_photon_number_density(RT_FREQ_BIN_He1);
+    if(!isfinite(np_he0) || np_he0 < 0.0 || !isfinite(np_he1) || np_he1 < 0.0) {return false;}
+    k_he1 = C_LIGHT_CODE * np_he0 * All.rt_ion_sigma_HeI[RT_FREQ_BIN_He0];
+    k_he2 = C_LIGHT_CODE * np_he1 * All.rt_ion_sigma_HeII[RT_FREQ_BIN_He1];
 #endif
 #else
     for(int j = 0; j < N_RT_FREQ_BINS; j++) {
-        const double n_ph = std::max(0.0, (double)CellP[i].rt_photon_number_density(j));
+        const double n_ph = (double)const_cast<struct gas_cell_data &>(kc[i]).rt_photon_number_density(j);
+        if(!isfinite(n_ph) || n_ph < 0.0) {return false;}
         if(All.rt_ion_nu_min[j] >= 13.6) {k_hi  += C_LIGHT_CODE * All.rt_ion_sigma_HI[j]   * n_ph;}
 #ifdef RT_CHEM_PHOTOION_HE
         if(All.rt_ion_nu_min[j] >= 24.6) {k_he1 += C_LIGHT_CODE * All.rt_ion_sigma_HeI[j]  * n_ph;}
@@ -4203,22 +4266,178 @@ static bool rtchem_extract_xraw(int i, double xraw[ML_RTCHEM_IN_DIM])
 #endif
     }
 #endif
+    const double hii0 = DMAX(0.0, DMIN(1.0, (double)kc[i].HII));
     xraw[0] = log(nH);
     xraw[1] = log(temp);
     xraw[2] = log(k_hi + 1.0e-30);
     xraw[3] = log(dtime + 1.0e-30);
-    xraw[4] = std::max(0.0, std::min(1.0, (double)CellP[i].HII));
+    xraw[4] = rtchem_logit(hii0);
 #ifdef RT_CHEM_PHOTOION_HE
-    xraw[5] = std::max(0.0, (double)CellP[i].HeII);
-    xraw[6] = std::max(0.0, (double)CellP[i].HeIII);
+    const double y_fac = (1.0 - HYDROGEN_MASSFRAC) / 4.0 / HYDROGEN_MASSFRAC;
+    const double inv_y = (y_fac > 1.0e-30) ? (1.0 / y_fac) : 0.0;
+    const double fhe2  = DMAX(0.0, DMIN(1.0, (double)kc[i].HeII  * inv_y));
+    const double fhe3  = DMAX(0.0, DMIN(1.0, (double)kc[i].HeIII * inv_y));
+    xraw[5] = rtchem_logit(fhe2);
+    xraw[6] = rtchem_logit(fhe3);
     xraw[7] = log(k_he1 + 1.0e-30);
     xraw[8] = log(k_he2 + 1.0e-30);
 #else
-    (void)k_he1; (void)k_he2;
     xraw[5] = 0.0; xraw[6] = 0.0; xraw[7] = 0.0; xraw[8] = 0.0;
 #endif
-    for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {if(!std::isfinite(xraw[d])) {return false;}}
+    for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {if(!isfinite(xraw[d])) {return false;}}
     return true;
+}
+
+KOKKOS_INLINE_FUNCTION
+bool rtchem_decode_and_write_impl(int i, struct gas_cell_data *kc,
+                                  const double xraw[ML_RTCHEM_IN_DIM],
+                                  const double yo[ML_RTCHEM_OUT_DIM],
+                                  const MlRtChemNormBox &nb)
+{
+    const double dz0 = nb.y_scale[0] * yo[0];
+    if(!isfinite(dz0) || fabs(dz0) > nb.max_abs_dlogit[0]) {return false;}
+    const double nHII = rtchem_sigmoid(xraw[4] + dz0);
+    if(!isfinite(nHII)) {return false;}
+#ifdef RT_CHEM_PHOTOION_HE
+    const double dz1 = nb.y_scale[1] * yo[1];
+    const double dz2 = nb.y_scale[2] * yo[2];
+    if(!isfinite(dz1) || !isfinite(dz2) ||
+       fabs(dz1) > nb.max_abs_dlogit[1] || fabs(dz2) > nb.max_abs_dlogit[2]) {return false;}
+    const double fHeII  = rtchem_sigmoid(xraw[5] + dz1);
+    const double fHeIII = rtchem_sigmoid(xraw[6] + dz2);
+    if(!isfinite(fHeII) || !isfinite(fHeIII) || (fHeII + fHeIII) > 1.05) {return false;}
+    const double y_fac  = (1.0 - HYDROGEN_MASSFRAC) / 4.0 / HYDROGEN_MASSFRAC;
+    const double nHeII  = DMAX(0.0, DMIN(y_fac, fHeII * y_fac));
+    const double nHeIII = DMAX(0.0, DMIN(y_fac - nHeII, fHeIII * y_fac));
+    kc[i].HII   = (MyFloat)nHII;
+    kc[i].HI    = (MyFloat)(1.0 - nHII);
+    kc[i].HeII  = (MyFloat)nHeII;
+    kc[i].HeIII = (MyFloat)nHeIII;
+    kc[i].HeI   = (MyFloat)DMAX(0.0, y_fac - nHeII - nHeIII);
+    kc[i].Ne    = (MyFloat)(nHII + nHeII + 2.0 * nHeIII);
+#else
+    kc[i].HII = (MyFloat)nHII;
+    kc[i].HI  = (MyFloat)(1.0 - nHII);
+    kc[i].Ne  = (MyFloat)nHII;
+#endif
+    return true;
+}
+
+static void rtchem_free_device_buffers(void)
+{
+    if(g_rtchem_ctx.d_ood_flag)  {gizmo_gpu_free_device(g_rtchem_ctx.d_ood_flag);  g_rtchem_ctx.d_ood_flag  = nullptr;}
+    if(g_rtchem_ctx.d_ood_map)   {gizmo_gpu_free_device(g_rtchem_ctx.d_ood_map);   g_rtchem_ctx.d_ood_map   = nullptr;}
+    if(g_rtchem_ctx.d_cap_idx)   {gizmo_gpu_free_device(g_rtchem_ctx.d_cap_idx);   g_rtchem_ctx.d_cap_idx   = nullptr;}
+    if(g_rtchem_ctx.d_cap_xraw)  {gizmo_gpu_free_device(g_rtchem_ctx.d_cap_xraw);  g_rtchem_ctx.d_cap_xraw  = nullptr;}
+    if(g_rtchem_ctx.d_cap_valid) {gizmo_gpu_free_device(g_rtchem_ctx.d_cap_valid); g_rtchem_ctx.d_cap_valid = nullptr;}
+    if(g_rtchem_ctx.d_cap_y1)    {gizmo_gpu_free_device(g_rtchem_ctx.d_cap_y1);    g_rtchem_ctx.d_cap_y1    = nullptr;}
+    g_rtchem_ctx.d_buf_cap       = 0;
+    g_rtchem_ctx.d_cap_pending_n = 0;
+}
+
+static bool rtchem_ensure_cap_device_buffers(void)
+{
+    if(g_rtchem_ctx.d_cap_idx && g_rtchem_ctx.d_cap_xraw &&
+       g_rtchem_ctx.d_cap_valid && g_rtchem_ctx.d_cap_y1) {return true;}
+    if(!g_rtchem_ctx.d_cap_idx)   {g_rtchem_ctx.d_cap_idx   = (int *)    gizmo_gpu_alloc_device((size_t)ML_RTCHEM_CAP_MAX * sizeof(int),                         "ml_rtchem_cap_idx");}
+    if(!g_rtchem_ctx.d_cap_xraw)  {g_rtchem_ctx.d_cap_xraw  = (double *) gizmo_gpu_alloc_device((size_t)ML_RTCHEM_CAP_MAX * (size_t)ML_RTCHEM_IN_DIM * sizeof(double), "ml_rtchem_cap_xraw");}
+    if(!g_rtchem_ctx.d_cap_valid) {g_rtchem_ctx.d_cap_valid = (uint8_t *)gizmo_gpu_alloc_device((size_t)ML_RTCHEM_CAP_MAX * sizeof(uint8_t),                     "ml_rtchem_cap_valid");}
+    if(!g_rtchem_ctx.d_cap_y1)    {g_rtchem_ctx.d_cap_y1    = (double *) gizmo_gpu_alloc_device((size_t)ML_RTCHEM_CAP_MAX * (size_t)ML_RTCHEM_OUT_DIM * sizeof(double), "ml_rtchem_cap_y1");}
+    return (g_rtchem_ctx.d_cap_idx && g_rtchem_ctx.d_cap_xraw &&
+            g_rtchem_ctx.d_cap_valid && g_rtchem_ctx.d_cap_y1);
+}
+
+static inline int rtchem_live_cap_per_rank_quota(void)
+{
+    const int nt = (NTask > 0) ? NTask : 1;
+    const int q  = (4096 / nt) + ((ThisTask < (4096 % nt)) ? 1 : 0);
+    return std::min(1024, q);
+}
+
+static inline int rtchem_live_cap_audit_quota(void)
+{
+    const int nt = (NTask > 0) ? NTask : 1;
+    const int q  = (256 / nt) + ((ThisTask < (256 % nt)) ? 1 : 0);
+    return std::min(64, q);
+}
+
+static void rtchem_ingest_captured_rows(void)
+{
+    if(g_rtchem_ctx.cap_pending.empty()) {return;}
+    if(g_rtchem_ctx.published && g_rtchem_ctx.op_id >= 0) {
+        /* 12th-step native audit: compare published logit-residual MLP against exact native post-step species */
+        MlModelIdentity id{};
+        MlModelLease ls{};
+        std::vector<double> par;
+        bool got_p = false;
+        if(ml_engine_get_published_identity(g_rtchem_ctx.op_id, 0, id) &&
+           ml_engine_acquire_lease_pinned_raw(g_rtchem_ctx.op_id, 0, nullptr, id, ls, true)) {
+            par.assign(ls.arch.n_params, 0.0);
+            got_p = ml_engine_copy_leased_params_host(ls, par.data(), ls.arch.n_params);
+            (void)ml_engine_release_lease_raw(ls, nullptr);
+        }
+        if(got_p) {
+            double se = 0.0;
+            int n_ev = 0;
+            const MlRtChemNormBox &nb = g_rtchem_ctx.norm;
+            for(const auto &r : g_rtchem_ctx.cap_pending) {
+                double xin[ML_RTCHEM_IN_DIM];
+                bool in_b = true;
+                for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
+                    xin[d] = (r.xraw[d] - nb.mid[d]) / nb.half[d];
+                    if(!std::isfinite(xin[d]) || fabs(xin[d]) > 1.15) {in_b = false; break;}
+                }
+                if(!in_b) {continue;}
+                double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
+                rtchem_eval_mlp_impl(par.data(), xin, yo);
+                const double dz0 = nb.y_scale[0] * yo[0];
+                if(!std::isfinite(dz0) || fabs(dz0) > nb.max_abs_dlogit[0]) {continue;}
+                const double p0 = rtchem_sigmoid(r.xraw[4] + dz0);
+                const double e0 = p0 - r.y1[0];
+                se += e0 * e0;
+#ifdef RT_CHEM_PHOTOION_HE
+                const double dz1 = nb.y_scale[1] * yo[1];
+                const double dz2 = nb.y_scale[2] * yo[2];
+                if(!std::isfinite(dz1) || !std::isfinite(dz2) ||
+                   fabs(dz1) > nb.max_abs_dlogit[1] || fabs(dz2) > nb.max_abs_dlogit[2]) {continue;}
+                const double p1 = rtchem_sigmoid(r.xraw[5] + dz1);
+                const double p2 = rtchem_sigmoid(r.xraw[6] + dz2);
+                const double e1 = p1 - r.y1[1];
+                const double e2 = p2 - r.y1[2];
+                se += e1 * e1 + e2 * e2;
+#endif
+                n_ev++;
+            }
+            g_rtchem_ctx.audit_se_loc  += se;
+            g_rtchem_ctx.audit_nev_loc += (long long)n_ev;
+        }
+        g_rtchem_ctx.cap_pending.clear();
+        return;
+    }
+
+    /* Balanced 2-bucket (active-change vs near-equilibrium) scale-free reservoir */
+    const int rk_quota    = rtchem_live_cap_per_rank_quota();
+    const int half_quota  = std::max(16, rk_quota / 2);
+    for(const auto &r : g_rtchem_ctx.cap_pending) {
+        if((int)g_rtchem_ctx.cap_samples.size() >= rk_quota) {break;}
+        const double dz0 = fabs(rtchem_logit(r.y1[0]) - r.xraw[4]);
+#ifdef RT_CHEM_PHOTOION_HE
+        const double dz1 = fabs(rtchem_logit(r.y1[1]) - r.xraw[5]);
+        const double dz2 = fabs(rtchem_logit(r.y1[2]) - r.xraw[6]);
+        const bool is_active = (dz0 > 1.0e-3 || dz1 > 1.0e-3 || dz2 > 1.0e-3);
+#else
+        const bool is_active = (dz0 > 1.0e-3);
+#endif
+        if(is_active) {
+            if(g_rtchem_ctx.cap_active_cnt >= half_quota && g_rtchem_ctx.cap_quiet_cnt < half_quota) {continue;}
+            g_rtchem_ctx.cap_active_cnt++;
+        } else {
+            if(g_rtchem_ctx.cap_quiet_cnt >= half_quota && g_rtchem_ctx.cap_active_cnt < half_quota) {continue;}
+            g_rtchem_ctx.cap_quiet_cnt++;
+        }
+        try {g_rtchem_ctx.cap_samples.push_back(r);} catch(...) {break;}
+    }
+    g_rtchem_ctx.cap_pending.clear();
 }
 
 } /* anonymous namespace */
@@ -4239,9 +4458,11 @@ static bool rtchem_init_op(void)
     op.arch.layers[0]     = {ML_LAYER_DENSE, ML_RTCHEM_IN_DIM, ML_RTCHEM_H_DIM,   ML_ACT_TANH,   0, 0, 0, 0};
     op.arch.layers[1]     = {ML_LAYER_DENSE, ML_RTCHEM_H_DIM,  ML_RTCHEM_H_DIM,   ML_ACT_TANH,   0, 0, 0, 0};
     op.arch.layers[2]     = {ML_LAYER_DENSE, ML_RTCHEM_H_DIM,  ML_RTCHEM_OUT_DIM, ML_ACT_LINEAR, 0, 0, 0, 0};
-    op.loss               = {ML_LOSS_HUBER_ABS, 0.01, 0.0, 1.0, 0.0};
-    op.opt                = {ML_OPT_ADAM, 0.005, 0.0, 10.0};
-    op.gate               = {0.05, 0.15, 0.80, 0.05, 0.05};
+    /* Standardized logit-residual targets (RMS ~ 1): Huber delta=0.50 preserves full quadratic gradient
+     * across stiff ionization fronts; strict physical holdout & contraction-slope gates run at publish! */
+    op.loss               = {ML_LOSS_HUBER_ABS, 0.50, 0.0, 1.0, 0.0};
+    op.opt                = {ML_OPT_ADAM, 0.006, 0.0, 10.0};
+    op.gate               = {2.00, 4.00, 12.0, 0.05, 0.05};
     g_rtchem_ctx.op_id    = ml_engine_register_operator(op, false);
     if(g_rtchem_ctx.op_id >= 0) {(void)ml_engine_set_slot_owner(g_rtchem_ctx.op_id, 0, 0);}
     return (g_rtchem_ctx.op_id >= 0);
@@ -4255,6 +4476,10 @@ static void rtchem_reset_published(void)
     g_rtchem_ctx.audit_nev_loc  = 0LL;
     g_rtchem_ctx.prev_loc_tot   = 0LL;
     g_rtchem_ctx.prev_loc_ood   = 0LL;
+    g_rtchem_ctx.cap_active_cnt = 0;
+    g_rtchem_ctx.cap_quiet_cnt  = 0;
+    g_rtchem_ctx.cap_pending.clear();
+    g_rtchem_ctx.d_cap_pending_n = 0;
     if(g_rtchem_ctx.pending_dag && ThisTask == 0 && g_rtchem_ctx.op_id >= 0) {
         (void)ml_engine_dag_cancel(g_rtchem_ctx.op_id, 0, g_rtchem_ctx.dag_tok);
     }
@@ -4264,6 +4489,7 @@ static void rtchem_reset_published(void)
 static void rtchem_finalize_and_report(void)
 {
     rtchem_reset_published();
+    rtchem_free_device_buffers();
     /* Unconditional collective across all ranks (prevents deadlock if a rank has 0 active gas!) */
     unsigned long long loc_r[3] = {g_rtchem_ctx.stat_tot, g_rtchem_ctx.stat_ml, g_rtchem_ctx.stat_ood};
     unsigned long long glob_r[3] = {0, 0, 0};
@@ -4280,11 +4506,11 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
 {
     (void)n_active;
     if(!ml_op_cooling_standalone_enabled()) {return;}
+    g_rtchem_ctx.poll_tick++;
     if(g_rtchem_ctx.cooldown_steps > 0) {g_rtchem_ctx.cooldown_steps--;}
 
     if(g_rtchem_ctx.published) {
-        /* Collectively reduce OOD counts and 12th-step native audit error sums ONLY when
-         * published (synchronized across all ranks; counters are identically 0 otherwise). */
+        /* Collectively reduce OOD counts and 12th-step native audit error sums ONLY when published */
         long long loc_io[3] = {g_rtchem_ctx.prev_loc_tot, g_rtchem_ctx.prev_loc_ood, g_rtchem_ctx.audit_nev_loc};
         long long glob_io[3] = {0, 0, 0};
         double loc_se = g_rtchem_ctx.audit_se_loc, glob_se = 0.0;
@@ -4303,7 +4529,7 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
         bool audit_drift = false;
         if(glob_io[2] >= 4) {
             const double rmse = sqrt(glob_se / (double)(glob_io[2] * (long long)n_comp));
-            if(!std::isfinite(rmse) || rmse > 0.04) {audit_drift = true;}
+            if(!std::isfinite(rmse) || rmse > 0.025) {audit_drift = true;}
         }
         if(ood_drift || audit_drift) {
             g_rtchem_ctx.published      = 0;
@@ -4314,9 +4540,8 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
     }
 
     if(g_rtchem_ctx.pending_dag) {
-        /* Poll async Engine 1 DAG completion every 16 steps (All.NumCurrentTiStep is collective)
-         * so tiny-step runs never incur per-step MPI_Bcast overhead while training runs on idle GPU. */
-        if((All.NumCurrentTiStep & 15) != 0) {return;}
+        /* Poll async Engine 1 DAG completion every 16 calls via collective poll_tick */
+        if((g_rtchem_ctx.poll_tick & 15) != 0) {return;}
         int state = 0; /* 0=pending, 1=published, -1=failed */
         if(ThisTask == 0 && g_rtchem_ctx.op_id >= 0) {
             MlDagSlotStatus st{};
@@ -4332,26 +4557,53 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                     const bool cp_ok = ml_engine_copy_leased_params_host(ls, par.data(), ls.arch.n_params);
                     (void)ml_engine_release_lease_raw(ls, nullptr);
                     const int nv = (int)(g_rtchem_ctx.val_recs.size() / (size_t)ML_RTCHEM_STRIDE);
-                    if(cp_ok && nv >= 4) {
-                        double se = 0.0;
+                    if(cp_ok && nv >= 8 && (int)g_rtchem_ctx.val_x0_lin.size() >= nv * ML_RTCHEM_OUT_DIM) {
+                        const MlRtChemNormBox &nb = g_rtchem_ctx.norm;
                         int n_comp = 1;
 #ifdef RT_CHEM_PHOTOION_HE
                         n_comp = 3;
 #endif
-                        for(int s = 0; s < nv; s++) {
-                            const double *rec = &g_rtchem_ctx.val_recs[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
-                            double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
-                            rtchem_eval_mlp(par.data(), rec, yo);
-                            const double e0 = std::max(0.0, std::min(1.0, yo[0])) - rec[ML_RTCHEM_IN_DIM + 0];
-                            se += e0 * e0;
-#ifdef RT_CHEM_PHOTOION_HE
-                            const double e1 = std::max(0.0, yo[1]) - rec[ML_RTCHEM_IN_DIM + 1];
-                            const double e2 = std::max(0.0, yo[2]) - rec[ML_RTCHEM_IN_DIM + 2];
-                            se += e1 * e1 + e2 * e2;
-#endif
+                        bool all_comp_ok = true;
+                        for(int c = 0; c < n_comp; c++) {
+                            double se = 0.0, sdf2 = 0.0, sum_e = 0.0, max_e = 0.0;
+                            double sum_f1 = 0.0, sum_f12 = 0.0, sum_ef1 = 0.0;
+                            for(int s = 0; s < nv; s++) {
+                                const double *rec = &g_rtchem_ctx.val_recs[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
+                                double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
+                                rtchem_eval_mlp_impl(par.data(), rec, yo);
+                                const double z0  = rec[4 + c] * nb.half[4 + c] + nb.mid[4 + c];
+                                const double dz  = nb.y_scale[c] * yo[c];
+                                if(!std::isfinite(dz) || fabs(dz) > nb.max_abs_dlogit[c]) {all_comp_ok = false; break;}
+                                const double fp  = rtchem_sigmoid(z0 + dz);
+                                const double ft  = rec[ML_RTCHEM_IN_DIM + c]; /* physical y1 stored in val_recs */
+                                const double f0  = g_rtchem_ctx.val_x0_lin[(size_t)s * (size_t)ML_RTCHEM_OUT_DIM + (size_t)c];
+                                const double err = fp - ft;
+                                const double df  = ft - f0;
+                                se      += err * err;
+                                sdf2    += df * df;
+                                sum_e   += err;
+                                sum_f1  += ft;
+                                sum_f12 += ft * ft;
+                                sum_ef1 += err * ft;
+                                if(fabs(err) > max_e) {max_e = fabs(err);}
+                            }
+                            if(!all_comp_ok) {break;}
+                            const double rmse   = sqrt(se / (double)nv);
+                            const double rms_df = sqrt(sdf2 / (double)nv);
+                            const double mean_e = sum_e / (double)nv;
+                            const double mu_f1  = sum_f1 / (double)nv;
+                            const double var_f1 = std::max(0.0, (sum_f12 / (double)nv) - mu_f1 * mu_f1);
+                            const double cov_ef = (sum_ef1 / (double)nv) - mean_e * mu_f1;
+                            const double rmse_lim = std::min(0.012, 0.25 * rms_df + 0.0025);
+                            const double bias_lim = std::min(0.0025, 0.05 * rms_df + 0.0005);
+                            const bool slope_ok   = (var_f1 <= 1.0e-4) || (fabs(cov_ef / var_f1) <= 0.005);
+                            if(!std::isfinite(rmse) || rmse > rmse_lim || max_e > 0.08 ||
+                               fabs(mean_e) > bias_lim || !slope_ok) {
+                                all_comp_ok = false;
+                                break;
+                            }
                         }
-                        const double rmse = sqrt(se / (double)(nv * n_comp));
-                        state = (std::isfinite(rmse) && rmse <= 0.02) ? 1 : -1;
+                        state = all_comp_ok ? 1 : -1;
                     } else {
                         state = -1;
                     }
@@ -4364,6 +4616,7 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
         if(state != 0) {
             g_rtchem_ctx.pending_dag = 0;
             g_rtchem_ctx.val_recs.clear();
+            g_rtchem_ctx.val_x0_lin.clear();
             if(state == 1) {
                 g_rtchem_ctx.published      = 1;
                 g_rtchem_ctx.cooldown_steps = 8;
@@ -4377,7 +4630,7 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
     }
 
     if(g_rtchem_ctx.published || g_rtchem_ctx.cooldown_steps > 0) {return;}
-    if((All.NumCurrentTiStep & 15) != 0) {return;}
+    if((g_rtchem_ctx.poll_tick & 15) != 0) {return;}
     int n_loc = (int)g_rtchem_ctx.cap_samples.size(), n_tot = 0;
     MPI_Allreduce(&n_loc, &n_tot, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     if(n_tot < 512) {return;}
@@ -4400,9 +4653,11 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
     int p_all = 0;
     MPI_Allreduce(&p_ok, &p_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     g_rtchem_ctx.cap_samples.clear();
+    g_rtchem_ctx.cap_active_cnt = 0;
+    g_rtchem_ctx.cap_quiet_cnt  = 0;
     if(!p_all) {return;}
 
-    /* Gather bounded sample arrays to Rank 0 ONLY (MPI_Gatherv instead of MPI_Allgatherv). */
+    /* Gather bounded sample arrays to Rank 0 ONLY (MPI_Gatherv) */
     const int ld = (int)loc_raw.size();
     std::vector<int> rcnt, rdisp;
     if(ThisTask == 0) {rcnt.assign((size_t)n_ranks, 0); rdisp.assign((size_t)n_ranks, 0);}
@@ -4426,8 +4681,12 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                 ThisTask == 0 ? rcnt.data() : nullptr,
                 ThisTask == 0 ? rdisp.data() : nullptr, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
+    std::vector<double> tr_recs, va_recs, va_x0_lin;
+    int n_tr = 0, n_va = 0;
     if(ThisTask == 0) {
         double xmin[ML_RTCHEM_IN_DIM], xmax[ML_RTCHEM_IN_DIM];
+        double dz_ss[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
+        double dz_mx[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
         for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {xmin[d] = 1.0e30; xmax[d] = -1.0e30;}
         for(int s = 0; s < ns; s++) {
             const double *rec = &all_s[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
@@ -4435,31 +4694,66 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                 if(rec[d] < xmin[d]) {xmin[d] = rec[d];}
                 if(rec[d] > xmax[d]) {xmax[d] = rec[d];}
             }
+            const double dz0 = rtchem_logit(rec[ML_RTCHEM_IN_DIM + 0]) - rec[4];
+            dz_ss[0] += dz0 * dz0;
+            if(fabs(dz0) > dz_mx[0]) {dz_mx[0] = fabs(dz0);}
+#ifdef RT_CHEM_PHOTOION_HE
+            const double dz1 = rtchem_logit(rec[ML_RTCHEM_IN_DIM + 1]) - rec[5];
+            const double dz2 = rtchem_logit(rec[ML_RTCHEM_IN_DIM + 2]) - rec[6];
+            dz_ss[1] += dz1 * dz1;
+            dz_ss[2] += dz2 * dz2;
+            if(fabs(dz1) > dz_mx[1]) {dz_mx[1] = fabs(dz1);}
+            if(fabs(dz2) > dz_mx[2]) {dz_mx[2] = fabs(dz2);}
+#endif
         }
+        MlRtChemNormBox &nb = g_rtchem_ctx.norm;
         for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
-            g_rtchem_ctx.mid[d]  = 0.5 * (xmin[d] + xmax[d]);
-            g_rtchem_ctx.half[d] = std::max(0.25, 0.5 * (xmax[d] - xmin[d]));
+            nb.mid[d]  = 0.5 * (xmin[d] + xmax[d]);
+            nb.half[d] = std::max(0.25, 0.5 * (xmax[d] - xmin[d]));
         }
-        for(int s = 0; s < ns; s++) {
-            double *rec = &all_s[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
-            for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {rec[d] = (rec[d] - g_rtchem_ctx.mid[d]) / g_rtchem_ctx.half[d];}
+        for(int c = 0; c < ML_RTCHEM_OUT_DIM; c++) {
+            nb.y_scale[c]        = std::max(0.05, sqrt(dz_ss[c] / (double)std::max(1, ns)));
+            nb.max_abs_dlogit[c] = std::max(1.0, 1.35 * dz_mx[c] + 0.25);
         }
-    }
-    MPI_Bcast(g_rtchem_ctx.mid,  ML_RTCHEM_IN_DIM, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    MPI_Bcast(g_rtchem_ctx.half, ML_RTCHEM_IN_DIM, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
-    std::vector<double> tr_recs, va_recs;
-    int n_tr = 0, n_va = 0;
-    if(ThisTask == 0) {
         for(int s = 0; s < ns; s++) {
-            const double *rec = &all_s[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
-            if((s % 5) == 0) {va_recs.insert(va_recs.end(), rec, rec + ML_RTCHEM_STRIDE); n_va++;}
-            else             {tr_recs.insert(tr_recs.end(), rec, rec + ML_RTCHEM_STRIDE); n_tr++;}
+            const double *raw = &all_s[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
+            double rec_out[ML_RTCHEM_STRIDE];
+            for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
+                rec_out[d] = (raw[d] - nb.mid[d]) / nb.half[d];
+            }
+            if((s % 5) == 0) {
+                /* Holdout stores physical y1 in slots [IN_DIM..IN_DIM+2] and physical f0 in va_x0_lin */
+                for(int c = 0; c < ML_RTCHEM_OUT_DIM; c++) {
+                    rec_out[ML_RTCHEM_IN_DIM + c] = raw[ML_RTCHEM_IN_DIM + c];
+                    va_x0_lin.push_back(rtchem_sigmoid(raw[4 + c]));
+                }
+                rec_out[ML_RTCHEM_IN_DIM + ML_RTCHEM_OUT_DIM] = 1.0;
+                va_recs.insert(va_recs.end(), rec_out, rec_out + ML_RTCHEM_STRIDE);
+                n_va++;
+            } else {
+                /* Training target is standardized logit residual (logit(y1) - logit(y0)) / y_scale */
+                const double dz0 = rtchem_logit(raw[ML_RTCHEM_IN_DIM + 0]) - raw[4];
+                rec_out[ML_RTCHEM_IN_DIM + 0] = dz0 / nb.y_scale[0];
+#ifdef RT_CHEM_PHOTOION_HE
+                const double dz1 = rtchem_logit(raw[ML_RTCHEM_IN_DIM + 1]) - raw[5];
+                const double dz2 = rtchem_logit(raw[ML_RTCHEM_IN_DIM + 2]) - raw[6];
+                rec_out[ML_RTCHEM_IN_DIM + 1] = dz1 / nb.y_scale[1];
+                rec_out[ML_RTCHEM_IN_DIM + 2] = dz2 / nb.y_scale[2];
+#else
+                rec_out[ML_RTCHEM_IN_DIM + 1] = 0.0;
+                rec_out[ML_RTCHEM_IN_DIM + 2] = 0.0;
+#endif
+                rec_out[ML_RTCHEM_IN_DIM + ML_RTCHEM_OUT_DIM] = 1.0;
+                tr_recs.insert(tr_recs.end(), rec_out, rec_out + ML_RTCHEM_STRIDE);
+                n_tr++;
+            }
         }
     }
+    MPI_Bcast(&g_rtchem_ctx.norm, (int)sizeof(MlRtChemNormBox), MPI_BYTE, 0, MPI_COMM_WORLD);
     MPI_Bcast(&n_tr, 1, MPI_INT, 0, MPI_COMM_WORLD);
     MPI_Bcast(&n_va, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    if(n_tr < 16 || n_va < 4) {return;}
+    if(n_tr < 16 || n_va < 8) {return;}
 
     long long dc = 0, rr = 0;
     ghost_exchange_topology_stamp(&dc, &rr);
@@ -4473,7 +4767,7 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
     if(ThisTask == 0) {
         MlModelIdentity pid{};
         const uint64_t pgen = ml_engine_get_published_identity(g_rtchem_ctx.op_id, 0, pid) ? pid.generation : 0ULL;
-        const int n_stage = std::min(n_tr, 512);
+        const int n_stage = std::min(n_tr, 1024);
         std::vector<double> stage_recs;
         stage_recs.reserve((size_t)n_stage * (size_t)ML_RTCHEM_STRIDE);
         for(int k = 0; k < n_stage; k++) {
@@ -4492,8 +4786,8 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
         for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {mm.in_min[d] = -1.25; mm.in_max[d] = 1.25;}
         MlDagRequest dreq{};
         dreq.topology_epoch = topo_ep;
-        dreq.split_seed     = 0x20261229ULL ^ (uint64_t)All.NumCurrentTiStep;
-        dreq.total_steps    = 384;
+        dreq.split_seed     = 0x20261229ULL ^ (uint64_t)g_rtchem_ctx.poll_tick;
+        dreq.total_steps    = 512;
         dreq.quantum_steps  = 16;
         dreq.priority       = 6.0;
         dreq.warm_start     = 0;
@@ -4516,24 +4810,11 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
         g_rtchem_ctx.tgen        = tgen;
         g_rtchem_ctx.dag_tok     = dtok;
         g_rtchem_ctx.val_recs.swap(va_recs);
+        g_rtchem_ctx.val_x0_lin.swap(va_x0_lin);
         g_rtchem_ctx.train_attempts++;
     } else {
         g_rtchem_ctx.cooldown_steps = 8;
     }
-}
-
-static inline int rtchem_live_cap_per_rank_quota(void)
-{
-    const int nt = (NTask > 0) ? NTask : 1;
-    const int q  = (2048 / nt) + ((ThisTask < (2048 % nt)) ? 1 : 0);
-    return std::min(512, q);
-}
-
-static inline int rtchem_live_cap_audit_quota(void)
-{
-    const int nt = (NTask > 0) ? NTask : 1;
-    const int q  = (256 / nt) + ((ThisTask < (256 % nt)) ? 1 : 0);
-    return std::min(64, q);
 }
 
 bool ml_op_rtchem_is_published(void)
@@ -4544,32 +4825,173 @@ bool ml_op_rtchem_is_published(void)
 bool ml_op_rtchem_wants_live_capture(void)
 {
     if(!ml_op_cooling_standalone_enabled()) {return false;}
-    /* When published, capture up to a bounded audit quota on every 12th step so measured
+    /* When published, capture up to a bounded audit quota on every 12th call so measured
      * drift retires the model and resumes async Engine 1 retraining automatically. */
     if(g_rtchem_ctx.published) {
-        return ((All.NumCurrentTiStep % 12) == 0) && (rtchem_live_cap_audit_quota() > 0);
+        return ((g_rtchem_ctx.poll_tick % 12) == 0) && (rtchem_live_cap_audit_quota() > 0);
     }
     if(g_rtchem_ctx.pending_dag || g_rtchem_ctx.cooldown_steps > 0) {return false;}
     return ((int)g_rtchem_ctx.cap_samples.size() < rtchem_live_cap_per_rank_quota());
+}
+
+bool ml_op_rtchem_live_capture_begin_device(const int *d_indices, int n_active)
+{
+    g_rtchem_ctx.cap_pending.clear();
+    g_rtchem_ctx.d_cap_pending_n = 0;
+    if(!ml_op_rtchem_wants_live_capture() || !d_indices || n_active <= 0) {return false;}
+    const int rk_quota    = rtchem_live_cap_per_rank_quota();
+    const int audit_quota = rtchem_live_cap_audit_quota();
+    const int want = g_rtchem_ctx.published
+                   ? std::min(audit_quota, n_active)
+                   : std::min(std::min(ML_RTCHEM_CAP_MAX, std::max(0, rk_quota - (int)g_rtchem_ctx.cap_samples.size())), n_active);
+    const int n_take = std::min(ML_RTCHEM_CAP_MAX, want);
+    if(n_take <= 0 || !rtchem_ensure_cap_device_buffers()) {return false;}
+
+    const int stride = std::max(1, n_active / n_take);
+    const int phase  = (stride > 1)
+                     ? (int)(((uint64_t)g_rtchem_ctx.poll_tick * 997ULL + (uint64_t)ThisTask * 131ULL) % (uint64_t)stride)
+                     : 0;
+    const Kokkos::DefaultExecutionSpace exec{};
+    const struct particle_data *kp = P;
+    const struct gas_cell_data *kc = CellP;
+    const int n_gas_lim            = N_gas;
+    int     *d_ci  = g_rtchem_ctx.d_cap_idx;
+    double  *d_cx  = g_rtchem_ctx.d_cap_xraw;
+    uint8_t *d_cv  = g_rtchem_ctx.d_cap_valid;
+
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        Kokkos::parallel_for("ml_op_rtchem_cap_begin_gpu", Kokkos::RangePolicy<>(exec, 0, n_take),
+            KOKKOS_LAMBDA(const int t) {
+                const int k = (int)(((int64_t)t * (int64_t)stride + (int64_t)phase) % (int64_t)n_active);
+                const int i = d_indices[k];
+                d_ci[t] = i;
+                double xraw[ML_RTCHEM_IN_DIM];
+                if(rtchem_extract_xraw_impl(i, kp, kc, n_gas_lim, xraw)) {
+                    for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {d_cx[t * ML_RTCHEM_IN_DIM + d] = xraw[d];}
+                    d_cv[t] = 1u;
+                } else {
+                    d_cv[t] = 0u;
+                }
+            });
+        std::vector<int>     h_idx((size_t)n_take, -1);
+        std::vector<uint8_t> h_val((size_t)n_take, 0u);
+        std::vector<double>  h_x((size_t)n_take * (size_t)ML_RTCHEM_IN_DIM, 0.0);
+        Kokkos::deep_copy(exec,
+            Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_idx.data(), (size_t)n_take),
+            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_ci, (size_t)n_take));
+        Kokkos::deep_copy(exec,
+            Kokkos::View<uint8_t*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_val.data(), (size_t)n_take),
+            Kokkos::View<const uint8_t*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cv, (size_t)n_take));
+        Kokkos::deep_copy(exec,
+            Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_x.data(), (size_t)n_take * (size_t)ML_RTCHEM_IN_DIM),
+            Kokkos::View<const double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cx, (size_t)n_take * (size_t)ML_RTCHEM_IN_DIM));
+        exec.fence("ml_op_rtchem_cap_begin_d2h");
+
+        g_rtchem_ctx.cap_pending.reserve((size_t)n_take);
+        for(int t = 0; t < n_take; t++) {
+            if(!h_val[(size_t)t]) {continue;}
+            MlRtChemRow row{};
+            row.idx = h_idx[(size_t)t];
+            for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {row.xraw[d] = h_x[(size_t)t * (size_t)ML_RTCHEM_IN_DIM + (size_t)d];}
+            g_rtchem_ctx.cap_pending.push_back(row);
+        }
+        g_rtchem_ctx.d_cap_pending_n = n_take;
+    } catch(...) {
+        g_rtchem_ctx.cap_pending.clear();
+        g_rtchem_ctx.d_cap_pending_n = 0;
+        return false;
+    }
+    return !g_rtchem_ctx.cap_pending.empty();
+}
+
+void ml_op_rtchem_live_capture_end_device(void)
+{
+    const int n_take = g_rtchem_ctx.d_cap_pending_n;
+    g_rtchem_ctx.d_cap_pending_n = 0;
+    if(n_take <= 0 || g_rtchem_ctx.cap_pending.empty() || !g_rtchem_ctx.d_cap_idx || !g_rtchem_ctx.d_cap_y1) {
+        g_rtchem_ctx.cap_pending.clear();
+        return;
+    }
+    const Kokkos::DefaultExecutionSpace exec{};
+    const struct particle_data *kp = P;
+    const struct gas_cell_data *kc = CellP;
+    const int n_gas_lim            = N_gas;
+    const int     *d_ci  = g_rtchem_ctx.d_cap_idx;
+    const uint8_t *d_cv  = g_rtchem_ctx.d_cap_valid;
+    double        *d_cy  = g_rtchem_ctx.d_cap_y1;
+    try {
+        Kokkos::parallel_for("ml_op_rtchem_cap_end_gpu", Kokkos::RangePolicy<>(exec, 0, n_take),
+            KOKKOS_LAMBDA(const int t) {
+                if(!d_cv[t]) {return;}
+                const int i = d_ci[t];
+                if(i < 0 || i >= n_gas_lim || kp[i].Type != 0) {
+                    d_cy[t * ML_RTCHEM_OUT_DIM + 0] = -1.0;
+                    return;
+                }
+                d_cy[t * ML_RTCHEM_OUT_DIM + 0] = DMAX(0.0, DMIN(1.0, (double)kc[i].HII));
+#ifdef RT_CHEM_PHOTOION_HE
+                const double y_fac = (1.0 - HYDROGEN_MASSFRAC) / 4.0 / HYDROGEN_MASSFRAC;
+                const double inv_y = (y_fac > 1.0e-30) ? (1.0 / y_fac) : 0.0;
+                d_cy[t * ML_RTCHEM_OUT_DIM + 1] = DMAX(0.0, DMIN(1.0, (double)kc[i].HeII  * inv_y));
+                d_cy[t * ML_RTCHEM_OUT_DIM + 2] = DMAX(0.0, DMIN(1.0, (double)kc[i].HeIII * inv_y));
+#else
+                d_cy[t * ML_RTCHEM_OUT_DIM + 1] = 0.0;
+                d_cy[t * ML_RTCHEM_OUT_DIM + 2] = 0.0;
+#endif
+            });
+        std::vector<uint8_t> h_val((size_t)n_take, 0u);
+        std::vector<double>  h_y((size_t)n_take * (size_t)ML_RTCHEM_OUT_DIM, 0.0);
+        Kokkos::deep_copy(exec,
+            Kokkos::View<uint8_t*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_val.data(), (size_t)n_take),
+            Kokkos::View<const uint8_t*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cv, (size_t)n_take));
+        Kokkos::deep_copy(exec,
+            Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_y.data(), (size_t)n_take * (size_t)ML_RTCHEM_OUT_DIM),
+            Kokkos::View<const double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cy, (size_t)n_take * (size_t)ML_RTCHEM_OUT_DIM));
+        exec.fence("ml_op_rtchem_cap_end_d2h");
+
+        size_t p_cursor = 0;
+        std::vector<MlRtChemRow> valid_rows;
+        valid_rows.reserve(g_rtchem_ctx.cap_pending.size());
+        for(int t = 0; t < n_take && p_cursor < g_rtchem_ctx.cap_pending.size(); t++) {
+            if(!h_val[(size_t)t]) {continue;}
+            MlRtChemRow row = g_rtchem_ctx.cap_pending[p_cursor++];
+            const double y0 = h_y[(size_t)t * (size_t)ML_RTCHEM_OUT_DIM + 0];
+            if(y0 < 0.0 || !std::isfinite(y0)) {continue;}
+            for(int c = 0; c < ML_RTCHEM_OUT_DIM; c++) {row.y1[c] = h_y[(size_t)t * (size_t)ML_RTCHEM_OUT_DIM + (size_t)c];}
+            valid_rows.push_back(row);
+        }
+        g_rtchem_ctx.cap_pending.swap(valid_rows);
+    } catch(...) {
+        g_rtchem_ctx.cap_pending.clear();
+        return;
+    }
+    rtchem_ingest_captured_rows();
 }
 
 bool ml_op_rtchem_live_capture_begin(const int *h_indices, int n_active)
 {
     g_rtchem_ctx.cap_pending.clear();
     if(!ml_op_rtchem_wants_live_capture() || !h_indices || n_active <= 0) {return false;}
-    const int rk_quota = rtchem_live_cap_per_rank_quota();
+    const int rk_quota    = rtchem_live_cap_per_rank_quota();
     const int audit_quota = rtchem_live_cap_audit_quota();
     const int n_take = g_rtchem_ctx.published
                      ? std::min(audit_quota, n_active)
-                     : std::min(std::min(256, std::max(0, rk_quota - (int)g_rtchem_ctx.cap_samples.size())), n_active);
+                     : std::min(std::min(ML_RTCHEM_CAP_MAX, std::max(0, rk_quota - (int)g_rtchem_ctx.cap_samples.size())), n_active);
     if(n_take <= 0) {return false;}
-    const int stride = std::max(1, n_active / std::max(1, n_take));
+    const int stride = std::max(1, n_active / n_take);
+    const int phase  = (stride > 1)
+                     ? (int)(((uint64_t)g_rtchem_ctx.poll_tick * 997ULL + (uint64_t)ThisTask * 131ULL) % (uint64_t)stride)
+                     : 0;
     try {
         g_rtchem_ctx.cap_pending.reserve((size_t)n_take);
-        for(int k = 0; k < n_active && (int)g_rtchem_ctx.cap_pending.size() < n_take; k += stride) {
+        for(int t = 0; t < n_take; t++) {
+            const int k = (int)(((int64_t)t * (int64_t)stride + (int64_t)phase) % (int64_t)n_active);
             MlRtChemRow row{};
             row.idx = h_indices[k];
-            if(rtchem_extract_xraw(row.idx, row.xraw)) {g_rtchem_ctx.cap_pending.push_back(row);}
+            if(rtchem_extract_xraw_impl(row.idx, P, CellP, N_gas, row.xraw)) {
+                g_rtchem_ctx.cap_pending.push_back(row);
+            }
         }
     } catch(...) {g_rtchem_ctx.cap_pending.clear(); return false;}
     return !g_rtchem_ctx.cap_pending.empty();
@@ -4578,72 +5000,131 @@ bool ml_op_rtchem_live_capture_begin(const int *h_indices, int n_active)
 void ml_op_rtchem_live_capture_end(void)
 {
     if(g_rtchem_ctx.cap_pending.empty()) {return;}
-    if(g_rtchem_ctx.published && g_rtchem_ctx.op_id >= 0) {
-        /* 12th-step native audit: compare published MLP against exact native post-step species! */
-        MlModelIdentity id{};
-        MlModelLease ls{};
-        std::vector<double> par;
-        bool got_p = false;
-        if(ml_engine_get_published_identity(g_rtchem_ctx.op_id, 0, id) &&
-           ml_engine_acquire_lease_pinned_raw(g_rtchem_ctx.op_id, 0, nullptr, id, ls, true)) {
-            par.assign(ls.arch.n_params, 0.0);
-            got_p = ml_engine_copy_leased_params_host(ls, par.data(), ls.arch.n_params);
-            (void)ml_engine_release_lease_raw(ls, nullptr);
-        }
-        if(got_p) {
-            double se = 0.0;
-            int n_ev = 0;
-            int n_comp = 1;
-#ifdef RT_CHEM_PHOTOION_HE
-            n_comp = 3;
-#endif
-            for(const auto &r : g_rtchem_ctx.cap_pending) {
-                const int i = r.idx;
-                if(i < 0 || i >= N_gas || P[i].Type != 0) {continue;}
-                double xin[ML_RTCHEM_IN_DIM];
-                bool in_b = true;
-                for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
-                    xin[d] = (r.xraw[d] - g_rtchem_ctx.mid[d]) / g_rtchem_ctx.half[d];
-                    if(!std::isfinite(xin[d]) || fabs(xin[d]) > 1.15) {in_b = false; break;}
-                }
-                if(!in_b) {continue;}
-                double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
-                rtchem_eval_mlp(par.data(), xin, yo);
-                const double e0 = std::max(0.0, std::min(1.0, yo[0])) - std::max(0.0, std::min(1.0, (double)CellP[i].HII));
-                se += e0 * e0;
-#ifdef RT_CHEM_PHOTOION_HE
-                const double e1 = std::max(0.0, yo[1]) - std::max(0.0, (double)CellP[i].HeII);
-                const double e2 = std::max(0.0, yo[2]) - std::max(0.0, (double)CellP[i].HeIII);
-                se += e1 * e1 + e2 * e2;
-#endif
-                n_ev++;
-            }
-            g_rtchem_ctx.audit_se_loc  += se;
-            g_rtchem_ctx.audit_nev_loc += (long long)n_ev;
-        }
-        g_rtchem_ctx.cap_pending.clear();
-        return;
-    }
+    std::vector<MlRtChemRow> valid_rows;
+    valid_rows.reserve(g_rtchem_ctx.cap_pending.size());
     for(auto &r : g_rtchem_ctx.cap_pending) {
         const int i = r.idx;
         if(i < 0 || i >= N_gas || P[i].Type != 0) {continue;}
         r.y1[0] = std::max(0.0, std::min(1.0, (double)CellP[i].HII));
 #ifdef RT_CHEM_PHOTOION_HE
-        r.y1[1] = std::max(0.0, (double)CellP[i].HeII);
-        r.y1[2] = std::max(0.0, (double)CellP[i].HeIII);
+        const double y_fac = (1.0 - HYDROGEN_MASSFRAC) / 4.0 / HYDROGEN_MASSFRAC;
+        const double inv_y = (y_fac > 1.0e-30) ? (1.0 / y_fac) : 0.0;
+        r.y1[1] = std::max(0.0, std::min(1.0, (double)CellP[i].HeII  * inv_y));
+        r.y1[2] = std::max(0.0, std::min(1.0, (double)CellP[i].HeIII * inv_y));
 #else
         r.y1[1] = 0.0; r.y1[2] = 0.0;
 #endif
-        try {g_rtchem_ctx.cap_samples.push_back(r);} catch(...) {break;}
+        valid_rows.push_back(r);
     }
-    g_rtchem_ctx.cap_pending.clear();
+    g_rtchem_ctx.cap_pending.swap(valid_rows);
+    rtchem_ingest_captured_rows();
+}
+
+bool ml_op_rtchem_apply_standalone_device(int *d_indices, int n_active, int *n_ood_out)
+{
+    if(!ml_op_cooling_standalone_enabled() || !d_indices || n_active <= 0 || !n_ood_out) {return false;}
+    *n_ood_out = n_active;
+    if(!g_rtchem_ctx.published || g_rtchem_ctx.op_id < 0 || (g_rtchem_ctx.poll_tick % 12) == 0) {return false;}
+
+    const Kokkos::DefaultExecutionSpace exec{};
+    MlModelIdentity id{};
+    MlModelLease ls{};
+    if(!ml_engine_get_published_identity(g_rtchem_ctx.op_id, 0, id) ||
+       !ml_engine_acquire_lease_pinned_raw(g_rtchem_ctx.op_id, 0, &exec, id, ls, false) ||
+       !ls.dev_params) {
+        if(ls.active) {(void)ml_engine_release_lease_raw(ls, &exec);}
+        return false;
+    }
+
+    if(n_active > g_rtchem_ctx.d_buf_cap) {
+        if(g_rtchem_ctx.d_ood_flag) {gizmo_gpu_free_device(g_rtchem_ctx.d_ood_flag); g_rtchem_ctx.d_ood_flag = nullptr;}
+        if(g_rtchem_ctx.d_ood_map)  {gizmo_gpu_free_device(g_rtchem_ctx.d_ood_map);  g_rtchem_ctx.d_ood_map  = nullptr;}
+        g_rtchem_ctx.d_ood_flag = (uint8_t *)gizmo_gpu_alloc_device((size_t)n_active * sizeof(uint8_t), "ml_rtchem_ood_flag");
+        g_rtchem_ctx.d_ood_map  = (int *)    gizmo_gpu_alloc_device((size_t)n_active * sizeof(int),     "ml_rtchem_ood_map");
+        if(!g_rtchem_ctx.d_ood_flag || !g_rtchem_ctx.d_ood_map) {
+            g_rtchem_ctx.d_buf_cap = 0;
+            (void)ml_engine_release_lease_raw(ls, &exec);
+            return false;
+        }
+        g_rtchem_ctx.d_buf_cap = n_active;
+    }
+
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    const double *d_par            = ls.dev_params;
+    const MlRtChemNormBox nb       = g_rtchem_ctx.norm;
+    const struct particle_data *kp = P;
+    struct gas_cell_data       *kc = CellP;
+    const int n_gas_lim            = N_gas;
+    uint8_t *d_ood                 = g_rtchem_ctx.d_ood_flag;
+    int     *d_om                  = g_rtchem_ctx.d_ood_map;
+
+    /* d_ood[k] = 0u (ML updated gas), 1u (OOD gas -> run native), 2u (non-gas or dt<=0 no-op) */
+    Kokkos::parallel_for("ml_op_rtchem_eval_gpu", Kokkos::RangePolicy<>(exec, 0, n_active),
+        KOKKOS_LAMBDA(const int k) {
+            const int i = d_indices[k];
+            if(i < 0 || i >= n_gas_lim || kp[i].Type != 0 || !(kc[i].Mass > 0.0)) {
+                d_ood[k] = 2u;
+                return;
+            }
+            double xraw[ML_RTCHEM_IN_DIM];
+            if(!rtchem_extract_xraw_impl(i, kp, kc, n_gas_lim, xraw)) {
+                d_ood[k] = 1u;
+                return;
+            }
+            double xin[ML_RTCHEM_IN_DIM];
+            for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
+                xin[d] = (xraw[d] - nb.mid[d]) / nb.half[d];
+                if(!isfinite(xin[d]) || fabs(xin[d]) > 1.15) {
+                    d_ood[k] = 1u;
+                    return;
+                }
+            }
+            double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
+            rtchem_eval_mlp_impl(d_par, xin, yo);
+            d_ood[k] = rtchem_decode_and_write_impl(i, kc, xraw, yo, nb) ? 0u : 1u;
+        });
+
+    uint64_t packed_cnt = 0ULL;
+    Kokkos::parallel_reduce("ml_op_rtchem_counts_gpu", Kokkos::RangePolicy<>(exec, 0, n_active),
+        KOKKOS_LAMBDA(const int k, uint64_t &acc) {
+            const uint8_t f = d_ood[k];
+            if(f == 0u)      {acc += (1ULL << 32);}
+            else if(f == 1u) {acc += 1ULL;}
+        }, packed_cnt);
+    const int n_ml_cnt  = (int)(packed_cnt >> 32);
+    const int n_ood_cnt = (int)(packed_cnt & 0xFFFFFFFFULL);
+
+    int n_ood = 0;
+    if(n_ood_cnt > 0) {
+        Kokkos::parallel_scan("ml_op_rtchem_compact_ood", Kokkos::RangePolicy<>(exec, 0, n_active),
+            KOKKOS_LAMBDA(const int k, int &update, const bool final_pass) {
+                const int is_o = (d_ood[k] == 1u) ? 1 : 0;
+                if(final_pass && is_o) {d_om[update] = d_indices[k];}
+                update += is_o;
+            }, n_ood);
+        if(n_ood > 0) {
+            Kokkos::parallel_for("ml_op_rtchem_copy_ood", Kokkos::RangePolicy<>(exec, 0, n_ood),
+                KOKKOS_LAMBDA(const int k) {d_indices[k] = d_om[k];});
+        }
+    }
+    exec.fence("ml_op_rtchem_eval_done");
+    (void)ml_engine_release_lease_raw(ls, &exec);
+
+    const int n_gas_tot = n_ml_cnt + n_ood;
+    g_rtchem_ctx.stat_tot     += (uint64_t)n_gas_tot;
+    g_rtchem_ctx.stat_ml      += (uint64_t)n_ml_cnt;
+    g_rtchem_ctx.stat_ood     += (uint64_t)n_ood;
+    g_rtchem_ctx.prev_loc_tot += (long long)n_gas_tot;
+    g_rtchem_ctx.prev_loc_ood += (long long)n_ood;
+    *n_ood_out = n_ood;
+    return true;
 }
 
 bool ml_op_rtchem_apply_standalone_host(int *h_indices, int n_active, int *n_ood_out)
 {
     if(!ml_op_cooling_standalone_enabled() || !h_indices || n_active <= 0 || !n_ood_out) {return false;}
     *n_ood_out = n_active;
-    if(!g_rtchem_ctx.published || g_rtchem_ctx.op_id < 0 || (All.NumCurrentTiStep % 12) == 0) {return false;}
+    if(!g_rtchem_ctx.published || g_rtchem_ctx.op_id < 0 || (g_rtchem_ctx.poll_tick % 12) == 0) {return false;}
     MlModelIdentity id{};
     MlModelLease ls{};
     if(!ml_engine_get_published_identity(g_rtchem_ctx.op_id, 0, id) ||
@@ -4653,58 +5134,40 @@ bool ml_op_rtchem_apply_standalone_host(int *h_indices, int n_active, int *n_ood
     (void)ml_engine_release_lease_raw(ls, nullptr);
     if(!cp_ok) {return false;}
 
-    std::vector<uint8_t> is_ood((size_t)n_active, 0u);
+    const MlRtChemNormBox nb = g_rtchem_ctx.norm;
+    std::vector<uint8_t> is_ood((size_t)n_active, 2u);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(n_active >= 64)
 #endif
     for(int k = 0; k < n_active; k++) {
         const int i = h_indices[k];
+        if(i < 0 || i >= N_gas || P[i].Type != 0 || !(CellP[i].Mass > 0.0)) {is_ood[(size_t)k] = 2u; continue;}
         double xraw[ML_RTCHEM_IN_DIM], xin[ML_RTCHEM_IN_DIM];
-        if(!rtchem_extract_xraw(i, xraw)) {is_ood[(size_t)k] = 1u; continue;}
+        if(!rtchem_extract_xraw_impl(i, P, CellP, N_gas, xraw)) {is_ood[(size_t)k] = 1u; continue;}
         bool in_b = true;
         for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
-            xin[d] = (xraw[d] - g_rtchem_ctx.mid[d]) / g_rtchem_ctx.half[d];
+            xin[d] = (xraw[d] - nb.mid[d]) / nb.half[d];
             if(!std::isfinite(xin[d]) || fabs(xin[d]) > 1.15) {in_b = false; break;}
         }
         if(!in_b) {is_ood[(size_t)k] = 1u; continue;}
         double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
-        rtchem_eval_mlp(par.data(), xin, yo);
-        if(!std::isfinite(yo[0]) || yo[0] < -0.05 || yo[0] > 1.05) {is_ood[(size_t)k] = 1u; continue;}
-#ifdef RT_CHEM_PHOTOION_HE
-        const double y_fac = (1.0 - HYDROGEN_MASSFRAC) / 4.0 / HYDROGEN_MASSFRAC;
-        if(!std::isfinite(yo[1]) || !std::isfinite(yo[2]) ||
-           yo[1] < -0.05 || yo[1] > y_fac + 0.05 ||
-           yo[2] < -0.05 || yo[2] > y_fac + 0.05 ||
-           (yo[1] + yo[2]) > y_fac + 0.08) {
-            is_ood[(size_t)k] = 1u; continue;
-        }
-        const double nHII   = std::max(0.0, std::min(1.0, yo[0]));
-        const double nHeII  = std::max(0.0, std::min(y_fac, yo[1]));
-        const double nHeIII = std::max(0.0, std::min(y_fac - nHeII, yo[2]));
-        CellP[i].HII   = (MyFloat)nHII;
-        CellP[i].HI    = (MyFloat)(1.0 - nHII);
-        CellP[i].HeII  = (MyFloat)nHeII;
-        CellP[i].HeIII = (MyFloat)nHeIII;
-        CellP[i].HeI   = (MyFloat)std::max(0.0, y_fac - nHeII - nHeIII);
-        CellP[i].Ne    = (MyFloat)(nHII + nHeII + 2.0 * nHeIII);
-#else
-        const double nHII = std::max(0.0, std::min(1.0, yo[0]));
-        CellP[i].HII = (MyFloat)nHII;
-        CellP[i].HI  = (MyFloat)(1.0 - nHII);
-        CellP[i].Ne  = (MyFloat)nHII;
-#endif
-        is_ood[(size_t)k] = 0u;
+        rtchem_eval_mlp_impl(par.data(), xin, yo);
+        is_ood[(size_t)k] = rtchem_decode_and_write_impl(i, CellP, xraw, yo, nb) ? 0u : 1u;
     }
-    int n_ood = 0;
-    for(int k = 0; k < n_active; k++) {if(is_ood[(size_t)k]) {h_indices[n_ood++] = h_indices[k];}}
-    g_rtchem_ctx.stat_tot     += (uint64_t)n_active;
+    int n_ood = 0, n_ml = 0;
+    for(int k = 0; k < n_active; k++) {
+        if(is_ood[(size_t)k] == 1u)      {h_indices[n_ood++] = h_indices[k];}
+        else if(is_ood[(size_t)k] == 0u) {n_ml++;}
+    }
+    const int n_gas_tot = n_ml + n_ood;
+    g_rtchem_ctx.stat_tot     += (uint64_t)n_gas_tot;
     g_rtchem_ctx.stat_ood     += (uint64_t)n_ood;
-    g_rtchem_ctx.stat_ml      += (uint64_t)(n_active - n_ood);
-    g_rtchem_ctx.prev_loc_tot += (long long)n_active;
+    g_rtchem_ctx.stat_ml      += (uint64_t)n_ml;
+    g_rtchem_ctx.prev_loc_tot += (long long)n_gas_tot;
     g_rtchem_ctx.prev_loc_ood += (long long)n_ood;
     *n_ood_out = n_ood;
     return true;
 }
-#endif /* RT_CHEM_PHOTOION && !COOLING */
+#endif /* ML_RTCHEM_STANDALONE_COMPILED */
 
 #endif /* ML_NEURAL_POTENTIAL */

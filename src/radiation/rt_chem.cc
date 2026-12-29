@@ -25,7 +25,7 @@
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"
 #endif
-#if defined(ML_NEURAL_POTENTIAL) && !defined(COOLING)
+#ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"
 #include "../ml/ml_op_cooling.h"
 #endif
@@ -327,21 +327,17 @@ void rt_update_chemistry(void)
     const bool ml_ss_supp = false;
 #endif
     const int n_active = (int) ActiveParticleList.size();
-#if defined(ML_NEURAL_POTENTIAL) && !defined(COOLING)
+#ifdef ML_RTCHEM_STANDALONE_COMPILED
     const bool ml_rtchem_on = ml_op_cooling_standalone_enabled();
-    bool ml_rtchem_needs_host = false;
     if(ml_rtchem_on) {
         ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_COOLING);
         ml_engine_idle_window_begin(ML_IDLE_PHASE_COOLING);
         ml_op_rtchem_prepare_standalone_step(n_active);
-        ml_rtchem_needs_host = ml_op_rtchem_is_published() || ml_op_rtchem_wants_live_capture();
         ml_engine_idle_window_end(ML_IDLE_PHASE_COOLING);
     }
-#else
-    const bool ml_rtchem_needs_host = false;
 #endif
     const size_t index_bytes = (size_t) n_active * sizeof(int);
-    const bool in_place = (!ml_ss_supp) && (!ml_rtchem_needs_host) && gpu_domain_takes(n_active);
+    const bool in_place = (!ml_ss_supp) && gpu_domain_takes(n_active);
     bool in_place_done = false;
     if(in_place && gizmo_device_has_room(index_bytes, 0.5))
     {
@@ -352,11 +348,29 @@ void rt_update_chemistry(void)
             {
                 particle_data *pp = P;
                 gas_cell_data *cell = CellP;
+                int n_native_dev = n_active;
+                bool ml_dev_cap_armed = false;
+#ifdef ML_RTCHEM_STANDALONE_COMPILED
+                if(ml_rtchem_on && n_native_dev > 0) {
+                    int n_ood_dev = n_native_dev;
+                    if(ml_op_rtchem_apply_standalone_device(indices, n_native_dev, &n_ood_dev)) {
+                        n_native_dev = n_ood_dev;
+                    }
+                    if(n_native_dev > 0 && ml_op_rtchem_wants_live_capture()) {
+                        ml_dev_cap_armed = ml_op_rtchem_live_capture_begin_device(indices, n_native_dev);
+                    }
+                }
+#endif
                 try {
-                    GIZMO_GPU_ENSURE_ALL_FRESH();
-                    gizmo_gpu_kernel_launch("rt_chem_in_place", n_active, KOKKOS_LAMBDA(int j) {
-                        rt_update_chemistry_for_particle(indices[j], pp, cell);
-                    });
+                    if(n_native_dev > 0) {
+                        GIZMO_GPU_ENSURE_ALL_FRESH();
+                        gizmo_gpu_kernel_launch("rt_chem_in_place", n_native_dev, KOKKOS_LAMBDA(int j) {
+                            rt_update_chemistry_for_particle(indices[j], pp, cell);
+                        });
+                    }
+#ifdef ML_RTCHEM_STANDALONE_COMPILED
+                    if(ml_dev_cap_armed) {ml_op_rtchem_live_capture_end_device();}
+#endif
                     in_place_done = true;
                 } catch(...) {
                     try {Kokkos::fence("rt_chem_in_place_recover");}
@@ -438,7 +452,7 @@ void rt_update_chemistry(void)
     }
     int N_active = (int) chem_indices.size();
     if(N_active == 0) return;
-#if defined(ML_NEURAL_POTENTIAL) && !defined(COOLING)
+#ifdef ML_RTCHEM_STANDALONE_COMPILED
     bool ml_rtchem_cap_armed = false;
     if(ml_rtchem_on && N_active > 0) {
         int n_ood = N_active;
@@ -498,7 +512,7 @@ void rt_update_chemistry(void)
                 gizmo_request_controlled_stop(7719, "in-place RT chemistry kernel failed",
                                               __FILE__, __LINE__, __FUNCTION__);
             }
-#if defined(ML_NEURAL_POTENTIAL) && !defined(COOLING)
+#ifdef ML_RTCHEM_STANDALONE_COMPILED
             if(ml_rtchem_cap_armed) {ml_op_rtchem_live_capture_end();}
 #endif
             return;
@@ -593,7 +607,7 @@ void rt_update_chemistry(void)
             rt_update_chemistry_for_particle(chem_indices[j], P, CellP);
         }
     } /* end CPU/GPU path selection */
-#if defined(ML_NEURAL_POTENTIAL) && !defined(COOLING)
+#ifdef ML_RTCHEM_STANDALONE_COMPILED
     if(ml_rtchem_cap_armed) {ml_op_rtchem_live_capture_end();}
 #endif
 }

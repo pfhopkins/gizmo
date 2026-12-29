@@ -93,16 +93,22 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
                                      const double *ne0_override_opt = nullptr);
 #endif /* COOLING */
 
-#if defined(RT_CHEM_PHOTOION) && !defined(COOLING)
-/* Independent photoionization-only thermochemistry owner (e.g., test/iliev_test1: RT_CHEM_PHOTOION && !COOLING).
- * Trains strictly asynchronously via Engine 1 on live (state1 -> state2) photoionization transitions. */
+#if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
+#define ML_RTCHEM_STANDALONE_COMPILED 1
+/* Independent photoionization chemistry owner matching run.cc's rt_update_chemistry() guard
+ * (both RT_CHEM_PHOTOION && !COOLING and Grackle-tables COOL_GRACKLE && !(COOL_GRACKLE_CHEMISTRY > 0)).
+ * Trains strictly asynchronously via Engine 1 on live (state1 -> state2) photoionization transitions
+ * and runs GPU-resident batched inference & bounded capture directly in HBM3e. */
 void ml_op_rtchem_prepare_standalone_step(int n_active);
 bool ml_op_rtchem_is_published(void);
+bool ml_op_rtchem_apply_standalone_device(int *d_indices, int n_active, int *n_ood_out);
 bool ml_op_rtchem_apply_standalone_host(int *h_indices, int n_active, int *n_ood_out);
 bool ml_op_rtchem_wants_live_capture(void);
+bool ml_op_rtchem_live_capture_begin_device(const int *d_indices, int n_active);
+void ml_op_rtchem_live_capture_end_device(void);
 bool ml_op_rtchem_live_capture_begin(const int *h_indices, int n_active);
 void ml_op_rtchem_live_capture_end(void);
-#endif /* RT_CHEM_PHOTOION && !COOLING */
+#endif /* ML_RTCHEM_STANDALONE_COMPILED */
 
 #endif /* ML_NEURAL_POTENTIAL */
 #endif /* GIZMO_ML_OP_COOLING_H */
