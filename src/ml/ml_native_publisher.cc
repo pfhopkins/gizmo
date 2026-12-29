@@ -71,6 +71,10 @@ bool same_backing(const Storage &a, const Storage &b) noexcept
 }
 bool same_marker_binding(const Storage &a, const Storage &b) noexcept
 {return same_backing(a, b) && a.layout_generation == b.layout_generation;}
+bool same_allocation(const MarkerAllocation &a, const MarkerAllocation &b) noexcept
+{return a.base == b.base && a.capacity == b.capacity;}
+bool same_binding(const MarkerBinding &a, const MarkerBinding &b) noexcept
+{return a.generation == b.generation && same_allocation(a.allocation, b.allocation);}
 bool valid_layout(const Registration &registration) noexcept
 {
     const auto &a = registration.layout;
@@ -258,6 +262,11 @@ struct Impl {
     bool revoke_completed = false, permutation_completed = false;
     bool host_map_applied = false;
     uint64_t host_map_revoke = 0;
+    NativeAuthority native_authority{};
+    MarkerBinding native_markers{};
+    uint64_t native_permit = 0, native_window = 0, native_operation = 0, native_working_generation = 0;
+    size_t native_owned = 0;
+    bool native_registered = false, ownership_open = false;
     size_t aggregate_prefix = 0, aggregate_blocks = 0, aggregate_expected_blocks = 0;
     explicit Impl(const Exec &instance) : exec(instance) {}
     ~Impl() {if(event_created) {completion.destroy();}}
@@ -297,6 +306,29 @@ bool mutation_receipt(const Status &status, uint64_t generation) noexcept
         ((status.operation == Operation::Revoke && status.generation == generation) ||
          (status.operation == Operation::Grow && status.covered_revoke == generation &&
           status.generation > generation));
+}
+Code acknowledge_markers(Impl &impl, MarkerAllocation candidate, MarkerBinding &accepted)
+{
+    if(!impl.native_registered) {return Code::Ready;}
+    const auto &a = impl.native_authority;
+    if(!a.permit_current || !a.permit_current(a.context, impl.native_permit)) {return Code::Stale;}
+    if(!a.replace_markers(a.context, impl.native_permit, impl.native_markers, candidate, accepted)) {
+        return Code::NeedsPreparation;
+    }
+    if(!same_allocation(accepted.allocation, candidate) ||
+       !accepted.generation || accepted.generation <= impl.native_markers.generation) {
+        lifetime_fault("REVIEWED_HARD_MID_PROTOCOL: native marker acknowledgement violated its allocation contract");
+    }
+    return Code::Ready;
+}
+bool native_binding_current(const Impl &impl) noexcept
+{
+    if(!impl.native_registered) {return true;}
+    NativeMarkerOperation current{};
+    const auto &a = impl.native_authority;
+    return a.permit_current && a.permit_current(a.context, impl.native_permit) &&
+        a.read_marker_operation && a.read_marker_operation(a.context, impl.native_permit, 0, current) &&
+        same_binding(current.binding, impl.native_markers);
 }
 } // namespace
 
@@ -409,7 +441,270 @@ Code Publisher::reserve(ml_state::DeviceExecutionRef reference, Registration reg
     impl_ = next; return Code::Ready;
 }
 
+Code Publisher::bind_native_authority(const NativeAuthority &authority, uint64_t permit)
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::NeedsPreparation;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    if(impl->inflight || impl->lease || impl->published) {return Code::Busy;}
+    if(bool(authority.replace_markers) != bool(authority.read_marker_operation)) {return Code::Invalid;}
+    if(impl->native_registered && (authority.context != impl->native_authority.context ||
+       authority.permit_current != impl->native_authority.permit_current ||
+       authority.replace_markers != impl->native_authority.replace_markers ||
+       authority.read_marker_operation != impl->native_authority.read_marker_operation)) {return Code::Stale;}
+    impl->native_authority = authority;
+    if(!authority.replace_markers) {return Code::Ready;}
+    if(!authority.permit_current || !authority.permit_current(authority.context, permit)) {return Code::Stale;}
+    impl->native_registered = true; impl->native_permit = permit;
+    if(impl->native_markers.generation) {return Code::Ready;}
+    MarkerBinding accepted{};
+    const auto code = acknowledge_markers(*impl, {impl->markers.data(), impl->bytes.capacity}, accepted);
+    if(code != Code::Ready) {impl->closing = true; return code;}
+    impl->native_markers = accepted;
+    return Code::Ready;
+}
+
+Code Publisher::retain_native_permit(uint64_t permit)
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::NeedsPreparation;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    if(!impl->native_registered) {return Code::Ready;}
+    if(!impl->native_authority.permit_current(impl->native_authority.context, permit)) {return Code::Stale;}
+    impl->native_permit = permit;
+    return Code::Ready;
+}
+
+Code Publisher::begin_native_ownership(uint64_t permit)
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl || !impl->native_registered || !impl->native_markers.generation) {return Code::NeedsPreparation;}
+    if(impl->ownership_open || impl->successor_present || impl->aggregate_open || impl->host_map_applied) {return Code::Busy;}
+    if(impl->map_failed || !impl->binding_valid || impl->permutation_pending) {return Code::NeedsPreparation;}
+    const auto retained = retain_native_permit(permit);
+    if(retained != Code::Ready) {return retained;}
+    NativeMarkerOperation window{};
+    const auto &a = impl->native_authority;
+    if(!a.read_marker_operation(a.context, permit, 0, window)) {return Code::Stale;}
+    Storage actual{};
+    if(!window.window || !window.working_generation || window.sequence || window.move != NativeHostMove::Window ||
+       window.completion != NativeCompletion::Succeeded ||
+       window.foreground_instance != impl->exec.impl_instance_id() ||
+       !same_binding(window.binding, impl->native_markers) || !impl->read(actual) ||
+       !same_storage(actual, window.storage) || !same_marker_binding(actual, impl->marker_binding)) {return Code::Stale;}
+    const auto begun = begin_mutation();
+    if(begun != Code::Ready && begun != Code::Pending) {return begun;}
+    impl->ownership_open = true; impl->native_window = window.window;
+    impl->native_operation = 0; impl->native_working_generation = window.working_generation;
+    impl->native_owned = window.storage.owned;
+    return begun;
+}
+
+namespace {
+bool same_host_map(const NativeHostMap &a, const NativeHostMap &b) noexcept
+{
+    return a.destination == b.destination && a.source == b.source && a.count == b.count && a.owned_rows == b.owned_rows &&
+        a.source_first == b.source_first && a.source_count == b.source_count &&
+        a.destination_first == b.destination_first && a.destination_count == b.destination_count &&
+        a.source_role == b.source_role && a.destination_role == b.destination_role;
+}
+bool same_native_operation(const NativeMarkerOperation &a, const NativeMarkerOperation &b) noexcept
+{
+    return same_binding(a.binding, b.binding) && same_storage(a.storage, b.storage) &&
+        a.window == b.window && a.sequence == b.sequence && a.working_generation == b.working_generation &&
+        a.foreground_instance == b.foreground_instance && a.move == b.move && a.completion == b.completion &&
+        a.reserved_first == b.reserved_first && a.reserved_count == b.reserved_count &&
+        same_host_map(a.first, b.first) && same_host_map(a.second, b.second);
+}
+bool host_map_indices(const NativeHostMap &map, size_t ordinal, size_t &source, size_t &destination) noexcept
+{
+    if(map.source) {
+        if(map.source[ordinal] < 0 || map.destination[ordinal] < 0) {return false;}
+        source = size_t(map.source[ordinal]); destination = size_t(map.destination[ordinal]);
+    } else {source = map.source_first + ordinal; destination = map.destination_first + ordinal;}
+    return source >= map.source_first && source-map.source_first < map.source_count &&
+        destination >= map.destination_first && destination-map.destination_first < map.destination_count;
+}
+bool disjoint_map_storage(const int *map, size_t count, const void *storage, size_t bytes) noexcept
+{
+    if(!count || !bytes) {return true;}
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(map), other = reinterpret_cast<uintptr_t>(storage);
+    if(count > UINTPTR_MAX/sizeof(int) || begin > UINTPTR_MAX-count*sizeof(int) || other > UINTPTR_MAX-bytes) {return false;}
+    return begin+count*sizeof(int) <= other || other+bytes <= begin;
+}
+bool valid_host_map(const Impl &impl, const NativeHostMap &map, size_t particle_capacity,
+                    size_t reserved_first, size_t reserved_count, bool swap, bool sequential) noexcept
+{
+    const size_t capacity = std::min(impl.bytes.capacity, particle_capacity);
+    if((!sequential && map.count > capacity) || map.owned_rows != impl.native_owned || map.owned_rows > capacity ||
+       (map.count && (!map.source_count || !map.destination_count)) ||
+       map.source_first > map.owned_rows || map.source_count > map.owned_rows-map.source_first ||
+       map.destination_first > capacity || map.destination_count > capacity-map.destination_first ||
+       reserved_first > capacity || reserved_count > capacity-reserved_first ||
+       (reserved_count && reserved_first < map.owned_rows) ||
+       map.source_role != NativeRowRole::Owned ||
+       (map.destination_role != NativeRowRole::Owned && map.destination_role != NativeRowRole::ReservedDestination &&
+        map.destination_role != NativeRowRole::MixedOwnedAndReserved) ||
+       (swap && map.destination_role != NativeRowRole::Owned) || bool(map.source) != bool(map.destination) ||
+       (map.destination_role == NativeRowRole::Owned &&
+        (map.destination_first > map.owned_rows || map.destination_count > map.owned_rows-map.destination_first))) {return false;}
+    if(map.destination_role == NativeRowRole::ReservedDestination &&
+       (!reserved_count || map.destination_first < reserved_first ||
+        map.destination_first > reserved_first+reserved_count ||
+        map.destination_count > reserved_first+reserved_count-map.destination_first)) {return false;}
+    const bool mixed = map.destination_role == NativeRowRole::MixedOwnedAndReserved;
+    if(mixed && (!reserved_count || reserved_first != map.owned_rows ||
+       map.destination_first >= map.owned_rows || map.destination_first+map.destination_count <= map.owned_rows ||
+       map.destination_first+map.destination_count > reserved_first+reserved_count)) {return false;}
+    if(!map.source) {
+        if(map.count > map.source_count || map.count > map.destination_count) {return false;}
+    } else {
+        if(reinterpret_cast<uintptr_t>(map.source)%alignof(int) || reinterpret_cast<uintptr_t>(map.destination)%alignof(int)) {return false;}
+        if(map.count > UINTPTR_MAX/sizeof(int)) {return false;}
+        const int *maps[2] = {map.source, map.destination};
+        for(const auto *indices : maps) {
+            if(reinterpret_cast<uintptr_t>(indices) > UINTPTR_MAX-map.count*sizeof(int)) {return false;}
+            if(!disjoint_map_storage(indices, map.count, impl.markers.data(), impl.bytes.marker_bytes) ||
+               !disjoint_map_storage(indices, map.count, impl.host_gathered.data(), capacity*sizeof(ml_owner::Handle)) ||
+               !disjoint_map_storage(indices, map.count, impl.host_seen.data(), capacity*sizeof(size_t))) {return false;}
+        }
+    }
+    bool writes_owned = false, writes_reserved = false;
+    for(size_t j = 0; j < map.count; ++j) {
+        size_t source, destination;
+        if(!host_map_indices(map, j, source, destination)) {return false;}
+        writes_owned = writes_owned || destination < map.owned_rows;
+        writes_reserved = writes_reserved || destination >= map.owned_rows;
+    }
+    return !mixed || (writes_owned && writes_reserved);
+}
+} // namespace
+
+Code Publisher::apply_native_host_operation(uint64_t permit, uint64_t sequence)
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl || !impl->native_registered || !impl->ownership_open) {return Code::NeedsPreparation;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    if(impl->map_failed) {return Code::Invalid;}
+    if(impl->lease || impl->successor_present || impl->aggregate_open ||
+       (impl->inflight && impl->last.operation != Operation::Revoke)) {return Code::Busy;}
+    const auto &a = impl->native_authority;
+    if(permit != impl->native_permit || !a.permit_current(a.context, permit) || !sequence) {return Code::Stale;}
+    if(impl->native_operation == UINT64_MAX) {return Code::Exhausted;}
+    if(sequence != impl->native_operation+1) {return Code::Stale;}
+    NativeMarkerOperation operation{};
+    if(!a.read_marker_operation(a.context, permit, sequence, operation)) {return Code::Stale;}
+    if(operation.window != impl->native_window || operation.sequence != sequence ||
+       operation.working_generation <= impl->native_working_generation ||
+       operation.foreground_instance != impl->exec.impl_instance_id() ||
+       !same_binding(operation.binding, impl->native_markers)) {return Code::Stale;}
+    if(operation.completion == NativeCompletion::Pending) {return Code::Pending;}
+    Storage actual{};
+    if(operation.completion != NativeCompletion::Succeeded || !impl->read(actual) || !same_storage(actual, operation.storage) ||
+       operation.storage.owned > impl->native_owned ||
+       actual.source_identity != impl->marker_binding.source_identity ||
+       actual.particles != impl->marker_binding.particles || actual.cells != impl->marker_binding.cells ||
+       actual.storage_generation != impl->marker_binding.storage_generation ||
+       actual.particle_capacity != impl->marker_binding.particle_capacity || actual.cell_slots != impl->marker_binding.cell_slots) {
+        return Code::Stale;
+    }
+    const bool swap = operation.move == NativeHostMove::Swap;
+    const bool two_phase = operation.move == NativeHostMove::TwoPhase;
+    const bool sequential = operation.move == NativeHostMove::SequentialCopy;
+    if(operation.move != NativeHostMove::Copy && !swap && !two_phase && !sequential && operation.move != NativeHostMove::Memmove) {return Code::Invalid;}
+    if(!valid_host_map(*impl, operation.first, actual.particle_capacity, operation.reserved_first, operation.reserved_count, swap, sequential) ||
+       (two_phase && !valid_host_map(*impl, operation.second, actual.particle_capacity, operation.reserved_first, operation.reserved_count, false, false)) ||
+       (!two_phase && operation.second.count) ||
+       (operation.move == NativeHostMove::Memmove && operation.first.source)) {return Code::Invalid;}
+    const auto &first = operation.first;
+    const auto &second = operation.second;
+    // Clear only touched entries, never all reserved rows on an active batch.
+    for(size_t j = 0; j < first.count; ++j) {
+        size_t source, destination; host_map_indices(first, j, source, destination);
+        impl->host_seen(destination) = 0;
+        if(swap || sequential || operation.move == NativeHostMove::Copy) {impl->host_seen(source) = 0;}
+    }
+    if(two_phase) {
+        for(size_t j = 0; j < second.count; ++j) {
+            size_t source, destination; host_map_indices(second, j, source, destination);
+            impl->host_seen(source) = 0; impl->host_seen(destination) = 0;
+        }
+    }
+    for(size_t j = 0; j < first.count; ++j) {
+        size_t source, destination; host_map_indices(first, j, source, destination);
+        if((!sequential && impl->host_seen(destination)) ||
+           (swap && source != destination && impl->host_seen(source))) {return Code::Invalid;}
+        const auto previous = sequential ? impl->host_seen(source) : 0;
+        const auto handle = previous ? impl->host_gathered(source) : impl->markers(source);
+        if(!handle || (swap && !impl->markers(destination))) {return Code::Invalid;}
+        if(sequential) {
+            impl->host_gathered(destination) = handle;
+            impl->host_seen(destination) = 1;
+        } else {
+            impl->host_gathered(j) = handle;
+            impl->host_seen(destination) = j+1;
+        }
+        if(swap) {impl->host_seen(source) = j+1;}
+    }
+    if(operation.move == NativeHostMove::Copy) {
+        for(size_t j = 0; j < first.count; ++j) {
+            size_t source, destination; host_map_indices(first, j, source, destination);
+            if(source != destination && impl->host_seen(source)) {return Code::Invalid;}
+        }
+    }
+    if(two_phase) {
+        // Validate effective post-gas sources before the first canonical write.
+        for(size_t j = 0; j < second.count; ++j) {
+            size_t source, destination; host_map_indices(second, j, source, destination);
+            const size_t gas = impl->host_seen(source);
+            if(!(gas ? impl->host_gathered(gas-1) : impl->markers(source))) {return Code::Invalid;}
+        }
+        for(size_t j = 0; j < second.count; ++j) {
+            size_t source, destination; host_map_indices(second, j, source, destination);
+            impl->host_seen(destination) = 0;
+        }
+        for(size_t j = 0; j < second.count; ++j) {
+            size_t source, destination; host_map_indices(second, j, source, destination);
+            if(impl->host_seen(destination)) {return Code::Invalid;}
+            impl->host_seen(destination) = 1;
+        }
+    }
+    NativeMarkerOperation current{};
+    Storage current_storage{};
+    if(!a.permit_current(a.context, permit) || !a.read_marker_operation(a.context, permit, sequence, current) ||
+       !same_native_operation(current, operation) || !impl->read(current_storage) ||
+       !same_storage(current_storage, actual)) {return Code::Stale;}
+    impl->binding_valid = false;
+    if(operation.move == NativeHostMove::Memmove && first.count) {
+        std::memmove(impl->markers.data()+first.destination_first, impl->markers.data()+first.source_first,
+                     first.count*sizeof(ml_owner::Handle));
+    } else for(size_t j = 0; j < first.count; ++j) {
+        size_t source, destination; host_map_indices(first, j, source, destination);
+        if(sequential) {impl->markers(destination) = impl->markers(source);}
+        else {
+            if(swap) {impl->markers(source) = impl->markers(destination);}
+            impl->markers(destination) = impl->host_gathered(j);
+        }
+    }
+    if(two_phase) {
+        for(size_t j = 0; j < second.count; ++j) {
+            size_t source, destination; host_map_indices(second, j, source, destination);
+            impl->host_gathered(j) = impl->markers(source);
+        }
+        for(size_t j = 0; j < second.count; ++j) {
+            size_t source, destination; host_map_indices(second, j, source, destination);
+            impl->markers(destination) = impl->host_gathered(j);
+        }
+    }
+    impl->native_operation = sequence; impl->native_working_generation = operation.working_generation;
+    impl->native_owned = operation.storage.owned;
+    return Code::Ready;
+}
+
 Code Publisher::publish()
+{return publish(0);}
+
+Code Publisher::publish(uint64_t permit)
 {
     auto *impl = static_cast<Impl *>(impl_);
     if(!impl) {return Code::NeedsPreparation;}
@@ -417,6 +712,16 @@ Code Publisher::publish()
     if(impl->inflight || impl->lease || impl->published || impl->aggregate_open ||
        impl->mutation_requested) {return Code::Busy;}
     if(impl->map_failed) {return Code::Invalid;}
+    if(impl->ownership_open) {return Code::NeedsPreparation;}
+    if(impl->native_registered && (!impl->native_markers.generation ||
+       !same_allocation(impl->native_markers.allocation, {impl->markers.data(), impl->bytes.capacity}))) {
+        return Code::NeedsPreparation;
+    }
+    if(permit) {
+        const auto retained = retain_native_permit(permit);
+        if(retained != Code::Ready) {return retained;}
+    }
+    if(!native_binding_current(*impl)) {return Code::Stale;}
     if(impl->successor_present) {return Code::NeedsPreparation;}
     if(!impl->binding_valid || impl->permutation_pending) {return Code::NeedsPreparation;}
     if(generation_ == UINT64_MAX) {return impl->fail(Code::Exhausted, generation_, Operation::Publish);}
@@ -552,7 +857,7 @@ Code Publisher::acquire(ml_state::DeviceExecutionRef reference, Lease &lease)
     if(impl->poisoned) {return Code::IntegrityFault;}
     if(impl->inflight || impl->closing || impl->lease || lease.publisher_) {return Code::Busy;}
     if(!impl->same_exec(reference)) {return Code::Invalid;}
-    if(!impl->published || !impl->current()) {return Code::Stale;}
+    if(!impl->published || !impl->current() || !native_binding_current(*impl)) {return Code::Stale;}
     if(lease_watermark_ == UINT64_MAX) {return Code::Exhausted;}
     lease.publisher_ = this; lease.ticket_ = ++lease_watermark_; lease.generation_ = generation_;
     impl->lease = &lease; return Code::Ready;
@@ -562,7 +867,8 @@ bool Publisher::read_lease(const Lease &lease, ml_state::DeviceNativeView &out) 
     out = {};
     const auto *impl = static_cast<const Impl *>(impl_);
     if(!impl || impl->poisoned || impl->inflight || !impl->published || impl->lease != &lease ||
-       lease.publisher_ != this || !lease.ticket_ || lease.generation_ != generation_ || !impl->current()) {return false;}
+       lease.publisher_ != this || !lease.ticket_ || lease.generation_ != generation_ ||
+       !impl->current() || !native_binding_current(*impl)) {return false;}
     out = {impl->control.data(), impl->expected}; return true;
 }
 bool Lease::read(void *context, ml_state::DeviceNativeView &out) noexcept
@@ -644,6 +950,7 @@ Code Publisher::begin_host_permutation(ml_state::DeviceExecutionRef reference, s
     impl->closing = true;
     if(impl->aggregate_open) {return Code::Busy;}
     if(impl->successor_present) {return Code::Busy;}
+    if(impl->ownership_open) {return Code::Busy;}
     if(impl->map_failed) {return Code::Invalid;}
     if(!impl->binding_valid || impl->permutation_pending) {return Code::NeedsPreparation;}
     // begin_mutation observes a completed ReleaseLease once before checking
@@ -738,6 +1045,7 @@ Code enqueue_native_permutation(Impl *impl, Permutation map, bool staged, uint64
 {
     if(!impl) {return Code::NeedsPreparation;}
     if(impl->poisoned) {return Code::IntegrityFault;}
+    if(impl->ownership_open) {return Code::Busy;}
     const bool chain_revoke = staged && impl->inflight && impl->last.operation == Operation::Revoke;
     if(impl->lease || (impl->inflight && !chain_revoke) || (impl->aggregate_open && !staged)) {return Code::Busy;}
     if((!impl->mutating && !chain_revoke) || impl->published || impl->map_failed) {return Code::Invalid;}
@@ -821,6 +1129,7 @@ Code Publisher::accept_permutation()
     auto *impl = static_cast<Impl *>(impl_);
     if(!impl) {return Code::NeedsPreparation;}
     if(impl->poisoned) {return Code::IntegrityFault;}
+    if(impl->ownership_open) {return Code::NeedsPreparation;}
     if(impl->inflight || impl->lease || impl->aggregate_open) {return Code::Busy;}
     if(impl->map_failed) {return Code::Invalid;}
     const bool completed_map = impl->host_map_applied
@@ -852,6 +1161,7 @@ Code Publisher::prepare_capacity_growth(size_t capacity)
     if(capacity <= impl->bytes.capacity) {return Code::Ready;}
     if(!Kokkos::is_initialized() || Kokkos::is_finalized()) {return Code::Invalid;}
     if(impl->lease || impl->aggregate_open || impl->successor_present || impl->retired_present ||
+       impl->ownership_open ||
        (impl->inflight && impl->last.operation != Operation::Revoke)) {return Code::Busy;}
     if(impl->map_failed || !impl->binding_valid || impl->permutation_pending) {return Code::Invalid;}
     if(!impl->closing || !impl->revoke_generation ||
@@ -954,6 +1264,9 @@ Code Publisher::accept_capacity_growth()
        impl->table.size() != bound.owned) {return Code::Stale;}
     auto &r = impl->successor;
     const auto old = impl->bytes;
+    MarkerBinding accepted{};
+    const auto acknowledgement = acknowledge_markers(*impl, {r.markers.data(), r.bytes.capacity}, accepted);
+    if(acknowledgement != Code::Ready) {return acknowledgement;}
     using std::swap;
     swap(impl->markers, r.markers); swap(impl->gathered, r.gathered);
     swap(impl->indices, r.indices); swap(impl->seen, r.seen);
@@ -968,6 +1281,7 @@ Code Publisher::accept_capacity_growth()
     swap(impl->retired, impl->successor); // all old backing stays alive
     impl->retired_present = true; impl->successor_present = false;
     impl->growth_completed = false;
+    if(impl->native_registered) {impl->native_markers = accepted;}
     return Code::Ready;
 }
 
@@ -996,6 +1310,7 @@ Code Publisher::accept_storage_preserving_rows()
     if(impl->poisoned) {return Code::IntegrityFault;}
     if(impl->inflight || impl->lease || impl->aggregate_open) {return Code::Busy;}
     if(impl->map_failed) {return Code::Invalid;}
+    if(impl->ownership_open) {return Code::NeedsPreparation;}
     if(!impl->closing || !impl->mutating || impl->published || !impl->binding_valid ||
        impl->permutation_pending || !impl->revoke_completed) {return Code::NeedsPreparation;}
     Storage native{};
@@ -1058,6 +1373,17 @@ Code Publisher::release()
     if(Kokkos::is_finalized()) {lifetime_fault("REVIEWED_HARD_MID_PROTOCOL: native publisher must release before Kokkos::finalize; no GPU frees issued");}
     if(impl->inflight || impl->lease) {return Code::Busy;}
     if(ml_engine_bg_stream_is_busy()) {return Code::DeferredRelease;}
+    if(impl->native_registered && impl->native_markers.generation) {
+        MarkerBinding detached{};
+        const auto &a = impl->native_authority;
+        if(!a.permit_current(a.context, impl->native_permit)) {return Code::DeferredRelease;}
+        if(!a.replace_markers(a.context, impl->native_permit, impl->native_markers, {}, detached)) {return Code::DeferredRelease;}
+        if(detached.allocation.base || detached.allocation.capacity ||
+           detached.generation <= impl->native_markers.generation) {
+            lifetime_fault("REVIEWED_HARD_MID_PROTOCOL: native marker detach violated its lifetime contract");
+        }
+        impl->native_markers = detached;
+    }
     const auto issued = impl->table.scope();
     serial_watermark_ = std::max(serial_watermark_, issued.serial_watermark);
     handle_watermark_ = std::max(handle_watermark_, issued.handle_watermark);
@@ -1132,7 +1458,24 @@ Code NativeObserver::bootstrap(std::uint64_t ticket, const Registration &registr
         return code;
     }
     registration_ = registration; permit_ = ticket; state_ = State::Changed;
-    return Code::Ready;
+    return publisher_->bind_native_authority(authority_, ticket);
+}
+Code NativeObserver::acknowledge_markers(uint64_t ticket)
+{
+    if(state_ != State::Changed || !current(ticket) || !authority_.replace_markers ||
+       !authority_.read_marker_operation) {return Code::NeedsPreparation;}
+    const auto code = publisher_->bind_native_authority(authority_, ticket);
+    if(code == Code::Ready) {permit_ = ticket;}
+    return code;
+}
+Code NativeObserver::prepare_release(uint64_t ticket)
+{
+    publisher_->close_source(); state_ = State::Fault;
+    if(!publisher_->owners()) {return Code::Ready;}
+    if(!current(ticket)) {return Code::NeedsPreparation;}
+    const auto code = publisher_->retain_native_permit(ticket);
+    if(code == Code::Ready) {permit_ = ticket;}
+    return code;
 }
 Code NativeObserver::storage_begin(std::uint64_t ticket)
 {
@@ -1143,6 +1486,7 @@ Code NativeObserver::storage_begin(std::uint64_t ticket)
     if(!current(ticket) || !authority_.record_change) {return reject_change(Code::NeedsPreparation);}
     if(state_ == State::Cold) {permit_ = ticket; state_ = State::ColdStorage; return Code::Ready;}
     if(!cardinality_current()) {return reconcile();}
+    if(publisher_->retain_native_permit(ticket) != Code::Ready) {return fault();}
     const auto code = publisher_->begin_mutation();
     if(code == Code::Busy) {return fault();} // contradicts actual recovered/no-lease permit
     if(code != Code::Ready && code != Code::Pending) {return reject_change(code);}
@@ -1183,6 +1527,7 @@ Code NativeObserver::phase_begin(std::uint64_t ticket)
     if(state_ != State::Idle && state_ != State::Changed) {return reject_change(Code::Busy);}
     if(!current(ticket)) {return reject_change(Code::NeedsPreparation);}
     if(!cardinality_current()) {return reconcile();}
+    if(publisher_->retain_native_permit(ticket) != Code::Ready) {return fault();}
     const auto code = publisher_->begin_mutation();
     if(code == Code::Busy) {return fault();}
     if(code != Code::Ready && code != Code::Pending) {return reject_change(code);}
@@ -1209,6 +1554,7 @@ Code NativeObserver::peano_begin(std::uint64_t ticket, std::size_t expected_bloc
         permit_ = ticket; state_ = State::ColdPeano; return Code::Ready;
     }
     if(!cardinality_current()) {return reconcile();}
+    if(publisher_->retain_native_permit(ticket) != Code::Ready) {return fault();}
     const auto code = publisher_->begin_host_permutation(execution_,expected_blocks);
     if(code == Code::Busy) {return fault();}
     if(code != Code::Ready && code != Code::Pending) {return reject_change(code);}
@@ -1271,6 +1617,15 @@ Code NativeObserver::peano_end(bool success)
 Code NativeObserver::poll()
 {
     if(state_ == State::Reconcile) {return Code::NeedsPreparation;}
+    if(state_ == State::Ownership) {
+        if(!current(permit_)) {return fault();}
+        if(!ownership_revoke_pending_) {return Code::Ready;}
+        Status status{}; const auto code = publisher_->poll(status);
+        if(code == Code::Pending) {return code;}
+        if(code != Code::Ready || !mutation_receipt(status, mutation_generation_)) {return fault();}
+        ownership_revoke_pending_ = false;
+        return Code::Ready; // only control revoke observed; ownership remains closed
+    }
     if(state_ == State::HostAwait) {return accept_host_peano();}
     if(state_ == State::StorageAwait) {return current(permit_) ? accept_storage() : fault();}
     if(state_ == State::PhaseAwait) {
@@ -1298,13 +1653,34 @@ Code NativeObserver::poll()
     } else {state_ = State::Idle;} // completed Publish does not consume an old quiescence permit
     return Code::Ready;
 }
+Code NativeObserver::ownership_begin(uint64_t ticket)
+{
+    if(state_ == State::Reconcile) {return Code::NeedsPreparation;}
+    const auto settled = settle_before_begin(); if(settled != Code::Ready) {return settled;}
+    if(state_ != State::Idle && state_ != State::Changed) {return reject_change(Code::Busy);}
+    if(!current(ticket)) {return reject_change(Code::NeedsPreparation);}
+    if(!cardinality_current()) {return reconcile();}
+    const auto code = publisher_->begin_native_ownership(ticket);
+    if(code != Code::Ready && code != Code::Pending) {return reject_change(code);}
+    mutation_generation_ = publisher_->revoke_generation();
+    ownership_revoke_pending_ = code == Code::Pending;
+    permit_ = ticket; state_ = State::Ownership;
+    return code;
+}
+Code NativeObserver::ownership_host_operation(uint64_t ticket, uint64_t operation)
+{
+    if(state_ != State::Ownership || ticket != permit_ || !current(ticket)) {return reject_change(Code::Stale);}
+    const auto code = publisher_->apply_native_host_operation(ticket, operation);
+    if(code != Code::Ready && code != Code::Pending) {return fault();}
+    return code;
+}
 Code NativeObserver::publish_readable(std::uint64_t ticket)
 {
     if(state_ == State::Reconcile) {return Code::NeedsPreparation;}
     if(state_ != State::Changed && state_ != State::Idle) {return Code::Busy;}
     if(!current(ticket)) {return Code::NeedsPreparation;}
     if(!cardinality_current()) {return reconcile();}
-    const auto code = publisher_->publish();
+    const auto code = publisher_->publish(ticket);
     if(code == Code::Pending) {
         permit_ = ticket; publication_generation_ = publisher_->issued_generation(); state_ = State::Publish;
     }

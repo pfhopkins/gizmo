@@ -83,6 +83,38 @@ struct Permutation {
     // prepared pinned indices before permute returns; no pointer is retained.
 };
 
+struct MarkerAllocation { ml_owner::Handle *base = nullptr; size_t capacity = 0; };
+struct MarkerBinding { MarkerAllocation allocation{}; uint64_t generation = 0; };
+enum class NativeRowRole : uint8_t { Owned, ReservedDestination, MixedOwnedAndReserved };
+enum class NativeHostMove : uint8_t { Window, Copy, Swap, Memmove, TwoPhase, SequentialCopy };
+enum class NativeCompletion : uint8_t { Pending, Succeeded, Failed };
+struct NativeHostMap {
+    const int *destination = nullptr, *source = nullptr;
+    size_t count = 0;
+    size_t owned_rows = 0; // actual native owned extent before this move; ghosts excluded
+    size_t source_first = 0, source_count = 0;
+    size_t destination_first = 0, destination_count = 0;
+    NativeRowRole source_role = NativeRowRole::Owned;
+    NativeRowRole destination_role = NativeRowRole::Owned;
+};
+// Supplied by the SAME independent native authority, after actual native mover
+// completion. Maps are its real host arguments, immutable throughout validation
+// and commit, never inferred keys. SequentialCopy models literal serial chains;
+// Copy describes a disjoint parallel batch.
+// Sequence zero reads the independent current binding at any actual native
+// boundary, and the retained window before mutation. Other sequences are
+// contiguous one-shot successful operations within it. No device descriptor is exposed.
+struct NativeMarkerOperation {
+    MarkerBinding binding{};
+    Storage storage{};
+    uint64_t window = 0, sequence = 0, working_generation = 0, foreground_instance = 0;
+    size_t reserved_first = 0, reserved_count = 0; // actual native destination reservation, not spare capacity
+    NativeHostMove move = NativeHostMove::Window;
+    NativeCompletion completion = NativeCompletion::Pending;
+    NativeHostMap first{}, second{};
+};
+struct NativeAuthority;
+
 class Publisher;
 class Lease {
 public:
@@ -178,7 +210,8 @@ public:
     const ml_owner::Table *owners() const noexcept; // issuer records, NOT a host row projection
     Code shutdown_drain(); // explicit foreground-ended operation, before Kokkos finalize
     // Startup/idle/shutdown only. DeferredRelease retains backing while Engine1
-    // is busy; retry at idle. Destruction retains it without freeing or waiting.
+    // is busy or native binding detach is unavailable. Destruction retains it
+    // without freeing or waiting; retry with the actual completed native phase.
     Code release();
 private:
     void *impl_ = nullptr;
@@ -191,6 +224,11 @@ private:
     Code release_lease(Lease &);
     Code enqueue_permutation(Permutation, bool staged);
     Code seal_native_host_permutation(uint64_t expected_revoke);
+    Code bind_native_authority(const NativeAuthority &, uint64_t permit);
+    Code retain_native_permit(uint64_t permit);
+    Code publish(uint64_t permit);
+    Code begin_native_ownership(uint64_t permit);
+    Code apply_native_host_operation(uint64_t permit, uint64_t operation);
     bool read_lease(const Lease &, ml_state::DeviceNativeView &) const noexcept;
     friend class Lease;
     friend class NativeObserver;
@@ -205,6 +243,8 @@ struct NativeAuthority {
     // reader-release metadata; the observer may retire it with one query.
     // Publication may take a fresh permit; completion never reuses an old
     // point-in-time quiescence attestation.
+    // A publication permit stays valid for its entire readable scope and every
+    // consumer lease. Issue a new boundary ticket only after real recovery/drain.
     bool (*permit_current)(void *, std::uint64_t) noexcept = nullptr;
     // Additional startup authority: actual IC/native-restart owned rows are
     // initialized and this new ownership scope may mint tokens exactly once.
@@ -213,6 +253,13 @@ struct NativeAuthority {
     // corresponding native generation. NEVER marks a readable GPU phase here.
     // False native_success records partial native failure without accepting it.
     bool (*record_change)(void *, std::uint64_t, NativeChange, bool native_success) noexcept = nullptr;
+    // Native owner acknowledges the actual prepared allocation under its real
+    // retained window. On failure, binding/output remain unchanged. No queue,
+    // allocation, wait, free, reentrancy or admission between ack and view swap.
+    bool (*replace_markers)(void *, uint64_t, const MarkerBinding &expected_old,
+                            MarkerAllocation candidate, MarkerBinding &accepted) noexcept = nullptr;
+    bool (*read_marker_operation)(void *, uint64_t, uint64_t sequence,
+                                  NativeMarkerOperation &) noexcept = nullptr;
 };
 // Order-preserving allocation/resize, bijective reordering and readable-phase
 // adapter only. An ownership exchange may replace every owner at equal count:
@@ -228,6 +275,10 @@ public:
     NativeObserver(const NativeObserver &) = delete;
     NativeObserver &operator=(const NativeObserver &) = delete;
     Code bootstrap(std::uint64_t permit, const Registration &, const ml_owner::Scope &, std::size_t capacity);
+    Code acknowledge_markers(uint64_t permit); // retry initial native ack without recreating owners
+    // Retain a fresh actual teardown permit, including after Fault. This only
+    // closes admission; it never reopens bindings or clears operation faults.
+    Code prepare_release(uint64_t permit);
     // Pending permits entry ONLY into current synchronous native resize whose
     // existing default-foreground fence precedes actual P/Cell migration. It
     // never authorizes arbitrary writes/free behind an unobserved revoke.
@@ -244,12 +295,17 @@ public:
     // fence or Table probes; peano_end records the actual native outcome later.
     Code peano_apply_host_map();
     Code peano_end(bool native_success); // one aggregate; no poll between blocks
+    // Real retained native ownership window only. Source stays closed through
+    // copies/compaction, including equal-count changes. Pending still requires
+    // the caller's actual native exclusion/completion; it is not a fake permit.
+    Code ownership_begin(uint64_t permit);
+    Code ownership_host_operation(uint64_t permit, uint64_t operation);
     Code poll(); // nonblocking; at existing native completion boundaries only
     Code publish_readable(std::uint64_t permit); // source supplies actual completed phase
 private:
     enum class State : std::uint8_t { Cold, ColdStorage, ColdPeano, Idle, Changed,
         Storage, StorageAwait, PhaseAwait, PhaseWrite, Peano, HostApplied, HostAwait,
-        Map, Publish, Reconcile, Fault };
+        Map, Publish, Ownership, Reconcile, Fault };
     Publisher *publisher_;
     ml_state::DeviceExecutionRef execution_{};
     NativeAuthority authority_;
@@ -257,6 +313,7 @@ private:
     State state_ = State::Cold;
     std::uint64_t permit_ = 0, publication_generation_ = 0, mutation_generation_ = 0;
     bool storage_revoke_pending_ = false;
+    bool ownership_revoke_pending_ = false;
     bool current(std::uint64_t) const noexcept;
     bool cardinality_current() const noexcept;
     Code accept_storage();
