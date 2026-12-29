@@ -8426,6 +8426,10 @@ static inline bool ml_superstep_runtime_config_supported(void)
 #endif
 }
 
+#ifndef GIZMO_ML_STANDALONE_TEST
+static inline void ss_presize_act_bin_scratch(void);
+#endif
+
 bool ml_superstep_should_vote_this_step(void)
 {
 #ifdef GIZMO_ML_STANDALONE_TEST
@@ -8500,6 +8504,32 @@ bool ml_superstep_should_vote_this_step(void)
                 return false;
             }
         }
+    }
+    /* Law 2 HBM3e zero-thrash gate: on large GPU-resident full/coarse steps (>1M active particles),
+     * NEVER disable timestep.cc's gpu_timestep_assign_inplace() (which would run host get_timestep()
+     * over 12M-36M particles and evict GB200 HBM3e P[] pages, causing +3..9 s regressions!).
+     * Instead, lazily refresh GPU CfSpatialGrid once per domain decomp (<40 ms on GPU, zero host
+     * P[] touch) and vote on all aligned deep-bin steps (GlobNumForceUpdate <= 1M, <2 ms)! */
+    if(g_ss_ctx.pot_kind == 0 && !g_ss_ctx.window_open &&
+       !ml_ss_mp_coord::cf_has_any_active_calibration() &&
+       gizmo_particle_storage_device_reads_in_place() &&
+       All.TotNumPart > 1048576LL && GlobNumForceUpdate > 1048576LL) {
+        if(ss_coreflow_eligible()) {
+            long long dc_g = 0LL, rr_g = 0LL;
+            ghost_exchange_topology_stamp(&dc_g, &rr_g);
+            const uint64_t topo_g = ml_engine_pack_topology_epoch(dc_g, rr_g);
+            int gv_loc = ml_ss_mp_coord::g_cf_spatial_grid.is_valid_for_query(topo_g) ? 1 : 0;
+            int gv_all = 0;
+            MPI_Allreduce(&gv_loc, &gv_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!gv_all) {
+                try {ss_presize_act_bin_scratch();} catch(...) {}
+                if(ml_ss_mp_coord::cf_presize_pocket_masks()) {
+                    (void)ml_ss_mp_coord::cf_spatial_grid_rebuild_after_decomp();
+                }
+            }
+        }
+        g_ss_ctx.stat_gate_closed_steps++;
+        return false;
     }
     /* Globally synchronized O(1) tiny-N gate BEFORE timestep.cc allocates/copies step_bin_arr:
      * scale-free O(N_active) discovery handles deep syncs down to 2 active sink/cusp particles! */
@@ -11136,18 +11166,21 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         /* Prefix sums over shells s=0..47 and exact bin-by-shell totals */
         int tot_by_bin[TIMEBINS] = {0};
         int sh_tot[ML_SS_RAD_SHELLS] = {0};
+        int glob_max_act_b = glob_min_act_b;
         for(int s = 0; s < ML_SS_RAD_SHELLS; s++) {
             for(int b = 0; b < TIMEBINS; b++) {
                 const int c = glob_hist[s * TIMEBINS + b];
                 tot_by_bin[b] += c;
                 sh_tot[s]     += c;
+                if(c > 0 && b > glob_max_act_b) {glob_max_act_b = b;}
             }
         }
         /* On Sync-Point 0 (full step, GlobNumForceUpdate == All.TotNumPart), All.HighestActiveTimeBin
-         * is 0 (pre-assignment bin 0) even though EVERY particle is active and all TimeBinActive[] are 1! */
+         * is 0 (pre-assignment bin 0) even though EVERY particle is active; cap strictly at the actual
+         * highest occupied bin glob_max_act_b (NEVER TIMEBINS-2, which overshoots dt by 100x!). */
         const int eff_highest_act_bin =
             (GlobNumForceUpdate >= All.TotNumPart || All.HighestActiveTimeBin < glob_min_act_b)
-                ? (TIMEBINS - 2)
+                ? glob_max_act_b
                 : All.HighestActiveTimeBin;
         const int max_exact_bcut = std::min(TIMEBINS - 1,
             std::min(eff_highest_act_bin + 1, glob_min_act_b + g_ml_superstep_max_jump_param));
@@ -11243,6 +11276,18 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
         }
         if(!found_cut || !(chosen_r_cut > 0.0) || !std::isfinite(chosen_r_cut)) {
+            if(ThisTask == 0 && g_ss_ctx.stat_prim_rej[0] < 3ULL) {
+                printf("ML_SUPERSTEP nocut_diag: step=%d n_act=%lld min_b=%d max_b=%d eff_hi=%d max_bc=%d "
+                       "tot_b[%d..%d]=%d/%d/%d r_lo=%.3e r_hi=%.3e\n",
+                       All.NumCurrentTiStep, (long long)GlobNumForceUpdate, glob_min_act_b, glob_max_act_b,
+                       eff_highest_act_bin, max_exact_bcut,
+                       glob_min_act_b, std::min(TIMEBINS - 1, glob_min_act_b + 2),
+                       tot_by_bin[glob_min_act_b],
+                       (glob_min_act_b + 1 < TIMEBINS) ? tot_by_bin[glob_min_act_b + 1] : 0,
+                       (glob_min_act_b + 2 < TIMEBINS) ? tot_by_bin[glob_min_act_b + 2] : 0,
+                       r_lo_grid, r_hi_grid);
+                fflush(stdout);
+            }
             g_ss_ctx.stat_prim_rej[0]++;
             return;
         }
@@ -16537,7 +16582,10 @@ void ml_superstep_after_domain_decomp(void)
     g_ss_ctx.pre_cool_captured_this_step = 0;
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
         try {ss_presize_act_bin_scratch();} catch(...) {}
-        if(g_ss_ctx.stat_windows > 0 || g_ss_ctx.key_index_armed || All.TotNumPart <= 1000000LL) {
+        /* Only eagerly refresh host-sorted rank keys on small runs (<=1M) or once windows have
+         * actually opened (NEVER sort 31.5M keys on 64 domain decomps when windows==0 -> +55s CPU_MISC!).
+         * Admission checks ss_rank_keys_cache_valid() lazily on demand when a candidate reaches commit. */
+        if(g_ss_ctx.stat_windows > 0 || All.TotNumPart <= 1000000LL) {
             ss_refresh_rank_keys_sorted();
         }
     }

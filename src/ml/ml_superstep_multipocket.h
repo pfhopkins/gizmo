@@ -4499,7 +4499,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             const int b = act_bin_by_p[i];
             double pi[3] = {P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]};
             bool conflict = false;
-            const double hi = std::max(1.0e-6, (double)P[i].Get_Particle_Size());
+            double hi = (double)P[i].Get_Particle_Size();
+            if(!std::isfinite(hi) || !(hi > 0.0)) {hi = (double)ForceSoftening_KernelRadius(i);}
+            if(!std::isfinite(hi) || !(hi > 0.0)) {hi = 1.0e-6;}
+            if(hi < 1.0e-6) {hi = 1.0e-6;}
             for(const auto &ez : excl) {
                 if(!cf_pockets_disjoint(pi, 6.0 * hi, ez.x, ez.r)) {conflict = true; break;}
             }
@@ -4547,9 +4550,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             (std::isfinite(glob_dnn_act) && glob_dnn_act < 1.0e100 && glob_dnn_act > 0.0) ? (0.5 * glob_dnn_act) : 0.0);
         if(!(r_seed_scale > 0.0) || !std::isfinite(r_seed_scale)) {
             g_cf_disc_veto[2]++;
-            continue;
+            excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, 1.0e-6});
+            break;
         }
-        double r_max_allowed = 64.0 * r_seed_scale;
+        double r_max_allowed = 32.0 * r_seed_scale;
         for(int d = 0; d < 3; d++) {
             const double bL = cf_periodic_box_len(d);
             if(bL > 0.0 && 0.20 * bL < r_max_allowed) {r_max_allowed = 0.20 * bL;}
@@ -4576,9 +4580,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         int loc_s_min_in[N_RCAND], loc_s_min_col[N_RCAND], loc_s_min_inact_b[N_RCAND];
         int64_t loc_s_min_inact_ti[N_RCAND];
         double loc_s_hcol[N_RCAND];
-        /* Uniform O(1)-bounded spatial visits -> zoom-in loop converges in <2 ms at any N! */
-        const int sparse_visit_cap = 16384;
-        const int max_zooms = 6;
+        /* Uniform O(1)-bounded spatial visits -> zoom-in loop converges cleanly even in dense clusters! */
+        const int sparse_visit_cap = 32768;
+        const int max_zooms = 10;
         int trunc_any = 1;
         for(int zoom = 0; zoom < max_zooms && trunc_any != 0 && r_max_allowed >= r_min_cand; zoom++) {
             for(int s = 0; s < N_RCAND; s++) {

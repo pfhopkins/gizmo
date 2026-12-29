@@ -342,6 +342,7 @@ struct MlOpCoolingCtx {
     uint64_t  stat_sub_attempts = 0ULL;
     uint64_t  stat_cap_tot      = 0ULL;
     uint64_t  stat_ood_reason[8]= {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+    uint64_t  stat_xbox_dim[ML_COOL_IN_DIM] = {0ULL};
     long long prev_loc_tot      = 0LL;
     long long prev_loc_ood      = 0LL;
     double    stat_train_ms     = 0.0;
@@ -872,9 +873,9 @@ static bool cool_submit_async_slot_impl(MPI_Comm comm, int slot_id, uint64_t top
                 MlDagRequest dreq{};
                 dreq.topology_epoch = topo_epoch;
                 dreq.split_seed     = 0x6a09e667f3bcc908ULL ^ (pgen << 3) ^ seed_tok;
-                /* Fast initial publish (256 steps -> deploys within ~15-40 ticks on real production runs!),
+                /* Converged initial publish (384 steps at lr=0.0045 -> accurate even on stiff multi-band RT),
          * followed by higher-step shadow refinement (512 steps) on the ping-pong slot while live! */
-        dreq.total_steps    = g_cool_ctx.published_sa ? 512 : 256;
+        dreq.total_steps    = g_cool_ctx.published_sa ? 512 : 384;
                 dreq.quantum_steps  = 32;
                 dreq.priority       = 2.0;
                 dreq.warm_start     = 0;
@@ -1371,7 +1372,7 @@ bool ml_op_cooling_init(void)
     op.arch.layers[1]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_H_DIM,   ML_ACT_TANH,   0, 0, 0, 0};
     op.arch.layers[2]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_TOT_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
     op.loss               = {ML_LOSS_HUBER_ABS, 0.02, 0.0, 1.0, 0.0};
-    op.opt                = {ML_OPT_ADAM, 0.008, 0.0, 10.0};
+    op.opt                = {ML_OPT_ADAM, 0.0045, 0.0, 10.0};
     /* Coarse non-divergence pre-gate in Engine 1; strict per-stratum physical holdout certification
      * (rmse <= 0.045, max <= 0.30, ne <= 0.06, hi <= 0.05, nn_aux & joint_dE <= 0.03) runs in
      * cool_poll_certify_slot_impl() so 1 outlier stratum never discards 15 accurate strata! */
@@ -1449,6 +1450,9 @@ void ml_op_cooling_finalize(void)
         };
         unsigned long long glob_s[14] = {0};
         MPI_Allreduce(loc_s, glob_s, 14, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        unsigned long long loc_xd[ML_COOL_IN_DIM] = {0}, glob_xd[ML_COOL_IN_DIM] = {0};
+        for(int d = 0; d < ML_COOL_IN_DIM; d++) {loc_xd[d] = (unsigned long long)g_cool_ctx.stat_xbox_dim[d];}
+        MPI_Allreduce(loc_xd, glob_xd, ML_COOL_IN_DIM, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         double max_tr = 0.0, max_ev = 0.0;
         MPI_Allreduce(&g_cool_ctx.stat_train_ms, &max_tr, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         MPI_Allreduce(&g_cool_ctx.stat_eval_ms,  &max_ev, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
@@ -1463,12 +1467,18 @@ void ml_op_cooling_finalize(void)
             printf("ML_OP_COOLING summary: mode=%d calls=%llu cells_tot=%llu cells_ml=%llu cells_ood=%llu "
                    "ml_hit=%.1f%% retrains=%d strata=%d/16 rmse=%.4f rmse_ne=%.4f rmse_hi=%.4f "
                    "train_ms=%.2f eval_ms=%.2f prep_ticks=%llu cap_tot=%llu sub_att=%llu "
-                   "ood(fb=%llu duh=%llu xbox=%llu smask=%llu sbox=%llu pred=%llu sp=%llu aux=%llu)\n",
+                   "ood(fb=%llu duh=%llu xbox=%llu smask=%llu sbox=%llu pred=%llu sp=%llu aux=%llu)",
                    g_cool_ctx.mode, glob_s[0], glob_s[1], glob_s[2], glob_s[3],
                    hit_pct, g_cool_ctx.retrains, n_st_cert,
                    g_cool_ctx.last_rmse, g_cool_ctx.last_rmse_ne, g_cool_ctx.last_rmse_hi, max_tr, max_ev,
                    (unsigned long long)g_cool_ctx.prep_tick, glob_s[4], (unsigned long long)g_cool_ctx.stat_sub_attempts,
                    glob_s[6], glob_s[7], glob_s[8], glob_s[9], glob_s[10], glob_s[11], glob_s[12], glob_s[13]);
+            if(glob_s[8] > 0ULL) {
+                printf(" xbox_d(rho=%llu u=%llu z=%llu dt=%llu ne=%llu duh=%llu b=%llu uv=%llu euv=%llu mol=%llu hii=%llu)",
+                       glob_xd[0], glob_xd[1], glob_xd[2], glob_xd[3], glob_xd[4], glob_xd[5],
+                       glob_xd[6], glob_xd[7], glob_xd[8], glob_xd[9], glob_xd[10]);
+            }
+            printf("\n");
             fflush(stdout);
         }
     }
@@ -2299,9 +2309,9 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
         MlDagRequest dreq{};
         dreq.topology_epoch = topo_epoch;
         dreq.split_seed     = 0x6a09e667f3bcc908ULL ^ (pgen << 3) ^ (uint64_t)All.NumCurrentTiStep;
-        /* Fast initial publish (256 steps -> deploys within ~15-40 ticks on real production runs!),
+        /* Converged initial publish (384 steps at lr=0.0045 -> accurate even on stiff multi-band RT),
          * followed by higher-step shadow refinement (512 steps) on the ping-pong slot while live! */
-        dreq.total_steps    = g_cool_ctx.published_sa ? 512 : 256;
+        dreq.total_steps    = g_cool_ctx.published_sa ? 512 : 384;
         dreq.quantum_steps  = 32;
         dreq.priority       = 2.0;
         dreq.warm_start     = 0;
@@ -2376,7 +2386,9 @@ bool ml_op_cooling_wants_live_capture(void)
     }
     if(g_cool_ctx.async_slot[0].pending || g_cool_ctx.async_slot[2].pending) {return false;}
     if(g_cool_ctx.cooldown_steps > 0) {return false;}
-    if(All.NumCurrentTiStep < 1) {return false;}
+    /* Allow capture on Sync-Point 0 (All.NumCurrentTiStep == 0) too: on RestartFlag=2 runs like
+     * FIRE-big, step 0 is the ONLY step in the first 128 ticks where all 4.5M coarse-bin cells
+     * across the full (rho, T, Z, dt, B, UV) range are active! Cells with dtime <= 0 skip cleanly. */
     return true;
 }
 
@@ -2410,10 +2422,10 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
     const int rk_quota = cool_live_cap_per_rank_quota();
     const int audit_quota = cool_live_cap_audit_quota();
     const int cap_rem = is_audit ? audit_quota
-                      : (is_ood_enrich ? 16
+                      : (is_ood_enrich ? 64
                          : (((int)g_cool_ctx.live_cap_samples.size() < rk_quota)
                             ? (rk_quota - (int)g_cool_ctx.live_cap_samples.size())
-                            : 32));
+                            : 64));
     const int n_take  = std::min(std::min(512, cap_rem), n_active);
     if(n_take <= 0) {return false;}
     const int stride = std::max(1, n_active / n_take);
@@ -2975,6 +2987,25 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
     }
 }
 
+struct MlCoolOodHist {
+    uint64_t r[8];
+    uint64_t xd[ML_COOL_IN_DIM];
+    KOKKOS_INLINE_FUNCTION MlCoolOodHist() {
+        for(int j = 0; j < 8; j++) {r[j] = 0ULL;}
+        for(int d = 0; d < ML_COOL_IN_DIM; d++) {xd[d] = 0ULL;}
+    }
+    KOKKOS_INLINE_FUNCTION void operator+=(const MlCoolOodHist &o) {
+        for(int j = 0; j < 8; j++) {r[j] += o.r[j];}
+        for(int d = 0; d < ML_COOL_IN_DIM; d++) {xd[d] += o.xd[d];}
+    }
+};
+namespace Kokkos {
+template <>
+struct reduction_identity<MlCoolOodHist> {
+    KOKKOS_FORCEINLINE_FUNCTION static MlCoolOodHist sum() { return MlCoolOodHist(); }
+};
+} /* namespace Kokkos */
+
 bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_out)
 {
     if(!ml_op_cooling_standalone_enabled() || !d_map || n_active <= 0 || !n_ood_out) {return false;}
@@ -3122,7 +3153,7 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {
                 xin[d] = (xraw[d] - norm.mid[d]) / norm.half[d];
                 if(!isfinite(xin[d]) || fabs(xin[d]) > norm.ood_box) {
-                    d_ood[k] = 3u; return;
+                    d_ood[k] = (uint8_t)(16u + d); return;
                 }
             }
             if(norm.use_strata_gate) {
@@ -3338,19 +3369,19 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
     ml_cooling_update_fmol_accepted_dev(&exec, n_active, d_map, d_ood, d_pre);
     ml_cooling_publish_detail_rates_accepted_dev(&exec, n_active, d_map, d_ood);
 
-    uint64_t r0=0, r1=0, r2=0, r3=0, r4=0, r5=0, r6=0, r7=0;
+    MlCoolOodHist hist{};
     Kokkos::parallel_reduce("ml_op_cooling_ood_hist", Kokkos::RangePolicy<>(exec, 0, n_active),
-        KOKKOS_LAMBDA(const int k, uint64_t &c0, uint64_t &c1, uint64_t &c2, uint64_t &c3,
-                                   uint64_t &c4, uint64_t &c5, uint64_t &c6, uint64_t &c7) {
+        KOKKOS_LAMBDA(const int k, MlCoolOodHist &acc) {
             const uint8_t code = d_ood[k];
-            if(code == 1u) {c0++;} else if(code == 2u) {c1++;} else if(code == 3u) {c2++;}
-            else if(code == 4u) {c3++;} else if(code == 5u) {c4++;} else if(code == 6u) {c5++;}
-            else if(code == 7u) {c6++;} else if(code == 8u) {c7++;}
-        }, r0, r1, r2, r3, r4, r5, r6, r7);
-    g_cool_ctx.stat_ood_reason[0] += r0; g_cool_ctx.stat_ood_reason[1] += r1;
-    g_cool_ctx.stat_ood_reason[2] += r2; g_cool_ctx.stat_ood_reason[3] += r3;
-    g_cool_ctx.stat_ood_reason[4] += r4; g_cool_ctx.stat_ood_reason[5] += r5;
-    g_cool_ctx.stat_ood_reason[6] += r6; g_cool_ctx.stat_ood_reason[7] += r7;
+            if(code >= 16u && code < (uint8_t)(16u + ML_COOL_IN_DIM)) {
+                acc.r[2]++;
+                acc.xd[code - 16u]++;
+            } else if(code >= 1u && code <= 8u) {
+                acc.r[code - 1u]++;
+            }
+        }, Kokkos::Sum<MlCoolOodHist>(hist));
+    for(int j = 0; j < 8; j++) {g_cool_ctx.stat_ood_reason[j] += hist.r[j];}
+    for(int d = 0; d < ML_COOL_IN_DIM; d++) {g_cool_ctx.stat_xbox_dim[d] += hist.xd[d];}
 
     int n_ood = 0;
     Kokkos::parallel_scan("ml_op_cooling_compact_ood", Kokkos::RangePolicy<>(exec, 0, n_active),
@@ -3446,7 +3477,7 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
         uint8_t box_code = 0u;
         for(int d = 0; d < ML_COOL_IN_DIM; d++) {
             xin[d] = (xraw[d] - norm.mid[d]) / norm.half[d];
-            if(!std::isfinite(xin[d]) || fabs(xin[d]) > norm.ood_box) {box_code = 3u; break;}
+            if(!std::isfinite(xin[d]) || fabs(xin[d]) > norm.ood_box) {box_code = (uint8_t)(16u + d); break;}
         }
         if(box_code == 0u && norm.use_strata_gate) {
             const int b_pre = cool_strata_bin(xin[0], xin[1]);
@@ -3696,7 +3727,12 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
     for(int k = 0; k < n_active; k++) {
         const uint8_t code = is_ood[(size_t)k];
         if(code != 0u) {
-            if(code >= 1u && code <= 8u) {g_cool_ctx.stat_ood_reason[code - 1u]++;}
+            if(code >= 16u && code < (uint8_t)(16u + ML_COOL_IN_DIM)) {
+                g_cool_ctx.stat_ood_reason[2]++;
+                g_cool_ctx.stat_xbox_dim[code - 16u]++;
+            } else if(code >= 1u && code <= 8u) {
+                g_cool_ctx.stat_ood_reason[code - 1u]++;
+            }
             h_indices[n_ood++] = h_indices[k];
         }
     }
