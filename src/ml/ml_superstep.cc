@@ -8493,6 +8493,16 @@ bool ml_superstep_should_vote_this_step(void)
         g_ss_ctx.stat_gate_closed_steps++;
         return false;
     }
+    /* Law 2 HBM3e zero-thrash gate: on large GPU-resident runs (>1M total particles), NEVER disable
+     * timestep.cc's gpu_timestep_assign_inplace() on large/full steps (>65,536 active particles),
+     * EVEN when ml_dist_live_just_closed() is set (avoids 64 x 1.8s = +115s host find_timestep!). */
+    if(g_ss_ctx.pot_kind == 0 && !g_ss_ctx.window_open &&
+       !ml_ss_mp_coord::cf_has_any_active_calibration() &&
+       gizmo_particle_storage_device_reads_in_place() &&
+       All.TotNumPart > 1048576LL && GlobNumForceUpdate > 65536LL) {
+        g_ss_ctx.stat_gate_closed_steps++;
+        return false;
+    }
     if(ml_ss_mp_coord::cf_has_any_active_calibration()) {
         g_ss_ctx.stat_gate_open_steps++;
         return true;

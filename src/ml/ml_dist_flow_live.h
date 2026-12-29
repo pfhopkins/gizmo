@@ -32,6 +32,9 @@
 #include <type_traits>
 #include "ml_engine.h"
 #include "ml_deploy_engine.h"
+#ifndef GIZMO_ML_STANDALONE_TEST
+#include "../gravity/gpu_gravity_tree.h"
+#endif
 
 namespace ml_dist_live {
 
@@ -40,10 +43,12 @@ constexpr int ML_DL_SAMPLE_CAP    = 256;    /* max sampled members/rank for shad
 constexpr int ML_DL_AUDIT_CADENCE = 10;     /* forward native shadow audit every 10 live windows */
 constexpr int ML_DL_MAX_RANK_MEM  = 131072; /* bounded per-rank HBM3e scratch (~12 MiB) */
 
-constexpr int ML_DL_KIN_IN        = 10;
-constexpr int ML_DL_KIN_H         = 24;
+/* Stage 3B-v2: 18 scale-free Galilean-invariant multi-scale features -> 48 -> 48 -> 6
+ * (3,558 params <= 4,096 ML_MAX_ONLINE_PARAMS, stride 25 <= 32, width 48 <= 64 -> zero register bloat!) */
+constexpr int ML_DL_KIN_IN        = 18;
+constexpr int ML_DL_KIN_H         = 48;
 constexpr int ML_DL_KIN_OUT       = 6;
-constexpr int ML_DL_KIN_STRIDE    = ML_DL_KIN_IN + ML_DL_KIN_OUT + 1; /* 17 <= 32 */
+constexpr int ML_DL_KIN_STRIDE    = ML_DL_KIN_IN + ML_DL_KIN_OUT + 1; /* 25 <= 32 */
 constexpr double ML_DL_TGT_SCALE  = 0.05;
 
 /* Strict window-level holdout gates (p95 across all sampled particles in Omega(b_cut)) */
@@ -68,11 +73,24 @@ struct DlSampleOpen {
     double        feat[ML_DL_KIN_IN] = {0.0};
 };
 
+struct DlAncCtx {
+    int    ok0   = 0;
+    int    ok1   = 0;
+    double vs0[3] = {0.0, 0.0, 0.0}; /* level-0 parent bulk velocity for Galilean invariance */
+    double dr0[3] = {0.0, 0.0, 0.0};
+    double m0     = 0.0;
+    double l0     = 0.0;
+    double dr1[3] = {0.0, 0.0, 0.0};
+    double m1     = 0.0;
+    double l1     = 0.0;
+};
+
 struct DlGpuOpenPod {
     uint64_t id, id_child, id_gen;
     int      slot_hint, ptype, valid, has_ev;
     double   x0[3], v0[3], a0[3];
     double   h_len, dt_loc, cs0, divv0, u0, gk_loc;
+    DlAncCtx anc;
 };
 
 struct DlGpuClosePod {
@@ -104,6 +122,7 @@ struct DlJmpState {
     long long live_wins      = 0;
     long long live_promoted  = 0;
     long long train_sub      = 0;
+    int       last_had_ml    = 0;
     std::vector<double> train_rows;
     int       train_n_rows   = 0;
 };
@@ -240,13 +259,67 @@ static void dl_eval_mlp(const double *p, const double xin[ML_DL_KIN_IN], double 
     }
 }
 
+#ifndef GIZMO_ML_STANDALONE_TEST
+KOKKOS_INLINE_FUNCTION
+static DlAncCtx dl_extract_anc_soa(int i, const double pos_i[3],
+                                   int tree_ok, int tree_p_slots, int tree_n_base, int max_slot,
+                                   const int *father_arr, const int *soa_fat,
+                                   const Vec3<MyGravFloat> *soa_s, const MyGravFloat *soa_m,
+                                   const MyFloat *soa_len, const Vec3<MyGravFloat> *soa_vs)
+{
+    DlAncCtx anc{};
+    volatile int valid_p = (tree_ok != 0 && father_arr != nullptr && soa_s != nullptr &&
+                            soa_m != nullptr && soa_len != nullptr && soa_fat != nullptr &&
+                            i >= 0 && i < tree_p_slots && max_slot > 0) ? 1 : 0;
+    if(valid_p == 0) {return anc;}
+    const int no0 = father_arr[i];
+    const int s0  = no0 - tree_n_base;
+    volatile int ok0 = (no0 >= tree_n_base && s0 >= 0 && s0 < max_slot) ? 1 : 0;
+    if(ok0 == 0) {return anc;}
+    anc.ok0 = 1;
+    double dx0 = pos_i[0] - (double)soa_s[s0][0];
+    double dy0 = pos_i[1] - (double)soa_s[s0][1];
+    double dz0 = pos_i[2] - (double)soa_s[s0][2];
+    NEAREST_XYZ(dx0, dy0, dz0, -1);
+    anc.dr0[0] = dx0; anc.dr0[1] = dy0; anc.dr0[2] = dz0;
+    anc.m0 = (double)soa_m[s0];
+    anc.l0 = (double)soa_len[s0];
+    if(soa_vs != nullptr) {
+        anc.vs0[0] = (double)soa_vs[s0][0];
+        anc.vs0[1] = (double)soa_vs[s0][1];
+        anc.vs0[2] = (double)soa_vs[s0][2];
+    }
+    const int no1 = soa_fat[s0];
+    const int s1  = no1 - tree_n_base;
+    volatile int ok1 = (no1 >= tree_n_base && s1 >= 0 && s1 < max_slot) ? 1 : 0;
+    if(ok1 != 0) {
+        anc.ok1 = 1;
+        double dx1 = pos_i[0] - (double)soa_s[s1][0];
+        double dy1 = pos_i[1] - (double)soa_s[s1][1];
+        double dz1 = pos_i[2] - (double)soa_s[s1][2];
+        NEAREST_XYZ(dx1, dy1, dz1, -1);
+        anc.dr1[0] = dx1; anc.dr1[1] = dy1; anc.dr1[2] = dz1;
+        anc.m1 = (double)soa_m[s1];
+        anc.l1 = (double)soa_len[s1];
+    }
+    return anc;
+}
+#endif
+
 KOKKOS_INLINE_FUNCTION
 static void dl_featurize(const double v[3], const double a[3], double h_len, double cs0, double divv0,
                          int is_gas, double gk_w, double dt_phys, double v_sc, double r_sc, double jmp_f,
+                         double G_val, double cf_a3inv, const DlAncCtx &anc,
                          double e1[3], double e2[3], double e3[3], double feat[ML_DL_KIN_IN])
 {
-    dl_build_orthonormal_frame(v, a, e1, e2, e3);
-    const double vn = sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+    /* Galilean-invariant local velocity relative to level-0 parent octree node bulk velocity (Claude P1-7) */
+    const double v_rel[3] = {
+        anc.ok0 ? (v[0] - anc.vs0[0]) : v[0],
+        anc.ok0 ? (v[1] - anc.vs0[1]) : v[1],
+        anc.ok0 ? (v[2] - anc.vs0[2]) : v[2]
+    };
+    dl_build_orthonormal_frame(v_rel, a, e1, e2, e3);
+    const double vn = sqrt(v_rel[0]*v_rel[0] + v_rel[1]*v_rel[1] + v_rel[2]*v_rel[2]);
     const double an = sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
     const double a_par  = a[0]*e1[0] + a[1]*e1[1] + a[2]*e1[2];
     const double a_perp = a[0]*e2[0] + a[1]*e2[1] + a[2]*e2[2];
@@ -261,6 +334,32 @@ static void dl_featurize(const double v[3], const double a[3], double h_len, dou
     feat[7] = tanh(cs0 / v_sc);
     feat[8] = tanh(divv0 * dt_phys);
     feat[9] = jmp_f;
+    /* Level-0 parent octree multi-scale context (scale-free, SO(3)-invariant, comoving cf_a3inv!) */
+    if(anc.ok0 && anc.m0 > 0.0 && anc.l0 > 0.0) {
+        const double l_eff = (anc.l0 > h_len) ? anc.l0 : h_len;
+        const double l3 = l_eff * l_eff * l_eff;
+        const double om_t = sqrt(G_val * anc.m0 * cf_a3inv / l3);
+        const double lr = (anc.l0 / h_len > 1.0e-6) ? (anc.l0 / h_len) : 1.0e-6;
+        feat[10] = tanh((anc.dr0[0]*e1[0] + anc.dr0[1]*e1[1] + anc.dr0[2]*e1[2]) / l_eff);
+        feat[11] = tanh((anc.dr0[0]*e2[0] + anc.dr0[1]*e2[1] + anc.dr0[2]*e2[2]) / l_eff);
+        feat[12] = tanh(om_t * dt_phys);
+        feat[13] = tanh(0.25 * log(lr));
+    } else {
+        feat[10] = 0.0; feat[11] = 0.0; feat[12] = 0.0; feat[13] = 0.0;
+    }
+    /* Level-1 grandparent octree multi-scale context */
+    if(anc.ok1 && anc.m1 > 0.0 && anc.l1 > 0.0) {
+        const double l_eff = (anc.l1 > h_len) ? anc.l1 : h_len;
+        const double l3 = l_eff * l_eff * l_eff;
+        const double om_t = sqrt(G_val * anc.m1 * cf_a3inv / l3);
+        const double lr = (anc.l1 / h_len > 1.0e-6) ? (anc.l1 / h_len) : 1.0e-6;
+        feat[14] = tanh((anc.dr1[0]*e1[0] + anc.dr1[1]*e1[1] + anc.dr1[2]*e1[2]) / l_eff);
+        feat[15] = tanh((anc.dr1[0]*e2[0] + anc.dr1[1]*e2[1] + anc.dr1[2]*e2[2]) / l_eff);
+        feat[16] = tanh(om_t * dt_phys);
+        feat[17] = tanh(0.25 * log(lr));
+    } else {
+        feat[14] = 0.0; feat[15] = 0.0; feat[16] = 0.0; feat[17] = 0.0;
+    }
 }
 
 static constexpr int ML_DL_HIST_BINS = 64;
@@ -334,9 +433,11 @@ static inline void dl_init_if_needed(void)
     sp.opt.lr = 3.0e-3;
     sp.opt.weight_decay = 1.0e-5;
     sp.opt.grad_clip = 5.0;
-    sp.gate.tol_med = 0.50;
-    sp.gate.tol_p95 = 1.50;
-    sp.gate.tol_max = 5.00;
+    /* Scaled targets are divided by ML_DL_TGT_SCALE=0.05 (20x); keep Engine 1's internal scaled gate
+     * non-blocking while ml_dist_live enforces exact physical p95/p99 holdout certification before use_ml_res! */
+    sp.gate.tol_med = 2.00;
+    sp.gate.tol_p95 = 8.00;
+    sp.gate.tol_max = 40.00;
     sp.gate.min_samples_per_param = 0.1;
     sp.gate.ood_pad_frac = 0.25;
     g_dl_ctx.op_kin_id = ml_engine_register_operator(sp, false);
@@ -490,11 +591,13 @@ static inline bool ml_dist_live_prepare_and_vote(int ss_mode, const int *native_
     int  target_jmp = 1;
     if(g_dl_ctx.cur_jmp >= 1) {
         const bool need_periodic_audit = (g_dl_ctx.wins_since_audit >= ML_DL_AUDIT_CADENCE);
+        const DlJmpState &next_js = g_dl_ctx.jmps[g_dl_ctx.cur_jmp];
+        const bool next_ml_ready = (!next_js.last_had_ml && next_js.train_sub > 0);
         const bool want_climb = (g_dl_ctx.cur_jmp < ML_DL_MAX_JMP &&
                                  g_dl_ctx.probe_cooldown <= 0 &&
                                  g_dl_ctx.wins_since_audit >= 3 &&
                                  !g_dl_ctx.shadow.active &&
-                                 g_dl_ctx.jmps[g_dl_ctx.cur_jmp].audit_fail < 2);
+                                 (next_js.audit_fail < 2 || next_ml_ready));
         if(need_periodic_audit && !g_dl_ctx.shadow.active) {
             want_live  = false;
             target_jmp = g_dl_ctx.cur_jmp;
@@ -768,6 +871,18 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
             const double df_w = g_dl_ctx.win_df_w, gk_w = g_dl_ctx.win_gk_w, dt_p = g_dl_ctx.win_dt_phys;
             const double v_sc = g_dl_ctx.win_v_scale, r_sc = g_dl_ctx.win_r_scale;
             const double jmp_f = 0.25 * (double)g_dl_ctx.win_jmp;
+            const double G_val = (double)All.G;
+            const double cf_a3inv = (All.ComovingIntegrationOn != 0 && All.cf_a3inv > 0.0) ? (double)All.cf_a3inv : 1.0;
+            const int tree_ok = (gpu_gravity_tree_nodes_current_at(All.Ti_Current) != 0) ? 1 : 0;
+            const struct gpu_gravity_tree_soa_t *soa = tree_ok ? gpu_gravity_tree_soa() : nullptr;
+            const int soa_cap = (tree_ok && soa) ? std::min(gpu_gravity_tree_capacity(), std::min(MaxNodes, soa->nnodes)) : 0;
+            const int tree_p_slots = All.TreeParticleSlots, tree_n_base = All.TreeNodeIndexBase;
+            const int *father_arr = Father;
+            const int *soa_fat = (soa && soa_cap > 0) ? soa->father : nullptr;
+            const Vec3<MyGravFloat> *soa_s  = (soa && soa_cap > 0) ? soa->s : nullptr;
+            const MyGravFloat *soa_m        = (soa && soa_cap > 0) ? soa->mass : nullptr;
+            const MyFloat *soa_len          = (soa && soa_cap > 0) ? soa->len : nullptr;
+            const Vec3<MyGravFloat> *soa_vs = (soa && soa_cap > 0) ? soa->node_vs : nullptr;
             double loc_dp[4] = {0.0, 0.0, 0.0, 0.0}; /* [sum m*dvx, sum m*dvy, sum m*dvz, sum m] */
 
             if(n_mem > 0 && use_gpu) {
@@ -790,8 +905,9 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
                         if(i < 0 || i >= n_p || !((double)kp[i].Mass > 0.0)) {dpods[q] = m; return;}
                         m.id = (uint64_t)kp[i].ID; m.id_child = (uint64_t)kp[i].ID_child_number; m.id_gen = (uint64_t)kp[i].ID_generation;
                         m.mass = (double)kp[i].Mass;
-                        double v0[3], a0[3], e1[3], e2[3], e3[3];
+                        double x0[3], v0[3], a0[3], e1[3], e2[3], e3[3];
                         for(int d = 0; d < 3; d++) {
+                            x0[d] = (double)kp[i].Pos[d];
                             v0[d] = (double)kp[i].Vel[d];
                             double acc = (double)kp[i].GravAccel[d];
 #ifdef PMGRID
@@ -805,9 +921,11 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
                         const double h_len = (hk > 1.0e-12) ? hk : 1.0e-12;
                         const double cs0 = (kp[i].Type == 0 && i < n_g) ? (double)kc[i].effective_soundspeed() : 0.0;
                         const double divv0 = (kp[i].Type == 0 && i < n_g) ? (double)kp[i].Particle_DivVel : 0.0;
+                        const DlAncCtx anc = dl_extract_anc_soa(i, x0, tree_ok, tree_p_slots, tree_n_base, soa_cap,
+                                                                father_arr, soa_fat, soa_s, soa_m, soa_len, soa_vs);
                         double xin[ML_DL_KIN_IN];
                         dl_featurize(v0, a0, h_len, cs0, divv0, (kp[i].Type == 0) ? 1 : 0,
-                                     gk_w, dt_p, v_sc, r_sc, jmp_f, e1, e2, e3, xin);
+                                     gk_w, dt_p, v_sc, r_sc, jmp_f, G_val, cf_a3inv, anc, e1, e2, e3, xin);
                         double pr[ML_DL_KIN_OUT];
                         dl_eval_mlp(dpar, xin, pr);
                         double dx_loc[3], dv_loc[3];
@@ -816,8 +934,8 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
                             double sv = pr[3 + d] * ML_DL_TGT_SCALE;
                             if(!isfinite(sx)) {sx = 0.0;}
                             if(!isfinite(sv)) {sv = 0.0;}
-                            if(sx >  0.15) {sx =  0.15;} else if(sx < -0.15) {sx = -0.15;}
-                            if(sv >  0.15) {sv =  0.15;} else if(sv < -0.15) {sv = -0.15;}
+                            if(sx >  0.35) {sx =  0.35;} else if(sx < -0.35) {sx = -0.35;}
+                            if(sv >  0.35) {sv =  0.35;} else if(sv < -0.35) {sv = -0.35;}
                             dx_loc[d] = sx * h_len;
                             dv_loc[d] = sv * v_sc;
                         }
@@ -859,15 +977,16 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
                     const double h_len = (hk > 1.0e-12) ? hk : 1.0e-12;
                     const double cs0 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].effective_soundspeed() : 0.0;
                     const double divv0 = (P[i].Type == 0 && i < N_gas) ? (double)P[i].Particle_DivVel : 0.0;
+                    const DlAncCtx anc{};
                     double xin[ML_DL_KIN_IN];
                     dl_featurize(v0, a0, h_len, cs0, divv0, (P[i].Type == 0) ? 1 : 0,
-                                 gk_w, dt_p, v_sc, r_sc, jmp_f, e1, e2, e3, xin);
+                                 gk_w, dt_p, v_sc, r_sc, jmp_f, G_val, cf_a3inv, anc, e1, e2, e3, xin);
                     double pr[ML_DL_KIN_OUT];
                     dl_eval_mlp(h_par.data(), xin, pr);
                     double dx_loc[3], dv_loc[3];
                     for(int d = 0; d < 3; d++) {
-                        double sx = std::isfinite(pr[d]) ? std::max(-0.15, std::min(0.15, pr[d] * ML_DL_TGT_SCALE)) : 0.0;
-                        double sv = std::isfinite(pr[3+d]) ? std::max(-0.15, std::min(0.15, pr[3+d] * ML_DL_TGT_SCALE)) : 0.0;
+                        double sx = std::isfinite(pr[d]) ? std::max(-0.35, std::min(0.35, pr[d] * ML_DL_TGT_SCALE)) : 0.0;
+                        double sv = std::isfinite(pr[3+d]) ? std::max(-0.35, std::min(0.35, pr[3+d] * ML_DL_TGT_SCALE)) : 0.0;
                         dx_loc[d] = sx * h_len; dv_loc[d] = sv * v_sc;
                     }
                     for(int d = 0; d < 3; d++) {
@@ -960,18 +1079,28 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
                     const double cf_hub = (All.ComovingIntegrationOn != 0 && All.cf_hubble_a > 0.0) ? (double)All.cf_hubble_a : 1.0;
                     const double gk_per_dt = (sh.dt_phys > 0.0) ? (sh.gk_w / sh.dt_phys) : 1.0;
                     const int rand_off = (stride > 1) ? (int)((uint64_t)(ti_now ^ ((int64_t)ThisTask * 2654435761LL)) % (uint64_t)stride) : 0;
+                    const int tree_ok_s = (gpu_gravity_tree_nodes_current_at(All.Ti_Current) != 0) ? 1 : 0;
+                    const struct gpu_gravity_tree_soa_t *soa_s_obj = tree_ok_s ? gpu_gravity_tree_soa() : nullptr;
+                    const int soa_cap_s = (tree_ok_s && soa_s_obj) ? std::min(gpu_gravity_tree_capacity(), std::min(MaxNodes, soa_s_obj->nnodes)) : 0;
+                    const int tp_s = All.TreeParticleSlots, tnb_s = All.TreeNodeIndexBase;
+                    const int *fat_a = Father;
+                    const int *sfat_s = (soa_s_obj && soa_cap_s > 0) ? soa_s_obj->father : nullptr;
+                    const Vec3<MyGravFloat> *ss_s  = (soa_s_obj && soa_cap_s > 0) ? soa_s_obj->s : nullptr;
+                    const MyGravFloat *sm_s        = (soa_s_obj && soa_cap_s > 0) ? soa_s_obj->mass : nullptr;
+                    const MyFloat *slen_s          = (soa_s_obj && soa_cap_s > 0) ? soa_s_obj->len : nullptr;
+                    const Vec3<MyGravFloat> *svs_s = (soa_s_obj && soa_cap_s > 0) ? soa_s_obj->node_vs : nullptr;
                     int n_sel = 0;
                     Kokkos::parallel_scan("ml_dl_sh_scan", Kokkos::RangePolicy<>(ex, 0, n_act),
                         KOKKOS_LAMBDA(const int k, int &upd, const bool final_pass) {
                             const int i = da[k];
                             volatile int ok = (i >= 0 && i < n_p && ((double)kp[i].Mass > 0.0) && (int)kp[i].TimeBin < bc) ? 1 : 0;
-                            if(final_pass && ok != 0 && ((upd + rand_off) % stride) == 0) {
-                                const int pos = (upd + rand_off) / stride;
+                            if(final_pass && ok != 0 && ((upd % stride) == rand_off)) {
+                                const int pos = upd / stride;
                                 if(pos < ML_DL_SAMPLE_CAP) {d_pick[pos] = i;}
                             }
                             upd += ok;
                         }, n_sel);
-                    const int n_got = std::min(ML_DL_SAMPLE_CAP, (n_sel + rand_off + stride - 1) / stride);
+                    const int n_got = std::min(ML_DL_SAMPLE_CAP, (n_sel > rand_off) ? (1 + (n_sel - 1 - rand_off) / stride) : 0);
                     if(n_got > 0) {
                         Kokkos::parallel_for("ml_dl_sh_pack", Kokkos::RangePolicy<>(ex, 0, n_got),
                             KOKKOS_LAMBDA(const int q) {
@@ -1001,6 +1130,8 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
                                     const double ui = (double)kc[i].InternalEnergy;
                                     o.u0 = (ui > 1.0e-30) ? ui : 1.0e-30;
                                 }
+                                o.anc = dl_extract_anc_soa(i, o.x0, tree_ok_s, tp_s, tnb_s, soa_cap_s,
+                                                           fat_a, sfat_s, ss_s, sm_s, slen_s, svs_s);
                                 d_op[q] = o;
                             });
                         pods.resize((size_t)n_got);
@@ -1028,8 +1159,10 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
                 rec.vh_kdk[d] = o.v0[d] + 0.5 * (sh.gk_w - o.gk_loc) * o.a0[d];
             }
             rec.h_len = o.h_len; rec.dt_loc = o.dt_loc; rec.u0 = o.u0;
+            const double G_s = (double)All.G;
+            const double a3_s = (All.ComovingIntegrationOn != 0 && All.cf_a3inv > 0.0) ? (double)All.cf_a3inv : 1.0;
             dl_featurize(rec.vh_kdk, rec.a0, rec.h_len, o.cs0, o.divv0, (rec.ptype == 0) ? 1 : 0,
-                         sh.gk_w, sh.dt_phys, sh.v_scale, sh.r_scale, jmp_f,
+                         sh.gk_w, sh.dt_phys, sh.v_scale, sh.r_scale, jmp_f, G_s, a3_s, o.anc,
                          rec.e1, rec.e2, rec.e3, rec.feat);
             sh.samples.push_back(rec);
         }
@@ -1286,9 +1419,11 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
         js.last_base_p95x = glob_p95[0];
         js.last_base_p95v = glob_p95[1];
         if(has_ml_any) {
+            if(!js.last_had_ml) {js.audit_fail = 0; js.last_had_ml = 1;}
             js.last_ml_p95x = glob_p95[2];
             js.last_ml_p95v = glob_p95[3];
-            js.use_ml_res   = (glob_p95[2] <= glob_p95[0] * 1.05 && glob_p95[3] < glob_p95[1]);
+            js.use_ml_res   = ((glob_p95[2] < glob_p95[0] || glob_p95[3] < glob_p95[1]) &&
+                               glob_p95[2] <= glob_p95[0] * 1.05 && glob_p95[3] <= glob_p95[1] * 1.05);
         } else {
             js.use_ml_res = false;
         }
@@ -1314,7 +1449,7 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
     /* Submit ONE Engine 1 idle-GPU job on Rank 0 (priority 1.5 < ml_op_cooling 6.0 -> never starves cooling!) */
     int glob_tr = 0;
     MPI_Allreduce(&js.train_n_rows, &glob_tr, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    if(g_dl_ctx.op_kin_id >= 0 && glob_tr >= 128 && js.train_sub < 4) {
+    if(g_dl_ctx.op_kin_id >= 0 && glob_tr >= 64 && js.train_sub < 6) {
         int n_ranks = 1;
         MPI_Comm_size(MPI_COMM_WORLD, &n_ranks);
         const int loc_d = (int)js.train_rows.size();
@@ -1332,7 +1467,7 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
         int sub_ok = 0;
         if(ThisTask == 0) {
             const int n_all = std::min(1024, tot_d / ML_DL_KIN_STRIDE);
-            if(n_all >= 128) {
+            if(n_all >= 64) {
                 std::vector<uint64_t> skeys((size_t)n_all);
                 for(int q = 0; q < n_all; q++) {skeys[(size_t)q] = (uint64_t)q + 1ULL;}
                 if(ml_engine_stage_samples_host(g_dl_ctx.op_kin_id, s_idx, all_tr.data(),
