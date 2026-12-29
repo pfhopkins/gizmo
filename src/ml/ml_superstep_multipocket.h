@@ -3839,7 +3839,7 @@ static CfExtGravCert cf_certify_exterior_gravity_bound(const double xc[3], const
                         const double arz = (double)kp[j].GravAccel[2] - ac2;
                         const double a_rel = sqrt(arx*arx + ary*ary + arz*arz);
                         const double dr_j  = v_rel * dt_w + 0.5 * a_rel * dt_w * dt_w;
-                        const double r_min_j = r_j - dr_j;
+                        const double r_min_j = is_closing ? r_j : (r_j - dr_j);
                         const double h_fs = (double)ForceSoftening_KernelRadius_P(j, kp);
                         const double h_sj = (h_fs > 1.0e-6 * r_cut) ? h_fs : (1.0e-6 * r_cut);
                         if(r_min_j <= 1.25 * r_cut && (G_const * mj / r_cut_sq_eff) * dt_w > 0.005 * v_char) {
@@ -5873,7 +5873,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         const int ext_g_visit_cap = cf_allow_full_grid_rebuild() ? 0 : std::max(4096, 16 * n_act);
         double dr_in_certified = 0.65 * r_cut;
         double r_cert_certified = r_env_cert_open + dr_in_certified;
-        const bool use_key_ext_excl = (use_armed_face_cohort || has_filtered_clash || glob_cnts[2] > 0);
+        const bool use_key_ext_excl = true;
         const bool use_tmp_mask_excl = use_key_ext_excl && (!pc.is_inflight.empty() && pc.is_inflight.size() >= (size_t)NumPart);
         auto set_tmp_excl_mask = [&](uint8_t v) {
             if(!use_tmp_mask_excl) {return;}
@@ -7620,6 +7620,11 @@ static void cf_close_due_windows(void)
                 cf_fatal_recovery_stop("ml_superstep:cf_close_mode1", "ml_superstep core-flow: fatal Engine 2 close");
             } else {
                 if(ext_grav_not_ok) {
+                    if(ThisTask == 0) {
+                        printf("ML_CF_MULTIPOCKET ext_grav_close_diag: slot=%d step=%d n_mem=%lld dt=%.3e v_char=%.3e cert=%d\n",
+                               r, All.NumCurrentTiStep, pc.open_n_members, pc.open_dt_phys, pc.open_v_char, (int)ext_grav_cert);
+                        fflush(stdout);
+                    }
                     /* Mode 2 elapsed recovery holds opening exterior gravity fixed and therefore
                      * CANNOT safely commit without a passing closing exterior-gravity certificate
                      * (neither CF_EXT_GRAV_VIOLATED nor CF_EXT_GRAV_UNCERTAIN): fail closed! */

@@ -11857,6 +11857,65 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         double loc_h_core_max = 0.0, loc_h_ext_max = 0.0, loc_gamma_h_core = 0.0, loc_gamma_h_ext = 0.0, loc_v_shock = 0.0;
         int loc_min_ext_gbin = TIMEBINS;
         if(glob_any_gas && glob_has_gas_in_fast) {
+            if(use_gpu_prim && d_act_bin_tmp) {
+                const Kokkos::DefaultExecutionSpace ex_p{};
+                const struct particle_data *kp = P;
+                const struct gas_cell_data *kc = CellP;
+                const int *dab = d_act_bin_tmp;
+                const int n_p = NumPart;
+                const double xc0 = x_com[0], xc1 = x_com[1], xc2 = x_com[2];
+                const double vc0 = v_com[0], vc1 = v_com[1], vc2 = v_com[2];
+                const double r_c = R_CUT;
+                const int n_gas_loc = N_gas;
+                Kokkos::parallel_reduce("ml_ss_prim_gas_gpu", Kokkos::RangePolicy<>(ex_p, 0, n_p),
+                    KOKKOS_LAMBDA(const int i, int &hg_in, int &any_wk, int &min_egb,
+                                               double &hc_max, double &he_max, double &ghc, double &ghe, double &vsh) {
+                        if(!((double)kp[i].Mass > 0.0)) {return;}
+                        double dx = (double)kp[i].Pos[0] - xc0;
+                        double dy = (double)kp[i].Pos[1] - xc1;
+                        double dz = (double)kp[i].Pos[2] - xc2;
+                        NEAREST_XYZ(dx, dy, dz, -1);
+                        const double r = sqrt(dx*dx + dy*dy + dz*dz);
+                        if(r <= r_c) {
+                            if(kp[i].wakeup != 0) {any_wk = 1;}
+                            if(kp[i].Type == 0) {
+                                hg_in = 1;
+                                const double hi = (double)kp[i].KernelRadius;
+                                if(hi > hc_max) {hc_max = hi;}
+                                const double gh = ((double)kp[i].Particle_DivVel > 0.0) ? ((double)kp[i].Particle_DivVel / 3.0) : 0.0;
+                                if(gh > ghc) {ghc = gh;}
+                            }
+                        } else if(kp[i].Type == 0 && i < n_gas_loc) {
+                            const double hi = (double)kp[i].KernelRadius;
+                            const double r_bnd = r_c + 4.0 * ((hi > 0.25 * r_c) ? hi : (0.25 * r_c));
+                            if(r <= r_bnd) {
+                                const int bi = (dab[i] >= 0) ? dab[i] : (int)kp[i].TimeBin;
+                                if(bi < min_egb) {min_egb = bi;}
+                            }
+                            if(hi > he_max) {he_max = hi;}
+                            const double gh = ((double)kp[i].Particle_DivVel > 0.0) ? ((double)kp[i].Particle_DivVel / 3.0) : 0.0;
+                            if(gh > ghe) {ghe = gh;}
+                            const double cs_j = (double)kc[i].effective_soundspeed();
+#ifdef COSMIC_RAY_FLUID
+                            const double dvx_j = (double)kp[i].Vel[0] - vc0;
+                            const double dvy_j = (double)kp[i].Vel[1] - vc1;
+                            const double dvz_j = (double)kp[i].Vel[2] - vc2;
+                            const double vs_j = 4.0 * cs_j + 2.0 * sqrt(dvx_j*dvx_j + dvy_j*dvy_j + dvz_j*dvz_j);
+#else
+                            (void)vc0; (void)vc1; (void)vc2;
+                            const double msv_j = 2.0 * fabs((double)kc[i].MaxSignalVel);
+                            const double vs_j = (4.0 * cs_j > msv_j) ? (4.0 * cs_j) : msv_j;
+#endif
+                            if(vs_j > vsh) {vsh = vs_j;}
+                        }
+                    },
+                    Kokkos::Max<int>(loc_has_gas_in), Kokkos::Max<int>(loc_any_wakeup),
+                    Kokkos::Min<int>(loc_min_ext_gbin),
+                    Kokkos::Max<double>(loc_h_core_max), Kokkos::Max<double>(loc_h_ext_max),
+                    Kokkos::Max<double>(loc_gamma_h_core), Kokkos::Max<double>(loc_gamma_h_ext),
+                    Kokkos::Max<double>(loc_v_shock));
+                ex_p.fence("ml_ss_prim_gas_gpu");
+            } else {
             for(int i = 0; i < NumPart; i++) {
                 if(P[i].Mass <= 0.0) {continue;}
                 double pi_pos[3];
@@ -11895,6 +11954,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #endif
                     if(vs_j > loc_v_shock) {loc_v_shock = vs_j;}
                 }
+            }
             }
         }
         int glob_has_gas_in = 0, glob_any_wakeup = 0;
@@ -12049,6 +12109,45 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
      *   Dyield/MetalExchangeNumPairs on core gas, and Balbus thermal-instability gate! */
     if(g_ss_ctx.has_gas_core && g_ss_ctx.pot_kind == 0) {
         int loc_min_ext_gas_bin = TIMEBINS, glob_min_ext_gas_bin = TIMEBINS;
+        const bool use_gpu_gas_adm = (!std::is_same<Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>::value &&
+                                      gizmo_particle_storage_device_reads_in_place() && NumPart >= 8192);
+        int *d_ab_g = nullptr;
+        if(use_gpu_gas_adm) {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            const Kokkos::DefaultExecutionSpace ex_g{};
+            d_ab_g = (int *)gizmo_gpu_alloc_device((size_t)NumPart * sizeof(int), "ml_ss_gadm_ab");
+            if(d_ab_g) {
+                Kokkos::deep_copy(ex_g,
+                    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_ab_g, (size_t)NumPart),
+                    Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(act_bin_by_p.data(), (size_t)NumPart));
+                ex_g.fence("ml_ss_gadm_h2d");
+            }
+        }
+        struct GasAdmDevGuard {
+            int **p;
+            ~GasAdmDevGuard() {if(*p) {gizmo_gpu_free_device(*p); *p = nullptr;}}
+        } gas_adm_guard{&d_ab_g};
+        if(use_gpu_gas_adm && d_ab_g) {
+            const Kokkos::DefaultExecutionSpace ex_g{};
+            const struct particle_data *kp = P;
+            const int *dab = d_ab_g;
+            const int n_p = NumPart;
+            const double xc0 = x_com[0], xc1 = x_com[1], xc2 = x_com[2];
+            const double rc2 = R_CUT * R_CUT;
+            Kokkos::parallel_reduce("ml_ss_gadm_extb_gpu", Kokkos::RangePolicy<>(ex_g, 0, n_p),
+                KOKKOS_LAMBDA(const int i, int &min_b) {
+                    if(kp[i].Type != 0 || !((double)kp[i].Mass > 0.0)) {return;}
+                    double dx = (double)kp[i].Pos[0] - xc0;
+                    double dy = (double)kp[i].Pos[1] - xc1;
+                    double dz = (double)kp[i].Pos[2] - xc2;
+                    NEAREST_XYZ(dx, dy, dz, -1);
+                    if(dx*dx + dy*dy + dz*dz > rc2) {
+                        const int b_i = (dab[i] >= 0) ? dab[i] : (int)kp[i].TimeBin;
+                        if(b_i < min_b) {min_b = b_i;}
+                    }
+                }, Kokkos::Min<int>(loc_min_ext_gas_bin));
+            ex_g.fence("ml_ss_gadm_extb_gpu");
+        } else {
         for(int i = 0; i < NumPart; i++) {
             if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
             double dx = P[i].Pos[0] - x_com[0], dy = P[i].Pos[1] - x_com[1], dz = P[i].Pos[2] - x_com[2];
@@ -12057,6 +12156,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 const int b_i = (act_bin_by_p[(size_t)i] >= 0) ? act_bin_by_p[(size_t)i] : P[i].TimeBin;
                 if(b_i < loc_min_ext_gas_bin) {loc_min_ext_gas_bin = b_i;}
             }
+        }
         }
         MPI_Allreduce(&loc_min_ext_gas_bin, &glob_min_ext_gas_bin, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         int loc_gas_adm_bad = 0, glob_gas_adm_bad = 0;
@@ -12099,6 +12199,32 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 R_CUT, g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max,
                 g_ss_ctx.open_gamma_h_core, g_ss_ctx.open_gamma_h_ext, g_ss_ctx.open_v_shock_cap, dt_phys,
                 (double)All.MaxKernelRadius, ext_divv_cert_adm, max_drifts_adm);
+            if(use_gpu_gas_adm && d_ab_g) {
+                const Kokkos::DefaultExecutionSpace ex_g{};
+                const struct particle_data *kp = P;
+                const int *dab = d_ab_g;
+                const int n_p = NumPart;
+                const double xc0 = x_com[0], xc1 = x_com[1], xc2 = x_com[2];
+                const double r_c = R_CUT, hc_max = g_ss_ctx.open_h_core_max, r_iso = r_iso_adm;
+                const int bc_v = b_cut;
+                Kokkos::parallel_reduce("ml_ss_gadm_iso_gpu", Kokkos::RangePolicy<>(ex_g, 0, n_p),
+                    KOKKOS_LAMBDA(const int i, int &bad_f) {
+                        if(kp[i].Type != 0 || !((double)kp[i].Mass > 0.0)) {return;}
+                        double dx = (double)kp[i].Pos[0] - xc0;
+                        double dy = (double)kp[i].Pos[1] - xc1;
+                        double dz = (double)kp[i].Pos[2] - xc2;
+                        NEAREST_XYZ(dx, dy, dz, -1);
+                        const double r = sqrt(dx*dx + dy*dy + dz*dz);
+                        if(r > r_c) {
+                            const double h_j = (double)kp[i].KernelRadius;
+                            const double r_bnd_j = r_c + 4.0 * ((hc_max > h_j) ? hc_max : h_j);
+                            const int b_i = (dab[i] >= 0) ? dab[i] : (int)kp[i].TimeBin;
+                            const int dbin = (b_i > bc_v) ? (b_i - bc_v) : (bc_v - b_i);
+                            if((r <= r_bnd_j && dbin > 2) || (r <= r_iso)) {bad_f = 1;}
+                        }
+                    }, Kokkos::Max<int>(loc_gas_adm_bad));
+                ex_g.fence("ml_ss_gadm_iso_gpu");
+            } else {
             for(int i = 0; i < NumPart; i++) {
                 if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
                 double dx = P[i].Pos[0] - x_com[0], dy = P[i].Pos[1] - x_com[1], dz = P[i].Pos[2] - x_com[2];
@@ -12111,6 +12237,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     if(r <= r_bnd_j && abs(b_i - b_cut) > 2) {loc_gas_adm_bad = 1; break;}
                     if(r <= r_iso_adm) {loc_gas_adm_bad = 1; break;}
                 }
+            }
             }
         }
         MPI_Allreduce(&loc_gas_adm_bad, &glob_gas_adm_bad, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
