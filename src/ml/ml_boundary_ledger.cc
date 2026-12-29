@@ -712,7 +712,8 @@ bool same_owner_publication(ml_state::DeviceNativeView a, ml_state::DeviceNative
         x.marker_stride == y.marker_stride && x.owner_slots == y.owner_slots && x.owner_capacity == y.owner_capacity &&
         x.layout_epoch == y.layout_epoch && x.phase == y.phase && x.placement_epoch == y.placement_epoch &&
         x.owner_epoch == y.owner_epoch && x.layout_fingerprint == y.layout_fingerprint && x.schema == y.schema &&
-        x.source_identity == y.source_identity && x.flags == y.flags;
+        x.source_identity == y.source_identity && x.flags == y.flags &&
+        x.particle_allocation == y.particle_allocation && x.cell_allocation == y.cell_allocation;
 }
 bool same_exchange_publication(NativeExchangeView a, NativeExchangeView b)
 {
@@ -747,8 +748,8 @@ struct OwnerWorkspaceImpl {
     {
         return source.read && source.read(source.context, n, e) && n.control && e.control &&
             n.expected.source_identity && n.expected.source_identity == source_identity &&
-            (n.expected.flags & (ml_state::device_native_ready | ml_state::device_native_resident)) ==
-                (ml_state::device_native_ready | ml_state::device_native_resident);
+            (n.expected.flags & (ml_state::device_native_ready | ml_state::device_native_readable)) ==
+                (ml_state::device_native_ready | ml_state::device_native_readable);
     }
     bool current() const
     {

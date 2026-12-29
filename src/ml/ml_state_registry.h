@@ -271,6 +271,11 @@ struct DeviceOwnerSlot {
     ml_owner::Token token{};
     uint64_t version = 0; // zero is not live; handle zero is an empty hash slot
 };
+// Actual allocator-owner facts, independent for P and CellP. These describe
+// allocation provenance, never preferred placement or physical page residency.
+// Every kind is admissible. Engine 2 must price access conservatively using
+// kind and placement_epoch; Unknown/Host/Managed are never OOD/config vetoes.
+enum class NativeAllocationKind : uint32_t { Unknown, DeviceLocal, Host, Managed };
 struct DeviceNativeControl {
     particle_data *particles = nullptr;
     gas_cell_data *cells = nullptr;
@@ -282,13 +287,16 @@ struct DeviceNativeControl {
     uint64_t layout_epoch = 0, phase = 0, placement_epoch = 0, owner_epoch = 0;
     uint64_t layout_fingerprint = 0, schema = 0, source_identity = 0;
     uint32_t flags = 0;
+    NativeAllocationKind particle_allocation = NativeAllocationKind::Unknown;
+    NativeAllocationKind cell_allocation = NativeAllocationKind::Unknown;
 };
-// Resident means backend-local placement pinned against migration/replacement
-// through native completion. CPU producers attest stable CPU-accessible native
-// storage (ordinary host memory is valid); CUDA/HIP producers attest a genuine
-// native HBM residency lease, not just an accessible/managed pointer. Placement
-// unavailability is resource preparation, never a physics/configuration veto.
-constexpr uint32_t device_native_ready = 1, device_native_resident = 2;
+// Readable identifies a native backend-readable phase protected against host
+// writes and backing replacement through consumer completion. CPU host storage
+// and native coherent managed/ATS GPU access are valid with that authority.
+// Actual HBM placement is a separate cost fact, not a hardware page-pin promise.
+// Pointer accessibility alone does not establish the native phase or lifetime.
+constexpr uint32_t device_native_ready = 1, device_native_readable = 2;
+constexpr uint32_t device_native_resident = device_native_readable; // compatibility alias
 struct DeviceNativeView {
     const DeviceNativeControl *control = nullptr; // independent DEVICE control
     DeviceNativeControl expected{};              // authenticated publication
@@ -312,15 +320,16 @@ GIZMO_ML_STATE_DEVICE_INLINE bool device_native_current(DeviceNativeView view)
 {
     if(!view.control) {return false;}
     const DeviceNativeControl &a = *view.control, &b = view.expected;
-    return (a.flags & (device_native_ready | device_native_resident)) ==
-               (device_native_ready | device_native_resident) &&
+    return (a.flags & (device_native_ready | device_native_readable)) ==
+               (device_native_ready | device_native_readable) &&
         a.layout_epoch == b.layout_epoch && a.phase == b.phase && a.placement_epoch == b.placement_epoch &&
         a.owner_epoch == b.owner_epoch && a.layout_fingerprint == b.layout_fingerprint &&
         a.schema == b.schema && a.source_identity == b.source_identity &&
         a.particles == b.particles && a.cells == b.cells && a.particle_stride == b.particle_stride &&
         a.cell_stride == b.cell_stride && a.num_owned == b.num_owned && a.cell_slots == b.cell_slots &&
         a.marker_base == b.marker_base && a.marker_stride == b.marker_stride &&
-        a.owner_slots == b.owner_slots && a.owner_capacity == b.owner_capacity;
+        a.owner_slots == b.owner_slots && a.owner_capacity == b.owner_capacity &&
+        a.particle_allocation == b.particle_allocation && a.cell_allocation == b.cell_allocation;
 }
 GIZMO_ML_STATE_DEVICE_INLINE bool device_native_claim(DeviceNativeView view, size_t row, DeviceOwnerClaim &claim)
 {

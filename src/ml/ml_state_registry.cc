@@ -1437,7 +1437,7 @@ DeviceRegionCode authenticate(DeviceRegionImpl &region, DeviceNativeView &view)
 {
     if(!region.source.read || !region.source.read(region.source.context, view) || !view.control) {return DeviceRegionCode::Stale;}
     const auto &native = view.expected;
-    if((native.flags & (device_native_ready | device_native_resident)) != (device_native_ready | device_native_resident)) {
+    if((native.flags & (device_native_ready | device_native_readable)) != (device_native_ready | device_native_readable)) {
         return DeviceRegionCode::NeedsPreparation;
     }
     if(!native.layout_epoch || !native.placement_epoch || !native.owner_epoch ||

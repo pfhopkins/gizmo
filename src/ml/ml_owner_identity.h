@@ -70,6 +70,9 @@ public:
     // and owner identity. Calls are externally serialized by the native phase fence.
     // Other operations below never allocate.
     Status reserve(std::size_t capacity);
+    // Requested element storage for a fresh reservation, excluding vector
+    // headers/allocator bookkeeping. Growth must budget old and new together.
+    static bool reservation_bytes(std::size_t capacity, std::size_t &bytes) noexcept;
     Status mint(Ancestry ancestry, Handle &handle, Record &record);
     Status import_owner(Record record, Handle &handle);
     Status export_owner(Handle handle, Record &record) const;

@@ -1,0 +1,719 @@
+#include <Kokkos_Core.hpp>
+#include "../declarations/gpu_dispatch_templates.h"
+#include "ml_native_publisher.h"
+
+#ifdef ML_NEURAL_POTENTIAL
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+int gizmo_tree_speculative_grow_fits(size_t, size_t);
+[[noreturn]] void gizmo_fatal_hard_exit_reviewed(int, const char *, const char *, int, const char *);
+
+namespace ml_native {
+namespace {
+using Exec = Kokkos::DefaultExecutionSpace;
+using Device = Exec::memory_space;
+using Range = Kokkos::RangePolicy<Exec, Kokkos::IndexType<size_t>>;
+template<class T> using Buffer = Kokkos::View<T *, Device>;
+#if defined(KOKKOS_ENABLE_CUDA)
+using Pinned = Kokkos::CudaHostPinnedSpace;
+#elif defined(KOKKOS_ENABLE_HIP)
+using Pinned = Kokkos::HIPHostPinnedSpace;
+#else
+using Pinned = Kokkos::HostSpace;
+#endif
+constexpr bool host_backend = std::is_same_v<Device, Kokkos::HostSpace>;
+
+bool add(size_t &a, size_t b) noexcept
+{if(b > size_t(-1)-a) {return false;} a += b; return true;}
+bool product(size_t a, size_t b, size_t &out) noexcept
+{if(a && b > size_t(-1)/a) {return false;} out = a*b; return true;}
+size_t lookup_size(size_t count) noexcept
+{
+    if(count > size_t(-1)/2) {return 0;}
+    size_t result = 2;
+    while(result < 2*count) {if(result > size_t(-1)/2) {return 0;} result *= 2;}
+    return result;
+}
+const Exec *execution(ml_state::DeviceExecutionRef ref) noexcept
+{
+    return ref.instance && ref.type == &ml_state::device_execution_type<Exec>
+        ? static_cast<const Exec *>(ref.instance) : nullptr;
+}
+bool same_storage(const Storage &a, const Storage &b) noexcept
+{
+    return a.particles == b.particles && a.cells == b.cells && a.owned == b.owned &&
+        a.particle_capacity == b.particle_capacity && a.cell_slots == b.cell_slots &&
+        a.source_identity == b.source_identity && a.storage_generation == b.storage_generation &&
+        a.layout_generation == b.layout_generation && a.phase == b.phase &&
+        a.placement_generation == b.placement_generation &&
+        a.readability == b.readability && a.gpu_phase_completed == b.gpu_phase_completed &&
+        a.gpu_phase_sequence == b.gpu_phase_sequence && a.foreground_instance == b.foreground_instance &&
+        a.particle_allocation == b.particle_allocation && a.cell_allocation == b.cell_allocation;
+}
+bool same_backing(const Storage &a, const Storage &b) noexcept
+{
+    return a.particles == b.particles && a.cells == b.cells && a.owned == b.owned &&
+        a.particle_capacity == b.particle_capacity && a.cell_slots == b.cell_slots &&
+        a.source_identity == b.source_identity && a.storage_generation == b.storage_generation;
+}
+bool same_marker_binding(const Storage &a, const Storage &b) noexcept
+{return same_backing(a, b) && a.layout_generation == b.layout_generation;}
+bool valid_layout(const Registration &registration) noexcept
+{
+    const auto &a = registration.layout;
+    const auto b = ml_state::device_region_layout();
+    if(!registration.source_identity || a.source_identity != registration.source_identity ||
+       a.particle_bytes != b.particle_bytes || a.particle_alignment != b.particle_alignment ||
+       a.cell_bytes != b.cell_bytes || a.cell_alignment != b.cell_alignment ||
+       a.fingerprint != b.fingerprint || a.schema != b.schema ||
+       a.field_count != b.field_count || a.extent_count != b.extent_count ||
+       (a.field_count && !a.fields) || (a.extent_count && !a.extents)) {return false;}
+    for(size_t i = 0; i < a.field_count; ++i) {
+        const auto &x = a.fields[i], &y = b.fields[i];
+        if(x.offset != y.offset || x.bytes != y.bytes || x.scalar_bytes != y.scalar_bytes ||
+           x.components != y.components || x.rank != y.rank || x.extent_start != y.extent_start ||
+           x.storage != y.storage || x.scalar != y.scalar || x.element != y.element) {return false;}
+    }
+    for(size_t i = 0; i < a.extent_count; ++i) {if(a.extents[i] != b.extents[i]) {return false;}}
+    return true;
+}
+bool valid_storage(const Registration &registration, const Storage &native, size_t capacity) noexcept
+{
+    const auto &layout = registration.layout;
+    if(native.source_identity != registration.source_identity || !native.storage_generation ||
+       !native.layout_generation || !native.phase || !native.placement_generation ||
+       native.owned > native.particle_capacity || native.owned > capacity ||
+       (native.particle_capacity && !native.particles) || (native.cell_slots && !native.cells)) {return false;}
+    const auto fits = [](const void *base, size_t rows, size_t stride) {
+        if(!rows) {return true;}
+        const uintptr_t start = reinterpret_cast<uintptr_t>(base);
+        return stride && start <= UINTPTR_MAX-stride && rows-1 <= (UINTPTR_MAX-start-stride)/stride;
+    };
+    return fits(native.particles, native.particle_capacity, layout.particle_bytes) &&
+        fits(native.cells, native.cell_slots, layout.cell_bytes);
+}
+KOKKOS_INLINE_FUNCTION size_t map_index(const unsigned char *base, size_t stride, size_t offset,
+                                       Index kind, size_t i)
+{
+    const unsigned char *source = base+i*stride+offset;
+    if(kind == Index::SignedInt) {
+        int value = 0; auto *bytes = reinterpret_cast<unsigned char *>(&value);
+        for(size_t k = 0; k < sizeof(value); ++k) {bytes[k] = source[k];}
+        return value < 0 ? size_t(-1) : size_t(value);
+    }
+    size_t value = 0; auto *bytes = reinterpret_cast<unsigned char *>(&value);
+    for(size_t k = 0; k < sizeof(value); ++k) {bytes[k] = source[k];}
+    return value;
+}
+bool valid_map(const Permutation &map, size_t owned) noexcept
+{
+    const size_t width = map.index == Index::SignedInt ? sizeof(int) : sizeof(size_t);
+    if((map.index != Index::SignedInt && map.index != Index::Size) ||
+       (map.space != MapSpace::Host && map.space != MapSpace::Device) ||
+       map.first > owned || map.count > owned-map.first ||
+       (map.count && (!map.indices || map.index_offset > map.stride || width > map.stride-map.index_offset)) ||
+       (map.count && (map.storage_bytes < map.index_offset+width ||
+        map.count-1 > (map.storage_bytes-map.index_offset-width)/map.stride))) {return false;}
+    if(map.count) {
+        const size_t used = (map.count-1)*map.stride+map.index_offset+width;
+        if(reinterpret_cast<uintptr_t>(map.indices) > UINTPTR_MAX-used) {return false;}
+    }
+    return true;
+}
+struct Impl {
+    Exec exec;
+    Registration registration{};
+    Storage native{};
+    Storage marker_binding{};
+    Memory bytes{};
+    ml_owner::Table table;
+    Buffer<ml_owner::Handle> markers, gathered;
+    Buffer<size_t> indices, seen;
+    Buffer<ml_state::DeviceOwnerSlot> lookup;
+    Kokkos::View<ml_state::DeviceNativeControl, Device> control;
+    Kokkos::View<ml_state::DeviceNativeControl, Pinned> host_control;
+    Kokkos::View<Status, Device> status;
+    Kokkos::View<Status, Pinned> host_status;
+    Kokkos::View<size_t *, Pinned> host_indices;
+    GizmoGpuEvent completion;
+    Lease *lease = nullptr;
+    ml_state::DeviceNativeControl expected{};
+    Status last{};
+    bool event_created = false, inflight = false, poisoned = false;
+    bool published = false, closing = false, mutating = false, map_failed = false;
+    bool mutation_requested = false;
+    bool aggregate_open = false, aggregate_failed = false;
+    bool binding_valid = false, permutation_pending = false;
+    // Completion receipts survive host-only publication rejections. last is
+    // diagnostic status and cannot authenticate a previously completed queue.
+    bool revoke_completed = false, permutation_completed = false;
+    size_t aggregate_prefix = 0, aggregate_blocks = 0, aggregate_expected_blocks = 0;
+    explicit Impl(const Exec &instance) : exec(instance) {}
+    ~Impl() {if(event_created) {completion.destroy();}}
+    bool read(Storage &out) const noexcept
+    {
+        return registration.read && registration.read(registration.context, out) &&
+            valid_storage(registration, out, bytes.capacity);
+    }
+    bool current() const noexcept
+    {Storage actual{}; return read(actual) && same_storage(actual, native);}
+    bool same_exec(ml_state::DeviceExecutionRef ref) const noexcept
+    {const auto *instance = execution(ref); return instance && instance->impl_instance_id() == exec.impl_instance_id();}
+    Code fail(Code code, uint64_t generation, Operation operation) noexcept
+    {last = {generation, uint32_t(code), 1, operation}; return code;}
+    Code fail_aggregate() noexcept
+    {
+        aggregate_open = false; aggregate_failed = true;
+        map_failed = true; binding_valid = false;
+        return Code::Invalid;
+    }
+};
+Code queue_status(Impl &impl, uint64_t generation, Operation operation)
+{
+    const auto device = impl.status;
+    Kokkos::parallel_for("native publisher completion status", Range(impl.exec, 0, 1), KOKKOS_LAMBDA(size_t) {
+        device() = {generation, 0, 1, operation};
+    });
+    Kokkos::deep_copy(impl.exec, impl.host_status, impl.status);
+    if(impl.completion.record(impl.exec)) {impl.poisoned = true; return impl.fail(Code::IntegrityFault, generation, operation);}
+    return Code::Pending;
+}
+[[noreturn]] void lifetime_fault(const char *reason)
+{gizmo_fatal_hard_exit_reviewed(90009007, reason, __FILE__, __LINE__, __func__);}
+} // namespace
+
+bool reservation_memory(size_t capacity, size_t initial_owners, Memory &out) noexcept
+{
+    out = {};
+    if(initial_owners > capacity) {return false;}
+    Memory next{}; next.capacity = capacity; next.owners = initial_owners;
+    next.lookup_slots = lookup_size(initial_owners);
+    if(!next.lookup_slots || !product(capacity, sizeof(ml_owner::Handle), next.marker_bytes)) {return false;}
+    size_t gathered = 0, indices = 0, seen = 0;
+    if(!product(capacity, sizeof(ml_owner::Handle), gathered) || !product(capacity, sizeof(size_t), indices) ||
+       !product(capacity, sizeof(size_t), seen) || !add(next.map_bytes, gathered) ||
+       !add(next.map_bytes, indices) || !add(next.map_bytes, seen) ||
+       !product(next.lookup_slots, sizeof(ml_state::DeviceOwnerSlot), next.lookup_bytes)) {return false;}
+    next.control_status_bytes = sizeof(ml_state::DeviceNativeControl)+sizeof(Status);
+    next.backend_bytes = next.marker_bytes;
+    if(!add(next.backend_bytes, next.map_bytes) || !add(next.backend_bytes, next.lookup_bytes) ||
+       !add(next.backend_bytes, next.control_status_bytes)) {return false;}
+    next.pinned_bytes = next.control_status_bytes;
+    if(!add(next.pinned_bytes, indices)) {return false;}
+    next.startup_staging_bytes = next.marker_bytes;
+    if(!add(next.startup_staging_bytes, next.lookup_bytes)) {return false;}
+    next.host_control_bytes = sizeof(Impl);
+    if(!ml_owner::Table::reservation_bytes(initial_owners, next.host_table_bytes)) {return false;}
+    out = next; return true;
+}
+
+Code Publisher::reserve(ml_state::DeviceExecutionRef reference, Registration registration,
+                        ml_owner::Scope scope, size_t capacity)
+{
+    serial_watermark_ = std::max(serial_watermark_, scope.serial_watermark);
+    handle_watermark_ = std::max(handle_watermark_, scope.handle_watermark);
+    scope.serial_watermark = serial_watermark_;
+    scope.handle_watermark = handle_watermark_;
+    if(impl_) {return Code::Busy;}
+    const auto *instance = execution(reference);
+    if(!Kokkos::is_initialized() || Kokkos::is_finalized() || !instance ||
+       instance->impl_instance_id() != Exec().impl_instance_id() || !registration.read ||
+       !scope.incarnation || !valid_layout(registration)) {return Code::Invalid;}
+    Storage native{};
+    if(!registration.read(registration.context, native) || !valid_storage(registration, native, capacity)) {return Code::Stale;}
+    if(native.owned > UINT64_MAX-scope.serial_watermark ||
+       native.owned > UINT64_MAX-scope.handle_watermark) {return Code::Exhausted;}
+    Memory bytes{};
+    if(!reservation_memory(capacity, native.owned, bytes)) {return Code::NeedsPreparation;}
+    size_t host = bytes.host_control_bytes, device = bytes.backend_bytes;
+    if(!add(host, bytes.pinned_bytes) || !add(host, bytes.startup_staging_bytes) ||
+       !add(host, bytes.host_table_bytes)) {return Code::NeedsPreparation;}
+    if constexpr(host_backend) {if(!add(host, device)) {return Code::NeedsPreparation;} device = 0;}
+    if(!gizmo_tree_speculative_grow_fits(host, device)) {return Code::NeedsPreparation;}
+    Impl *next = nullptr;
+    try {
+        next = new Impl(*instance); next->registration = registration; next->native = native; next->bytes = bytes;
+        if(next->table.initialize(scope) != ml_owner::Status::Ready ||
+           next->table.reserve(native.owned) != ml_owner::Status::Ready) {delete next; return Code::NeedsPreparation;}
+        next->markers = Buffer<ml_owner::Handle>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_markers"), capacity);
+        next->gathered = Buffer<ml_owner::Handle>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_gathered"), capacity);
+        next->indices = Buffer<size_t>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_indices"), capacity);
+        next->seen = Buffer<size_t>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_seen"), capacity);
+        next->lookup = Buffer<ml_state::DeviceOwnerSlot>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_lookup"), bytes.lookup_slots);
+        next->control = decltype(next->control)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_control"));
+        next->host_control = decltype(next->host_control)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_host_control"));
+        next->status = decltype(next->status)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_status"));
+        next->host_status = decltype(next->host_status)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_host_status"));
+        next->host_indices = decltype(next->host_indices)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_host_indices"), capacity);
+        Kokkos::View<ml_owner::Handle *, Kokkos::HostSpace> markers("ml_native_initial_markers", capacity);
+        Kokkos::View<ml_state::DeviceOwnerSlot *, Kokkos::HostSpace> lookup("ml_native_initial_lookup", bytes.lookup_slots);
+        for(size_t row = 0; row < native.owned; ++row) {
+            ml_owner::Handle handle = 0; ml_owner::Record record{}; uint64_t version = 0;
+            const auto minted = next->table.mint(0, handle, record);
+            // Consume issued names immediately, even if later allocation,
+            // source revalidation or startup publication fails.
+            const auto issued = next->table.scope();
+            serial_watermark_ = std::max(serial_watermark_, issued.serial_watermark);
+            handle_watermark_ = std::max(handle_watermark_, issued.handle_watermark);
+            if(minted != ml_owner::Status::Ready ||
+               !next->table.lookup(handle, record, version)) {delete next; return Code::Exhausted;}
+            markers(row) = handle;
+            size_t slot = ml_state::device_owner_hash(handle) & (bytes.lookup_slots-1);
+            while(lookup(slot).handle) {slot = (slot+1) & (bytes.lookup_slots-1);}
+            lookup(slot) = {handle, record.token, version};
+        }
+        next->host_control() = {};
+        Kokkos::deep_copy(next->exec, next->markers, markers);
+        Kokkos::deep_copy(next->exec, next->lookup, lookup);
+        Kokkos::deep_copy(next->exec, next->control, next->host_control);
+        // Reservation is the only allocation/warmup/fence path. No native rows
+        // are read; the initial marker/lookup images are detached metadata.
+        const auto indices = next->indices, seen = next->seen;
+        Kokkos::parallel_for("native publisher prepare map buffers", Range(next->exec, 0, capacity), KOKKOS_LAMBDA(size_t i) {
+            indices(i) = i; seen(i) = 0;
+        });
+        next->exec.fence("native publisher explicit startup preparation");
+        if(!next->current()) {delete next; return Code::Stale;}
+        next->marker_binding = native; next->binding_valid = true;
+        if(next->completion.create()) {delete next; return Code::IntegrityFault;}
+        next->event_created = true;
+        next->fail(Code::NeedsPreparation, generation_, Operation::Empty);
+    } catch(...) {
+        if(next) {
+            try {next->exec.fence("native publisher failed startup preparation");}
+            catch(...) {next->poisoned = true; impl_ = next; return next->fail(Code::IntegrityFault, generation_, Operation::Empty);}
+            delete next;
+        }
+        return Code::NeedsPreparation;
+    }
+    impl_ = next; return Code::Ready;
+}
+
+Code Publisher::publish()
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::NeedsPreparation;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    if(impl->inflight || impl->lease || impl->published || impl->aggregate_open ||
+       impl->mutation_requested) {return Code::Busy;}
+    if(impl->map_failed) {return Code::Invalid;}
+    if(!impl->binding_valid || impl->permutation_pending) {return Code::NeedsPreparation;}
+    if(generation_ == UINT64_MAX) {return impl->fail(Code::Exhausted, generation_, Operation::Publish);}
+    Storage native{};
+    if(!impl->read(native)) {return impl->fail(Code::Stale, generation_, Operation::Publish);}
+    if(!same_marker_binding(native, impl->marker_binding)) {
+        return impl->fail(Code::NeedsPreparation, generation_, Operation::Publish);
+    }
+    // Startup owner cardinality is unchanged by a pure permutation. Creation,
+    // import and retirement require their native lifecycle attachment receipts.
+    if(native.owned != impl->bytes.owners) {return impl->fail(Code::NeedsPreparation, generation_, Operation::Publish);}
+    if(native.readability == Readability::Unprepared) {return impl->fail(Code::NeedsPreparation, generation_, Operation::Publish);}
+    if(native.readability != Readability::NativeHost && native.readability != Readability::NativeBackend) {
+        return impl->fail(Code::Invalid, generation_, Operation::Publish);
+    }
+    if constexpr(!host_backend) {
+        if(native.readability != Readability::NativeBackend ||
+           native.foreground_instance != impl->exec.impl_instance_id() ||
+           !native.gpu_phase_sequence || !native.gpu_phase_completed) {
+            return impl->fail(Code::NeedsPreparation, generation_, Operation::Publish);
+        }
+        const auto done = native.gpu_phase_completed->query();
+        if(done == GIZMO_GPU_EVENT_NOT_READY) {
+            return impl->fail(Code::NeedsPreparation, generation_, Operation::Publish);
+        }
+        if(done != GIZMO_GPU_EVENT_COMPLETE) {
+            // A native producer supplied this recorded phase event. Its error
+            // cannot distinguish an invalid event from a failed GPU context;
+            // quarantine all retained buffers rather than issue GPU frees.
+            impl->poisoned = true;
+            return impl->fail(Code::IntegrityFault, generation_, Operation::Publish);
+        }
+    }
+    ++generation_; impl->native = native;
+    impl->revoke_completed = false; impl->permutation_completed = false;
+    ml_state::DeviceNativeControl control{};
+    control.particles = native.particles; control.cells = native.cells;
+    control.particle_stride = impl->registration.layout.particle_bytes;
+    control.cell_stride = impl->registration.layout.cell_bytes;
+    control.num_owned = native.owned; control.cell_slots = native.cell_slots;
+    control.marker_base = reinterpret_cast<const unsigned char *>(impl->markers.data());
+    control.marker_stride = sizeof(ml_owner::Handle);
+    control.owner_slots = impl->lookup.data(); control.owner_capacity = impl->bytes.lookup_slots;
+    control.layout_epoch = generation_; control.phase = native.phase;
+    control.placement_epoch = native.placement_generation; control.owner_epoch = 1;
+    control.layout_fingerprint = impl->registration.layout.fingerprint;
+    control.schema = impl->registration.layout.schema; control.source_identity = native.source_identity;
+    control.particle_allocation = native.particle_allocation;
+    control.cell_allocation = native.cell_allocation;
+    // Native phase accessibility and software exclusion grant read authority;
+    // allocation kind and preferred placement do not. Actual HBM/ATS/managed
+    // location remains a native cost fact rather than a permission veto.
+    control.flags = ml_state::device_native_ready | ml_state::device_native_readable;
+    impl->expected = control; impl->host_control() = control;
+    impl->inflight = true; impl->last = {generation_, 0, 0, Operation::Publish};
+    try {
+        Kokkos::deep_copy(impl->exec, impl->control, impl->host_control);
+        return queue_status(*impl, generation_, Operation::Publish);
+    } catch(...) {impl->poisoned = true; return impl->fail(Code::IntegrityFault, generation_, Operation::Publish);}
+}
+
+Code Publisher::poll(Status &out)
+{
+    out = {};
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::NeedsPreparation;}
+    if(impl->poisoned) {out = impl->last; return Code::IntegrityFault;}
+    if(impl->inflight) {
+        const auto result = impl->completion.query();
+        if(result == GIZMO_GPU_EVENT_NOT_READY) {return Code::Pending;}
+        if(result != GIZMO_GPU_EVENT_COMPLETE) {
+            impl->poisoned = true; impl->fail(Code::IntegrityFault, generation_, impl->last.operation);
+            out = impl->last; return Code::IntegrityFault;
+        }
+        impl->inflight = false;
+        const auto operation = impl->last.operation;
+        impl->last = impl->host_status();
+        if(!impl->last.complete || impl->last.generation != generation_ || impl->last.operation != operation) {
+            impl->poisoned = true; impl->published = false; impl->binding_valid = false;
+            impl->aggregate_open = false; impl->map_failed = true;
+            impl->fail(Code::IntegrityFault, generation_, operation);
+            out = impl->last; return Code::IntegrityFault;
+        }
+        if(impl->last.fault == uint32_t(Code::IntegrityFault)) {
+            impl->poisoned = true; impl->published = false; impl->binding_valid = false;
+            impl->aggregate_open = false; impl->map_failed = true;
+            out = impl->last; return Code::IntegrityFault;
+        }
+        if(impl->last.operation == Operation::ReleaseLease) {
+            if(impl->lease) {
+                impl->lease->publisher_ = nullptr; impl->lease->ticket_ = 0; impl->lease->generation_ = 0;
+                impl->lease = nullptr;
+            }
+        } else if(impl->last.operation == Operation::Publish) {
+            if(!impl->last.fault && !impl->current()) {impl->fail(Code::Stale, generation_, Operation::Publish);}
+            impl->published = !impl->last.fault;
+            if(impl->published) {impl->mutating = false; impl->closing = impl->mutation_requested;}
+            else {impl->mutating = false;} // the next mutation must enqueue a real device revoke
+        } else if(impl->last.operation == Operation::Revoke) {
+            impl->published = false; impl->mutating = !impl->last.fault;
+            impl->revoke_completed = !impl->last.fault;
+            if(impl->last.fault) {impl->fail_aggregate();}
+        } else if(impl->last.operation == Operation::Permute) {
+            impl->map_failed = impl->last.fault != 0;
+            impl->permutation_completed = !impl->last.fault;
+            // A staged map follows this publisher's revoke on the same queue.
+            impl->revoke_completed = !impl->last.fault;
+            if(impl->last.fault) {impl->fail_aggregate();}
+        }
+    }
+    out = impl->last;
+    return out.fault ? Code(out.fault) : (out.complete ? Code::Ready : Code::Pending);
+}
+
+Code Publisher::acquire(ml_state::DeviceExecutionRef reference, Lease &lease)
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::NeedsPreparation;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    if(impl->inflight || impl->closing || impl->lease || lease.publisher_) {return Code::Busy;}
+    if(!impl->same_exec(reference)) {return Code::Invalid;}
+    if(!impl->published || !impl->current()) {return Code::Stale;}
+    if(lease_watermark_ == UINT64_MAX) {return Code::Exhausted;}
+    lease.publisher_ = this; lease.ticket_ = ++lease_watermark_; lease.generation_ = generation_;
+    impl->lease = &lease; return Code::Ready;
+}
+bool Publisher::read_lease(const Lease &lease, ml_state::DeviceNativeView &out) const noexcept
+{
+    out = {};
+    const auto *impl = static_cast<const Impl *>(impl_);
+    if(!impl || impl->poisoned || impl->inflight || !impl->published || impl->lease != &lease ||
+       lease.publisher_ != this || !lease.ticket_ || lease.generation_ != generation_ || !impl->current()) {return false;}
+    out = {impl->control.data(), impl->expected}; return true;
+}
+bool Lease::read(void *context, ml_state::DeviceNativeView &out) noexcept
+{
+    out = {};
+    auto *publisher = static_cast<Publisher *>(context);
+    if(!publisher) {return false;}
+    const auto *impl = static_cast<const Impl *>(publisher->impl_);
+    return impl && impl->lease && publisher->read_lease(*impl->lease, out);
+}
+ml_state::DeviceNativeSource Lease::source() noexcept
+{
+    // Source belongs to the persistent producer registration. It can serve a
+    // retained snapshot after native remapping only under a NEW current lease.
+    return publisher_ ? ml_state::DeviceNativeSource{&Lease::read, publisher_} : ml_state::DeviceNativeSource{};
+}
+Code Publisher::release_lease(Lease &lease)
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl || impl->lease != &lease || lease.publisher_ != this) {return Code::Invalid;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    if(impl->inflight) {return Code::Pending;}
+    if(generation_ == UINT64_MAX) {return Code::Exhausted;}
+    ++generation_; impl->inflight = true;
+    impl->last = {generation_, 0, 0, Operation::ReleaseLease};
+    try {return queue_status(*impl, generation_, Operation::ReleaseLease);}
+    catch(...) {impl->poisoned = true; return impl->fail(Code::IntegrityFault, generation_, Operation::ReleaseLease);}
+}
+Code Lease::release()
+{return publisher_ ? publisher_->release_lease(*this) : Code::Ready;}
+Lease::~Lease()
+{if(publisher_) {lifetime_fault("REVIEWED_HARD_MID_PROTOCOL: native lease destroyed before consumer completion was observed");}}
+
+Code Publisher::begin_mutation()
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::NeedsPreparation;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    impl->mutation_requested = true;
+    impl->closing = true; // existing lease remains usable for native recovery
+    if(impl->aggregate_open) {return Code::Busy;}
+    if(impl->lease) {return Code::Busy;}
+    if(impl->inflight) {
+        if(impl->last.operation != Operation::Revoke) {return Code::Busy;}
+        impl->mutation_requested = false;
+        return Code::Pending;
+    }
+    if(impl->mutating && impl->revoke_completed) {
+        impl->mutation_requested = false;
+        return Code::Ready;
+    }
+    if(generation_ == UINT64_MAX) {return Code::Exhausted;}
+    ++generation_; impl->inflight = true; impl->revoke_completed = false;
+    impl->expected.flags = 0; impl->host_control() = impl->expected;
+    impl->published = false; impl->last = {generation_, 0, 0, Operation::Revoke};
+    try {
+        Kokkos::deep_copy(impl->exec, impl->control, impl->host_control);
+        impl->mutation_requested = false;
+        return queue_status(*impl, generation_, Operation::Revoke);
+    } catch(...) {impl->poisoned = true; return impl->fail(Code::IntegrityFault, generation_, Operation::Revoke);}
+}
+
+Code Publisher::begin_host_permutation(ml_state::DeviceExecutionRef reference, size_t expected_blocks)
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::NeedsPreparation;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    if(!expected_blocks || !impl->same_exec(reference)) {return Code::Invalid;}
+    impl->mutation_requested = true;
+    impl->closing = true;
+    if(impl->aggregate_open) {return Code::Busy;}
+    if(impl->lease || (impl->inflight && impl->last.operation != Operation::Revoke)) {return Code::Busy;}
+    if(impl->map_failed) {return Code::Invalid;}
+    if(!impl->binding_valid || impl->permutation_pending) {return Code::NeedsPreparation;}
+    const auto begun = begin_mutation();
+    if(begun != Code::Ready && begun != Code::Pending) {return begun;}
+    impl->aggregate_open = true; impl->aggregate_failed = false;
+    impl->aggregate_prefix = 0; impl->aggregate_blocks = 0;
+    impl->aggregate_expected_blocks = expected_blocks;
+    return begun;
+}
+Code Publisher::stage_host_permutation(Permutation map)
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::NeedsPreparation;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    if(impl->lease || (impl->inflight && impl->last.operation != Operation::Revoke)) {return Code::Busy;}
+    if(!impl->aggregate_open || impl->published || impl->aggregate_failed || impl->map_failed) {return Code::Invalid;}
+    // A device map must never be read by this host staging operation.
+    if(map.space != MapSpace::Host || map.first != impl->aggregate_prefix ||
+       impl->aggregate_blocks >= impl->aggregate_expected_blocks || !valid_map(map, impl->native.owned)) {
+        return impl->fail_aggregate();
+    }
+    const auto *input = static_cast<const unsigned char *>(map.indices);
+    for(size_t i = 0; i < map.count; ++i) {
+        const size_t source = map_index(input, map.stride, map.index_offset, map.index, i);
+        if(source < map.first || source-map.first >= map.count) {
+            return impl->fail_aggregate();
+        }
+        impl->host_indices(map.first+i) = source;
+    }
+    impl->aggregate_prefix += map.count; ++impl->aggregate_blocks;
+    return Code::Ready;
+}
+Code Publisher::seal_host_permutation()
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::NeedsPreparation;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    if(!impl->aggregate_open) {return Code::Invalid;}
+    if(impl->aggregate_failed || impl->aggregate_prefix != impl->native.owned ||
+       impl->aggregate_blocks != impl->aggregate_expected_blocks) {return impl->fail_aggregate();}
+    const Permutation aggregate{impl->host_indices.data(), impl->native.owned*sizeof(size_t),
+        sizeof(size_t), 0, 0, impl->native.owned, Index::Size, MapSpace::Host};
+    const auto submitted = enqueue_permutation(aggregate, true);
+    if(submitted == Code::Pending) {impl->aggregate_open = false;}
+    else {impl->fail_aggregate();}
+    return submitted;
+}
+Code Publisher::permute(Permutation map)
+{return enqueue_permutation(map, false);}
+namespace {
+Code enqueue_native_permutation(Impl *impl, Permutation map, bool staged, uint64_t &watermark)
+{
+    if(!impl) {return Code::NeedsPreparation;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    const bool chain_revoke = staged && impl->inflight && impl->last.operation == Operation::Revoke;
+    if(impl->lease || (impl->inflight && !chain_revoke) || (impl->aggregate_open && !staged)) {return Code::Busy;}
+    if((!impl->mutating && !chain_revoke) || impl->published || impl->map_failed) {return Code::Invalid;}
+    if(!impl->binding_valid || impl->permutation_pending) {return Code::NeedsPreparation;}
+    if(!valid_map(map, impl->native.owned)) {return Code::Invalid;}
+    if(watermark == UINT64_MAX) {return Code::Exhausted;}
+    const auto *input = static_cast<const unsigned char *>(map.indices);
+    if(map.space == MapSpace::Host && !staged) {
+        for(size_t i = 0; i < map.count; ++i) {
+            impl->host_indices(i) = map_index(input, map.stride, map.index_offset, map.index, i);
+        }
+    }
+    // Staged host_indices are disjoint from the pending revoke's pinned
+    // host_control. No control source is overwritten. Same-instance queue
+    // ordering completes revoke/status copies before this mapper uses status;
+    // only the latest final event/generation is observed by poll.
+    // Retain the premap binding, but revoke its row authority before dispatch.
+    // Only an explicit completed native permutation receipt may rebind it.
+    impl->binding_valid = false; impl->permutation_pending = true;
+    impl->permutation_completed = false;
+    ++watermark; impl->inflight = true; impl->mutating = true;
+    impl->last = {watermark, 0, 0, Operation::Permute};
+    const auto status = impl->status;
+    const auto markers = impl->markers, gathered = impl->gathered;
+    const auto seen = impl->seen, indices = impl->indices;
+    const auto lookup = impl->lookup;
+    const auto first = map.first, count = map.count, slots = impl->bytes.lookup_slots;
+    const auto generation = watermark;
+    try {
+        Kokkos::parallel_for("native marker permutation status", Range(impl->exec, 0, 1), KOKKOS_LAMBDA(size_t) {
+            status() = {generation, 0, 0, Operation::Permute};
+        });
+        if(map.space == MapSpace::Host) {
+            Kokkos::deep_copy(impl->exec, Kokkos::subview(indices, std::make_pair(size_t(0), count)),
+                Kokkos::subview(impl->host_indices, std::make_pair(size_t(0), count)));
+        } else {
+            Kokkos::parallel_for("native decode borrowed permutation", Range(impl->exec, 0, count), KOKKOS_LAMBDA(size_t i) {
+                indices(i) = map_index(input, map.stride, map.index_offset, map.index, i);
+            });
+        }
+        Kokkos::parallel_for("native clear permutation membership", Range(impl->exec, 0, count), KOKKOS_LAMBDA(size_t i) {
+            seen(i) = 0;
+        });
+        Kokkos::parallel_for("native gather owner permutation", Range(impl->exec, 0, count), KOKKOS_LAMBDA(size_t i) {
+            const size_t source = indices(i);
+            if(source < first || source-first >= count ||
+               Kokkos::atomic_compare_exchange(&seen(source-first), size_t(0), i+1)) {
+                Kokkos::atomic_compare_exchange(&status().fault, uint32_t(0), uint32_t(Code::Invalid)); return;
+            }
+            const auto handle = markers(source);
+            if(!handle) {Kokkos::atomic_exchange(&status().fault, uint32_t(Code::Stale)); return;}
+            size_t slot = ml_state::device_owner_hash(handle) & (slots-1);
+            for(size_t visited = 0; visited < slots; ++visited) {
+                const auto owner = lookup(slot);
+                if(!owner.handle) {break;}
+                if(owner.handle == handle && owner.version && owner.token.incarnation && owner.token.serial) {
+                    gathered(i) = handle; return;
+                }
+                slot = (slot+1) & (slots-1);
+            }
+            Kokkos::atomic_exchange(&status().fault, uint32_t(Code::Stale));
+        });
+        Kokkos::parallel_for("native commit owner permutation", Range(impl->exec, 0, count), KOKKOS_LAMBDA(size_t i) {
+            if(!status().fault) {markers(first+i) = gathered(i);}
+        });
+        Kokkos::parallel_for("native seal owner permutation", Range(impl->exec, 0, 1), KOKKOS_LAMBDA(size_t) {
+            status().complete = 1;
+        });
+        Kokkos::deep_copy(impl->exec, impl->host_status, impl->status);
+        if(impl->completion.record(impl->exec)) {impl->poisoned = true; return impl->fail(Code::IntegrityFault, watermark, Operation::Permute);}
+    } catch(...) {impl->poisoned = true; return impl->fail(Code::IntegrityFault, watermark, Operation::Permute);}
+    return Code::Pending;
+}
+} // namespace
+Code Publisher::enqueue_permutation(Permutation map, bool staged)
+{return enqueue_native_permutation(static_cast<Impl *>(impl_), map, staged, generation_);}
+
+Code Publisher::accept_permutation()
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::NeedsPreparation;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    if(impl->inflight || impl->lease || impl->aggregate_open) {return Code::Busy;}
+    if(impl->map_failed) {return Code::Invalid;}
+    if(!impl->closing || !impl->mutating || impl->published || impl->binding_valid ||
+       !impl->permutation_pending || !impl->permutation_completed || !impl->revoke_completed) {
+        return Code::NeedsPreparation;
+    }
+    Storage native{};
+    if(!impl->read(native)) {return Code::Stale;}
+    if(!same_backing(native, impl->marker_binding) ||
+       native.layout_generation <= impl->marker_binding.layout_generation) {return Code::NeedsPreparation;}
+    impl->marker_binding = native; impl->native = native;
+    impl->binding_valid = true; impl->permutation_pending = false;
+    impl->permutation_completed = false;
+    return Code::Ready;
+}
+
+Code Publisher::accept_storage_preserving_rows()
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::NeedsPreparation;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    if(impl->inflight || impl->lease || impl->aggregate_open) {return Code::Busy;}
+    if(impl->map_failed) {return Code::Invalid;}
+    if(!impl->closing || !impl->mutating || impl->published || !impl->binding_valid ||
+       impl->permutation_pending || !impl->revoke_completed) {return Code::NeedsPreparation;}
+    Storage native{};
+    if(!impl->read(native)) {return Code::Stale;}
+    const auto &bound = impl->marker_binding;
+    if(native.source_identity != bound.source_identity || native.owned != bound.owned ||
+       native.layout_generation != bound.layout_generation ||
+       native.storage_generation <= bound.storage_generation) {return Code::NeedsPreparation;}
+    // The native allocation owner explicitly attests preserved row order.
+    // Metadata equality alone never transfers markers to different backing.
+    impl->marker_binding = native; impl->native = native;
+    return Code::Ready;
+}
+
+Memory Publisher::memory() const noexcept
+{const auto *impl = static_cast<const Impl *>(impl_); return impl ? impl->bytes : Memory{};}
+const ml_owner::Table *Publisher::owners() const noexcept
+{const auto *impl = static_cast<const Impl *>(impl_); return impl ? &impl->table : nullptr;}
+Code Publisher::release()
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::Ready;}
+    if(impl->poisoned) {return Code::IntegrityFault;} // quarantine until controlled process exit
+    if(Kokkos::is_finalized()) {lifetime_fault("REVIEWED_HARD_MID_PROTOCOL: native publisher must release before Kokkos::finalize; no GPU frees issued");}
+    if(impl->inflight || impl->lease) {return Code::Busy;}
+    const auto issued = impl->table.scope();
+    serial_watermark_ = std::max(serial_watermark_, issued.serial_watermark);
+    handle_watermark_ = std::max(handle_watermark_, issued.handle_watermark);
+    delete impl; impl_ = nullptr; return Code::Ready;
+}
+Code Publisher::shutdown_drain()
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::Ready;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    if(!Kokkos::is_initialized() || Kokkos::is_finalized()) {return Code::Invalid;}
+    if(impl->lease && (!impl->inflight || impl->last.operation != Operation::ReleaseLease)) {return Code::Busy;}
+    if(impl->inflight) {
+        try {
+            if(impl->completion.synchronize()) {impl->poisoned = true; return impl->fail(Code::IntegrityFault, generation_, impl->last.operation);}
+        } catch(...) {impl->poisoned = true; return impl->fail(Code::IntegrityFault, generation_, impl->last.operation);}
+        Status status{}; const auto result = poll(status);
+        if(result == Code::Pending) {impl->poisoned = true; return impl->fail(Code::IntegrityFault, generation_, impl->last.operation);}
+        if(impl->poisoned) {return Code::IntegrityFault;}
+    }
+    const auto observed = impl->last.fault ? Code(impl->last.fault) : Code::Ready;
+    const auto freed = release(); return freed == Code::Ready ? observed : freed;
+}
+Publisher::~Publisher()
+{if(release() == Code::Busy) {lifetime_fault("REVIEWED_HARD_MID_PROTOCOL: native publisher destroyed while a native reader or event remains live");}}
+
+} // namespace ml_native
+#endif

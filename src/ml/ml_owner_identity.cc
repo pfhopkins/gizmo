@@ -63,6 +63,21 @@ Status Table::initialize(Scope scope)
     return Status::Ready;
 }
 
+bool Table::reservation_bytes(std::size_t capacity, std::size_t &bytes) noexcept
+{
+    bytes = 0;
+    if(!capacity) {return true;}
+    const std::size_t buckets = index_size(capacity);
+    const auto limit = std::numeric_limits<std::size_t>::max();
+    constexpr std::size_t row_bytes = sizeof(Entry) + sizeof(std::size_t);
+    constexpr std::size_t bucket_bytes = 2 * sizeof(std::size_t);
+    if(!buckets || capacity > limit / row_bytes || buckets > limit / bucket_bytes) {return false;}
+    const std::size_t rows = capacity * row_bytes, indices = buckets * bucket_bytes;
+    if(indices > limit - rows) {return false;}
+    bytes = rows + indices;
+    return true;
+}
+
 Status Table::reserve(std::size_t capacity)
 {
     if(capacity <= entries_.size()) { return Status::Ready; }
