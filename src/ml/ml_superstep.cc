@@ -8356,7 +8356,8 @@ bool ml_superstep_skip_rearrange_in_gravtree(void)
     return (g_ss_ctx.skip_gravtree_rearrange != 0) || (g_ss_modeb_active != 0) ||
            (g_ss_ctx.window_open != 0) || (g_ss_ctx.pending_modeb_e2_close != 0) ||
            (ml_ss_mp_coord::g_cf_open_count > 0) ||
-           ml_ss_mp_coord::cf_has_retained_closing_state_global();
+           ml_ss_mp_coord::cf_has_retained_closing_state_global() ||
+           ml_dist_live::ml_dist_live_is_window_open();
 }
 
 bool ml_superstep_force_fresh_grav_walk(void)
@@ -11046,9 +11047,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     if(g_ss_ctx.mode == 0 || g_ss_ctx.region_id < 0) {return;}
     if(!ml_superstep_runtime_config_supported()) {return;}
     if(g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count >= ML_CF_MAX_POCKETS) {return;}
-    /* Supreme Law 1: per-member timestep_dilation_factor() guards dilated stars; no compile-flag refusal!
-     * Stage 4A Phase-2: ml_dist_live runs strictly post-assign in ml_superstep_post_assign_dist_vote()
-     * so gpu_timestep_assign_inplace() stays 100% enabled with zero hardcoded active-count caps! */
+    /* Per-member timestep_dilation_factor() guards dilated stars with no compile-flag refusal;
+     * ml_dist_live runs strictly post-assign in ml_superstep_post_assign_dist_vote()
+     * so gpu_timestep_assign_inplace() stays 100% enabled with zero hardcoded active-count caps. */
 
     /* Strict O(1) tiny-N fast-return (ZERO NumPart scans, ZERO MPI collectives on tiny-N fallback steps!):
      * GlobNumForceUpdate is already globally synchronized in make_list_of_active_particles(). */

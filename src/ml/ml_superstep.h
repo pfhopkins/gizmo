@@ -429,7 +429,7 @@ void ml_superstep_after_local_rearrange(void);
 void ml_superstep_note_rearrange_dst(int slot);
 void ml_superstep_note_rearrange_overflow(void);
 void ml_superstep_note_global_timebin_counts(const long long *tot_count, const long long *tot_count_gas, int n_bins);
-/* Fail-closed diagnostic limiter census + Stage 4A Phase-2 post-assign selective promotion. */
+/* Fail-closed diagnostic limiter census and post-assign selective hierarchy promotion. */
 bool ml_superstep_s4a_census_enabled(void);
 bool ml_superstep_s4a_census_acquire_dev_bufs(int n_steps, double **d_uncov_out, uint8_t **d_uid_out);
 void ml_superstep_s4a_patch_dev_fallbacks(int n_fb, const int *h_act_k, const double *h_uncov, const uint8_t *h_uid);

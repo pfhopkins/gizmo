@@ -1,21 +1,18 @@
 /* ============================================================================
- * GIZMO-ML Stage 3B-v1: Live KETJU-Contract Distributed Multi-Region Flow-Map
- * Super-Stepper (`src/ml/ml_dist_flow_live.h`, included by `src/ml/ml_superstep.cc`)
+ * GIZMO-ML Distributed Selective Hierarchy Promotion & Flow-Map Super-Stepper
+ * (`src/ml/ml_dist_flow_live.h`, included by `src/ml/ml_superstep.cc`)
  *
- * Implements Stage 3B Rev 2 (`OPEN_gizmo_ml_stage3b_distributed_design.md`)
- * following unanimous Claude + Codex 0th-order critiques:
- *   - ZERO hardcoded radii, particle-type assumptions, or compile-flag refusals (Law 1)
- *   - 100% GPU-resident HBM3e O(N_active) path (ZERO NumPart scans, ZERO host HMM faults)
- *   - Exact KETJU kick-drift-kick chord contract (ZERO shared-core edits):
- *       1) prepare_and_vote(t_0): Tier-A cleanliness + alignment + global vote AT t_0
- *       2) maybe_promote_bin(t_0): promotes ALL i in Omega(b_cut) to b_cut -> skips 2^jmp - 1 syncs
- *       3) arm_drift_after_opening_kick(t_0): GPU flow-map MLP predicts higher-order KDK residual
- *          (dx_res, dv_res) in SO(3) local frame with exact zero-sum momentum projection, writes
- *          v_chord = v_half + dx_res / df_w (+ P.dp + gizmo_motion_bound_raise)
- *       4) close_due_windows(t_1): restores v_pre_close = v_half + dv_res (+ P.dp + VelPred)
- *          BEFORE native gravity/hydro/closing-kick at t_1 (ZERO TreeReconstructFlag=1 rebuild!)
- *   - Forward native shadow audit every N_audit=10 windows (ZERO Ti_Current rewind!):
- *       strict window-level holdout accuracy gating, dynamic jmp ladder (1..6 = 2x..64x),
+ *   - ZERO hardcoded radii, particle-type assumptions, or compile-flag refusals
+ *   - GPU-resident HBM3e O(N_active) path (zero host HMM faults on P[] in hot path)
+ *   - Post-assign selective promotion with per-particle uncovered-physics headroom:
+ *       1) post_assign_vote(t_0): selective eligibility + unique-key filtering + splice
+ *       2) arm_drift_after_opening_kick(t_0): infers optional SO(3) flow-map residual
+ *          (dx_res, dv_res) into win_members[] without mutating P[p].Vel at t_0
+ *       3) on_wakeup / rearrange / domain_decomp: ID-keyed member tracking & O(1) abort
+ *       4) close_due_windows(t_1): applies zero-sum COM+momentum projected (dx_res, dv_res)
+ *          BEFORE native boundary handling, tree/index sync, gravity, hydro, and closing kick
+ *   - Forward native shadow audit every N_audit=12 windows (zero Ti_Current rewind):
+ *       strict window-level holdout accuracy gating, dynamic jmp ladder (1..8 = 2x..256x),
  *       automatic OOD step-down + idle-GPU Engine 1 retraining (uniform owner_rank=0).
  * ============================================================================ */
 
@@ -44,9 +41,8 @@ constexpr int ML_DL_SAMPLE_CAP    = 512;    /* max sampled members/rank for shad
 constexpr int ML_DL_AUDIT_CADENCE = 12;     /* forward native shadow audit every 12 live windows */
 constexpr int ML_DL_MIN_CERT_N    = 16;     /* minimum shadow samples per individual jump depth j */
 
-/* Stage 3B-v2.3: 18 scale-free Galilean-invariant multi-scale features -> 48 -> 48 -> 6
- * (3,558 params <= 4,096 ML_MAX_ONLINE_PARAMS, 0 extra HBM; uses Engine 1's L2-backed
- * cooperative-warp path at active_lanes=8 -> ~50 us single whole-step launch, 0 split drops!) */
+/* 18 scale-free Galilean-invariant multi-scale features -> 48 -> 48 -> 6
+ * (3,558 params <= 4,096 ML_MAX_ONLINE_PARAMS; uses Engine 1's L2-backed cooperative-warp path). */
 constexpr int ML_DL_KIN_IN        = 18;
 constexpr int ML_DL_KIN_H         = 48;
 constexpr int ML_DL_KIN_OUT       = 6;
@@ -120,12 +116,16 @@ struct DlSpliceRow {
     double   mass, sfr, sink_mass, sink_mdot;
 };
 
-struct DlKeyTag {
-    uint64_t id, id_child, id_gen;
-    int      src_rank, src_pos;
+struct DlUniqueKeyEntry {
+    uint64_t id, ch, gn;
+    int      src_rank, src_pos; /* src_pos < 0 => existing particle already in b_cut */
 };
 
-static inline uint64_t dl_hash_key(uint64_t id, uint64_t ch, uint64_t gn)
+static constexpr int      ML_DL_BLOOM_WORDS = 16384; /* 128 KiB = 1,048,576 bits */
+static constexpr uint64_t ML_DL_BLOOM_MASK  = (1ULL << 20) - 1ULL;
+
+KOKKOS_INLINE_FUNCTION
+static uint64_t dl_hash_key(uint64_t id, uint64_t ch, uint64_t gn)
 {
     uint64_t x = id ^ (ch * 0x9e3779b97f4a7c15ULL) ^ (gn * 0xbf58476d1ce4e5b9ULL);
     x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
@@ -360,7 +360,7 @@ static void dl_featurize(const double v[3], const double a[3], double h_len, dou
                          double G_val, double cf_a3inv, const DlAncCtx &anc,
                          double e1[3], double e2[3], double e3[3], double feat[ML_DL_KIN_IN])
 {
-    /* Galilean-invariant local velocity relative to level-0 parent octree node bulk velocity (Claude P1-7) */
+    /* Galilean-invariant local velocity relative to level-0 parent octree node bulk velocity */
     const double v_rel[3] = {
         anc.ok0 ? (v[0] - anc.vs0[0]) : v[0],
         anc.ok0 ? (v[1] - anc.vs0[1]) : v[1],
@@ -521,6 +521,7 @@ static inline bool ml_dist_live_wants_vote(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
 KOKKOS_INLINE_FUNCTION
 static int dl_particle_has_tierb_event_dev(int i, int n_p, int n_g,
+                                           double dt_phys, double sfr_to_code,
                                            const struct particle_data *kp,
                                            const struct gas_cell_data *kc)
 {
@@ -528,7 +529,7 @@ static int dl_particle_has_tierb_event_dev(int i, int n_p, int n_g,
     if(kp[i].wakeup != 0) {return 1;}
     if(kp[i].Type == 0 && i < n_g) {
 #ifdef GALSF
-        if((double)kc[i].Sfr > 0.0) {return 1;}
+        if((double)kc[i].Sfr > 0.0 && ((double)kc[i].Sfr * sfr_to_code * dt_phys >= 0.05 * (double)kp[i].Mass)) {return 1;}
 #endif
 #ifdef SINK_THERMALFEEDBACK
         if((double)kc[i].Injected_Sink_Energy != 0.0) {return 1;}
@@ -537,7 +538,7 @@ static int dl_particle_has_tierb_event_dev(int i, int n_p, int n_g,
 #ifdef SINK_PARTICLES
     if(kp[i].SwallowID != 0) {return 1;}
 #endif
-    (void)kc;
+    (void)dt_phys; (void)sfr_to_code; (void)kc;
     return 0;
 }
 
@@ -589,78 +590,286 @@ static inline bool dl_ensure_mem_pods(size_t n_mem)
     return true;
 }
 
-/* Global O(N_promoted) duplicate-key guard across MPI_COMM_WORLD (Claude R25 P1-A):
- * returns true if ANY two admitted members share the same (ID, ID_child_number, ID_generation)
- * OR if allocation fails (fail-closed!). */
-static inline bool dl_has_global_duplicate_keys(const std::vector<DlSpliceRow> &rows)
+/* Global unique-key filter across MPI_COMM_WORLD:
+ * Drops ONLY individual candidate rows whose (ID, ID_child_number, ID_generation) collides
+ * with another candidate row OR with any existing particle already residing in b_cut.
+ * Uses a 128 KiB global Bloom prefilter (exact zero false negatives, zero false positives)
+ * to inspect existing b_cut particles on GPU without host HMM faults or bulk MPI traffic.
+ * Returns false on allocation/memory failure (fail-closed!). */
+static inline bool dl_filter_unique_global_keys(std::vector<DlSpliceRow> &rows, int b_cut,
+                                                bool use_gpu, long long &n_dropped_out)
 {
+    n_dropped_out = 0;
     int n_ranks = 1;
     MPI_Comm_size(MPI_COMM_WORLD, &n_ranks);
-    struct Key3 { uint64_t id, ch, gn; };
-    auto key_less = [](const Key3 &a, const Key3 &b) {
+
+    using KeyEntry = DlUniqueKeyEntry;
+    const uint64_t bloom_mask = ML_DL_BLOOM_MASK;
+    auto key_less = [](const KeyEntry &a, const KeyEntry &b) {
         if(a.id != b.id) {return a.id < b.id;}
         if(a.ch != b.ch) {return a.ch < b.ch;}
         return a.gn < b.gn;
     };
-    auto key_eq = [](const Key3 &a, const Key3 &b) {
+    auto key_eq = [](const KeyEntry &a, const KeyEntry &b) {
         return a.id == b.id && a.ch == b.ch && a.gn == b.gn;
     };
 
     int ok_loc = 1;
-    int dup_loc = 0;
-    std::vector<int> scnt((size_t)n_ranks, 0), sdisp((size_t)n_ranks, 0);
-    std::vector<Key3> sbuf;
+    std::vector<uint64_t> loc_bloom, glob_bloom;
+    std::vector<int> bc_idx;
+    std::vector<KeyEntry> exist_keys;
     try {
+        loc_bloom.assign((size_t)ML_DL_BLOOM_WORDS, 0ULL);
+        glob_bloom.assign((size_t)ML_DL_BLOOM_WORDS, 0ULL);
         for(const auto &r : rows) {
-            const int dst = (n_ranks > 1) ? (int)(dl_hash_key(r.id, r.id_child, r.id_gen) % (uint64_t)n_ranks) : 0;
-            scnt[(size_t)dst]++;
+            const uint64_t h  = dl_hash_key(r.id, r.id_child, r.id_gen);
+            const uint64_t b1 = h & bloom_mask;
+            const uint64_t b2 = (h >> 20) & bloom_mask;
+            loc_bloom[(size_t)(b1 >> 6)] |= (1ULL << (b1 & 63ULL));
+            loc_bloom[(size_t)(b2 >> 6)] |= (1ULL << (b2 & 63ULL));
         }
-        int stot = 0;
-        for(int rk = 0; rk < n_ranks; rk++) {sdisp[(size_t)rk] = stot; stot += scnt[(size_t)rk];}
-        sbuf.resize((size_t)stot);
-        std::vector<int> cur = sdisp;
-        for(const auto &r : rows) {
-            const int dst = (n_ranks > 1) ? (int)(dl_hash_key(r.id, r.id_child, r.id_gen) % (uint64_t)n_ranks) : 0;
-            sbuf[(size_t)cur[(size_t)dst]++] = {r.id, r.id_child, r.id_gen};
+        if(b_cut >= 0 && b_cut < TIMEBINS && TimeBinCount[b_cut] > 0) {
+            bc_idx.reserve((size_t)TimeBinCount[b_cut]);
+            int walked = 0;
+            for(int p = FirstInTimeBin[b_cut]; p >= 0 && walked < NumPart; p = NextInTimeBin[p], walked++) {
+                if(p < NumPart) {bc_idx.push_back(p);}
+            }
         }
     } catch(...) {ok_loc = 0;}
     int ok_all = 0;
     MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    if(!ok_all) {return true;}
+    if(!ok_all) {return false;}
+
+    MPI_Allreduce(loc_bloom.data(), glob_bloom.data(), ML_DL_BLOOM_WORDS, MPI_UINT64_T, MPI_BOR, MPI_COMM_WORLD);
+
+    const int n_bc = (int)bc_idx.size();
+    if(n_bc > 0) {
+        if(use_gpu) {
+            const size_t need_b = (size_t)n_bc * 2u * sizeof(int) + (size_t)ML_DL_BLOOM_WORDS * sizeof(uint64_t);
+            if(!gizmo_device_has_room(need_b, 0.25)) {
+                ok_loc = 0;
+            } else {
+                int *d_bc = (int *)gizmo_gpu_alloc_device((size_t)n_bc * sizeof(int), "ml_dl_bc_idx");
+                int *d_hit = (int *)gizmo_gpu_alloc_device((size_t)n_bc * sizeof(int), "ml_dl_bc_hit");
+                uint64_t *d_bl = (uint64_t *)gizmo_gpu_alloc_device((size_t)ML_DL_BLOOM_WORDS * sizeof(uint64_t), "ml_dl_bloom");
+                if(!d_bc || !d_hit || !d_bl) {
+                    ok_loc = 0;
+                } else {
+                    GIZMO_GPU_ENSURE_ALL_FRESH();
+                    const Kokkos::DefaultExecutionSpace ex{};
+                    Kokkos::deep_copy(ex,
+                        Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_bc, (size_t)n_bc),
+                        Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(bc_idx.data(), (size_t)n_bc));
+                    Kokkos::deep_copy(ex,
+                        Kokkos::View<uint64_t*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_bl, (size_t)ML_DL_BLOOM_WORDS),
+                        Kokkos::View<const uint64_t*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(glob_bloom.data(), (size_t)ML_DL_BLOOM_WORDS));
+                    const struct particle_data *kp = P;
+                    const int n_p = NumPart;
+                    int n_hits = 0;
+                    Kokkos::parallel_reduce("ml_dl_bc_bloom_cnt", Kokkos::RangePolicy<>(ex, 0, n_bc),
+                        KOKKOS_LAMBDA(const int k, int &cnt) {
+                            const int i = d_bc[k];
+                            int hit = 0;
+                            if(i >= 0 && i < n_p && (double)kp[i].Mass > 0.0) {
+                                const uint64_t h  = dl_hash_key((uint64_t)kp[i].ID, (uint64_t)kp[i].ID_child_number, (uint64_t)kp[i].ID_generation);
+                                const uint64_t b1 = h & bloom_mask;
+                                const uint64_t b2 = (h >> 20) & bloom_mask;
+                                if(((d_bl[b1 >> 6] >> (b1 & 63ULL)) & 1ULL) &&
+                                   ((d_bl[b2 >> 6] >> (b2 & 63ULL)) & 1ULL)) {
+                                    hit = 1;
+                                }
+                            }
+                            d_hit[k] = hit;
+                            cnt += hit;
+                        }, n_hits);
+                    if(n_hits > 0) {
+                        const size_t eb = (size_t)n_hits * sizeof(KeyEntry);
+                        if(!gizmo_device_has_room(eb, 0.25)) {
+                            ok_loc = 0;
+                        } else {
+                            KeyEntry *d_ex = (KeyEntry *)gizmo_gpu_alloc_device(eb, "ml_dl_bc_keys");
+                            if(!d_ex) {
+                                ok_loc = 0;
+                            } else {
+                                int n_packed = 0;
+                                Kokkos::parallel_scan("ml_dl_bc_bloom_pack", Kokkos::RangePolicy<>(ex, 0, n_bc),
+                                    KOKKOS_LAMBDA(const int k, int &upd, const bool final_pass) {
+                                        const int fl = d_hit[k];
+                                        if(final_pass && fl != 0) {
+                                            const int i = d_bc[k];
+                                            d_ex[upd] = {(uint64_t)kp[i].ID, (uint64_t)kp[i].ID_child_number, (uint64_t)kp[i].ID_generation, -1, -1};
+                                        }
+                                        upd += fl;
+                                    }, n_packed);
+                                try {
+                                    exist_keys.resize((size_t)n_packed);
+                                    Kokkos::deep_copy(ex,
+                                        Kokkos::View<KeyEntry*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(exist_keys.data(), (size_t)n_packed),
+                                        Kokkos::View<const KeyEntry*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_ex, (size_t)n_packed));
+                                    ex.fence("ml_dl_bc_bloom_d2h");
+                                } catch(...) {ok_loc = 0; exist_keys.clear();}
+                                gizmo_gpu_free_device(d_ex);
+                            }
+                        }
+                    }
+                }
+                if(d_bc)  {gizmo_gpu_free_device(d_bc);}
+                if(d_hit) {gizmo_gpu_free_device(d_hit);}
+                if(d_bl)  {gizmo_gpu_free_device(d_bl);}
+            }
+        } else {
+            try {
+                for(int i : bc_idx) {
+                    if(i < 0 || i >= NumPart || !((double)P[i].Mass > 0.0)) {continue;}
+                    const uint64_t id = (uint64_t)P[i].ID, ch = (uint64_t)P[i].ID_child_number, gn = (uint64_t)P[i].ID_generation;
+                    const uint64_t h  = dl_hash_key(id, ch, gn);
+                    const uint64_t b1 = h & bloom_mask;
+                    const uint64_t b2 = (h >> 20) & bloom_mask;
+                    if(((glob_bloom[(size_t)(b1 >> 6)] >> (b1 & 63ULL)) & 1ULL) &&
+                       ((glob_bloom[(size_t)(b2 >> 6)] >> (b2 & 63ULL)) & 1ULL)) {
+                        exist_keys.push_back({id, ch, gn, -1, -1});
+                    }
+                }
+            } catch(...) {ok_loc = 0; exist_keys.clear();}
+        }
+    }
+
+    std::vector<int> scnt((size_t)n_ranks, 0), sdisp((size_t)n_ranks, 0);
+    std::vector<KeyEntry> sbuf;
+    if(ok_loc) {
+        try {
+            for(const auto &r : rows) {
+                const int dst = (n_ranks > 1) ? (int)(dl_hash_key(r.id, r.id_child, r.id_gen) % (uint64_t)n_ranks) : 0;
+                scnt[(size_t)dst]++;
+            }
+            for(const auto &e : exist_keys) {
+                const int dst = (n_ranks > 1) ? (int)(dl_hash_key(e.id, e.ch, e.gn) % (uint64_t)n_ranks) : 0;
+                scnt[(size_t)dst]++;
+            }
+            int stot = 0;
+            for(int rk = 0; rk < n_ranks; rk++) {sdisp[(size_t)rk] = stot; stot += scnt[(size_t)rk];}
+            sbuf.resize((size_t)stot);
+            std::vector<int> cur = sdisp;
+            for(size_t q = 0; q < rows.size(); q++) {
+                const auto &r = rows[q];
+                const int dst = (n_ranks > 1) ? (int)(dl_hash_key(r.id, r.id_child, r.id_gen) % (uint64_t)n_ranks) : 0;
+                sbuf[(size_t)cur[(size_t)dst]++] = {r.id, r.id_child, r.id_gen, ThisTask, (int)q};
+            }
+            for(const auto &e : exist_keys) {
+                const int dst = (n_ranks > 1) ? (int)(dl_hash_key(e.id, e.ch, e.gn) % (uint64_t)n_ranks) : 0;
+                sbuf[(size_t)cur[(size_t)dst]++] = e;
+            }
+        } catch(...) {ok_loc = 0;}
+    }
+    MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!ok_all) {return false;}
+
+    std::vector<uint8_t> keep;
+    try {keep.assign(rows.size(), 1u);} catch(...) {ok_loc = 0;}
+    MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!ok_all) {return false;}
 
     if(n_ranks == 1) {
         std::sort(sbuf.begin(), sbuf.end(), key_less);
-        for(size_t k = 1; k < sbuf.size(); k++) {
-            if(key_eq(sbuf[k - 1], sbuf[k])) {return true;}
+        size_t s = 0;
+        while(s < sbuf.size()) {
+            size_t e = s + 1;
+            while(e < sbuf.size() && key_eq(sbuf[s], sbuf[e])) {e++;}
+            if(e - s > 1u) {
+                for(size_t t = s; t < e; t++) {
+                    if(sbuf[t].src_pos >= 0 && (size_t)sbuf[t].src_pos < keep.size()) {
+                        keep[(size_t)sbuf[t].src_pos] = 0u;
+                        n_dropped_out++;
+                    }
+                }
+            }
+            s = e;
         }
-        return false;
+    } else {
+        std::vector<int> rcnt((size_t)n_ranks, 0), rdisp((size_t)n_ranks, 0);
+        MPI_Alltoall(scnt.data(), 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+        int rtot = 0;
+        for(int rk = 0; rk < n_ranks; rk++) {rdisp[(size_t)rk] = rtot; rtot += rcnt[(size_t)rk];}
+        std::vector<KeyEntry> rbuf;
+        try {rbuf.resize((size_t)rtot);} catch(...) {ok_loc = 0;}
+        MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!ok_all) {return false;}
+
+        std::vector<int> scnt_b((size_t)n_ranks), sdisp_b((size_t)n_ranks), rcnt_b((size_t)n_ranks), rdisp_b((size_t)n_ranks);
+        for(int rk = 0; rk < n_ranks; rk++) {
+            scnt_b[(size_t)rk]  = scnt[(size_t)rk]  * (int)sizeof(KeyEntry);
+            sdisp_b[(size_t)rk] = sdisp[(size_t)rk] * (int)sizeof(KeyEntry);
+            rcnt_b[(size_t)rk]  = rcnt[(size_t)rk]  * (int)sizeof(KeyEntry);
+            rdisp_b[(size_t)rk] = rdisp[(size_t)rk] * (int)sizeof(KeyEntry);
+        }
+        MPI_Alltoallv(sbuf.empty() ? nullptr : sbuf.data(), scnt_b.data(), sdisp_b.data(), MPI_BYTE,
+                      rbuf.empty() ? nullptr : rbuf.data(), rcnt_b.data(), rdisp_b.data(), MPI_BYTE, MPI_COMM_WORLD);
+        std::sort(rbuf.begin(), rbuf.end(), key_less);
+
+        std::vector<int> d_scnt((size_t)n_ranks, 0), d_sdisp((size_t)n_ranks, 0);
+        std::vector<std::pair<int, int>> drops;
+        long long n_drop_loc = 0;
+        try {
+            size_t s = 0;
+            while(s < rbuf.size()) {
+                size_t e = s + 1;
+                while(e < rbuf.size() && key_eq(rbuf[s], rbuf[e])) {e++;}
+                if(e - s > 1u) {
+                    for(size_t t = s; t < e; t++) {
+                        if(rbuf[t].src_pos >= 0 && rbuf[t].src_rank >= 0 && rbuf[t].src_rank < n_ranks) {
+                            drops.emplace_back(rbuf[t].src_rank, rbuf[t].src_pos);
+                            d_scnt[(size_t)rbuf[t].src_rank]++;
+                            n_drop_loc++;
+                        }
+                    }
+                }
+                s = e;
+            }
+        } catch(...) {ok_loc = 0;}
+        MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!ok_all) {return false;}
+
+        long long n_drop_all = 0;
+        MPI_Allreduce(&n_drop_loc, &n_drop_all, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        n_dropped_out = n_drop_all;
+        if(n_drop_all > 0) {
+            int d_stot = 0;
+            for(int rk = 0; rk < n_ranks; rk++) {d_sdisp[(size_t)rk] = d_stot; d_stot += d_scnt[(size_t)rk];}
+            std::vector<int> d_sbuf, d_rcnt((size_t)n_ranks, 0), d_rdisp((size_t)n_ranks, 0), d_rbuf;
+            try {
+                d_sbuf.resize((size_t)d_stot);
+                std::vector<int> cur = d_sdisp;
+                for(const auto &pr : drops) {d_sbuf[(size_t)cur[(size_t)pr.first]++] = pr.second;}
+            } catch(...) {ok_loc = 0;}
+            MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!ok_all) {return false;}
+
+            MPI_Alltoall(d_scnt.data(), 1, MPI_INT, d_rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+            int d_rtot = 0;
+            for(int rk = 0; rk < n_ranks; rk++) {d_rdisp[(size_t)rk] = d_rtot; d_rtot += d_rcnt[(size_t)rk];}
+            try {d_rbuf.resize((size_t)d_rtot);} catch(...) {ok_loc = 0;}
+            MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!ok_all) {return false;}
+
+            MPI_Alltoallv(d_sbuf.empty() ? nullptr : d_sbuf.data(), d_scnt.data(), d_sdisp.data(), MPI_INT,
+                          d_rbuf.empty() ? nullptr : d_rbuf.data(), d_rcnt.data(), d_rdisp.data(), MPI_INT, MPI_COMM_WORLD);
+            for(int pos : d_rbuf) {
+                if(pos >= 0 && (size_t)pos < keep.size()) {keep[(size_t)pos] = 0u;}
+            }
+        }
     }
 
-    std::vector<int> rcnt((size_t)n_ranks, 0), rdisp((size_t)n_ranks, 0);
-    MPI_Alltoall(scnt.data(), 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
-    int rtot = 0;
-    for(int rk = 0; rk < n_ranks; rk++) {rdisp[(size_t)rk] = rtot; rtot += rcnt[(size_t)rk];}
-    std::vector<Key3> rbuf;
-    try {rbuf.resize((size_t)rtot);} catch(...) {ok_loc = 0;}
-    MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    if(!ok_all) {return true;}
-
-    std::vector<int> scnt_b((size_t)n_ranks), sdisp_b((size_t)n_ranks), rcnt_b((size_t)n_ranks), rdisp_b((size_t)n_ranks);
-    for(int rk = 0; rk < n_ranks; rk++) {
-        scnt_b[(size_t)rk]  = scnt[(size_t)rk]  * (int)sizeof(Key3);
-        sdisp_b[(size_t)rk] = sdisp[(size_t)rk] * (int)sizeof(Key3);
-        rcnt_b[(size_t)rk]  = rcnt[(size_t)rk]  * (int)sizeof(Key3);
-        rdisp_b[(size_t)rk] = rdisp[(size_t)rk] * (int)sizeof(Key3);
+    if(n_dropped_out > 0) {
+        size_t w = 0;
+        for(size_t q = 0; q < rows.size(); q++) {
+            if(keep[q]) {
+                if(w != q) {rows[w] = rows[q];}
+                w++;
+            }
+        }
+        rows.resize(w);
     }
-    MPI_Alltoallv(sbuf.empty() ? nullptr : sbuf.data(), scnt_b.data(), sdisp_b.data(), MPI_BYTE,
-                  rbuf.empty() ? nullptr : rbuf.data(), rcnt_b.data(), rdisp_b.data(), MPI_BYTE, MPI_COMM_WORLD);
-    std::sort(rbuf.begin(), rbuf.end(), key_less);
-    for(size_t k = 1; k < rbuf.size(); k++) {
-        if(key_eq(rbuf[k - 1], rbuf[k])) {dup_loc = 1; break;}
-    }
-    int dup_any = 0;
-    MPI_Allreduce(&dup_loc, &dup_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
-    return (dup_any != 0);
+    return true;
 }
 
 /* Rebuild dense O(1) slot_to_win_mem lookup from win_members (zeroed to -1). */
@@ -695,7 +904,7 @@ static inline void ml_dist_live_on_wakeup(int i)
 }
 
 /* Mark any members whose mass was zeroed by native physics (sink swallow, outflow, merge/split, wind)
- * BEFORE local rearrange or domain decomposition removes them (Claude R25 P1-A). */
+ * BEFORE local rearrange or domain decomposition removes them. */
 static inline void ml_dist_live_before_rearrange_or_decomp(void)
 {
     if(!g_dl_ctx.win_open || g_dl_ctx.win_members.empty()) {return;}
@@ -712,7 +921,9 @@ static inline void ml_dist_live_before_rearrange_or_decomp(void)
     }
 }
 
-/* Rebind win_members & slot_to_win_mem after local rearrange_particle_sequence(). */
+/* Rebind win_members & slot_to_win_mem after local rearrange_particle_sequence().
+ * Scans only live particles in win_b_cut; if a duplicate key appeared mid-window (e.g., wind spawn),
+ * aborts that individual member rather than overwriting or mis-binding. */
 static inline void ml_dist_live_after_local_rearrange(void)
 {
     if(!g_dl_ctx.win_open) {return;}
@@ -722,6 +933,7 @@ static inline void ml_dist_live_after_local_rearrange(void)
     }
     std::unordered_map<MlParticleKey, int32_t, DlKeyHash, DlKeyEq> kmap;
     kmap.reserve(g_dl_ctx.win_members.size() * 2u + 8u);
+    std::vector<int> match_cnt(g_dl_ctx.win_members.size(), 0);
     for(size_t q = 0; q < g_dl_ctx.win_members.size(); q++) {
         auto &m = g_dl_ctx.win_members[q];
         if(m.aborted || m.consumed) {m.idx = -1; continue;}
@@ -729,21 +941,26 @@ static inline void ml_dist_live_after_local_rearrange(void)
         MlParticleKey key{m.id, m.id_child, m.id_gen};
         kmap[key] = (int32_t)q;
     }
+    const int bc_w = g_dl_ctx.win_b_cut;
     for(int i = 0; i < NumPart; i++) {
+        if((int)P[i].TimeBin != bc_w || !((double)P[i].Mass > 0.0)) {continue;}
         MlParticleKey key{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number, (uint64_t)P[i].ID_generation};
         auto it = kmap.find(key);
         if(it != kmap.end()) {
-            auto &m = g_dl_ctx.win_members[(size_t)it->second];
-            if((double)P[i].Mass > 0.0) {
+            const size_t q = (size_t)it->second;
+            auto &m = g_dl_ctx.win_members[q];
+            match_cnt[q]++;
+            if(match_cnt[q] == 1) {
                 m.idx = i;
-            } else {
-                m.consumed = 1u;
+            } else if(match_cnt[q] == 2) {
+                m.aborted = 1u;
                 m.idx = -1;
-                g_dl_ctx.stat_members_consumed++;
+                g_dl_ctx.stat_midwin_aborts++;
             }
         }
     }
-    for(auto &m : g_dl_ctx.win_members) {
+    for(size_t q = 0; q < g_dl_ctx.win_members.size(); q++) {
+        auto &m = g_dl_ctx.win_members[q];
         if(!m.aborted && !m.consumed && m.idx < 0) {
             /* rearrange_particle_sequence only drops Mass <= 0 particles; record cleanly as consumed */
             m.consumed = 1u;
@@ -754,7 +971,7 @@ static inline void ml_dist_live_after_local_rearrange(void)
 }
 
 /* Migrate ID-keyed win_members across MPI ranks after domain_Decomposition() via O(N_promoted + NumPart)
- * hash-rendezvous MPI_Alltoallv (Claude R24 P1-2, Claude R25 P1-A). */
+ * hash-rendezvous MPI_Alltoallv. */
 static inline void ml_dist_live_after_domain_decomp(void)
 {
     if(!g_dl_ctx.win_open) {return;}
@@ -839,24 +1056,34 @@ static inline void ml_dist_live_after_domain_decomp(void)
                       bkt_owners.empty() ? nullptr : bkt_owners.data(), rcb.data(), rdb.data(), MPI_BYTE, MPI_COMM_WORLD);
     }
 
-    /* Step 3: Match bucket pods against bucket owners and route each pod directly to its new owner rank! */
+    /* Step 3: Match bucket pods against bucket owners; mark ambiguous duplicate keys as {-2, -2}
+     * so we never apply a residual to the wrong particle if a duplicate key was spawned mid-window. */
     std::unordered_map<MlParticleKey, std::pair<int, int>, DlKeyHash, DlKeyEq> omap;
     omap.reserve(bkt_owners.size() * 2u + 8u);
     for(const auto &ot : bkt_owners) {
-        omap[MlParticleKey{ot.id, ot.ch, ot.gn}] = {ot.owner_rank, ot.slot};
+        const MlParticleKey key{ot.id, ot.ch, ot.gn};
+        auto it = omap.find(key);
+        if(it == omap.end()) {
+            omap.emplace(key, std::make_pair(ot.owner_rank, ot.slot));
+        } else {
+            it->second = {-2, -2};
+        }
     }
     std::vector<int> f_scnt((size_t)n_ranks, 0), f_sdisp((size_t)n_ranks, 0);
     std::vector<int> dst_rk(bkt_pods.size(), -1);
     for(size_t q = 0; q < bkt_pods.size(); q++) {
         auto &pod = bkt_pods[q];
         auto it = omap.find(MlParticleKey{pod.id, pod.id_child, pod.id_gen});
-        if(it != omap.end()) {
+        if(it == omap.end()) {
+            /* Particle was consumed (Mass <= 0) during domain_Decomposition's internal rearrange_particle_sequence(1) */
+            g_dl_ctx.stat_members_consumed++;
+        } else if(it->second.first < 0) {
+            /* Ambiguous duplicate key appeared mid-window: cleanly abort this member */
+            g_dl_ctx.stat_midwin_aborts++;
+        } else {
             pod.idx = it->second.second;
             dst_rk[q] = it->second.first;
             f_scnt[(size_t)dst_rk[q]]++;
-        } else {
-            /* Particle was consumed (Mass <= 0) during domain_Decomposition's internal rearrange_particle_sequence(1) */
-            g_dl_ctx.stat_members_consumed++;
         }
     }
     int f_stot = 0;
@@ -887,7 +1114,7 @@ static inline void ml_dist_live_after_domain_decomp(void)
     dl_rebuild_slot_map_from_members();
 }
 
-/* Stage 4A Phase-2 Hook 1 (Post-Assign): called unconditionally at timestep.cc:727 AFTER BOTH
+/* Post-assign selective promotion vote: called unconditionally at timestep.cc AFTER BOTH
  * assigned_inplace and host paths + PM_Ti_endstep update, BEFORE process_wake_ups(). */
 static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open, bool cf_open,
                                                  bool drain_for_restart, int n_act, bool on_device,
@@ -1029,6 +1256,7 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
     /* Per-particle selective eligibility pass: eligible iff b_i < b_cut, !Tier-B, AND
      * get_physical_timestep_from_timebin(b_cut, i, P) <= dt_uncovered_min[k]! */
     const int b_targ_hi = std::max(b_min_occ, b_max_occ - 2);
+    const double sfr_to_code = (double)(UNIT_TIME_IN_YR / UNIT_MASS_IN_SOLAR);
     long long loc_stats[4] = {0, 0, 0, 0}; /* [n_elig, n_tot_lt_bcut, n_elig_btarg, n_tot_btarg] */
     double loc_mom[3] = {0.0, 0.0, 0.0};
     std::vector<DlSpliceRow> prom_rows;
@@ -1063,9 +1291,9 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                     nlt++;
                     const bool in_bt = (b <= bt_hi);
                     if(in_bt) {ntbt++;}
-                    if(dl_particle_has_tierb_event_dev(i, n_p, n_g, kp, kc)) {return;}
                     const double dt_bc = get_physical_timestep_from_timebin(bc_cur, i, const_cast<struct particle_data *>(kp));
-                    if(!(dt_bc > 0.0) || dt_bc > du[k]) {return;}
+                    if(!(dt_bc > 0.0) || !isfinite(du[k]) || !(dt_bc <= du[k])) {return;}
+                    if(dl_particle_has_tierb_event_dev(i, n_p, n_g, dt_bc, sfr_to_code, kp, kc)) {return;}
                     d_flag[k] = 1;
                     nel++;
                     if(in_bt) {nebt++;}
@@ -1166,15 +1394,15 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                 loc_stats[1]++;
                 const bool in_bt = (b <= b_targ_hi);
                 if(in_bt) {loc_stats[3]++;}
-                if(dl_particle_has_tierb_event_dev(i, NumPart, N_gas, P, CellP)) {continue;}
+                const double dt_bc = get_physical_timestep_from_timebin(b_cut, i, P);
+                if(!(dt_bc > 0.0) || !std::isfinite(h_uncov[k]) || !(dt_bc <= h_uncov[k])) {continue;}
+                if(dl_particle_has_tierb_event_dev(i, NumPart, N_gas, dt_bc, sfr_to_code, P, CellP)) {continue;}
 #ifdef GRAVITY_DEEP_ORBIT
                 if(ml_deep_orbit_is_inflight_member(i)) {continue;}
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
                 if(ml_fewbody_is_inflight_member(i)) {continue;}
 #endif
-                const double dt_bc = get_physical_timestep_from_timebin(b_cut, i, P);
-                if(!(dt_bc > 0.0) || dt_bc > h_uncov[k]) {continue;}
                 loc_stats[0]++;
                 if(in_bt) {loc_stats[2]++;}
                 const double vx = (double)P[i].Vel[0], vy = (double)P[i].Vel[1], vz = (double)P[i].Vel[2];
@@ -1252,11 +1480,26 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
         return false;
     }
 
-    /* Global duplicate-key guard BEFORE any mutation (Claude R25 P1-A) */
-    if(dl_has_global_duplicate_keys(prom_rows)) {
+    /* Global unique-key filter BEFORE any mutation: drops ONLY individual colliding keys
+     * (against other candidates OR existing particles in b_cut) rather than vetoing the whole window. */
+    long long n_dup_dropped = 0;
+    if(!dl_filter_unique_global_keys(prom_rows, b_cut, dl_use_gpu(), n_dup_dropped)) {
         g_dl_ctx.stat_dup_key_vetoes++;
         g_dl_ctx.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_clk).count();
         return false;
+    }
+    if(n_dup_dropped > 0) {
+        g_dl_ctx.stat_dup_key_vetoes += n_dup_dropped;
+        long long loc_kept[2] = {(long long)prom_rows.size(), 0};
+        for(const auto &r : prom_rows) {if(r.binold <= b_targ_hi) {loc_kept[1]++;}}
+        long long glob_kept[2] = {0, 0};
+        MPI_Allreduce(loc_kept, glob_kept, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        glob_stats[0] = glob_kept[0];
+        glob_stats[2] = glob_kept[1];
+        if(glob_stats[0] < 1LL) {
+            g_dl_ctx.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_clk).count();
+            return false;
+        }
     }
 
     /* Collective memory allocation & headroom check BEFORE mutating TimeBin or P[]! */
@@ -1335,6 +1578,7 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
     /* Update P[i].TimeBin = b_cut & P[i].dt_step = dti_cut on GPU (zero HBM3e faults!) or Host */
     if(n_prom > 0) {
         if(dl_use_gpu() && dl_ensure_act_bufs(n_prom)) {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
             std::vector<int> h_pidx((size_t)n_prom);
             for(int q = 0; q < n_prom; q++) {h_pidx[(size_t)q] = prom_rows[(size_t)q].idx;}
             const Kokkos::DefaultExecutionSpace ex{};
@@ -1422,9 +1666,9 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
 #endif
 }
 
-/* Hook 2: called right after do_first_halfstep_kick().
- * Rev 24/25/26 INVARIANT: NEVER override P[p].Vel (or ParticleVel / P.dp) to v_chord at t_0!
- * Computes (dx_res, dv_res) into win_members[] when use_ml is active; applied cleanly at t_1 close! */
+/* Opening-kick hook: called right after do_first_halfstep_kick().
+ * Never overrides P[p].Vel (or ParticleVel / P.dp) at t_0; stores optional (dx_res, dv_res)
+ * into win_members[] when use_ml is active and applies them cleanly at t_1 close. */
 static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool primary_window_active)
 {
     if(ss_mode != 1 || !g_dl_ctx.inited) {return;}
@@ -1432,7 +1676,7 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
     const int64_t ti_now = (int64_t)All.Ti_Current;
     const bool use_gpu = dl_use_gpu();
 
-    /* Branch A: LIVE Stage 4A window arming right after do_first_halfstep_kick() */
+    /* Branch A: live selective-promotion window arming right after do_first_halfstep_kick() */
     if(g_dl_ctx.win_open && !g_dl_ctx.win_armed && ti_now == g_dl_ctx.win_ti_beg) {
         g_dl_ctx.win_armed = true;
         const int s_idx = g_dl_ctx.win_jmp - 1;
@@ -1852,15 +2096,16 @@ static inline void ml_dist_live_close_due_windows(int ss_mode)
                     set_metric_coefficients(P[i].Pos, &(CellP[i].gr));
 #endif
                 }
-                /* Exact native boundary lifecycle AFTER applying Pos+=dx and Vel+=dv (Claude R24 P2-3) */
+                /* Exact native boundary lifecycle AFTER applying Pos+=dx and Vel+=dv */
                 apply_special_boundary_conditions_P(i, mi, 0, All.Ti_Current, P, CellP);
             }
             if(n_surv > 0) {
+                host_walk_shadow_update_indices(surv_idx.data(), n_surv);
                 gpu_particles_arena_invalidate();
                 gravity_note_set_positions(surv_idx.data(), n_surv);
                 gizmo_motion_bound_raise(surv_idx.data(), n_surv);
             }
-            /* Unconditional collective top-node flush BEFORE any t_1 gravity/hydro walk (Claude R24 P1-1, R25 P2-5) */
+            /* Unconditional collective top-node flush BEFORE any t_1 gravity/hydro walk */
             gravity_flush_pending_motion_bounds();
             double glob_max_dx_h = 0.0;
             MPI_Allreduce(&loc_max_dx_h, &glob_max_dx_h, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
@@ -2062,8 +2307,8 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
         js.audit_wins++;
         js.last_base_p95x = glob_p95[0];
         js.last_base_p95v = glob_p95[1];
-        /* Claude R24 P1-3: only enable ML residual when uncorrected base error ALSO stays within
-         * OOD fallback bounds (so any mid-window woken member never carries an uncertified blowup!). */
+        /* Only enable ML residual when uncorrected base error ALSO stays within OOD fallback bounds
+         * (so any mid-window woken member never carries an uncertified blowup). */
         const bool base_within_ood = (glob_p95[0] <= ML_DL_OOD_P95_X && glob_p95[1] <= ML_DL_OOD_P95_V);
         if(has_ml_any && base_within_ood) {
             if(!js.last_had_ml) {js.audit_fail = 0; js.last_had_ml = 1;}
@@ -2174,7 +2419,7 @@ static inline void ml_dist_live_finalize_and_report(void)
     if(ThisTask == 0 && (g_dl_ctx.stat_live_wins > 0 || g_dl_ctx.stat_shadow_audits > 0 || g_dl_ctx.stat_tierb_vetoes > 0)) {
         const double f_adm_sync = (g_dl_ctx.stat_f_adm_sync_den > 0)
             ? (100.0 * (double)g_dl_ctx.stat_f_adm_sync_num / (double)g_dl_ctx.stat_f_adm_sync_den) : 0.0;
-        printf("ML_DIST_FLOW_LIVE summary (Stage 4A Phase-2 Selective Promotion): live_wins=%lld ml_res_wins=%lld "
+        printf("ML_DIST_FLOW_LIVE summary (Selective Hierarchy Promotion): live_wins=%lld ml_res_wins=%lld "
                "promoted=%lld f_adm_sync=%.1f%% act_before=%lld act_after=%lld syncs_skipped=%lld syncs_removed=%lld "
                "max_jmp=%d cur_jmp=%d audits=%lld ood_stepdowns=%lld tierb_vetoes=%lld dup_vetoes=%lld "
                "wakeup_aborts=%lld consumed=%lld lost=%lld maxrank_oh=%.2f ms\n",

@@ -607,7 +607,7 @@ void find_timesteps(void)
                 bin = get_timestep_bin(ti_step);
 #ifdef ML_SUPERSTEP
                 if(!s4a_h_uncov.empty()) {
-                    const double u_tb = (double)ti_step * All.Timebase_interval;
+                    const double u_tb = get_physical_timestep_from_timebin(bin, i, P);
                     if(u_tb < s4a_h_uncov[(size_t)k_act]) {
                         s4a_h_uncov[(size_t)k_act] = u_tb;
                         s4a_h_uid[(size_t)k_act]   = (uint8_t)ML_TS_LIM_GLOBAL_CAP;
@@ -729,7 +729,7 @@ void find_timesteps(void)
                                        s4a_h_uncov.empty() ? nullptr : s4a_h_uncov.data(),
                                        s4a_h_uid.empty()   ? nullptr : s4a_h_uid.data());
     }
-    /* Stage 4A Phase-2: single unconditional post-assign selective promotion vote
+    /* Single unconditional post-assign selective promotion vote
      * (after BOTH assigned_inplace and host paths + PM_Ti_endstep update, before process_wake_ups). */
     ml_superstep_post_assign_dist_vote((int)n_steps, assigned_inplace, dt_displacement,
                                        s4a_d_uncov, s4a_h_uncov.empty() ? nullptr : s4a_h_uncov.data());
@@ -1148,9 +1148,9 @@ void process_wake_ups(void)
 		n++;
 		WokenParticles.push_back(idx_p);
 #ifdef ML_SUPERSTEP
-		/* Stage 4A Phase-2: O(1) abort hook AFTER drift_particle() and BEFORE do_the_kick().
-		 * Because Stage 4A never overrides P[p].Vel at t_0, native KDK rollback/completion
-		 * on the promoted schedule executes bit-identically with zero replay code. */
+		/* O(1) wakeup abort hook AFTER drift_particle() and BEFORE do_the_kick().
+		 * Because selective promotion never overrides P[p].Vel at t_0, native KDK
+		 * rollback/completion on the promoted schedule executes cleanly with zero replay. */
 		ml_superstep_on_dist_live_wakeup(idx_p);
 #endif
 
