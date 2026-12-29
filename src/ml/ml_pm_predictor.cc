@@ -236,6 +236,17 @@ struct PmCtx {
     double        last_aud_pot_p95   = 0.0;
     double        last_aud_tid_p95   = 0.0;
     double        overhead_ms_tot    = 0.0;
+
+    /* Synchronized post-gravity_tree tidal audit deferral (ensures 100% fresh tidal_tensorps) */
+    bool          deferred_tidal_audit = false;
+    bool          deferred_pass_fp     = false;
+    bool          deferred_is_shadow   = false;
+    bool          deferred_use_gpu     = false;
+    int           deferred_n_p         = 0;
+    double        deferred_tau         = 0.0;
+    double        deferred_sig_tidal   = 0.0;
+    PmMeshGeomSig deferred_geom{};
+    PmAuditMetrics deferred_am{};
 };
 
 static PmCtx g_pm;
@@ -586,7 +597,8 @@ static void pm_reset_all_anchors_internal(void)
     g_pm.sh_k              = 0;
     g_pm.audit_pending     = false;
     g_pm.audit_eval_failed = false;
-    g_pm.audit_is_shadow   = false;
+    g_pm.audit_is_shadow      = false;
+    g_pm.deferred_tidal_audit = false;
 }
 
 static void pm_poll_engine1_publish(void)
@@ -1080,8 +1092,10 @@ static bool pm_evaluate_all(bool write_to_P, bool use_neural, const std::vector<
 }
 
 /* Refresh anchors from current exact native P[].GravPM (+ PM_Potential + tidal_tensorpsPM),
- * and compute global RMS scales & native net-force diagnostic. */
-static void pm_refresh_anchors_from_native(double tau_now)
+ * and compute global RMS scales & native net-force diagnostic. When from_saved_prebg_a==true,
+ * read pre-background GravPM (and PM_Potential) from d_pred/h_pred saved prior to longrange.cc's
+ * analytic non-periodic background term, while reading tidal_tensorpsPM directly from P[]. */
+static void pm_refresh_anchors_from_native(double tau_now, bool from_saved_prebg_a = false)
 {
     const int n_p = NumPart;
     const bool use_gpu = pm_use_gpu();
@@ -1094,19 +1108,21 @@ static void pm_refresh_anchors_from_native(double tau_now)
         GIZMO_GPU_ENSURE_ALL_FRESH();
         const Kokkos::DefaultExecutionSpace ex{};
         struct particle_data *kp = P;
+        const PmPredRec *d_pr = g_pm.d_pred;
+        const bool use_saved = (from_saved_prebg_a && d_pr != nullptr && g_pm.d_pred_cap >= (size_t)n_p);
         double rm = 0.0, ra2 = 0.0, rf0 = 0.0, rf1 = 0.0, rf2 = 0.0, rph = 0.0, rph2 = 0.0, rt2 = 0.0;
         Kokkos::parallel_reduce("ml_pm_anc_upd_gpu", Kokkos::RangePolicy<>(ex, 0, n_p),
             KOKKOS_LAMBDA(const int i, double &sm, double &sa2, double &sf0, double &sf1, double &sf2,
                           double &sph, double &sph2, double &st2) {
                 const double m  = (double)kp[i].Mass;
-                const double ax = (double)kp[i].GravPM[0];
-                const double ay = (double)kp[i].GravPM[1];
-                const double az = (double)kp[i].GravPM[2];
+                const double ax = use_saved ? (double)d_pr[i].a[0] : (double)kp[i].GravPM[0];
+                const double ay = use_saved ? (double)d_pr[i].a[1] : (double)kp[i].GravPM[1];
+                const double az = use_saved ? (double)d_pr[i].a[2] : (double)kp[i].GravPM[2];
                 if(m > 0.0) {
                     sm += m; sa2 += m * (ax*ax + ay*ay + az*az);
                     sf0 += m * ax; sf1 += m * ay; sf2 += m * az;
 #ifdef EVALPOTENTIAL
-                    const double ph = (double)kp[i].PM_Potential;
+                    const double ph = use_saved ? (double)d_pr[i].phi : (double)kp[i].PM_Potential;
                     sph += m * ph; sph2 += m * ph * ph;
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
@@ -1121,7 +1137,8 @@ static void pm_refresh_anchors_from_native(double tau_now)
                     kp[i].GravPM_Jerk[1] = (float)((ay - (double)kp[i].GravPM_Anchor[1]) * inv_dtau);
                     kp[i].GravPM_Jerk[2] = (float)((az - (double)kp[i].GravPM_Anchor[2]) * inv_dtau);
 #ifdef EVALPOTENTIAL
-                    kp[i].PM_Pot_Rate = (float)(((double)kp[i].PM_Potential - (double)kp[i].PM_Pot_Anchor) * inv_dtau);
+                    const double ph_c = use_saved ? (double)d_pr[i].phi : (double)kp[i].PM_Potential;
+                    kp[i].PM_Pot_Rate = (float)((ph_c - (double)kp[i].PM_Pot_Anchor) * inv_dtau);
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
                     const double tc[6] = {
@@ -1143,7 +1160,7 @@ static void pm_refresh_anchors_from_native(double tau_now)
                 }
                 kp[i].GravPM_Anchor[0] = (float)ax; kp[i].GravPM_Anchor[1] = (float)ay; kp[i].GravPM_Anchor[2] = (float)az;
 #ifdef EVALPOTENTIAL
-                kp[i].PM_Pot_Anchor = (float)kp[i].PM_Potential;
+                kp[i].PM_Pot_Anchor = use_saved ? d_pr[i].phi : (float)kp[i].PM_Potential;
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
                 kp[i].tidal_PM_Anchor[0] = (float)kp[i].tidal_tensorpsPM[0][0]; kp[i].tidal_PM_Anchor[1] = (float)kp[i].tidal_tensorpsPM[1][1]; kp[i].tidal_PM_Anchor[2] = (float)kp[i].tidal_tensorpsPM[2][2];
@@ -1158,14 +1175,17 @@ static void pm_refresh_anchors_from_native(double tau_now)
         loc_rms[0] = rm; loc_rms[1] = ra2; loc_rms[2] = rf0; loc_rms[3] = rf1; loc_rms[4] = rf2;
         loc_rms[5] = rph; loc_rms[6] = rph2; loc_rms[7] = rt2;
     } else if(n_p > 0) {
+        const bool use_saved = (from_saved_prebg_a && g_pm.h_pred.size() >= (size_t)n_p);
         for(int i = 0; i < n_p; i++) {
             const double m  = (double)P[i].Mass;
-            const double ax = (double)P[i].GravPM[0], ay = (double)P[i].GravPM[1], az = (double)P[i].GravPM[2];
+            const double ax = use_saved ? (double)g_pm.h_pred[(size_t)i].a[0] : (double)P[i].GravPM[0];
+            const double ay = use_saved ? (double)g_pm.h_pred[(size_t)i].a[1] : (double)P[i].GravPM[1];
+            const double az = use_saved ? (double)g_pm.h_pred[(size_t)i].a[2] : (double)P[i].GravPM[2];
             if(m > 0.0) {
                 loc_rms[0] += m; loc_rms[1] += m * (ax*ax + ay*ay + az*az);
                 loc_rms[2] += m * ax; loc_rms[3] += m * ay; loc_rms[4] += m * az;
 #ifdef EVALPOTENTIAL
-                const double ph = (double)P[i].PM_Potential;
+                const double ph = use_saved ? (double)g_pm.h_pred[(size_t)i].phi : (double)P[i].PM_Potential;
                 loc_rms[5] += m * ph; loc_rms[6] += m * ph * ph;
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
@@ -1180,7 +1200,8 @@ static void pm_refresh_anchors_from_native(double tau_now)
                 P[i].GravPM_Jerk[1] = (float)((ay - (double)P[i].GravPM_Anchor[1]) * inv_dtau);
                 P[i].GravPM_Jerk[2] = (float)((az - (double)P[i].GravPM_Anchor[2]) * inv_dtau);
 #ifdef EVALPOTENTIAL
-                P[i].PM_Pot_Rate = (float)(((double)P[i].PM_Potential - (double)P[i].PM_Pot_Anchor) * inv_dtau);
+                const double ph_c = use_saved ? (double)g_pm.h_pred[(size_t)i].phi : (double)P[i].PM_Potential;
+                P[i].PM_Pot_Rate = (float)((ph_c - (double)P[i].PM_Pot_Anchor) * inv_dtau);
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
                 const double tc[6] = {
@@ -1202,7 +1223,7 @@ static void pm_refresh_anchors_from_native(double tau_now)
             }
             P[i].GravPM_Anchor[0] = (float)ax; P[i].GravPM_Anchor[1] = (float)ay; P[i].GravPM_Anchor[2] = (float)az;
 #ifdef EVALPOTENTIAL
-            P[i].PM_Pot_Anchor = (float)P[i].PM_Potential;
+            P[i].PM_Pot_Anchor = use_saved ? g_pm.h_pred[(size_t)i].phi : (float)P[i].PM_Potential;
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
             P[i].tidal_PM_Anchor[0] = (float)P[i].tidal_tensorpsPM[0][0]; P[i].tidal_PM_Anchor[1] = (float)P[i].tidal_tensorpsPM[1][1]; P[i].tidal_PM_Anchor[2] = (float)P[i].tidal_tensorpsPM[2][2];
@@ -1235,11 +1256,14 @@ static void pm_refresh_anchors_from_native(double tau_now)
     g_pm.anchor_level = have_dtau ? 2 : 1;
 }
 
-/* Audit pre-evaluated prediction (d_pred/h_pred) against exact native P[].GravPM (+ pot + tidal)
- * across 100% of particles, returning true iff ALL Rev 13 dual-RMS + 99.9% tail + weak-field + work + net-force gates pass! */
-static bool pm_run_full_audit(PmAuditMetrics &am)
+/* Audit pre-evaluated force + potential prediction (d_pred/h_pred) against exact pre-background
+ * native P[].GravPM (+ PM_Potential) across 100% of particles. When COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+ * is defined, tidal tensor audit runs synchronously after gravity_tree() in ml_pm_after_gravtree()
+ * so active particles use 100% fresh P[i].tidal_tensorps (never stale pre-tree tensors). */
+static bool pm_run_force_pot_audit(PmAuditMetrics &am, double &sig_tidal_out)
 {
     am = PmAuditMetrics{};
+    sig_tidal_out = 0.0;
     const int n_p = NumPart;
     const bool use_gpu = pm_use_gpu();
 
@@ -1308,31 +1332,30 @@ static bool pm_run_full_audit(PmAuditMetrics &am)
     const double sig_phi   = (m_tot > 0.0) ? sqrt(std::max(0.0, glob_nat[9] / m_tot - mean_p * mean_p)) : 0.0;
     const double sig_p_eff = std::max(sig_phi, 1.0e-30);
     const double sig_tidal = (m_tot > 0.0) ? sqrt(std::max(0.0, glob_nat[10] / m_tot)) : 0.0;
-    const double sig_t_eff = std::max(sig_tidal, 1.0e-30);
+    sig_tidal_out = sig_tidal;
 
     const double dfn0 = glob_nat[5] - glob_nat[2], dfn1 = glob_nat[6] - glob_nat[3], dfn2 = glob_nat[7] - glob_nat[4];
     const double net_force_drift = (m_tot > 0.0 && !zero_a)
                                  ? (sqrt(dfn0*dfn0 + dfn1*dfn1 + dfn2*dfn2) / (m_tot * a_rms_eff))
                                  : 0.0;
 
-    /* Step 2: 100% particle error histograms (a_rms, weak_rel, pot, tidal) + exact max + work rate */
-    long long loc_h[4 * ML_PM_HIST_BINS] = {0}; /* 0=a_rms, 1=weak_rel, 2=pot, 3=tidal */
-    double loc_max[3]  = {0.0, 0.0, 0.0}; /* max_a, max_pot, max_tidal */
-    double loc_work[2] = {0.0, 0.0};      /* sum m*(da.v), sum m*|a|*|v| */
+    /* Step 2: 100% particle error histograms (a_rms, weak_rel, pot) + exact max + work rate */
+    long long loc_h[3 * ML_PM_HIST_BINS] = {0}; /* 0=a_rms, 1=weak_rel, 2=pot */
+    double loc_max[2]  = {0.0, 0.0}; /* max_a, max_pot */
+    double loc_work[2] = {0.0, 0.0}; /* sum m*(da.v), sum m*|a|*|v| */
 
     if(n_p > 0 && use_gpu) {
         const Kokkos::DefaultExecutionSpace ex{};
         int *dh0 = g_pm.d_hist + 0 * ML_PM_HIST_BINS;
         int *dh1 = g_pm.d_hist + 1 * ML_PM_HIST_BINS;
         int *dh3 = g_pm.d_hist + 3 * ML_PM_HIST_BINS;
-        int *dh4 = g_pm.d_hist + 4 * ML_PM_HIST_BINS;
         Kokkos::parallel_for("ml_pm_zaud", Kokkos::RangePolicy<>(ex, 0, ML_PM_HIST_BINS),
-            KOKKOS_LAMBDA(const int b) {dh0[b] = 0; dh1[b] = 0; dh3[b] = 0; dh4[b] = 0;});
+            KOKKOS_LAMBDA(const int b) {dh0[b] = 0; dh1[b] = 0; dh3[b] = 0;});
         const struct particle_data *kp = P;
         const PmPredRec *d_pr = g_pm.d_pred;
-        double mx_a = 0.0, mx_p = 0.0, mx_t = 0.0, wk_num = 0.0, wk_den = 0.0;
+        double mx_a = 0.0, mx_p = 0.0, wk_num = 0.0, wk_den = 0.0;
         Kokkos::parallel_reduce("ml_pm_aud_eval", Kokkos::RangePolicy<>(ex, 0, n_p),
-            KOKKOS_LAMBDA(const int i, double &rma, double &rmp, double &rmt, double &rwn, double &rwd) {
+            KOKKOS_LAMBDA(const int i, double &rma, double &rmp, double &rwn, double &rwd) {
                 const double m = (double)kp[i].Mass;
                 if(!(m > 0.0)) {return;}
                 const double ax = (double)kp[i].GravPM[0], ay = (double)kp[i].GravPM[1], az = (double)kp[i].GravPM[2];
@@ -1356,39 +1379,20 @@ static bool pm_run_full_audit(PmAuditMetrics &am)
                 Kokkos::atomic_inc(&dh3[pm_hist_bin(ep)]);
                 if(ep > rmp) {rmp = ep;}
 #endif
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-                const double dt0 = (double)d_pr[i].t[0] - (double)kp[i].tidal_tensorpsPM[0][0];
-                const double dt1 = (double)d_pr[i].t[1] - (double)kp[i].tidal_tensorpsPM[1][1];
-                const double dt2 = (double)d_pr[i].t[2] - (double)kp[i].tidal_tensorpsPM[2][2];
-                const double dt3 = (double)d_pr[i].t[3] - (double)kp[i].tidal_tensorpsPM[0][1];
-                const double dt4 = (double)d_pr[i].t[4] - (double)kp[i].tidal_tensorpsPM[0][2];
-                const double dt5 = (double)d_pr[i].t[5] - (double)kp[i].tidal_tensorpsPM[1][2];
-                /* Normalize PM tidal error by max(sig_t_PM, |tidal_tensorps_total|) since tidal_tensorpsPM
-                 * adds directly to tidal_tensorps (gravtree.cc:1190): protects PM-dominated IGM while
-                 * measuring true total-tidal accuracy inside tree-dominated collapsed halos. */
-                const double tt0 = (double)kp[i].tidal_tensorps[0][0], tt1 = (double)kp[i].tidal_tensorps[1][1], tt2 = (double)kp[i].tidal_tensorps[2][2];
-                const double tt3 = (double)kp[i].tidal_tensorps[0][1], tt4 = (double)kp[i].tidal_tensorps[0][2], tt5 = (double)kp[i].tidal_tensorps[1][2];
-                const double t_tot_f = sqrt(tt0*tt0 + tt1*tt1 + tt2*tt2 + 2.0*(tt3*tt3 + tt4*tt4 + tt5*tt5));
-                const double t_den   = (t_tot_f > sig_t_eff) ? t_tot_f : sig_t_eff;
-                const double et = sqrt(dt0*dt0 + dt1*dt1 + dt2*dt2 + 2.0*(dt3*dt3 + dt4*dt4 + dt5*dt5)) / t_den;
-                Kokkos::atomic_inc(&dh4[pm_hist_bin(et)]);
-                if(et > rmt) {rmt = et;}
-#endif
             },
-            Kokkos::Max<double>(mx_a), Kokkos::Max<double>(mx_p), Kokkos::Max<double>(mx_t),
+            Kokkos::Max<double>(mx_a), Kokkos::Max<double>(mx_p),
             Kokkos::Sum<double>(wk_num), Kokkos::Sum<double>(wk_den));
-        int h_tmp[5 * ML_PM_HIST_BINS];
+        int h_tmp[4 * ML_PM_HIST_BINS];
         Kokkos::deep_copy(ex,
-            Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_tmp, (size_t)(5 * ML_PM_HIST_BINS)),
-            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_pm.d_hist, (size_t)(5 * ML_PM_HIST_BINS)));
+            Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_tmp, (size_t)(4 * ML_PM_HIST_BINS)),
+            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_pm.d_hist, (size_t)(4 * ML_PM_HIST_BINS)));
         ex.fence("ml_pm_aud_d2h");
         for(int b = 0; b < ML_PM_HIST_BINS; b++) {
             loc_h[0 * ML_PM_HIST_BINS + b] = (long long)h_tmp[0 * ML_PM_HIST_BINS + b];
             loc_h[1 * ML_PM_HIST_BINS + b] = (long long)h_tmp[1 * ML_PM_HIST_BINS + b];
             loc_h[2 * ML_PM_HIST_BINS + b] = (long long)h_tmp[3 * ML_PM_HIST_BINS + b];
-            loc_h[3 * ML_PM_HIST_BINS + b] = (long long)h_tmp[4 * ML_PM_HIST_BINS + b];
         }
-        loc_max[0] = mx_a; loc_max[1] = mx_p; loc_max[2] = mx_t;
+        loc_max[0] = mx_a; loc_max[1] = mx_p;
         loc_work[0] = wk_num; loc_work[1] = wk_den;
     } else if(n_p > 0) {
         for(int i = 0; i < n_p; i++) {
@@ -1414,28 +1418,13 @@ static bool pm_run_full_audit(PmAuditMetrics &am)
             loc_h[2 * ML_PM_HIST_BINS + pm_hist_bin(ep)]++;
             if(ep > loc_max[1]) {loc_max[1] = ep;}
 #endif
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-            const double dt0 = (double)g_pm.h_pred[(size_t)i].t[0] - (double)P[i].tidal_tensorpsPM[0][0];
-            const double dt1 = (double)g_pm.h_pred[(size_t)i].t[1] - (double)P[i].tidal_tensorpsPM[1][1];
-            const double dt2 = (double)g_pm.h_pred[(size_t)i].t[2] - (double)P[i].tidal_tensorpsPM[2][2];
-            const double dt3 = (double)g_pm.h_pred[(size_t)i].t[3] - (double)P[i].tidal_tensorpsPM[0][1];
-            const double dt4 = (double)g_pm.h_pred[(size_t)i].t[4] - (double)P[i].tidal_tensorpsPM[0][2];
-            const double dt5 = (double)g_pm.h_pred[(size_t)i].t[5] - (double)P[i].tidal_tensorpsPM[1][2];
-            const double tt0 = (double)P[i].tidal_tensorps[0][0], tt1 = (double)P[i].tidal_tensorps[1][1], tt2 = (double)P[i].tidal_tensorps[2][2];
-            const double tt3 = (double)P[i].tidal_tensorps[0][1], tt4 = (double)P[i].tidal_tensorps[0][2], tt5 = (double)P[i].tidal_tensorps[1][2];
-            const double t_tot_f = sqrt(tt0*tt0 + tt1*tt1 + tt2*tt2 + 2.0*(tt3*tt3 + tt4*tt4 + tt5*tt5));
-            const double t_den   = (t_tot_f > sig_t_eff) ? t_tot_f : sig_t_eff;
-            const double et = sqrt(dt0*dt0 + dt1*dt1 + dt2*dt2 + 2.0*(dt3*dt3 + dt4*dt4 + dt5*dt5)) / t_den;
-            loc_h[3 * ML_PM_HIST_BINS + pm_hist_bin(et)]++;
-            if(et > loc_max[2]) {loc_max[2] = et;}
-#endif
         }
     }
 
-    long long glob_h[4 * ML_PM_HIST_BINS] = {0};
-    double glob_max[3] = {0.0, 0.0, 0.0}, glob_work[2] = {0.0, 0.0};
-    MPI_Allreduce(loc_h, glob_h, 4 * ML_PM_HIST_BINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(loc_max, glob_max, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    long long glob_h[3 * ML_PM_HIST_BINS] = {0};
+    double glob_max[2] = {0.0, 0.0}, glob_work[2] = {0.0, 0.0};
+    MPI_Allreduce(loc_h, glob_h, 3 * ML_PM_HIST_BINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(loc_max, glob_max, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     MPI_Allreduce(loc_work, glob_work, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 
     am.p95      = pm_hist_upper_quantile(glob_h + 0 * ML_PM_HIST_BINS, 0.95);
@@ -1465,14 +1454,94 @@ static bool pm_run_full_audit(PmAuditMetrics &am)
         if(!(am.pot_p95 <= ML_PM_GATE_POT_P95)) {pass = false;}
     }
 #endif
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-    if(sig_tidal > 1.0e-30) {
-        am.tid_p95 = pm_hist_upper_quantile(glob_h + 3 * ML_PM_HIST_BINS, 0.95);
-        if(!(am.tid_p95 <= ML_PM_GATE_TIDAL_P95)) {pass = false;}
-    }
-#endif
     return pass;
 }
+
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+/* Synchronized post-gravity_tree tidal audit: active particles whose tree walk just ran use
+ * 100% fresh |P[i].tidal_tensorps|_F as denominator floor; inactive/skipped particles use sig_t_eff
+ * (fresh PM tidal RMS) so stale pre-tree tidal tensors are NEVER read. */
+static bool pm_run_synced_tidal_audit(double sig_tidal, bool use_gpu, double &tid_p95_out)
+{
+    tid_p95_out = 0.0;
+    if(!(sig_tidal > 1.0e-30)) {return true;}
+    const double sig_t_eff = sig_tidal;
+    const int n_p = NumPart;
+    uint64_t active_bins_mask = 0ULL;
+    for(int b = 0; b < TIMEBINS && b < 64; b++) {
+        if(TimeBinActive[b]) {active_bins_mask |= (1ULL << b);}
+    }
+
+    long long loc_ht[ML_PM_HIST_BINS] = {0};
+    if(n_p > 0 && use_gpu && g_pm.d_pred != nullptr && g_pm.d_pred_cap >= (size_t)n_p && g_pm.d_hist != nullptr) {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        const Kokkos::DefaultExecutionSpace ex{};
+        int *dh4 = g_pm.d_hist + 4 * ML_PM_HIST_BINS;
+        Kokkos::parallel_for("ml_pm_ztid", Kokkos::RangePolicy<>(ex, 0, ML_PM_HIST_BINS),
+            KOKKOS_LAMBDA(const int b) {dh4[b] = 0;});
+        const struct particle_data *kp = P;
+        const PmPredRec *d_pr = g_pm.d_pred;
+        Kokkos::parallel_for("ml_pm_aud_tid_gpu", Kokkos::RangePolicy<>(ex, 0, n_p),
+            KOKKOS_LAMBDA(const int i) {
+                if(!(kp[i].Mass > 0.0)) {return;}
+                const double dt0 = (double)d_pr[i].t[0] - (double)kp[i].tidal_tensorpsPM[0][0];
+                const double dt1 = (double)d_pr[i].t[1] - (double)kp[i].tidal_tensorpsPM[1][1];
+                const double dt2 = (double)d_pr[i].t[2] - (double)kp[i].tidal_tensorpsPM[2][2];
+                const double dt3 = (double)d_pr[i].t[3] - (double)kp[i].tidal_tensorpsPM[0][1];
+                const double dt4 = (double)d_pr[i].t[4] - (double)kp[i].tidal_tensorpsPM[0][2];
+                const double dt5 = (double)d_pr[i].t[5] - (double)kp[i].tidal_tensorpsPM[1][2];
+                const int tb = (int)kp[i].TimeBin;
+                bool fresh_tot = (tb >= 0 && tb < TIMEBINS && tb < 64 && (((active_bins_mask >> tb) & 1ULL) != 0ULL));
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+                if(kp[i].time_since_last_treeforce > 0) {fresh_tot = false;}
+#endif
+                double t_den = sig_t_eff;
+                if(fresh_tot) {
+                    const double tt0 = (double)kp[i].tidal_tensorps[0][0], tt1 = (double)kp[i].tidal_tensorps[1][1], tt2 = (double)kp[i].tidal_tensorps[2][2];
+                    const double tt3 = (double)kp[i].tidal_tensorps[0][1], tt4 = (double)kp[i].tidal_tensorps[0][2], tt5 = (double)kp[i].tidal_tensorps[1][2];
+                    const double t_tot_f = sqrt(tt0*tt0 + tt1*tt1 + tt2*tt2 + 2.0*(tt3*tt3 + tt4*tt4 + tt5*tt5));
+                    if(t_tot_f > t_den) {t_den = t_tot_f;}
+                }
+                const double et = sqrt(dt0*dt0 + dt1*dt1 + dt2*dt2 + 2.0*(dt3*dt3 + dt4*dt4 + dt5*dt5)) / t_den;
+                Kokkos::atomic_inc(&dh4[pm_hist_bin(et)]);
+            });
+        int h_tmp[ML_PM_HIST_BINS];
+        Kokkos::deep_copy(ex,
+            Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_tmp, (size_t)ML_PM_HIST_BINS),
+            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dh4, (size_t)ML_PM_HIST_BINS));
+        ex.fence("ml_pm_aud_tid_d2h");
+        for(int b = 0; b < ML_PM_HIST_BINS; b++) {loc_ht[b] = (long long)h_tmp[b];}
+    } else if(n_p > 0 && g_pm.h_pred.size() >= (size_t)n_p) {
+        for(int i = 0; i < n_p; i++) {
+            if(!(P[i].Mass > 0.0)) {continue;}
+            const double dt0 = (double)g_pm.h_pred[(size_t)i].t[0] - (double)P[i].tidal_tensorpsPM[0][0];
+            const double dt1 = (double)g_pm.h_pred[(size_t)i].t[1] - (double)P[i].tidal_tensorpsPM[1][1];
+            const double dt2 = (double)g_pm.h_pred[(size_t)i].t[2] - (double)P[i].tidal_tensorpsPM[2][2];
+            const double dt3 = (double)g_pm.h_pred[(size_t)i].t[3] - (double)P[i].tidal_tensorpsPM[0][1];
+            const double dt4 = (double)g_pm.h_pred[(size_t)i].t[4] - (double)P[i].tidal_tensorpsPM[0][2];
+            const double dt5 = (double)g_pm.h_pred[(size_t)i].t[5] - (double)P[i].tidal_tensorpsPM[1][2];
+            const int tb = (int)P[i].TimeBin;
+            bool fresh_tot = (tb >= 0 && tb < TIMEBINS && tb < 64 && (((active_bins_mask >> tb) & 1ULL) != 0ULL));
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+            if(P[i].time_since_last_treeforce > 0) {fresh_tot = false;}
+#endif
+            double t_den = sig_t_eff;
+            if(fresh_tot) {
+                const double tt0 = (double)P[i].tidal_tensorps[0][0], tt1 = (double)P[i].tidal_tensorps[1][1], tt2 = (double)P[i].tidal_tensorps[2][2];
+                const double tt3 = (double)P[i].tidal_tensorps[0][1], tt4 = (double)P[i].tidal_tensorps[0][2], tt5 = (double)P[i].tidal_tensorps[1][2];
+                const double t_tot_f = sqrt(tt0*tt0 + tt1*tt1 + tt2*tt2 + 2.0*(tt3*tt3 + tt4*tt4 + tt5*tt5));
+                if(t_tot_f > t_den) {t_den = t_tot_f;}
+            }
+            const double et = sqrt(dt0*dt0 + dt1*dt1 + dt2*dt2 + 2.0*(dt3*dt3 + dt4*dt4 + dt5*dt5)) / t_den;
+            loc_ht[pm_hist_bin(et)]++;
+        }
+    }
+    long long glob_ht[ML_PM_HIST_BINS] = {0};
+    MPI_Allreduce(loc_ht, glob_ht, ML_PM_HIST_BINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    tid_p95_out = pm_hist_upper_quantile(glob_ht, 0.95);
+    return (tid_p95_out <= ML_PM_GATE_TIDAL_P95);
+}
+#endif
 
 /* Sample live residuals on audit ticks and submit idle-GPU Engine 1 job (mode == 3) */
 static void pm_capture_and_submit_training(double dtau)
@@ -1727,6 +1796,137 @@ static void pm_capture_and_submit_training(double dtau)
     }
 }
 
+/* Helper: complete audit state transition + optional anchor refresh (called either immediately
+ * in ml_pm_after_native() when tidal tensor is not compiled, or synchronously in ml_pm_after_gravtree()
+ * right after gravity_tree() completes so tidal_tensorps is 100% fresh). */
+static void pm_finish_audit_transition(const PmAuditMetrics &am, bool pass, bool is_shadow,
+                                       double tau_now, const PmMeshGeomSig &cur_geom,
+                                       bool from_saved_prebg_a)
+{
+    g_pm.last_aud_p95      = am.p95;
+    g_pm.last_aud_p99      = am.p99;
+    g_pm.last_aud_p999     = am.p999;
+    g_pm.last_aud_weak_p99 = am.weak_p99;
+    g_pm.last_aud_max      = am.emax;
+    g_pm.last_aud_work     = am.work;
+    g_pm.last_aud_fnet     = am.fnet;
+    g_pm.last_aud_pot_p95  = am.pot_p95;
+    g_pm.last_aud_tid_p95  = am.tid_p95;
+    if(pass) {g_pm.n_audit_pass++;} else {g_pm.n_audit_fail++;}
+
+    const bool approaching_gate =
+        (am.p95 > 0.5 * ML_PM_GATE_P95_RMS) || (am.p99 > 0.5 * ML_PM_GATE_P99_RMS) ||
+        (am.p999 > 0.5 * ML_PM_GATE_P999_RMS) || (am.emax > 0.5 * ML_PM_GATE_MAX_RMS) ||
+        (am.weak_p99 > 0.5 * ML_PM_GATE_WEAK_P99) || (am.work > 0.5 * ML_PM_GATE_WORK) ||
+        (am.fnet > 0.5 * ML_PM_GATE_NETFORCE) || (am.pot_p95 > 0.5 * ML_PM_GATE_POT_P95) ||
+        (am.tid_p95 > 0.5 * ML_PM_GATE_TIDAL_P95);
+
+    if(is_shadow) {
+        g_pm.n_shadow_audits++;
+        g_pm.sh_k++;
+        if(g_pm.audit_dtau > g_pm.sh_dtau_max)         {g_pm.sh_dtau_max = g_pm.audit_dtau;}
+        if(g_pm.audit_disp_p99 > g_pm.sh_disp_p99_max) {g_pm.sh_disp_p99_max = g_pm.audit_disp_p99;}
+        if(!pass) {g_pm.sh_all_pass = false;}
+
+        if(!g_pm.sh_all_pass || g_pm.sh_k >= g_pm.sh_target_k) {
+            if(g_pm.sh_all_pass && g_pm.sh_k >= g_pm.sh_target_k) {
+                g_pm.cert_valid        = true;
+                g_pm.cert_k_pm         = g_pm.sh_target_k;
+                g_pm.cert_gen          = g_pm.sh_gen;
+                g_pm.cert_params       = g_pm.sh_params;
+                g_pm.cert_geom         = cur_geom;
+                g_pm.cert_dtau_max     = g_pm.sh_dtau_max;
+                g_pm.cert_disp_p99_max = g_pm.sh_disp_p99_max;
+                for(int q = 0; q < ML_PM_OUT_DIM; q++) {g_pm.cert_y_scale[q] = g_pm.sh_y_scale[q];}
+                g_pm.live_k         = 0;
+                g_pm.live_wins_at_k = 0;
+                g_pm.climb_backoff  = 1;
+                if(ThisTask == 0) {
+                    printf("ML_PM_PREDICTOR CERT_PASS: mode=%d K_pm=%d gen=%llu p95=%.4f p99=%.4f p999=%.4f weak_p99=%.4f max=%.4f work=%.4f fnet=%.4f pot=%.4f tid=%.4f disp_p99=%.4e\n",
+                           g_pm.mode, g_pm.cert_k_pm, (unsigned long long)g_pm.cert_gen,
+                           am.p95, am.p99, am.p999, am.weak_p99, am.emax, am.work, am.fnet, am.pot_p95, am.tid_p95, g_pm.cert_disp_p99_max);
+                    fflush(stdout);
+                }
+            } else {
+                if(ThisTask == 0) {
+                    printf("ML_PM_PREDICTOR SHADOW_FAIL: mode=%d K_cand=%d tick=%d/%d gen=%llu p95=%.4f p99=%.4f p999=%.4f weak_p99=%.4f max=%.4f work=%.4f fnet=%.4f pot=%.4f tid=%.4f\n",
+                           g_pm.mode, g_pm.sh_target_k, g_pm.sh_k, g_pm.sh_target_k,
+                           (unsigned long long)g_pm.sh_gen, am.p95, am.p99, am.p999, am.weak_p99, am.emax, am.work, am.fnet, am.pot_p95, am.tid_p95);
+                    fflush(stdout);
+                }
+                if(g_pm.sh_is_climb && g_pm.cert_valid) {
+                    g_pm.live_wins_at_k = 0;
+                    g_pm.climb_backoff  = std::min(32, g_pm.climb_backoff * 2);
+                }
+                if(!g_pm.cert_valid) {g_pm.cooldown_calls = 4;}
+            }
+            g_pm.sh_active   = false;
+            g_pm.sh_is_climb = false;
+            g_pm.sh_k        = 0;
+            pm_refresh_anchors_from_native(tau_now, from_saved_prebg_a);
+        }
+    } else {
+        g_pm.n_window_audits++;
+        g_pm.live_k = 0;
+        if(pass) {
+            g_pm.live_wins_at_k++;
+            pm_refresh_anchors_from_native(tau_now, from_saved_prebg_a);
+            uint64_t lat_gen = 0ULL;
+            std::vector<double> tmp_p;
+            double tmp_y[ML_PM_OUT_DIM];
+            const bool has_lat = pm_load_neural_params(tmp_p, tmp_y, lat_gen);
+            const int min_wins_climb = (g_pm.cert_k_pm >= 8) ? std::max(2, g_pm.climb_backoff) : g_pm.climb_backoff;
+            const bool want_climb    = (g_pm.live_wins_at_k >= min_wins_climb && g_pm.cert_k_pm < ML_PM_MAX_K && g_pm.cooldown_calls <= 0);
+            const bool new_gen_ready = (g_pm.mode == 3 && has_lat && lat_gen != g_pm.cert_gen &&
+                                        (g_pm.cert_gen == 0ULL || want_climb || approaching_gate));
+            if(new_gen_ready || want_climb) {
+                g_pm.sh_active       = true;
+                g_pm.sh_is_climb     = want_climb;
+                g_pm.sh_target_k     = want_climb ? std::min(ML_PM_MAX_K, g_pm.cert_k_pm * 2) : g_pm.cert_k_pm;
+                g_pm.sh_k            = 0;
+                g_pm.sh_all_pass     = true;
+                if(has_lat) {
+                    g_pm.sh_gen    = lat_gen;
+                    g_pm.sh_params = tmp_p;
+                    for(int q = 0; q < ML_PM_OUT_DIM; q++) {g_pm.sh_y_scale[q] = tmp_y[q];}
+                } else {
+                    g_pm.sh_gen    = g_pm.cert_gen;
+                    g_pm.sh_params = g_pm.cert_params;
+                    for(int q = 0; q < ML_PM_OUT_DIM; q++) {g_pm.sh_y_scale[q] = g_pm.cert_y_scale[q];}
+                }
+                g_pm.sh_dtau_max     = 0.0;
+                g_pm.sh_disp_p99_max = 0.0;
+            }
+        } else {
+            if(ThisTask == 0) {
+                printf("ML_PM_PREDICTOR WINDOW_AUDIT_FAIL: mode=%d K_pm=%d gen=%llu p95=%.4f p99=%.4f p999=%.4f weak_p99=%.4f max=%.4f work=%.4f fnet=%.4f pot=%.4f tid=%.4f -> step-down\n",
+                       g_pm.mode, g_pm.cert_k_pm, (unsigned long long)g_pm.cert_gen,
+                       am.p95, am.p99, am.p999, am.weak_p99, am.emax, am.work, am.fnet, am.pot_p95, am.tid_p95);
+                fflush(stdout);
+            }
+            const int next_k = (g_pm.cert_k_pm > 2) ? (g_pm.cert_k_pm / 2) : 1;
+            g_pm.cert_valid      = false;
+            g_pm.cert_k_pm       = next_k;
+            g_pm.live_wins_at_k  = 0;
+            g_pm.climb_backoff   = std::min(32, g_pm.climb_backoff * 2);
+            g_pm.cooldown_calls  = (next_k <= 1) ? 4 : 0;
+            pm_refresh_anchors_from_native(tau_now, from_saved_prebg_a);
+            if(next_k >= 2) {
+                g_pm.sh_active       = true;
+                g_pm.sh_is_climb     = false;
+                g_pm.sh_target_k     = next_k;
+                g_pm.sh_k            = 0;
+                g_pm.sh_all_pass     = true;
+                g_pm.sh_gen          = g_pm.cert_gen;
+                g_pm.sh_params       = g_pm.cert_params;
+                for(int q = 0; q < ML_PM_OUT_DIM; q++) {g_pm.sh_y_scale[q] = g_pm.cert_y_scale[q];}
+                g_pm.sh_dtau_max     = 0.0;
+                g_pm.sh_disp_p99_max = 0.0;
+            }
+        }
+    }
+}
+
 } /* anonymous namespace */
 
 bool ml_pm_init(void)
@@ -1805,9 +2005,10 @@ bool ml_pm_before_native(void)
     if(!g_pm.inited) {(void)ml_pm_init();}
     const auto t0 = std::chrono::steady_clock::now();
     g_pm.n_calls_total++;
-    g_pm.audit_pending     = false;
-    g_pm.audit_eval_failed = false;
-    g_pm.audit_is_shadow   = false;
+    g_pm.audit_pending        = false;
+    g_pm.audit_eval_failed    = false;
+    g_pm.audit_is_shadow      = false;
+    g_pm.deferred_tidal_audit = false;
 
     pm_poll_engine1_publish();
 
@@ -1944,142 +2145,64 @@ void ml_pm_after_native(void)
     /* Run FREE 100% audit if predictor was pre-evaluated before native PM */
     if(g_pm.audit_pending) {
         PmAuditMetrics am{};
-        const bool pass = pm_run_full_audit(am);
-        g_pm.last_aud_p95      = am.p95;
-        g_pm.last_aud_p99      = am.p99;
-        g_pm.last_aud_p999     = am.p999;
-        g_pm.last_aud_weak_p99 = am.weak_p99;
-        g_pm.last_aud_max      = am.emax;
-        g_pm.last_aud_work     = am.work;
-        g_pm.last_aud_fnet     = am.fnet;
-        g_pm.last_aud_pot_p95  = am.pot_p95;
-        g_pm.last_aud_tid_p95  = am.tid_p95;
-        if(pass) {g_pm.n_audit_pass++;} else {g_pm.n_audit_fail++;}
+        double sig_tidal = 0.0;
+        const bool pass_fp = pm_run_force_pot_audit(am, sig_tidal);
 
-        const bool approaching_gate =
+        const bool approaching_fp =
             (am.p95 > 0.5 * ML_PM_GATE_P95_RMS) || (am.p99 > 0.5 * ML_PM_GATE_P99_RMS) ||
             (am.p999 > 0.5 * ML_PM_GATE_P999_RMS) || (am.emax > 0.5 * ML_PM_GATE_MAX_RMS) ||
             (am.weak_p99 > 0.5 * ML_PM_GATE_WEAK_P99) || (am.work > 0.5 * ML_PM_GATE_WORK) ||
-            (am.fnet > 0.5 * ML_PM_GATE_NETFORCE) || (am.pot_p95 > 0.5 * ML_PM_GATE_POT_P95) ||
-            (am.tid_p95 > 0.5 * ML_PM_GATE_TIDAL_P95);
+            (am.fnet > 0.5 * ML_PM_GATE_NETFORCE) || (am.pot_p95 > 0.5 * ML_PM_GATE_POT_P95);
 
-        /* Collect training residuals on audit ticks unless already converged at K_MAX well below gates */
-        if(!g_pm.cert_valid || g_pm.cert_gen == 0ULL || g_pm.cert_k_pm < ML_PM_MAX_K || !pass || approaching_gate) {
+        /* Collect pre-background training residuals on audit ticks */
+        if(!g_pm.cert_valid || g_pm.cert_gen == 0ULL || g_pm.cert_k_pm < ML_PM_MAX_K ||
+           !pass_fp || approaching_fp || g_pm.last_aud_tid_p95 > 0.5 * ML_PM_GATE_TIDAL_P95) {
             pm_capture_and_submit_training(g_pm.audit_dtau);
         }
 
-        if(g_pm.audit_is_shadow) {
-            g_pm.n_shadow_audits++;
-            g_pm.sh_k++;
-            if(g_pm.audit_dtau > g_pm.sh_dtau_max)         {g_pm.sh_dtau_max = g_pm.audit_dtau;}
-            if(g_pm.audit_disp_p99 > g_pm.sh_disp_p99_max) {g_pm.sh_disp_p99_max = g_pm.audit_disp_p99;}
-            if(!pass) {g_pm.sh_all_pass = false;}
-
-            if(!g_pm.sh_all_pass || g_pm.sh_k >= g_pm.sh_target_k) {
-                if(g_pm.sh_all_pass && g_pm.sh_k >= g_pm.sh_target_k) {
-                    /* Certified! Copy immutable frozen (sh_gen, sh_params, sh_y_scale) -> cert_* (Codex R13 P1-2) */
-                    g_pm.cert_valid        = true;
-                    g_pm.cert_k_pm         = g_pm.sh_target_k;
-                    g_pm.cert_gen          = g_pm.sh_gen;
-                    g_pm.cert_params       = g_pm.sh_params;
-                    g_pm.cert_geom         = cur_geom;
-                    g_pm.cert_dtau_max     = g_pm.sh_dtau_max;
-                    g_pm.cert_disp_p99_max = g_pm.sh_disp_p99_max;
-                    for(int q = 0; q < ML_PM_OUT_DIM; q++) {g_pm.cert_y_scale[q] = g_pm.sh_y_scale[q];}
-                    g_pm.live_k         = 0;
-                    g_pm.live_wins_at_k = 0;
-                    g_pm.climb_backoff  = 1;
-                    if(ThisTask == 0) {
-                        printf("ML_PM_PREDICTOR CERT_PASS: mode=%d K_pm=%d gen=%llu p95=%.4f p99=%.4f p999=%.4f weak_p99=%.4f max=%.4f work=%.4f fnet=%.4f pot=%.4f tid=%.4f disp_p99=%.4e\n",
-                               g_pm.mode, g_pm.cert_k_pm, (unsigned long long)g_pm.cert_gen,
-                               am.p95, am.p99, am.p999, am.weak_p99, am.emax, am.work, am.fnet, am.pot_p95, am.tid_p95, g_pm.cert_disp_p99_max);
-                        fflush(stdout);
-                    }
-                } else {
-                    if(ThisTask == 0) {
-                        printf("ML_PM_PREDICTOR SHADOW_FAIL: mode=%d K_cand=%d tick=%d/%d gen=%llu p95=%.4f p99=%.4f p999=%.4f weak_p99=%.4f max=%.4f work=%.4f fnet=%.4f pot=%.4f tid=%.4f\n",
-                               g_pm.mode, g_pm.sh_target_k, g_pm.sh_k, g_pm.sh_target_k,
-                               (unsigned long long)g_pm.sh_gen, am.p95, am.p99, am.p999, am.weak_p99, am.emax, am.work, am.fnet, am.pot_p95, am.tid_p95);
-                        fflush(stdout);
-                    }
-                    if(g_pm.sh_is_climb && g_pm.cert_valid) {
-                        /* Exponentially back off K-climb attempts so the ladder settles cleanly */
-                        g_pm.live_wins_at_k = 0;
-                        g_pm.climb_backoff  = std::min(32, g_pm.climb_backoff * 2);
-                    }
-                    if(!g_pm.cert_valid) {g_pm.cooldown_calls = 4;}
-                }
-                g_pm.sh_active   = false;
-                g_pm.sh_is_climb = false;
-                g_pm.sh_k        = 0;
-                pm_refresh_anchors_from_native(tau_now);
-            } else {
-                /* Mid-shadow interior tick (sh_k < sh_target_k): KEEP anchors frozen */
-            }
-        } else {
-            /* Live window-end FREE 100% audit (k = K_pm) */
-            g_pm.n_window_audits++;
-            g_pm.live_k = 0;
-            if(pass) {
-                g_pm.live_wins_at_k++;
-                pm_refresh_anchors_from_native(tau_now);
-                uint64_t lat_gen = 0ULL;
-                std::vector<double> tmp_p;
-                double tmp_y[ML_PM_OUT_DIM];
-                const bool has_lat = pm_load_neural_params(tmp_p, tmp_y, lat_gen);
-                /* Upgrade to a newly published neural generation ONLY on initial classical->neural transition,
-                 * during a K climb, or when errors approach a gate — never burn shadow solves re-auditing at
-                 * the same K when already passing far below every gate! */
-                const int min_wins_climb = (g_pm.cert_k_pm >= 8) ? std::max(2, g_pm.climb_backoff) : g_pm.climb_backoff;
-                const bool want_climb    = (g_pm.live_wins_at_k >= min_wins_climb && g_pm.cert_k_pm < ML_PM_MAX_K && g_pm.cooldown_calls <= 0);
-                const bool new_gen_ready = (g_pm.mode == 3 && has_lat && lat_gen != g_pm.cert_gen &&
-                                            (g_pm.cert_gen == 0ULL || want_climb || approaching_gate));
-                if(new_gen_ready || want_climb) {
-                    g_pm.sh_active       = true;
-                    g_pm.sh_is_climb     = want_climb;
-                    g_pm.sh_target_k     = want_climb ? std::min(ML_PM_MAX_K, g_pm.cert_k_pm * 2) : g_pm.cert_k_pm;
-                    g_pm.sh_k            = 0;
-                    g_pm.sh_all_pass     = true;
-                    if(has_lat) {
-                        g_pm.sh_gen    = lat_gen;
-                        g_pm.sh_params = tmp_p;
-                        for(int q = 0; q < ML_PM_OUT_DIM; q++) {g_pm.sh_y_scale[q] = tmp_y[q];}
-                    } else {
-                        g_pm.sh_gen    = g_pm.cert_gen;
-                        g_pm.sh_params = g_pm.cert_params;
-                        for(int q = 0; q < ML_PM_OUT_DIM; q++) {g_pm.sh_y_scale[q] = g_pm.cert_y_scale[q];}
-                    }
-                    g_pm.sh_dtau_max     = 0.0;
-                    g_pm.sh_disp_p99_max = 0.0;
-                }
-            } else {
-                if(ThisTask == 0) {
-                    printf("ML_PM_PREDICTOR WINDOW_AUDIT_FAIL: mode=%d K_pm=%d gen=%llu p95=%.4f p99=%.4f p999=%.4f weak_p99=%.4f max=%.4f work=%.4f fnet=%.4f pot=%.4f tid=%.4f -> step-down\n",
-                           g_pm.mode, g_pm.cert_k_pm, (unsigned long long)g_pm.cert_gen,
-                           am.p95, am.p99, am.p999, am.weak_p99, am.emax, am.work, am.fnet, am.pot_p95, am.tid_p95);
-                    fflush(stdout);
-                }
-                const int next_k = (g_pm.cert_k_pm > 2) ? (g_pm.cert_k_pm / 2) : 1;
-                g_pm.cert_valid      = false;
-                g_pm.cert_k_pm       = next_k;
-                g_pm.live_wins_at_k  = 0;
-                g_pm.climb_backoff   = std::min(32, g_pm.climb_backoff * 2);
-                g_pm.cooldown_calls  = (next_k <= 1) ? 4 : 0;
-                pm_refresh_anchors_from_native(tau_now);
-                if(next_k >= 2) {
-                    g_pm.sh_active       = true;
-                    g_pm.sh_is_climb     = false;
-                    g_pm.sh_target_k     = next_k;
-                    g_pm.sh_k            = 0;
-                    g_pm.sh_all_pass     = true;
-                    g_pm.sh_gen          = g_pm.cert_gen;
-                    g_pm.sh_params       = g_pm.cert_params;
-                    for(int q = 0; q < ML_PM_OUT_DIM; q++) {g_pm.sh_y_scale[q] = g_pm.cert_y_scale[q];}
-                    g_pm.sh_dtau_max     = 0.0;
-                    g_pm.sh_disp_p99_max = 0.0;
-                }
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+        /* Snapshot exact pre-background GravPM (+ PM_Potential) into d_pred/h_pred scratch (leaving
+         * d_pred[i].t intact) and defer tidal audit + anchor refresh to ml_pm_after_gravtree() right
+         * after gravity_tree() completes so P[i].tidal_tensorps is 100% synchronized and fresh! */
+        const int n_p = NumPart;
+        const bool use_gpu = pm_use_gpu();
+        if(n_p > 0 && use_gpu && g_pm.d_pred != nullptr && g_pm.d_pred_cap >= (size_t)n_p) {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            const Kokkos::DefaultExecutionSpace ex{};
+            const struct particle_data *kp = P;
+            PmPredRec *d_pr = g_pm.d_pred;
+            Kokkos::parallel_for("ml_pm_save_prebg", Kokkos::RangePolicy<>(ex, 0, n_p),
+                KOKKOS_LAMBDA(const int i) {
+                    d_pr[i].a[0] = (float)kp[i].GravPM[0];
+                    d_pr[i].a[1] = (float)kp[i].GravPM[1];
+                    d_pr[i].a[2] = (float)kp[i].GravPM[2];
+#ifdef EVALPOTENTIAL
+                    d_pr[i].phi  = (float)kp[i].PM_Potential;
+#endif
+                });
+            ex.fence("ml_pm_save_prebg_done");
+        } else if(n_p > 0 && g_pm.h_pred.size() >= (size_t)n_p) {
+            for(int i = 0; i < n_p; i++) {
+                g_pm.h_pred[(size_t)i].a[0] = (float)P[i].GravPM[0];
+                g_pm.h_pred[(size_t)i].a[1] = (float)P[i].GravPM[1];
+                g_pm.h_pred[(size_t)i].a[2] = (float)P[i].GravPM[2];
+#ifdef EVALPOTENTIAL
+                g_pm.h_pred[(size_t)i].phi  = (float)P[i].PM_Potential;
+#endif
             }
         }
+        g_pm.deferred_tidal_audit = true;
+        g_pm.deferred_pass_fp     = pass_fp;
+        g_pm.deferred_is_shadow   = g_pm.audit_is_shadow;
+        g_pm.deferred_use_gpu     = use_gpu;
+        g_pm.deferred_n_p         = n_p;
+        g_pm.deferred_tau         = tau_now;
+        g_pm.deferred_sig_tidal   = sig_tidal;
+        g_pm.deferred_geom        = cur_geom;
+        g_pm.deferred_am          = am;
+#else
+        pm_finish_audit_transition(am, pass_fp, g_pm.audit_is_shadow, tau_now, cur_geom, false);
+#endif
     } else if(g_pm.audit_eval_failed) {
         g_pm.n_audit_fail++;
         if(g_pm.audit_is_shadow) {
@@ -2108,6 +2231,29 @@ void ml_pm_after_native(void)
     g_pm.audit_pending     = false;
     g_pm.audit_eval_failed = false;
     g_pm.audit_is_shadow   = false;
+    g_pm.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void ml_pm_after_gravtree(void)
+{
+    if(g_ml_pm_mode_param == 0 || g_ml_pm_mode_param == 4 || !g_pm.deferred_tidal_audit) {return;}
+    const auto t0 = std::chrono::steady_clock::now();
+    g_pm.deferred_tidal_audit = false;
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+    PmAuditMetrics am = g_pm.deferred_am;
+    int loc_match = (NumPart == g_pm.deferred_n_p && pm_capture_geom_sig() == g_pm.deferred_geom) ? 1 : 0;
+    int all_match = 0;
+    MPI_Allreduce(&loc_match, &all_match, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(all_match) {
+        const bool pass_tid = pm_run_synced_tidal_audit(g_pm.deferred_sig_tidal, g_pm.deferred_use_gpu, am.tid_p95);
+        const bool pass_all = g_pm.deferred_pass_fp && pass_tid;
+        pm_finish_audit_transition(am, pass_all, g_pm.deferred_is_shadow,
+                                   g_pm.deferred_tau, g_pm.deferred_geom,
+                                   /*from_saved_prebg_a=*/true);
+    } else {
+        pm_reset_all_anchors_internal();
+    }
+#endif
     g_pm.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 

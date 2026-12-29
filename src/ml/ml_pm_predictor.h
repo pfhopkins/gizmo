@@ -38,6 +38,10 @@ bool ml_pm_before_native(void);
 /* Called at src/gravity/longrange.cc right after native PM solvers complete
  * and BEFORE the analytic non-periodic background term (longrange.cc:217). */
 void ml_pm_after_native(void);
+
+/* Called at src/core/accel.cc right after gravity_tree() completes so tidal
+ * tensor audits read 100% fresh, synchronized P[i].tidal_tensorps for active particles. */
+void ml_pm_after_gravtree(void);
 #endif
 
 #endif /* ML_NEURAL_POTENTIAL */

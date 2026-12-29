@@ -6,6 +6,9 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#if defined(ML_NEURAL_POTENTIAL) && defined(PMGRID)
+#include "../ml/ml_pm_predictor.h"
+#endif
 #include "../hydro/hydro_corridor.h" /* gizmo_hydro_corridor_mg_step */
 #include "../mesh/ghost_symlist_lifecycle.h" /* gizmo_hydro_discard_symlist_and_ghosts */
 #include "../mesh/source_reach_map.h" /* source_reach_map_build_if_due: post-hmax build for both Mode A and Mode B hydro */
@@ -68,6 +71,9 @@ void compute_grav_accelerations(void)
 #endif
 #ifdef KETJU_REGULARIZATION
     ketju_record_tree_mass();
+#endif
+#if defined(ML_NEURAL_POTENTIAL) && defined(PMGRID)
+    ml_pm_after_gravtree();
 #endif
   }
 
