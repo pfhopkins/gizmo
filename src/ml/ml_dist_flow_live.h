@@ -602,7 +602,7 @@ static inline bool dl_ensure_mem_pods(size_t n_mem)
  * Drops ONLY individual candidate rows whose (ID, ID_child_number, ID_generation) collides
  * with another candidate row (via exact hash-bucket sort). Existing particles already in b_cut
  * do not need scanning here: direct-index close checks exact keys when no rearrange occurs, and
- * rearrange/domain_decomp rebind aborts any member whose key matches more than once in b_cut.
+ * rearrange/domain_decomp rebind drops/aborts any member whose key matches more than once in b_cut.
  * Returns false on allocation failure (fail-closed). */
 static inline bool dl_filter_unique_global_keys(std::vector<DlSpliceRow> &rows, long long &n_dropped_out)
 {
@@ -652,7 +652,7 @@ static inline bool dl_filter_unique_global_keys(std::vector<DlSpliceRow> &rows, 
             while(e < sbuf.size() && key_eq(sbuf[s], sbuf[e])) {e++;}
             if(e - s > 1u) {
                 for(size_t t = s; t < e; t++) {
-                    if(sbuf[t].src_pos >= 0 && (size_t)sbuf[t].src_pos < keep.size()) {
+                    if((size_t)sbuf[t].src_pos < keep.size()) {
                         keep[(size_t)sbuf[t].src_pos] = 0u;
                         n_dropped_out++;
                     }
@@ -685,7 +685,7 @@ static inline bool dl_filter_unique_global_keys(std::vector<DlSpliceRow> &rows, 
                 while(e < rbuf.size() && key_eq(rbuf[s], rbuf[e])) {e++;}
                 if(e - s > 1u) {
                     for(size_t t = s; t < e; t++) {
-                        if(rbuf[t].src_pos >= 0 && rbuf[t].src_rank >= 0 && rbuf[t].src_rank < n_ranks) {
+                        if(rbuf[t].src_rank >= 0 && rbuf[t].src_rank < n_ranks) {
                             drops.emplace_back(rbuf[t].src_rank, rbuf[t].src_pos);
                             d_scnt[(size_t)rbuf[t].src_rank]++;
                             n_drop_loc++;
@@ -1833,6 +1833,47 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
     g_dl_ctx.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_clk).count();
 }
 
+/* Single shared per-member close-time residual application helper (used by both GPU and Host paths). */
+KOKKOS_INLINE_FUNCTION
+static double dl_apply_close_residual_member(const DlLiveMemberPod &m,
+                                             double dxc0, double dxc1, double dxc2,
+                                             double dvc0, double dvc1, double dvc2,
+                                             int n_g, integertime ti_cur,
+                                             struct particle_data *kp,
+                                             struct gas_cell_data *kc)
+{
+    const int i = m.idx;
+    const double mi = m.mass;
+    const double dx[3] = {m.dx_res[0] - dxc0, m.dx_res[1] - dxc1, m.dx_res[2] - dxc2};
+    const double dv[3] = {m.dv_res[0] - dvc0, m.dv_res[1] - dvc1, m.dv_res[2] - dvc2};
+    const double dx_norm = sqrt(dx[0]*dx[0] + dx[1]*dx[1] + dx[2]*dx[2]);
+    const double hl = (m.h_len > 1.0e-12) ? m.h_len : 1.0e-12;
+    const double r_h = dx_norm / hl;
+    for(int d = 0; d < 3; d++) {
+        kp[i].Pos[d] += dx[d];
+        kp[i].Vel[d] += dv[d];
+        kp[i].dp[d]  += mi * dv[d];
+    }
+#if defined(ML_NEURAL_POTENTIAL) && defined(PMGRID)
+    if(kp[i].PM_AnchorState != 0u) {
+        for(int d = 0; d < 3; d++) {kp[i].PM_Disp_Anchor[d] += dx[d];}
+    }
+#endif
+    if(kp[i].Type == 0 && i < n_g) {
+        for(int d = 0; d < 3; d++) {
+            kc[i].VelPred[d] += dv[d];
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+            kc[i].ParticleVel[d] += dv[d];
+#endif
+        }
+#ifdef GENERAL_RELATIVITY
+        set_metric_coefficients(kp[i].Pos, &(kc[i].gr));
+#endif
+    }
+    apply_special_boundary_conditions_P(i, mi, 0, ti_cur, kp, kc);
+    return r_h;
+}
+
 /* Hook 3: called in ml_superstep_close_due_windows() AT t_1 right after move_particles(),
  * BEFORE domain_Decomposition, compute_grav_accelerations, compute_hydro, and do_second_halfstep_kick!
  * Applies zero-sum COM + momentum projected (dx_res, dv_res) ONCE at t_1, runs native boundary
@@ -1984,37 +2025,9 @@ static inline void ml_dist_live_close_due_windows(int ss_mode)
                 Kokkos::parallel_reduce("ml_dl_s4a_close_apply_gpu", Kokkos::RangePolicy<>(ex, 0, n_mem),
                     KOKKOS_LAMBDA(const int q, double &mx) {
                         if(d_flag[q] == 0) {return;}
-                        const DlLiveMemberPod m = dp[q];
-                        const int i = m.idx;
-                        const double mi = m.mass;
-                        const double dx[3] = {m.dx_res[0] - dxc0, m.dx_res[1] - dxc1, m.dx_res[2] - dxc2};
-                        const double dv[3] = {m.dv_res[0] - dvc0, m.dv_res[1] - dvc1, m.dv_res[2] - dvc2};
-                        const double dx_norm = sqrt(dx[0]*dx[0] + dx[1]*dx[1] + dx[2]*dx[2]);
-                        const double hl = (m.h_len > 1.0e-12) ? m.h_len : 1.0e-12;
-                        const double r_h = dx_norm / hl;
+                        const double r_h = dl_apply_close_residual_member(
+                            dp[q], dxc0, dxc1, dxc2, dvc0, dvc1, dvc2, n_g, ti_cur, kp, kc);
                         if(r_h > mx) {mx = r_h;}
-                        for(int d = 0; d < 3; d++) {
-                            kp[i].Pos[d] += dx[d];
-                            kp[i].Vel[d] += dv[d];
-                            kp[i].dp[d]  += mi * dv[d];
-                        }
-#if defined(ML_NEURAL_POTENTIAL) && defined(PMGRID)
-                        if(kp[i].PM_AnchorState != 0u) {
-                            for(int d = 0; d < 3; d++) {kp[i].PM_Disp_Anchor[d] += dx[d];}
-                        }
-#endif
-                        if(kp[i].Type == 0 && i < n_g) {
-                            for(int d = 0; d < 3; d++) {
-                                kc[i].VelPred[d] += dv[d];
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-                                kc[i].ParticleVel[d] += dv[d];
-#endif
-                            }
-#ifdef GENERAL_RELATIVITY
-                            set_metric_coefficients(kp[i].Pos, &(kc[i].gr));
-#endif
-                        }
-                        apply_special_boundary_conditions_P(i, mi, 0, ti_cur, kp, kc);
                     }, Kokkos::Max<double>(loc_max_dx_h));
                 int n_packed = 0;
                 Kokkos::parallel_scan("ml_dl_s4a_close_pack_surv", Kokkos::RangePolicy<>(ex, 0, n_mem),
@@ -2033,37 +2046,12 @@ static inline void ml_dist_live_close_due_windows(int ss_mode)
             } else if(!use_gpu_close) {
                 const int n_surv = (int)surv_q.size();
                 for(int s = 0; s < n_surv; s++) {
-                    const auto &m = g_dl_ctx.win_members[(size_t)surv_q[(size_t)s]];
-                    const int i = m.idx;
-                    const double mi = m.mass;
-                    const double dx[3] = {m.dx_res[0] - dx_corr[0], m.dx_res[1] - dx_corr[1], m.dx_res[2] - dx_corr[2]};
-                    const double dv[3] = {m.dv_res[0] - dv_corr[0], m.dv_res[1] - dv_corr[1], m.dv_res[2] - dv_corr[2]};
-                    const double dx_norm = sqrt(dx[0]*dx[0] + dx[1]*dx[1] + dx[2]*dx[2]);
-                    const double r_h = dx_norm / std::max(1.0e-12, m.h_len);
+                    const double r_h = dl_apply_close_residual_member(
+                        g_dl_ctx.win_members[(size_t)surv_q[(size_t)s]],
+                        dx_corr[0], dx_corr[1], dx_corr[2],
+                        dv_corr[0], dv_corr[1], dv_corr[2],
+                        N_gas, All.Ti_Current, P, CellP);
                     if(r_h > loc_max_dx_h) {loc_max_dx_h = r_h;}
-                    for(int d = 0; d < 3; d++) {
-                        P[i].Pos[d] += dx[d];
-                        P[i].Vel[d] += dv[d];
-                        P[i].dp[d]  += mi * dv[d];
-                    }
-#if defined(ML_NEURAL_POTENTIAL) && defined(PMGRID)
-                    if(P[i].PM_AnchorState != 0u) {
-                        for(int d = 0; d < 3; d++) {P[i].PM_Disp_Anchor[d] += dx[d];}
-                    }
-#endif
-                    if(P[i].Type == 0 && i < N_gas) {
-                        for(int d = 0; d < 3; d++) {
-                            CellP[i].VelPred[d] += dv[d];
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-                            CellP[i].ParticleVel[d] += dv[d];
-#endif
-                        }
-#ifdef GENERAL_RELATIVITY
-                        set_metric_coefficients(P[i].Pos, &(CellP[i].gr));
-#endif
-                    }
-                    /* Exact native boundary lifecycle AFTER applying Pos+=dx and Vel+=dv */
-                    apply_special_boundary_conditions_P(i, mi, 0, All.Ti_Current, P, CellP);
                 }
             }
             const int n_surv_sync = (int)surv_idx.size();
