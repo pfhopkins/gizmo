@@ -4114,7 +4114,7 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
  * Independent Photoionization Chemistry Owner (`ML_RTCHEM_STANDALONE_COMPILED`,
  * matching run.cc's rt_update_chemistry() guard: RT_CHEM_PHOTOION && (!COOLING ||
  * (COOL_GRACKLE && !(COOL_GRACKLE_CHEMISTRY > 0)))):
- * GPU-resident HBM3e batched inference & bounded O(512) capture, logit-residual
+ * GPU-resident device-memory batched inference & bounded O(512) capture, logit-residual
  * parameterization with empirical y_scale standardization, balanced active/quiet
  * reservoir, and iterated-map stability holdout certification.
  * ============================================================================ */
@@ -4125,7 +4125,7 @@ constexpr int    ML_RTCHEM_H_DIM    = 24;
 constexpr int    ML_RTCHEM_OUT_DIM  = 3; /* standardized logit residuals [d_logit_HII, d_logit_HeII, d_logit_HeIII] */
 constexpr int    ML_RTCHEM_STRIDE   = ML_RTCHEM_IN_DIM + ML_RTCHEM_OUT_DIM + 1; /* 13 <= 16 */
 constexpr int    ML_RTCHEM_CAP_MAX  = 512;
-constexpr double ML_RTCHEM_LOGIT_EPS = 1.0e-7;
+constexpr double ML_RTCHEM_LOGIT_EPS = 1.0e-12;
 
 struct MlRtChemNormBox {
     double mid[ML_RTCHEM_IN_DIM];
@@ -4152,6 +4152,7 @@ struct MlRtChemCtx {
     int                  cap_active_cnt = 0;
     int                  cap_quiet_cnt  = 0;
     double               audit_se_loc   = 0.0;
+    double               audit_lse_loc  = 0.0;
     long long            audit_nev_loc  = 0LL;
     uint64_t             tgen           = 0ULL;
     uint64_t             dag_tok        = 0ULL;
@@ -4222,12 +4223,15 @@ void rtchem_eval_mlp_impl(const double *par, const double xin[ML_RTCHEM_IN_DIM],
 
 KOKKOS_INLINE_FUNCTION
 bool rtchem_extract_xraw_impl(int i, const struct particle_data *kp, const struct gas_cell_data *kc,
-                              int n_gas_lim, double xraw[ML_RTCHEM_IN_DIM])
+                              int n_gas_lim, double xraw[ML_RTCHEM_IN_DIM],
+                              double dtime_override = -1.0)
 {
-    if(i < 0 || i >= n_gas_lim || kp[i].Type != 0 || !(kc[i].Mass > 0.0)) {return false;}
-    double dtime = get_particle_timestep_in_physical(i, const_cast<struct particle_data *>(kp));
+    if(i < 0 || i >= n_gas_lim || kp[i].Type != 0 || !(kp[i].Mass > 0.0) || !(kc[i].Mass > 0.0)) {return false;}
+    double dtime = (dtime_override >= 0.0)
+                 ? dtime_override
+                 : get_particle_timestep_in_physical(i, const_cast<struct particle_data *>(kp));
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
-    dtime *= All.Transport_Subcycle_dt_fraction;
+    if(dtime_override < 0.0) {dtime *= All.Transport_Subcycle_dt_fraction;}
 #endif
     if(!(dtime > 0.0) || !isfinite(dtime)) {return false;}
     const double rho = (double)kc[i].Density * All.cf_a3inv;
@@ -4305,7 +4309,7 @@ bool rtchem_decode_and_write_impl(int i, struct gas_cell_data *kc,
        fabs(dz1) > nb.max_abs_dlogit[1] || fabs(dz2) > nb.max_abs_dlogit[2]) {return false;}
     const double fHeII  = rtchem_sigmoid(xraw[5] + dz1);
     const double fHeIII = rtchem_sigmoid(xraw[6] + dz2);
-    if(!isfinite(fHeII) || !isfinite(fHeIII) || (fHeII + fHeIII) > 1.05) {return false;}
+    if(!isfinite(fHeII) || !isfinite(fHeIII) || (fHeII + fHeIII) > 1.0 + 1.0e-6) {return false;}
     const double y_fac  = (1.0 - HYDROGEN_MASSFRAC) / 4.0 / HYDROGEN_MASSFRAC;
     const double nHeII  = DMAX(0.0, DMIN(y_fac, fHeII * y_fac));
     const double nHeIII = DMAX(0.0, DMIN(y_fac - nHeII, fHeIII * y_fac));
@@ -4377,7 +4381,7 @@ static void rtchem_ingest_captured_rows(void)
             (void)ml_engine_release_lease_raw(ls, nullptr);
         }
         if(got_p) {
-            double se = 0.0;
+            double se = 0.0, lse = 0.0;
             int n_ev = 0;
             const MlRtChemNormBox &nb = g_rtchem_ctx.norm;
             for(const auto &r : g_rtchem_ctx.cap_pending) {
@@ -4394,7 +4398,9 @@ static void rtchem_ingest_captured_rows(void)
                 if(!std::isfinite(dz0) || fabs(dz0) > nb.max_abs_dlogit[0]) {continue;}
                 const double p0 = rtchem_sigmoid(r.xraw[4] + dz0);
                 const double e0 = p0 - r.y1[0];
+                const double le0 = rtchem_logit(p0) - rtchem_logit(r.y1[0]);
                 double row_se = e0 * e0;
+                double row_lse = le0 * le0;
 #ifdef RT_CHEM_PHOTOION_HE
                 const double dz1 = nb.y_scale[1] * yo[1];
                 const double dz2 = nb.y_scale[2] * yo[2];
@@ -4402,17 +4408,22 @@ static void rtchem_ingest_captured_rows(void)
                    fabs(dz1) > nb.max_abs_dlogit[1] || fabs(dz2) > nb.max_abs_dlogit[2]) {continue;}
                 const double f1_raw = rtchem_sigmoid(r.xraw[5] + dz1);
                 const double f2_raw = rtchem_sigmoid(r.xraw[6] + dz2);
-                if(!std::isfinite(f1_raw) || !std::isfinite(f2_raw) || (f1_raw + f2_raw) > 1.05) {continue;}
+                if(!std::isfinite(f1_raw) || !std::isfinite(f2_raw) || (f1_raw + f2_raw) > 1.0 + 1.0e-6) {continue;}
                 const double p1 = std::max(0.0, std::min(1.0, f1_raw));
                 const double p2 = std::max(0.0, std::min(1.0 - p1, f2_raw));
                 const double e1 = p1 - r.y1[1];
                 const double e2 = p2 - r.y1[2];
-                row_se += e1 * e1 + e2 * e2;
+                const double le1 = rtchem_logit(p1) - rtchem_logit(r.y1[1]);
+                const double le2 = rtchem_logit(p2) - rtchem_logit(r.y1[2]);
+                row_se  += e1 * e1 + e2 * e2;
+                row_lse += le1 * le1 + le2 * le2;
 #endif
-                se += row_se;
+                se  += row_se;
+                lse += row_lse;
                 n_ev++;
             }
             g_rtchem_ctx.audit_se_loc  += se;
+            g_rtchem_ctx.audit_lse_loc += lse;
             g_rtchem_ctx.audit_nev_loc += (long long)n_ev;
         }
         g_rtchem_ctx.cap_pending.clear();
@@ -4477,6 +4488,7 @@ static void rtchem_reset_published(void)
     g_rtchem_ctx.published      = 0;
     g_rtchem_ctx.cooldown_steps = 0;
     g_rtchem_ctx.audit_se_loc   = 0.0;
+    g_rtchem_ctx.audit_lse_loc  = 0.0;
     g_rtchem_ctx.audit_nev_loc  = 0LL;
     g_rtchem_ctx.prev_loc_tot   = 0LL;
     g_rtchem_ctx.prev_loc_ood   = 0LL;
@@ -4514,16 +4526,21 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
     if(g_rtchem_ctx.cooldown_steps > 0) {g_rtchem_ctx.cooldown_steps--;}
 
     if(g_rtchem_ctx.published) {
-        /* Collectively reduce OOD counts and 12th-step native audit error sums ONLY when published */
-        long long loc_io[3] = {g_rtchem_ctx.prev_loc_tot, g_rtchem_ctx.prev_loc_ood, g_rtchem_ctx.audit_nev_loc};
-        long long glob_io[3] = {0, 0, 0};
-        double loc_se = g_rtchem_ctx.audit_se_loc, glob_se = 0.0;
+        /* Collectively reduce OOD counts, cumulative deployment stats, and 12th-step native audit error sums */
+        long long loc_io[6] = {
+            g_rtchem_ctx.prev_loc_tot, g_rtchem_ctx.prev_loc_ood, g_rtchem_ctx.audit_nev_loc,
+            (long long)g_rtchem_ctx.stat_tot, (long long)g_rtchem_ctx.stat_ml, (long long)g_rtchem_ctx.stat_ood
+        };
+        long long glob_io[6] = {0, 0, 0, 0, 0, 0};
+        double loc_se[2]  = {g_rtchem_ctx.audit_se_loc, g_rtchem_ctx.audit_lse_loc};
+        double glob_se[2] = {0.0, 0.0};
         g_rtchem_ctx.prev_loc_tot  = 0;
         g_rtchem_ctx.prev_loc_ood  = 0;
         g_rtchem_ctx.audit_nev_loc = 0LL;
         g_rtchem_ctx.audit_se_loc  = 0.0;
-        MPI_Allreduce(loc_io, glob_io, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_se, &glob_se, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        g_rtchem_ctx.audit_lse_loc = 0.0;
+        MPI_Allreduce(loc_io, glob_io, 6, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_se, glob_se, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         int n_comp = 1;
 #ifdef RT_CHEM_PHOTOION_HE
         n_comp = 3;
@@ -4532,14 +4549,31 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                                (glob_io[0] >= 128 && glob_io[1] * 5 > glob_io[0]);
         bool audit_drift = false;
         if(glob_io[2] >= 4) {
-            const double rmse = sqrt(glob_se / (double)(glob_io[2] * (long long)n_comp));
-            if(!std::isfinite(rmse) || rmse > 0.025) {audit_drift = true;}
+            const double denom      = (double)(glob_io[2] * (long long)n_comp);
+            const double rmse       = sqrt(glob_se[0] / denom);
+            const double logit_rmse = sqrt(glob_se[1] / denom);
+            if(!std::isfinite(rmse) || rmse > 0.025 ||
+               !std::isfinite(logit_rmse) || logit_rmse > 0.35) {
+                audit_drift = true;
+            }
         }
         if(ood_drift || audit_drift) {
             g_rtchem_ctx.published      = 0;
             g_rtchem_ctx.cooldown_steps = 0;
             g_rtchem_ctx.backoff_steps  = 8;
             g_rtchem_ctx.retrains++;
+            if(ThisTask == 0) {
+                const double hit = (glob_io[3] > 0) ? (100.0 * (double)glob_io[4] / (double)glob_io[3]) : 0.0;
+                printf("ML_OP_RTCHEM live: tick=%d event=retire(%s) cells_tot=%lld cells_ml=%lld cells_ood=%lld ml_hit=%.1f%% retrains=%d\n",
+                       g_rtchem_ctx.poll_tick, audit_drift ? "audit_drift" : "ood_drift",
+                       glob_io[3], glob_io[4], glob_io[5], hit, g_rtchem_ctx.retrains);
+                fflush(stdout);
+            }
+        } else if(ThisTask == 0 && (g_rtchem_ctx.poll_tick & 15) == 0 && glob_io[3] > 0) {
+            const double hit = 100.0 * (double)glob_io[4] / (double)glob_io[3];
+            printf("ML_OP_RTCHEM live: tick=%d event=progress cells_tot=%lld cells_ml=%lld cells_ood=%lld ml_hit=%.1f%% retrains=%d\n",
+                   g_rtchem_ctx.poll_tick, glob_io[3], glob_io[4], glob_io[5], hit, g_rtchem_ctx.retrains);
+            fflush(stdout);
         }
     }
 
@@ -4570,6 +4604,7 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                         bool all_comp_ok = true;
                         for(int c = 0; c < n_comp; c++) {
                             double se = 0.0, sdf2 = 0.0, sum_e = 0.0, max_e = 0.0;
+                            double lse = 0.0, max_le = 0.0;
                             for(int s = 0; s < nv; s++) {
                                 const double *rec = &g_rtchem_ctx.val_recs[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
                                 double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
@@ -4584,27 +4619,32 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                                     const double dz_1 = nb.y_scale[1] * yo[1];
                                     if(!std::isfinite(dz_1) || fabs(dz_1) > nb.max_abs_dlogit[1]) {all_comp_ok = false; break;}
                                     const double f1_p = rtchem_sigmoid(z0_1 + dz_1);
-                                    if((f1_p + fp) > 1.05) {all_comp_ok = false; break;}
+                                    if((f1_p + fp) > 1.0 + 1.0e-6) {all_comp_ok = false; break;}
                                     fp = std::max(0.0, std::min(1.0 - std::max(0.0, std::min(1.0, f1_p)), fp));
                                 }
 #endif
                                 const double ft  = rec[ML_RTCHEM_IN_DIM + c]; /* physical y1 stored in val_recs */
                                 const double f0  = g_rtchem_ctx.val_x0_lin[(size_t)s * (size_t)ML_RTCHEM_OUT_DIM + (size_t)c];
                                 const double err = fp - ft;
+                                const double lerr = rtchem_logit(fp) - rtchem_logit(ft);
                                 const double df  = ft - f0;
                                 se    += err * err;
+                                lse   += lerr * lerr;
                                 sdf2  += df * df;
                                 sum_e += err;
-                                if(fabs(err) > max_e) {max_e = fabs(err);}
+                                if(fabs(err)  > max_e)  {max_e  = fabs(err);}
+                                if(fabs(lerr) > max_le) {max_le = fabs(lerr);}
                             }
                             if(!all_comp_ok) {break;}
-                            const double rmse     = sqrt(se / (double)nv);
-                            const double rms_df   = sqrt(sdf2 / (double)nv);
-                            const double mean_e   = sum_e / (double)nv;
-                            const double rmse_lim = std::min(0.012, 0.25 * rms_df + 0.0025);
-                            const double bias_lim = std::min(0.0025, 0.05 * rms_df + 0.0005);
+                            const double rmse       = sqrt(se / (double)nv);
+                            const double logit_rmse = sqrt(lse / (double)nv);
+                            const double rms_df     = sqrt(sdf2 / (double)nv);
+                            const double mean_e     = sum_e / (double)nv;
+                            const double rmse_lim   = std::min(0.012, 0.25 * rms_df + 0.0025);
+                            const double bias_lim   = std::min(0.0025, 0.05 * rms_df + 0.0005);
                             if(!std::isfinite(rmse) || rmse > rmse_lim || max_e > 0.08 ||
-                               fabs(mean_e) > bias_lim) {
+                               fabs(mean_e) > bias_lim ||
+                               !std::isfinite(logit_rmse) || logit_rmse > 0.20 || max_le > 1.0) {
                                 all_comp_ok = false;
                                 break;
                             }
@@ -4642,9 +4682,9 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                             };
 
                             double roll_se = 0.0, roll_max = 0.0;
-                            long long roll_cnt = 0LL, ml_step_cnt = 0LL;
-                            const int n_roll_rows = std::min(nv, 128);
-                            const int r_stride    = std::max(1, nv / std::max(1, n_roll_rows));
+                            double roll_lse = 0.0, roll_lmax = 0.0;
+                            long long roll_cnt = 0LL, roll_step_total = 0LL, ml_step_cnt = 0LL;
+                            const int r_stride = std::max(1, (nv + 127) / 128);
                             for(int s = 0; s < nv && all_comp_ok; s += r_stride) {
                                 const double *rec = &g_rtchem_ctx.val_recs[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
                                 double xraw_r[ML_RTCHEM_IN_DIM];
@@ -4699,7 +4739,7 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                                             } else {
                                                 const double m1_raw = rtchem_sigmoid(xraw_r[5] + dz1);
                                                 const double m2_raw = rtchem_sigmoid(xraw_r[6] + dz2);
-                                                if(!std::isfinite(m1_raw) || !std::isfinite(m2_raw) || (m1_raw + m2_raw) > 1.05) {
+                                                if(!std::isfinite(m1_raw) || !std::isfinite(m2_raw) || (m1_raw + m2_raw) > 1.0 + 1.0e-6) {
                                                     ml_ok = false;
                                                 } else {
                                                     f_ml[0] = m0;
@@ -4712,6 +4752,7 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
 #endif
                                         }
                                     }
+                                    roll_step_total++;
                                     if(ml_ok) {
                                         ml_step_cnt++;
                                     } else {
@@ -4723,18 +4764,24 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                                     }
                                     /* Score EVERY completed step (both ML and post-ML native fallback steps) */
                                     for(int c = 0; c < n_comp; c++) {
-                                        const double e_r = fabs(f_ml[c] - f_nat[c]);
-                                        roll_se += e_r * e_r;
-                                        if(e_r > roll_max) {roll_max = e_r;}
+                                        const double e_r  = fabs(f_ml[c] - f_nat[c]);
+                                        const double le_r = fabs(rtchem_logit(f_ml[c]) - rtchem_logit(f_nat[c]));
+                                        roll_se  += e_r * e_r;
+                                        roll_lse += le_r * le_r;
+                                        if(e_r  > roll_max)  {roll_max  = e_r;}
+                                        if(le_r > roll_lmax) {roll_lmax = le_r;}
                                         roll_cnt++;
                                     }
                                 }
                             }
-                            if(!all_comp_ok || roll_cnt < 8 || ml_step_cnt < 8) {
+                            if(!all_comp_ok || roll_cnt < 8 || ml_step_cnt < 8 ||
+                               ml_step_cnt * 2 < roll_step_total) {
                                 all_comp_ok = false;
                             } else {
-                                const double roll_rmse = sqrt(roll_se / (double)roll_cnt);
-                                if(!std::isfinite(roll_rmse) || roll_rmse > 0.025 || roll_max > 0.10) {
+                                const double roll_rmse       = sqrt(roll_se / (double)roll_cnt);
+                                const double roll_logit_rmse = sqrt(roll_lse / (double)roll_cnt);
+                                if(!std::isfinite(roll_rmse) || roll_rmse > 0.025 || roll_max > 0.10 ||
+                                   !std::isfinite(roll_logit_rmse) || roll_logit_rmse > 0.35 || roll_lmax > 1.5) {
                                     all_comp_ok = false;
                                 }
                             }
@@ -4757,6 +4804,12 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                 g_rtchem_ctx.published      = 1;
                 g_rtchem_ctx.cooldown_steps = 8;
                 g_rtchem_ctx.backoff_steps  = 8;
+                if(ThisTask == 0) {
+                    printf("ML_OP_RTCHEM live: tick=%d event=publish gen=%llu attempts=%d retrains=%d\n",
+                           g_rtchem_ctx.poll_tick, (unsigned long long)g_rtchem_ctx.tgen,
+                           g_rtchem_ctx.train_attempts, g_rtchem_ctx.retrains);
+                    fflush(stdout);
+                }
             } else {
                 g_rtchem_ctx.cooldown_steps = g_rtchem_ctx.backoff_steps;
                 g_rtchem_ctx.backoff_steps  = std::min(256, g_rtchem_ctx.backoff_steps * 2);
@@ -4951,11 +5004,6 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
     } else {
         g_rtchem_ctx.cooldown_steps = 8;
     }
-}
-
-bool ml_op_rtchem_is_published(void)
-{
-    return (g_rtchem_ctx.published != 0);
 }
 
 bool ml_op_rtchem_wants_live_capture(void)
@@ -5304,6 +5352,234 @@ bool ml_op_rtchem_apply_standalone_host(int *h_indices, int n_active, int *n_ood
     *n_ood_out = n_ood;
     return true;
 }
+
+#ifdef RT_IMPLICIT_SCHUR_CORE
+bool ml_op_rtchem_apply_scratch_device(int n_cells, struct particle_data *d_P_sub,
+                                       struct gas_cell_data *d_C_sub, const double *d_dt_phys,
+                                       int **d_ood_idx_out, int *n_ood_out)
+{
+    if(!ml_op_cooling_standalone_enabled() || n_cells <= 0 ||
+       !d_P_sub || !d_C_sub || !d_dt_phys || !d_ood_idx_out || !n_ood_out) {return false;}
+    *d_ood_idx_out = nullptr;
+    *n_ood_out     = n_cells;
+    if(!g_rtchem_ctx.published || g_rtchem_ctx.op_id < 0 || (g_rtchem_ctx.poll_tick % 12) == 0) {return false;}
+
+    const Kokkos::DefaultExecutionSpace exec{};
+    MlModelIdentity id{};
+    MlModelLease ls{};
+    if(!ml_engine_get_published_identity(g_rtchem_ctx.op_id, 0, id) ||
+       !ml_engine_acquire_lease_pinned_raw(g_rtchem_ctx.op_id, 0, &exec, id, ls, false) ||
+       !ls.dev_params) {
+        if(ls.active) {(void)ml_engine_release_lease_raw(ls, &exec);}
+        return false;
+    }
+
+    if(n_cells > g_rtchem_ctx.d_buf_cap) {
+        if(g_rtchem_ctx.d_ood_flag) {gizmo_gpu_free_device(g_rtchem_ctx.d_ood_flag); g_rtchem_ctx.d_ood_flag = nullptr;}
+        if(g_rtchem_ctx.d_ood_map)  {gizmo_gpu_free_device(g_rtchem_ctx.d_ood_map);  g_rtchem_ctx.d_ood_map  = nullptr;}
+        g_rtchem_ctx.d_ood_flag = (uint8_t *)gizmo_gpu_alloc_device((size_t)n_cells * sizeof(uint8_t), "ml_rtchem_ood_flag");
+        g_rtchem_ctx.d_ood_map  = (int *)    gizmo_gpu_alloc_device((size_t)n_cells * sizeof(int),     "ml_rtchem_ood_map");
+        if(!g_rtchem_ctx.d_ood_flag || !g_rtchem_ctx.d_ood_map) {
+            g_rtchem_ctx.d_buf_cap = 0;
+            (void)ml_engine_release_lease_raw(ls, &exec);
+            return false;
+        }
+        g_rtchem_ctx.d_buf_cap = n_cells;
+    }
+
+    const double *d_par      = ls.dev_params;
+    const MlRtChemNormBox nb = g_rtchem_ctx.norm;
+    uint8_t *d_ood           = g_rtchem_ctx.d_ood_flag;
+    int     *d_om            = g_rtchem_ctx.d_ood_map;
+
+    /* d_ood[i] = 0u (ML updated), 1u (OOD -> run native), 2u (inactive / non-gas / dt<=0 no-op) */
+    Kokkos::parallel_for("ml_op_rtchem_scratch_eval_gpu", Kokkos::RangePolicy<>(exec, 0, n_cells),
+        KOKKOS_LAMBDA(const int i) {
+            if(d_P_sub[i].Type != 0 || !(d_P_sub[i].Mass > 0.0) || !(d_C_sub[i].Mass > 0.0) || !(d_dt_phys[i] > 0.0)) {
+                d_ood[i] = 2u;
+                return;
+            }
+            double xraw[ML_RTCHEM_IN_DIM];
+            if(!rtchem_extract_xraw_impl(i, d_P_sub, d_C_sub, n_cells, xraw, d_dt_phys[i])) {
+                d_ood[i] = 1u;
+                return;
+            }
+            double xin[ML_RTCHEM_IN_DIM];
+            for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
+                xin[d] = (xraw[d] - nb.mid[d]) / nb.half[d];
+                if(!isfinite(xin[d]) || fabs(xin[d]) > 1.15) {
+                    d_ood[i] = 1u;
+                    return;
+                }
+            }
+            double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
+            rtchem_eval_mlp_impl(d_par, xin, yo);
+            d_ood[i] = rtchem_decode_and_write_impl(i, d_C_sub, xraw, yo, nb) ? 0u : 1u;
+        });
+
+    uint64_t packed_cnt = 0ULL;
+    Kokkos::parallel_reduce("ml_op_rtchem_scratch_counts_gpu", Kokkos::RangePolicy<>(exec, 0, n_cells),
+        KOKKOS_LAMBDA(const int i, uint64_t &acc) {
+            const uint8_t f = d_ood[i];
+            if(f == 0u)      {acc += (1ULL << 32);}
+            else if(f == 1u) {acc += 1ULL;}
+        }, packed_cnt);
+    const int n_ml_cnt  = (int)(packed_cnt >> 32);
+    const int n_ood_cnt = (int)(packed_cnt & 0xFFFFFFFFULL);
+
+    int n_ood = 0;
+    if(n_ood_cnt > 0) {
+        Kokkos::parallel_scan("ml_op_rtchem_scratch_compact_ood", Kokkos::RangePolicy<>(exec, 0, n_cells),
+            KOKKOS_LAMBDA(const int i, int &update, const bool final_pass) {
+                const int is_o = (d_ood[i] == 1u) ? 1 : 0;
+                if(final_pass && is_o) {d_om[update] = i;}
+                update += is_o;
+            }, n_ood);
+    }
+    exec.fence("ml_op_rtchem_scratch_eval_done");
+    (void)ml_engine_release_lease_raw(ls, &exec);
+
+    const int n_gas_tot = n_ml_cnt + n_ood;
+    g_rtchem_ctx.stat_tot     += (uint64_t)n_gas_tot;
+    g_rtchem_ctx.stat_ml      += (uint64_t)n_ml_cnt;
+    g_rtchem_ctx.stat_ood     += (uint64_t)n_ood;
+    g_rtchem_ctx.prev_loc_tot += (long long)n_gas_tot;
+    g_rtchem_ctx.prev_loc_ood += (long long)n_ood;
+    *d_ood_idx_out = d_om;
+    *n_ood_out     = n_ood;
+    return true;
+}
+
+bool ml_op_rtchem_scratch_capture_begin_device(int n_cells, const struct particle_data *d_P_sub,
+                                               const struct gas_cell_data *d_C_sub, const double *d_dt_phys)
+{
+    g_rtchem_ctx.cap_pending.clear();
+    g_rtchem_ctx.d_cap_pending_n = 0;
+    if(!ml_op_rtchem_wants_live_capture() || n_cells <= 0 || !d_P_sub || !d_C_sub || !d_dt_phys) {return false;}
+    const int rk_quota    = rtchem_live_cap_per_rank_quota();
+    const int audit_quota = rtchem_live_cap_audit_quota();
+    const int want = g_rtchem_ctx.published
+                   ? std::min(audit_quota, n_cells)
+                   : std::min(std::min(ML_RTCHEM_CAP_MAX, std::max(0, rk_quota - (int)g_rtchem_ctx.cap_samples.size())), n_cells);
+    const int n_take = std::min(ML_RTCHEM_CAP_MAX, want);
+    if(n_take <= 0 || !rtchem_ensure_cap_device_buffers()) {return false;}
+
+    const int stride = std::max(1, n_cells / n_take);
+    const int phase  = (stride > 1)
+                     ? (int)(((uint64_t)g_rtchem_ctx.poll_tick * 997ULL + (uint64_t)ThisTask * 131ULL) % (uint64_t)stride)
+                     : 0;
+    const Kokkos::DefaultExecutionSpace exec{};
+    int     *d_ci  = g_rtchem_ctx.d_cap_idx;
+    double  *d_cx  = g_rtchem_ctx.d_cap_xraw;
+    uint8_t *d_cv  = g_rtchem_ctx.d_cap_valid;
+
+    try {
+        Kokkos::parallel_for("ml_op_rtchem_scratch_cap_begin_gpu", Kokkos::RangePolicy<>(exec, 0, n_take),
+            KOKKOS_LAMBDA(const int t) {
+                const int i = (int)(((int64_t)t * (int64_t)stride + (int64_t)phase) % (int64_t)n_cells);
+                d_ci[t] = i;
+                double xraw[ML_RTCHEM_IN_DIM];
+                if(d_dt_phys[i] > 0.0 && rtchem_extract_xraw_impl(i, d_P_sub, d_C_sub, n_cells, xraw, d_dt_phys[i])) {
+                    for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {d_cx[t * ML_RTCHEM_IN_DIM + d] = xraw[d];}
+                    d_cv[t] = 1u;
+                } else {
+                    d_cv[t] = 0u;
+                }
+            });
+        std::vector<int>     h_idx((size_t)n_take, -1);
+        std::vector<uint8_t> h_val((size_t)n_take, 0u);
+        std::vector<double>  h_x((size_t)n_take * (size_t)ML_RTCHEM_IN_DIM, 0.0);
+        Kokkos::deep_copy(exec,
+            Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_idx.data(), (size_t)n_take),
+            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_ci, (size_t)n_take));
+        Kokkos::deep_copy(exec,
+            Kokkos::View<uint8_t*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_val.data(), (size_t)n_take),
+            Kokkos::View<const uint8_t*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cv, (size_t)n_take));
+        Kokkos::deep_copy(exec,
+            Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_x.data(), (size_t)n_take * (size_t)ML_RTCHEM_IN_DIM),
+            Kokkos::View<const double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cx, (size_t)n_take * (size_t)ML_RTCHEM_IN_DIM));
+        exec.fence("ml_op_rtchem_scratch_cap_begin_d2h");
+
+        g_rtchem_ctx.cap_pending.reserve((size_t)n_take);
+        for(int t = 0; t < n_take; t++) {
+            if(!h_val[(size_t)t]) {continue;}
+            MlRtChemRow row{};
+            row.idx = h_idx[(size_t)t];
+            for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {row.xraw[d] = h_x[(size_t)t * (size_t)ML_RTCHEM_IN_DIM + (size_t)d];}
+            g_rtchem_ctx.cap_pending.push_back(row);
+        }
+        g_rtchem_ctx.d_cap_pending_n = n_take;
+    } catch(...) {
+        g_rtchem_ctx.cap_pending.clear();
+        g_rtchem_ctx.d_cap_pending_n = 0;
+        return false;
+    }
+    return !g_rtchem_ctx.cap_pending.empty();
+}
+
+void ml_op_rtchem_scratch_capture_end_device(const struct particle_data *d_P_sub,
+                                             const struct gas_cell_data *d_C_sub, int n_cells)
+{
+    const int n_take = g_rtchem_ctx.d_cap_pending_n;
+    g_rtchem_ctx.d_cap_pending_n = 0;
+    if(n_take <= 0 || n_cells <= 0 || !d_P_sub || !d_C_sub ||
+       g_rtchem_ctx.cap_pending.empty() || !g_rtchem_ctx.d_cap_idx || !g_rtchem_ctx.d_cap_y1) {
+        g_rtchem_ctx.cap_pending.clear();
+        return;
+    }
+    const Kokkos::DefaultExecutionSpace exec{};
+    const int     *d_ci  = g_rtchem_ctx.d_cap_idx;
+    const uint8_t *d_cv  = g_rtchem_ctx.d_cap_valid;
+    double        *d_cy  = g_rtchem_ctx.d_cap_y1;
+    try {
+        Kokkos::parallel_for("ml_op_rtchem_scratch_cap_end_gpu", Kokkos::RangePolicy<>(exec, 0, n_take),
+            KOKKOS_LAMBDA(const int t) {
+                if(!d_cv[t]) {return;}
+                const int i = d_ci[t];
+                if(i < 0 || i >= n_cells || d_P_sub[i].Type != 0) {
+                    d_cy[t * ML_RTCHEM_OUT_DIM + 0] = -1.0;
+                    return;
+                }
+                d_cy[t * ML_RTCHEM_OUT_DIM + 0] = DMAX(0.0, DMIN(1.0, (double)d_C_sub[i].HII));
+#ifdef RT_CHEM_PHOTOION_HE
+                const double y_fac = (1.0 - HYDROGEN_MASSFRAC) / 4.0 / HYDROGEN_MASSFRAC;
+                const double inv_y = (y_fac > 1.0e-30) ? (1.0 / y_fac) : 0.0;
+                d_cy[t * ML_RTCHEM_OUT_DIM + 1] = DMAX(0.0, DMIN(1.0, (double)d_C_sub[i].HeII  * inv_y));
+                d_cy[t * ML_RTCHEM_OUT_DIM + 2] = DMAX(0.0, DMIN(1.0, (double)d_C_sub[i].HeIII * inv_y));
+#else
+                d_cy[t * ML_RTCHEM_OUT_DIM + 1] = 0.0;
+                d_cy[t * ML_RTCHEM_OUT_DIM + 2] = 0.0;
+#endif
+            });
+        std::vector<uint8_t> h_val((size_t)n_take, 0u);
+        std::vector<double>  h_y((size_t)n_take * (size_t)ML_RTCHEM_OUT_DIM, 0.0);
+        Kokkos::deep_copy(exec,
+            Kokkos::View<uint8_t*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_val.data(), (size_t)n_take),
+            Kokkos::View<const uint8_t*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cv, (size_t)n_take));
+        Kokkos::deep_copy(exec,
+            Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_y.data(), (size_t)n_take * (size_t)ML_RTCHEM_OUT_DIM),
+            Kokkos::View<const double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cy, (size_t)n_take * (size_t)ML_RTCHEM_OUT_DIM));
+        exec.fence("ml_op_rtchem_scratch_cap_end_d2h");
+
+        size_t p_cursor = 0;
+        std::vector<MlRtChemRow> valid_rows;
+        valid_rows.reserve(g_rtchem_ctx.cap_pending.size());
+        for(int t = 0; t < n_take && p_cursor < g_rtchem_ctx.cap_pending.size(); t++) {
+            if(!h_val[(size_t)t]) {continue;}
+            MlRtChemRow row = g_rtchem_ctx.cap_pending[p_cursor++];
+            const double y0 = h_y[(size_t)t * (size_t)ML_RTCHEM_OUT_DIM + 0];
+            if(y0 < 0.0 || !std::isfinite(y0)) {continue;}
+            for(int c = 0; c < ML_RTCHEM_OUT_DIM; c++) {row.y1[c] = h_y[(size_t)t * (size_t)ML_RTCHEM_OUT_DIM + (size_t)c];}
+            valid_rows.push_back(row);
+        }
+        g_rtchem_ctx.cap_pending.swap(valid_rows);
+    } catch(...) {
+        g_rtchem_ctx.cap_pending.clear();
+        return;
+    }
+    rtchem_ingest_captured_rows();
+}
+#endif /* RT_IMPLICIT_SCHUR_CORE */
 #endif /* ML_RTCHEM_STANDALONE_COMPILED */
 
 #endif /* ML_NEURAL_POTENTIAL */

@@ -1243,6 +1243,14 @@ void calculate_non_standard_physics(void)
 #if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))) && defined(OUTPUT_ADDITIONAL_RUNINFO)
         if(Flag_FullStep) {rt_write_chemistry_stats();}
 #endif
+#ifdef ML_RTCHEM_STANDALONE_COMPILED
+        if(ml_op_cooling_standalone_enabled()) {
+            ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_COOLING);
+            ml_engine_idle_window_begin(ML_IDLE_PHASE_COOLING);
+            ml_op_rtchem_prepare_standalone_step((int)ActiveParticleList.size());
+            ml_engine_idle_window_end(ML_IDLE_PHASE_COOLING);
+        }
+#endif
     }
 #else
     const bool rt_implicit_did_step = false;

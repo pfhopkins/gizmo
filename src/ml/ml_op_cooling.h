@@ -97,10 +97,9 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
 #define ML_RTCHEM_STANDALONE_COMPILED 1
 /* Independent photoionization chemistry owner matching run.cc's rt_update_chemistry() guard
  * (both RT_CHEM_PHOTOION && !COOLING and Grackle-tables COOL_GRACKLE && !(COOL_GRACKLE_CHEMISTRY > 0)).
- * Trains strictly asynchronously via Engine 1 on live (state1 -> state2) photoionization transitions
- * and runs GPU-resident batched inference & bounded capture directly in HBM3e. */
+ * Trains asynchronously via Engine 1 on live (state1 -> state2) photoionization transitions
+ * and runs GPU-resident batched inference and bounded capture directly in device memory. */
 void ml_op_rtchem_prepare_standalone_step(int n_active);
-bool ml_op_rtchem_is_published(void);
 bool ml_op_rtchem_apply_standalone_device(int *d_indices, int n_active, int *n_ood_out);
 bool ml_op_rtchem_apply_standalone_host(int *h_indices, int n_active, int *n_ood_out);
 bool ml_op_rtchem_wants_live_capture(void);
@@ -108,6 +107,16 @@ bool ml_op_rtchem_live_capture_begin_device(const int *d_indices, int n_active);
 void ml_op_rtchem_live_capture_end_device(void);
 bool ml_op_rtchem_live_capture_begin(const int *h_indices, int n_active);
 void ml_op_rtchem_live_capture_end(void);
+#ifdef RT_IMPLICIT_SCHUR_CORE
+/* Rank-local device scratch batch helpers for rt_chem_step_scratch_cells_dev() (no MPI collectives). */
+bool ml_op_rtchem_apply_scratch_device(int n_cells, struct particle_data *d_P_sub,
+                                       struct gas_cell_data *d_C_sub, const double *d_dt_phys,
+                                       int **d_ood_idx_out, int *n_ood_out);
+bool ml_op_rtchem_scratch_capture_begin_device(int n_cells, const struct particle_data *d_P_sub,
+                                               const struct gas_cell_data *d_C_sub, const double *d_dt_phys);
+void ml_op_rtchem_scratch_capture_end_device(const struct particle_data *d_P_sub,
+                                             const struct gas_cell_data *d_C_sub, int n_cells);
+#endif
 #endif /* ML_RTCHEM_STANDALONE_COMPILED */
 
 #endif /* ML_NEURAL_POTENTIAL */

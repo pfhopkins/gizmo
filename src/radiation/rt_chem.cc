@@ -303,18 +303,18 @@ void rt_update_chemistry(void)
                 gas_cell_data *cell = CellP;
                 int n_native_dev = n_active;
                 bool ml_dev_cap_armed = false;
-#ifdef ML_RTCHEM_STANDALONE_COMPILED
-                if(ml_rtchem_on && n_native_dev > 0) {
-                    int n_ood_dev = n_native_dev;
-                    if(ml_op_rtchem_apply_standalone_device(indices, n_native_dev, &n_ood_dev)) {
-                        n_native_dev = n_ood_dev;
-                    }
-                    if(n_native_dev > 0 && ml_op_rtchem_wants_live_capture()) {
-                        ml_dev_cap_armed = ml_op_rtchem_live_capture_begin_device(indices, n_native_dev);
-                    }
-                }
-#endif
                 try {
+#ifdef ML_RTCHEM_STANDALONE_COMPILED
+                    if(ml_rtchem_on && n_native_dev > 0) {
+                        int n_ood_dev = n_native_dev;
+                        if(ml_op_rtchem_apply_standalone_device(indices, n_native_dev, &n_ood_dev)) {
+                            n_native_dev = n_ood_dev;
+                        }
+                        if(n_native_dev > 0 && ml_op_rtchem_wants_live_capture()) {
+                            ml_dev_cap_armed = ml_op_rtchem_live_capture_begin_device(indices, n_native_dev);
+                        }
+                    }
+#endif
                     if(n_native_dev > 0) {
                         GIZMO_GPU_ENSURE_ALL_FRESH();
                         gizmo_gpu_kernel_launch("rt_chem_in_place", n_native_dev, KOKKOS_LAMBDA(int j) {
@@ -646,6 +646,32 @@ bool rt_chem_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
     if(!d_P_sub || !d_C_sub || !d_dt_phys) {return false;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
     try {
+#ifdef ML_RTCHEM_STANDALONE_COMPILED
+        const bool ml_on = ml_op_cooling_standalone_enabled();
+        int *d_ood_idx = nullptr;
+        int n_ood = n_cells;
+        bool ml_applied = false;
+        if(ml_on) {
+            ml_applied = ml_op_rtchem_apply_scratch_device(n_cells, d_P_sub, d_C_sub, d_dt_phys, &d_ood_idx, &n_ood);
+        }
+        if(ml_applied) {
+            if(n_ood > 0 && d_ood_idx) {
+                Kokkos::parallel_for("rt_chem_scratch_ood_dev",
+                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, n_ood),
+                    KOKKOS_LAMBDA(const int k) {
+                        const int i = d_ood_idx[k];
+                        if(d_P_sub[i].Type != 0 || !(d_P_sub[i].Mass > 0.0) || !(d_dt_phys[i] > 0.0)) {return;}
+                        rt_update_chemistry_for_particle_dt(i, d_dt_phys[i], d_P_sub, d_C_sub);
+                    });
+                Kokkos::fence("rt_chem_scratch_ood_fence");
+            }
+            return !gizmo_gpu_device_has_error();
+        }
+        bool cap_armed = false;
+        if(ml_on && ml_op_rtchem_wants_live_capture()) {
+            cap_armed = ml_op_rtchem_scratch_capture_begin_device(n_cells, d_P_sub, d_C_sub, d_dt_phys);
+        }
+#endif
         Kokkos::parallel_for("rt_chem_scratch_dev",
             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, n_cells),
             KOKKOS_LAMBDA(const int i) {
@@ -653,6 +679,9 @@ bool rt_chem_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
                 rt_update_chemistry_for_particle_dt(i, d_dt_phys[i], d_P_sub, d_C_sub);
             });
         Kokkos::fence("rt_chem_scratch_dev_fence");
+#ifdef ML_RTCHEM_STANDALONE_COMPILED
+        if(cap_armed) {ml_op_rtchem_scratch_capture_end_device(d_P_sub, d_C_sub, n_cells);}
+#endif
     } catch(...) {
         return false;
     }
