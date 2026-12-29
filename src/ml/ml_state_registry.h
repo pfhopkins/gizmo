@@ -447,6 +447,9 @@ public:
     DeviceRegionCode release_image(const GizmoGpuEvent &native_reader_completed);
 private:
     void *impl_ = nullptr;
+    // Vote/image identities belong to this noncopyable object lifetime, not its
+    // replaceable allocation. Neither reserve nor release resets exhaustion.
+    uint64_t capture_generation_ = 0, plan_generation_ = 0;
     friend class DeviceRestorePlan;
     friend DeviceRegionCode capture_device(DeviceExecutionRef, DeviceMemberRequest, DeviceRegionSnapshot &);
     friend DeviceRegionCode prepare_restore_device(DeviceExecutionRef, DeviceMemberRequest, DeviceRegionSnapshot &, DeviceRestorePlan &);

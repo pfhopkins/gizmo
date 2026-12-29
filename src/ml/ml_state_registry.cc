@@ -1407,7 +1407,6 @@ struct DeviceRegionImpl {
     DeviceNativeSource source{};
     DeviceLayoutWitness layout{};
     size_t capacity = 0, observations = 0, count = 0;
-    uint64_t generation = 0, plan_generation = 0;
     bool inflight = false, poisoned = false, captured = false, leased = false, prepared = false;
     DeviceNativeView target{};
     DeviceRegionStatus last{}, capture_summary{};
@@ -2039,8 +2038,8 @@ DeviceRegionCode capture_device(DeviceExecutionRef execution, DeviceMemberReques
     if(!region->same_execution(execution)) {return DeviceRegionCode::NeedsPreparation;}
     if(request.count > region->capacity) {return DeviceRegionCode::NeedsPreparation;}
     if(request.count && !request.rows) {return DeviceRegionCode::Invalid;}
-    if(region->generation == UINT64_MAX) {return DeviceRegionCode::Exhausted;}
-    const uint64_t generation = ++region->generation;
+    if(snapshot.capture_generation_ == UINT64_MAX) {return DeviceRegionCode::Exhausted;}
+    const uint64_t generation = ++snapshot.capture_generation_;
     region->count = request.count; region->captured = false;
     region->last = {generation, 0, request.count, 0, DeviceRegionStage::Capture};
     region->host_failure = DeviceRegionCode::Ready;
@@ -2107,13 +2106,13 @@ DeviceRegionCode prepare_restore_device(DeviceExecutionRef execution, DeviceMemb
     if(!region->captured || request.count != region->capture_summary.members || (request.count && !request.rows)) {
         return DeviceRegionCode::Invalid;
     }
-    if(region->plan_generation == UINT64_MAX) {return DeviceRegionCode::Exhausted;}
+    if(snapshot.plan_generation_ == UINT64_MAX) {return DeviceRegionCode::Exhausted;}
     DeviceNativeView native;
     if(request.count) {
         const auto auth = authenticate(*region, native);
         if(auth != DeviceRegionCode::Ready) {return auth;}
     }
-    plan.snapshot_ = &snapshot; plan.generation_ = ++region->plan_generation;
+    plan.snapshot_ = &snapshot; plan.generation_ = ++snapshot.plan_generation_;
     region->leased = true; region->prepared = false; region->target = native;
     region->last = {plan.generation_, 0, request.count, region->capture_summary.gas_count, DeviceRegionStage::Prepare};
     if(!request.count) {region->prepared = true; return DeviceRegionCode::Ready;}
