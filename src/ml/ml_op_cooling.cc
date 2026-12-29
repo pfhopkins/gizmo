@@ -4581,6 +4581,8 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
         /* Poll async Engine 1 DAG completion every 16 calls via collective poll_tick */
         if((g_rtchem_ctx.poll_tick & 15) != 0) {return;}
         int state = 0; /* 0=pending, 1=published, -1=failed */
+        const char *reject_reason = "engine_unpub";
+        double diag_rmse = 0.0, diag_lrmse = 0.0, diag_maxle = 0.0;
         if(ThisTask == 0 && g_rtchem_ctx.op_id >= 0) {
             MlDagSlotStatus st{};
             if(ml_engine_dag_get_slot_status(g_rtchem_ctx.op_id, 0, st) &&
@@ -4611,15 +4613,15 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                                 rtchem_eval_mlp_impl(par.data(), rec, yo);
                                 const double z0  = rec[4 + c] * nb.half[4 + c] + nb.mid[4 + c];
                                 const double dz  = nb.y_scale[c] * yo[c];
-                                if(!std::isfinite(dz) || fabs(dz) > nb.max_abs_dlogit[c]) {all_comp_ok = false; break;}
+                                if(!std::isfinite(dz) || fabs(dz) > nb.max_abs_dlogit[c]) {all_comp_ok = false; reject_reason = "holdout_dz"; break;}
                                 double fp = rtchem_sigmoid(z0 + dz);
 #ifdef RT_CHEM_PHOTOION_HE
                                 if(c == 2) {
                                     const double z0_1 = rec[5] * nb.half[5] + nb.mid[5];
                                     const double dz_1 = nb.y_scale[1] * yo[1];
-                                    if(!std::isfinite(dz_1) || fabs(dz_1) > nb.max_abs_dlogit[1]) {all_comp_ok = false; break;}
+                                    if(!std::isfinite(dz_1) || fabs(dz_1) > nb.max_abs_dlogit[1]) {all_comp_ok = false; reject_reason = "holdout_dz"; break;}
                                     const double f1_p = rtchem_sigmoid(z0_1 + dz_1);
-                                    if((f1_p + fp) > 1.0 + 1.0e-6) {all_comp_ok = false; break;}
+                                    if((f1_p + fp) > 1.0 + 1.0e-6) {all_comp_ok = false; reject_reason = "holdout_he"; break;}
                                     fp = std::max(0.0, std::min(1.0 - std::max(0.0, std::min(1.0, f1_p)), fp));
                                 }
 #endif
@@ -4642,10 +4644,14 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                             const double mean_e     = sum_e / (double)nv;
                             const double rmse_lim   = std::min(0.012, 0.25 * rms_df + 0.0025);
                             const double bias_lim   = std::min(0.0025, 0.05 * rms_df + 0.0005);
+                            diag_rmse  = std::max(diag_rmse,  rmse);
+                            diag_lrmse = std::max(diag_lrmse, logit_rmse);
+                            diag_maxle = std::max(diag_maxle, max_le);
                             if(!std::isfinite(rmse) || rmse > rmse_lim || max_e > 0.08 ||
                                fabs(mean_e) > bias_lim ||
                                !std::isfinite(logit_rmse) || logit_rmse > 0.20 || max_le > 1.0) {
                                 all_comp_ok = false;
+                                reject_reason = "holdout_gate";
                                 break;
                             }
                         }
@@ -4777,17 +4783,23 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                             if(!all_comp_ok || roll_cnt < 8 || ml_step_cnt < 8 ||
                                ml_step_cnt * 2 < roll_step_total) {
                                 all_comp_ok = false;
+                                reject_reason = "rollout_cov";
                             } else {
                                 const double roll_rmse       = sqrt(roll_se / (double)roll_cnt);
                                 const double roll_logit_rmse = sqrt(roll_lse / (double)roll_cnt);
+                                diag_rmse  = roll_rmse;
+                                diag_lrmse = roll_logit_rmse;
+                                diag_maxle = roll_lmax;
                                 if(!std::isfinite(roll_rmse) || roll_rmse > 0.025 || roll_max > 0.10 ||
                                    !std::isfinite(roll_logit_rmse) || roll_logit_rmse > 0.35 || roll_lmax > 1.5) {
                                     all_comp_ok = false;
+                                    reject_reason = "rollout_gate";
                                 }
                             }
                         }
                         state = all_comp_ok ? 1 : -1;
                     } else {
+                        reject_reason = "val_short";
                         state = -1;
                     }
                 } else {
@@ -4813,6 +4825,12 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
             } else {
                 g_rtchem_ctx.cooldown_steps = g_rtchem_ctx.backoff_steps;
                 g_rtchem_ctx.backoff_steps  = std::min(256, g_rtchem_ctx.backoff_steps * 2);
+                if(ThisTask == 0) {
+                    printf("ML_OP_RTCHEM live: tick=%d event=reject(%s) rmse=%.4f logit_rmse=%.4f max_le=%.3f attempts=%d\n",
+                           g_rtchem_ctx.poll_tick, reject_reason, diag_rmse, diag_lrmse, diag_maxle,
+                           g_rtchem_ctx.train_attempts);
+                    fflush(stdout);
+                }
             }
         }
         return;
@@ -5233,65 +5251,70 @@ bool ml_op_rtchem_apply_standalone_device(int *d_indices, int n_active, int *n_o
         g_rtchem_ctx.d_buf_cap = n_active;
     }
 
-    GIZMO_GPU_ENSURE_ALL_FRESH();
-    const double *d_par            = ls.dev_params;
-    const MlRtChemNormBox nb       = g_rtchem_ctx.norm;
-    const struct particle_data *kp = P;
-    struct gas_cell_data       *kc = CellP;
-    const int n_gas_lim            = N_gas;
-    uint8_t *d_ood                 = g_rtchem_ctx.d_ood_flag;
-    int     *d_om                  = g_rtchem_ctx.d_ood_map;
+    int n_ml_cnt = 0, n_ood = 0;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        const double *d_par            = ls.dev_params;
+        const MlRtChemNormBox nb       = g_rtchem_ctx.norm;
+        const struct particle_data *kp = P;
+        struct gas_cell_data       *kc = CellP;
+        const int n_gas_lim            = N_gas;
+        uint8_t *d_ood                 = g_rtchem_ctx.d_ood_flag;
+        int     *d_om                  = g_rtchem_ctx.d_ood_map;
 
-    /* d_ood[k] = 0u (ML updated gas), 1u (OOD gas -> run native), 2u (non-gas or dt<=0 no-op) */
-    Kokkos::parallel_for("ml_op_rtchem_eval_gpu", Kokkos::RangePolicy<>(exec, 0, n_active),
-        KOKKOS_LAMBDA(const int k) {
-            const int i = d_indices[k];
-            if(i < 0 || i >= n_gas_lim || kp[i].Type != 0 || !(kc[i].Mass > 0.0)) {
-                d_ood[k] = 2u;
-                return;
-            }
-            double xraw[ML_RTCHEM_IN_DIM];
-            if(!rtchem_extract_xraw_impl(i, kp, kc, n_gas_lim, xraw)) {
-                d_ood[k] = 1u;
-                return;
-            }
-            double xin[ML_RTCHEM_IN_DIM];
-            for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
-                xin[d] = (xraw[d] - nb.mid[d]) / nb.half[d];
-                if(!isfinite(xin[d]) || fabs(xin[d]) > 1.15) {
+        /* d_ood[k] = 0u (ML updated gas), 1u (OOD gas -> run native), 2u (non-gas or dt<=0 no-op) */
+        Kokkos::parallel_for("ml_op_rtchem_eval_gpu", Kokkos::RangePolicy<>(exec, 0, n_active),
+            KOKKOS_LAMBDA(const int k) {
+                const int i = d_indices[k];
+                if(i < 0 || i >= n_gas_lim || kp[i].Type != 0 || !(kp[i].Mass > 0.0) || !(kc[i].Mass > 0.0)) {
+                    d_ood[k] = 2u;
+                    return;
+                }
+                double xraw[ML_RTCHEM_IN_DIM];
+                if(!rtchem_extract_xraw_impl(i, kp, kc, n_gas_lim, xraw)) {
                     d_ood[k] = 1u;
                     return;
                 }
+                double xin[ML_RTCHEM_IN_DIM];
+                for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
+                    xin[d] = (xraw[d] - nb.mid[d]) / nb.half[d];
+                    if(!isfinite(xin[d]) || fabs(xin[d]) > 1.15) {
+                        d_ood[k] = 1u;
+                        return;
+                    }
+                }
+                double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
+                rtchem_eval_mlp_impl(d_par, xin, yo);
+                d_ood[k] = rtchem_decode_and_write_impl(i, kc, xraw, yo, nb) ? 0u : 1u;
+            });
+
+        uint64_t packed_cnt = 0ULL;
+        Kokkos::parallel_reduce("ml_op_rtchem_counts_gpu", Kokkos::RangePolicy<>(exec, 0, n_active),
+            KOKKOS_LAMBDA(const int k, uint64_t &acc) {
+                const uint8_t f = d_ood[k];
+                if(f == 0u)      {acc += (1ULL << 32);}
+                else if(f == 1u) {acc += 1ULL;}
+            }, packed_cnt);
+        n_ml_cnt = (int)(packed_cnt >> 32);
+        const int n_ood_cnt = (int)(packed_cnt & 0xFFFFFFFFULL);
+
+        if(n_ood_cnt > 0) {
+            Kokkos::parallel_scan("ml_op_rtchem_compact_ood", Kokkos::RangePolicy<>(exec, 0, n_active),
+                KOKKOS_LAMBDA(const int k, int &update, const bool final_pass) {
+                    const int is_o = (d_ood[k] == 1u) ? 1 : 0;
+                    if(final_pass && is_o) {d_om[update] = d_indices[k];}
+                    update += is_o;
+                }, n_ood);
+            if(n_ood > 0) {
+                Kokkos::parallel_for("ml_op_rtchem_copy_ood", Kokkos::RangePolicy<>(exec, 0, n_ood),
+                    KOKKOS_LAMBDA(const int k) {d_indices[k] = d_om[k];});
             }
-            double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
-            rtchem_eval_mlp_impl(d_par, xin, yo);
-            d_ood[k] = rtchem_decode_and_write_impl(i, kc, xraw, yo, nb) ? 0u : 1u;
-        });
-
-    uint64_t packed_cnt = 0ULL;
-    Kokkos::parallel_reduce("ml_op_rtchem_counts_gpu", Kokkos::RangePolicy<>(exec, 0, n_active),
-        KOKKOS_LAMBDA(const int k, uint64_t &acc) {
-            const uint8_t f = d_ood[k];
-            if(f == 0u)      {acc += (1ULL << 32);}
-            else if(f == 1u) {acc += 1ULL;}
-        }, packed_cnt);
-    const int n_ml_cnt  = (int)(packed_cnt >> 32);
-    const int n_ood_cnt = (int)(packed_cnt & 0xFFFFFFFFULL);
-
-    int n_ood = 0;
-    if(n_ood_cnt > 0) {
-        Kokkos::parallel_scan("ml_op_rtchem_compact_ood", Kokkos::RangePolicy<>(exec, 0, n_active),
-            KOKKOS_LAMBDA(const int k, int &update, const bool final_pass) {
-                const int is_o = (d_ood[k] == 1u) ? 1 : 0;
-                if(final_pass && is_o) {d_om[update] = d_indices[k];}
-                update += is_o;
-            }, n_ood);
-        if(n_ood > 0) {
-            Kokkos::parallel_for("ml_op_rtchem_copy_ood", Kokkos::RangePolicy<>(exec, 0, n_ood),
-                KOKKOS_LAMBDA(const int k) {d_indices[k] = d_om[k];});
         }
+        exec.fence("ml_op_rtchem_eval_done");
+    } catch(...) {
+        (void)ml_engine_release_lease_raw(ls, &exec);
+        throw;
     }
-    exec.fence("ml_op_rtchem_eval_done");
     (void)ml_engine_release_lease_raw(ls, &exec);
 
     const int n_gas_tot = n_ml_cnt + n_ood;
@@ -5387,56 +5410,62 @@ bool ml_op_rtchem_apply_scratch_device(int n_cells, struct particle_data *d_P_su
         g_rtchem_ctx.d_buf_cap = n_cells;
     }
 
-    const double *d_par      = ls.dev_params;
-    const MlRtChemNormBox nb = g_rtchem_ctx.norm;
-    uint8_t *d_ood           = g_rtchem_ctx.d_ood_flag;
-    int     *d_om            = g_rtchem_ctx.d_ood_map;
+    int n_ml_cnt = 0, n_ood = 0;
+    int *d_om = g_rtchem_ctx.d_ood_map;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        const double *d_par      = ls.dev_params;
+        const MlRtChemNormBox nb = g_rtchem_ctx.norm;
+        uint8_t *d_ood           = g_rtchem_ctx.d_ood_flag;
 
-    /* d_ood[i] = 0u (ML updated), 1u (OOD -> run native), 2u (inactive / non-gas / dt<=0 no-op) */
-    Kokkos::parallel_for("ml_op_rtchem_scratch_eval_gpu", Kokkos::RangePolicy<>(exec, 0, n_cells),
-        KOKKOS_LAMBDA(const int i) {
-            if(d_P_sub[i].Type != 0 || !(d_P_sub[i].Mass > 0.0) || !(d_C_sub[i].Mass > 0.0) || !(d_dt_phys[i] > 0.0)) {
-                d_ood[i] = 2u;
-                return;
-            }
-            double xraw[ML_RTCHEM_IN_DIM];
-            if(!rtchem_extract_xraw_impl(i, d_P_sub, d_C_sub, n_cells, xraw, d_dt_phys[i])) {
-                d_ood[i] = 1u;
-                return;
-            }
-            double xin[ML_RTCHEM_IN_DIM];
-            for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
-                xin[d] = (xraw[d] - nb.mid[d]) / nb.half[d];
-                if(!isfinite(xin[d]) || fabs(xin[d]) > 1.15) {
+        /* d_ood[i] = 0u (ML updated), 1u (OOD -> run native), 2u (inactive / non-gas / dt<=0 no-op) */
+        Kokkos::parallel_for("ml_op_rtchem_scratch_eval_gpu", Kokkos::RangePolicy<>(exec, 0, n_cells),
+            KOKKOS_LAMBDA(const int i) {
+                if(d_P_sub[i].Type != 0 || !(d_P_sub[i].Mass > 0.0) || !(d_C_sub[i].Mass > 0.0) || !(d_dt_phys[i] > 0.0)) {
+                    d_ood[i] = 2u;
+                    return;
+                }
+                double xraw[ML_RTCHEM_IN_DIM];
+                if(!rtchem_extract_xraw_impl(i, d_P_sub, d_C_sub, n_cells, xraw, d_dt_phys[i])) {
                     d_ood[i] = 1u;
                     return;
                 }
-            }
-            double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
-            rtchem_eval_mlp_impl(d_par, xin, yo);
-            d_ood[i] = rtchem_decode_and_write_impl(i, d_C_sub, xraw, yo, nb) ? 0u : 1u;
-        });
+                double xin[ML_RTCHEM_IN_DIM];
+                for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
+                    xin[d] = (xraw[d] - nb.mid[d]) / nb.half[d];
+                    if(!isfinite(xin[d]) || fabs(xin[d]) > 1.15) {
+                        d_ood[i] = 1u;
+                        return;
+                    }
+                }
+                double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
+                rtchem_eval_mlp_impl(d_par, xin, yo);
+                d_ood[i] = rtchem_decode_and_write_impl(i, d_C_sub, xraw, yo, nb) ? 0u : 1u;
+            });
 
-    uint64_t packed_cnt = 0ULL;
-    Kokkos::parallel_reduce("ml_op_rtchem_scratch_counts_gpu", Kokkos::RangePolicy<>(exec, 0, n_cells),
-        KOKKOS_LAMBDA(const int i, uint64_t &acc) {
-            const uint8_t f = d_ood[i];
-            if(f == 0u)      {acc += (1ULL << 32);}
-            else if(f == 1u) {acc += 1ULL;}
-        }, packed_cnt);
-    const int n_ml_cnt  = (int)(packed_cnt >> 32);
-    const int n_ood_cnt = (int)(packed_cnt & 0xFFFFFFFFULL);
+        uint64_t packed_cnt = 0ULL;
+        Kokkos::parallel_reduce("ml_op_rtchem_scratch_counts_gpu", Kokkos::RangePolicy<>(exec, 0, n_cells),
+            KOKKOS_LAMBDA(const int i, uint64_t &acc) {
+                const uint8_t f = d_ood[i];
+                if(f == 0u)      {acc += (1ULL << 32);}
+                else if(f == 1u) {acc += 1ULL;}
+            }, packed_cnt);
+        n_ml_cnt = (int)(packed_cnt >> 32);
+        const int n_ood_cnt = (int)(packed_cnt & 0xFFFFFFFFULL);
 
-    int n_ood = 0;
-    if(n_ood_cnt > 0) {
-        Kokkos::parallel_scan("ml_op_rtchem_scratch_compact_ood", Kokkos::RangePolicy<>(exec, 0, n_cells),
-            KOKKOS_LAMBDA(const int i, int &update, const bool final_pass) {
-                const int is_o = (d_ood[i] == 1u) ? 1 : 0;
-                if(final_pass && is_o) {d_om[update] = i;}
-                update += is_o;
-            }, n_ood);
+        if(n_ood_cnt > 0) {
+            Kokkos::parallel_scan("ml_op_rtchem_scratch_compact_ood", Kokkos::RangePolicy<>(exec, 0, n_cells),
+                KOKKOS_LAMBDA(const int i, int &update, const bool final_pass) {
+                    const int is_o = (d_ood[i] == 1u) ? 1 : 0;
+                    if(final_pass && is_o) {d_om[update] = i;}
+                    update += is_o;
+                }, n_ood);
+        }
+        exec.fence("ml_op_rtchem_scratch_eval_done");
+    } catch(...) {
+        (void)ml_engine_release_lease_raw(ls, &exec);
+        throw;
     }
-    exec.fence("ml_op_rtchem_scratch_eval_done");
     (void)ml_engine_release_lease_raw(ls, &exec);
 
     const int n_gas_tot = n_ml_cnt + n_ood;
@@ -5474,6 +5503,7 @@ bool ml_op_rtchem_scratch_capture_begin_device(int n_cells, const struct particl
     uint8_t *d_cv  = g_rtchem_ctx.d_cap_valid;
 
     try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
         Kokkos::parallel_for("ml_op_rtchem_scratch_cap_begin_gpu", Kokkos::RangePolicy<>(exec, 0, n_take),
             KOKKOS_LAMBDA(const int t) {
                 const int i = (int)(((int64_t)t * (int64_t)stride + (int64_t)phase) % (int64_t)n_cells);
