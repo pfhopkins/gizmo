@@ -42,12 +42,13 @@ constexpr int ML_DL_MAX_JMP       = 8;      /* jmp = 1..8 (2x..256x deep-sync co
 constexpr int ML_DL_OP_SLOTS      = 6;      /* Engine 1 slots (keeps total <= ML_MAX_SLOTS_TOTAL=104) */
 constexpr int ML_DL_SAMPLE_CAP    = 256;    /* max sampled members/rank for shadow audit */
 constexpr int ML_DL_AUDIT_CADENCE = 12;     /* forward native shadow audit every 12 live windows */
-constexpr int ML_DL_MAX_RANK_MEM  = 131072; /* bounded per-rank HBM3e scratch (~12 MiB) */
+constexpr int ML_DL_MAX_RANK_MEM  = 262144; /* bounded per-rank HBM3e scratch (~24 MiB) */
 
-/* Stage 3B-v2: 18 scale-free Galilean-invariant multi-scale features -> 48 -> 48 -> 6
- * (3,558 params <= 4,096 ML_MAX_ONLINE_PARAMS, stride 25 <= 32, width 48 <= 64 -> zero register bloat!) */
+/* Stage 3B-v2.2: 18 scale-free Galilean-invariant multi-scale features -> 32 -> 32 -> 6
+ * (1,862 params => 2*w_bytes = 29,792 B < 45,056 B Engine 1 cooperative-warp smem budget!
+ * Runs at active_lanes=8 (~70 us single whole-step launch, 0 split-step drops, done>=1 fast!).) */
 constexpr int ML_DL_KIN_IN        = 18;
-constexpr int ML_DL_KIN_H         = 48;
+constexpr int ML_DL_KIN_H         = 32;
 constexpr int ML_DL_KIN_OUT       = 6;
 constexpr int ML_DL_KIN_STRIDE    = ML_DL_KIN_IN + ML_DL_KIN_OUT + 1; /* 25 <= 32 */
 constexpr double ML_DL_TGT_SCALE  = 0.05;
@@ -664,78 +665,121 @@ static inline bool ml_dist_live_prepare_and_vote(int ss_mode, const int *native_
     }
     if(chosen_jmp <= 0 || b_cut <= b_min_occ) {return false;}
 
-    const int64_t dti    = (int64_t)GET_INTEGERTIME_FROM_TIMEBIN(b_cut);
-    const int64_t ti_end = ti_now + dti;
-    const double df_w = (All.ComovingIntegrationOn != 0)
-                      ? (double)get_drift_factor_undilated((integertime)ti_now, (integertime)ti_end)
-                      : ((double)dti * All.Timebase_interval);
-    const double gk_w = (All.ComovingIntegrationOn != 0)
-                      ? (double)get_gravkick_factor((integertime)ti_now, (integertime)ti_end, -1, 0)
-                      : ((double)dti * All.Timebase_interval);
-    const double dt_phys = (All.ComovingIntegrationOn != 0 && All.cf_hubble_a > 0.0)
-                         ? (((double)dti * All.Timebase_interval) / (double)All.cf_hubble_a)
-                         : ((double)dti * All.Timebase_interval);
-    if(!(df_w > 0.0) || !(dt_phys > 0.0) || !std::isfinite(df_w) || !std::isfinite(gk_w)) {return false;}
-
-    /* Count local Omega(b_cut) & verify Tier-A discrete-event cleanliness on GPU HBM3e (O(N_active)!) */
-    long long loc_om = 0;
-    int loc_tb_ev = 0;
-    double loc_mom[3] = {0.0, 0.0, 0.0};
-    const bool use_gpu = dl_use_gpu();
-    if(use_gpu && n_act_eff > 0 && dl_ensure_act_bufs(n_act_eff)) {
-        GIZMO_GPU_ENSURE_ALL_FRESH();
-        const Kokkos::DefaultExecutionSpace ex{};
-        Kokkos::deep_copy(ex,
-            Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_dl_ctx.d_act_buf, (size_t)n_act_eff),
-            Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(ActiveParticleList.data(), (size_t)n_act_eff));
-        Kokkos::deep_copy(ex,
-            Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_dl_ctx.d_nb_buf, (size_t)n_act_eff),
-            Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(native_bins, (size_t)n_act_eff));
-        const int *da = g_dl_ctx.d_act_buf;
-        const int *dn = g_dl_ctx.d_nb_buf;
-        const struct particle_data *kp = P;
-        const struct gas_cell_data *kc = CellP;
-        const int n_p = NumPart, n_g = N_gas;
-        Kokkos::parallel_reduce("ml_dl_prep_stats_gpu", Kokkos::RangePolicy<>(ex, 0, n_act_eff),
-            KOKKOS_LAMBDA(const int k, long long &lom, int &lev, double &sv2, double &sh, double &scnt) {
-                const int b = dn[k];
-                if(b <= 0 || b >= b_cut) {return;}
-                const int i = da[k];
-                if(i < 0 || i >= n_p || !((double)kp[i].Mass > 0.0)) {return;}
-                lom++;
-                if(dl_particle_has_tierb_event_dev(i, n_p, n_g, dt_phys, kp, kc)) {lev = 1;}
-                const double vx = (double)kp[i].Vel[0], vy = (double)kp[i].Vel[1], vz = (double)kp[i].Vel[2];
-                const double hi = (double)ForceSoftening_KernelRadius_P(i, kp);
-                sv2 += vx*vx + vy*vy + vz*vz;
-                sh  += (hi > 1.0e-12) ? hi : 1.0e-12;
-                scnt += 1.0;
-            }, Kokkos::Sum<long long>(loc_om), Kokkos::BOr<int>(loc_tb_ev),
-               Kokkos::Sum<double>(loc_mom[0]), Kokkos::Sum<double>(loc_mom[1]), Kokkos::Sum<double>(loc_mom[2]));
-        ex.fence("ml_dl_prep_stats_done");
-    } else {
-        for(int k = 0; k < n_act_eff; k++) {
-            const int b = native_bins[k];
-            if(b <= 0 || b >= b_cut) {continue;}
-            const int i = ActiveParticleList[(size_t)k];
-            if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
-            loc_om++;
-            if(dl_particle_has_tierb_event_dev(i, NumPart, N_gas, dt_phys, P, CellP)) {loc_tb_ev = 1;}
-            const double v2 = (double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2];
-            const double hi = std::max(1.0e-12, (double)ForceSoftening_KernelRadius(i));
-            loc_mom[0] += v2; loc_mom[1] += hi; loc_mom[2] += 1.0;
-        }
-    }
-
-    long long max_rk_om = 0, sum_om_chk = 0;
-    int glob_tb_ev = 0;
+    int64_t dti = 0, ti_end = 0;
+    double df_w = 0.0, gk_w = 0.0, dt_phys = 0.0;
+    long long loc_om = 0, max_rk_om = 0, sum_om_chk = 0;
     double glob_mom[3] = {0.0, 0.0, 0.0};
-    MPI_Allreduce(&loc_om,    &max_rk_om,  1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-    MPI_Allreduce(&loc_om,    &sum_om_chk, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(&loc_tb_ev, &glob_tb_ev, 1, MPI_INT,       MPI_LOR, MPI_COMM_WORLD);
-    MPI_Allreduce(loc_mom,    glob_mom,    3, MPI_DOUBLE,    MPI_SUM, MPI_COMM_WORLD);
+    const bool use_gpu = dl_use_gpu();
+    bool act_uploaded = false;
 
-    if(sum_om_chk < 1LL || max_rk_om > (long long)ML_DL_MAX_RANK_MEM || !(glob_mom[2] >= 1.0)) {return false;}
-    if(glob_tb_ev != 0) {
+    /* Single-pass Tier-B clean stepdown: if a particle in an intermediate bin b_tb in (b_min_occ, b_cut)
+     * carries a Tier-B discrete event (wakeup/imminent SF/sink swallow), step b_cut down to the highest
+     * aligned certified bin <= b_tb instead of throwing away the entire super-step! */
+    for(int tb_attempt = 0; tb_attempt < 2; tb_attempt++) {
+        dti    = (int64_t)GET_INTEGERTIME_FROM_TIMEBIN(b_cut);
+        ti_end = ti_now + dti;
+        df_w   = (All.ComovingIntegrationOn != 0)
+               ? (double)get_drift_factor_undilated((integertime)ti_now, (integertime)ti_end)
+               : ((double)dti * All.Timebase_interval);
+        gk_w   = (All.ComovingIntegrationOn != 0)
+               ? (double)get_gravkick_factor((integertime)ti_now, (integertime)ti_end, -1, 0)
+               : ((double)dti * All.Timebase_interval);
+        dt_phys = (All.ComovingIntegrationOn != 0 && All.cf_hubble_a > 0.0)
+                ? (((double)dti * All.Timebase_interval) / (double)All.cf_hubble_a)
+                : ((double)dti * All.Timebase_interval);
+        if(!(df_w > 0.0) || !(dt_phys > 0.0) || !std::isfinite(df_w) || !std::isfinite(gk_w)) {return false;}
+
+        loc_om = 0;
+        int loc_min_tb_bin = TIMEBINS;
+        double loc_mom[3] = {0.0, 0.0, 0.0};
+        if(use_gpu && n_act_eff > 0 && dl_ensure_act_bufs(n_act_eff)) {
+            const Kokkos::DefaultExecutionSpace ex{};
+            if(!act_uploaded) {
+                GIZMO_GPU_ENSURE_ALL_FRESH();
+                Kokkos::deep_copy(ex,
+                    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_dl_ctx.d_act_buf, (size_t)n_act_eff),
+                    Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(ActiveParticleList.data(), (size_t)n_act_eff));
+                Kokkos::deep_copy(ex,
+                    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_dl_ctx.d_nb_buf, (size_t)n_act_eff),
+                    Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(native_bins, (size_t)n_act_eff));
+                act_uploaded = true;
+            }
+            const int *da = g_dl_ctx.d_act_buf;
+            const int *dn = g_dl_ctx.d_nb_buf;
+            const struct particle_data *kp = P;
+            const struct gas_cell_data *kc = CellP;
+            const int n_p = NumPart, n_g = N_gas;
+            const int bc_cur = b_cut;
+            const double dtp_cur = dt_phys;
+            Kokkos::parallel_reduce("ml_dl_prep_stats_gpu", Kokkos::RangePolicy<>(ex, 0, n_act_eff),
+                KOKKOS_LAMBDA(const int k, long long &lom, int &lmin_tb, double &sv2, double &sh, double &scnt) {
+                    const int b = dn[k];
+                    if(b <= 0 || b >= bc_cur) {return;}
+                    const int i = da[k];
+                    if(i < 0 || i >= n_p || !((double)kp[i].Mass > 0.0)) {return;}
+                    lom++;
+                    if(dl_particle_has_tierb_event_dev(i, n_p, n_g, dtp_cur, kp, kc)) {
+                        if(b < lmin_tb) {lmin_tb = b;}
+                    }
+                    const double vx = (double)kp[i].Vel[0], vy = (double)kp[i].Vel[1], vz = (double)kp[i].Vel[2];
+                    const double hi = (double)ForceSoftening_KernelRadius_P(i, kp);
+                    sv2 += vx*vx + vy*vy + vz*vz;
+                    sh  += (hi > 1.0e-12) ? hi : 1.0e-12;
+                    scnt += 1.0;
+                }, Kokkos::Sum<long long>(loc_om), Kokkos::Min<int>(loc_min_tb_bin),
+                   Kokkos::Sum<double>(loc_mom[0]), Kokkos::Sum<double>(loc_mom[1]), Kokkos::Sum<double>(loc_mom[2]));
+            ex.fence("ml_dl_prep_stats_done");
+        } else {
+            for(int k = 0; k < n_act_eff; k++) {
+                const int b = native_bins[k];
+                if(b <= 0 || b >= b_cut) {continue;}
+                const int i = ActiveParticleList[(size_t)k];
+                if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
+                loc_om++;
+                if(dl_particle_has_tierb_event_dev(i, NumPart, N_gas, dt_phys, P, CellP)) {
+                    if(b < loc_min_tb_bin) {loc_min_tb_bin = b;}
+                }
+                const double v2 = (double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2];
+                const double hi = std::max(1.0e-12, (double)ForceSoftening_KernelRadius(i));
+                loc_mom[0] += v2; loc_mom[1] += hi; loc_mom[2] += 1.0;
+            }
+        }
+
+        max_rk_om = 0; sum_om_chk = 0;
+        int glob_min_tb_bin = TIMEBINS;
+        glob_mom[0] = glob_mom[1] = glob_mom[2] = 0.0;
+        MPI_Allreduce(&loc_om,         &max_rk_om,       1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_om,         &sum_om_chk,      1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_min_tb_bin, &glob_min_tb_bin, 1, MPI_INT,       MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_mom,         glob_mom,         3, MPI_DOUBLE,    MPI_SUM, MPI_COMM_WORLD);
+
+        if(glob_min_tb_bin >= b_cut) {
+            if(sum_om_chk < 1LL || max_rk_om > (long long)ML_DL_MAX_RANK_MEM || !(glob_mom[2] >= 1.0)) {return false;}
+            break; /* Clean! */
+        }
+        /* Tier-B event found in bin glob_min_tb_bin < b_cut: if live & above b_min_occ, step down cleanly! */
+        if(tb_attempt == 0 && want_live && glob_min_tb_bin > b_min_occ) {
+            int new_jmp = 0, new_bc = -1;
+            const int max_j = std::min(chosen_jmp - 1, glob_min_tb_bin - b_min_occ);
+            for(int j = max_j; j >= 1; j--) {
+                const int bc = b_min_occ + j;
+                if(bc > b_max_occ || bc >= TIMEBINS - 1 || !TimeBinActive[bc]) {continue;}
+                const int64_t dti_c = (int64_t)GET_INTEGERTIME_FROM_TIMEBIN(bc);
+                if(dti_c <= 0 || (ti_now % dti_c) != 0 || ti_now + dti_c > ti_hard_cap) {continue;}
+                if(All.MaxSizeTimestep > 0.0 && ((double)dti_c * All.Timebase_interval) > All.MaxSizeTimestep * (1.0 + 1.0e-9)) {continue;}
+                long long nom = 0;
+                for(int b = 1; b < bc; b++) {nom += glob_tb[b];}
+                if(nom < 1LL || !g_dl_ctx.jmps[j - 1].certified) {continue;}
+                new_jmp = j;
+                new_bc  = bc;
+                break;
+            }
+            if(new_jmp >= 1 && new_bc > b_min_occ) {
+                chosen_jmp = new_jmp;
+                b_cut      = new_bc;
+                continue;
+            }
+        }
         g_dl_ctx.stat_tierb_vetoes++;
         g_dl_ctx.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_clk).count();
         return false;
@@ -1494,7 +1538,7 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
                     req.split_seed     = 0x3b1000ULL + (uint64_t)(s_idx * 100 + js.train_sub);
                     req.total_steps    = 128;
                     req.quantum_steps  = 2;
-                    req.priority       = 0.5;
+                    req.priority       = 4.0;
                     req.warm_start     = (js.train_sub > 0) ? 1 : 0;
                     req.local_only     = 0;
                     req.meta.valid     = 1;

@@ -8494,12 +8494,13 @@ bool ml_superstep_should_vote_this_step(void)
         return false;
     }
     /* Law 2 HBM3e zero-thrash gate: on large GPU-resident runs (>1M total particles), NEVER disable
-     * timestep.cc's gpu_timestep_assign_inplace() on large/full steps (>65,536 active particles),
-     * EVEN when ml_dist_live_just_closed() is set (avoids 64 x 1.8s = +115s host find_timestep!). */
+     * timestep.cc's gpu_timestep_assign_inplace() on large/full steps (>524,288 active particles),
+     * EVEN when ml_dist_live_just_closed() is set (avoids 64 x 1.8s = +115s host find_timestep!),
+     * while still allowing deep/intermediate bins up to 512k active (e.g. STARFORGE bins 39..40, FIRE-big bin 56)! */
     if(g_ss_ctx.pot_kind == 0 && !g_ss_ctx.window_open &&
        !ml_ss_mp_coord::cf_has_any_active_calibration() &&
        gizmo_particle_storage_device_reads_in_place() &&
-       All.TotNumPart > 1048576LL && GlobNumForceUpdate > 65536LL) {
+       All.TotNumPart > 1048576LL && GlobNumForceUpdate > 524288LL) {
         g_ss_ctx.stat_gate_closed_steps++;
         return false;
     }
@@ -8556,14 +8557,12 @@ bool ml_superstep_should_vote_this_step(void)
         }
     }
     /* Law 2 HBM3e zero-thrash gate: on large GPU-resident runs (>1M total particles), NEVER disable
-     * timestep.cc's gpu_timestep_assign_inplace() on large/full steps (>65,536 active particles),
-     * which would run host get_timestep() and evict GB200 HBM3e P[] pages (+2..9 s regressions!).
-     * GPU CfSpatialGrid is built ONCE lazily at end-of-step (after Pos/Vel/KernelRadius finalize)
-     * and kept alive via O(N_active) relink across all deep-bin steps (GlobNumForceUpdate <= 65536)! */
+     * timestep.cc's gpu_timestep_assign_inplace() on large/full steps (>524,288 active particles),
+     * which would run host get_timestep() and evict GB200 HBM3e P[] pages (+2..9 s regressions!). */
     if(g_ss_ctx.pot_kind == 0 && !g_ss_ctx.window_open &&
        !ml_ss_mp_coord::cf_has_any_active_calibration() &&
        gizmo_particle_storage_device_reads_in_place() &&
-       All.TotNumPart > 1048576LL && GlobNumForceUpdate > 65536LL) {
+       All.TotNumPart > 1048576LL && GlobNumForceUpdate > 524288LL) {
         g_ss_ctx.stat_gate_closed_steps++;
         return false;
     }
@@ -8864,16 +8863,15 @@ void ml_superstep_pre_timestep_layout(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.pot_kind != 0 || g_ss_ctx.window_open || ml_ss_mp_coord::g_cf_open_count > 0) {return;}
     if(!ml_superstep_runtime_config_supported()) {return;}
+    /* Stage 3B-v2.2 (Law 2): ml_dist_live NEVER requires rearrange_particle_sequence(1). When
+     * primary/CoreFlow are backed off, skip pre-timestep layout completely. Furthermore, NEVER force
+     * rearrange_particle_sequence(1) solely for Stars_converted != 0 (native sfr_eff.cc:1001 defers
+     * star-conversion rearrangement to the next scheduled treebuild; forcing rearrange(1) here set
+     * TreeReconstructFlag=1 + destroyed HYPRE's AMG hierarchy 21x on FIRE-big!). */
+    if(g_ss_ctx.backoff_until_step > (long long)All.NumCurrentTiStep) {return;}
     const long long min_act_gate = g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL;
     if(GlobNumForceUpdate < min_act_gate) {return;}
-    /* Law 2 HBM3e zero-thrash gate: run.cc already flushes rearrange_particle_sequence() after
-     * particle creation/conversion phases. Never force redundant move_particles() + host-scanning
-     * rearrange_particle_sequence(1) (which also calls gravity_last_ninter_invalidate() and evicts
-     * GB200 HBM3e P[] pages!) unless a rank actually has pending splits/conversions! */
     int loc_pending_layout = (Gas_split > 0) ? 1 : 0;
-#ifdef GALSF
-    if(Stars_converted != 0) {loc_pending_layout = 1;}
-#endif
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
     if(Grains_promoted != 0) {loc_pending_layout = 1;}
 #endif
