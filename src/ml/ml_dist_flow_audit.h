@@ -785,11 +785,12 @@ static inline void ml_dist_audit_before_closing_kick(int ss_mode, bool primary_w
                     (rvx*rec.e2[0] + rvy*rec.e2[1] + rvz*rec.e2[2]) / sl.v_scale,
                     (rvx*rec.e3[0] + rvy*rec.e3[1] + rvz*rec.e3[2]) / sl.v_scale
                 };
+                constexpr double DA_TGT_SCALE = 0.05;
                 if(has_ml) {
                     double pred[ML_DA_KIN_OUT] = {0.0};
                     da_eval_mlp_host(cpar.data(), rec.feat, pred);
-                    const double dx0 = tgt[0] - pred[0], dx1 = tgt[1] - pred[1], dx2 = tgt[2] - pred[2];
-                    const double dv0 = tgt[3] - pred[3], dv1 = tgt[4] - pred[4], dv2 = tgt[5] - pred[5];
+                    const double dx0 = tgt[0] - pred[0] * DA_TGT_SCALE, dx1 = tgt[1] - pred[1] * DA_TGT_SCALE, dx2 = tgt[2] - pred[2] * DA_TGT_SCALE;
+                    const double dv0 = tgt[3] - pred[3] * DA_TGT_SCALE, dv1 = tgt[4] - pred[4] * DA_TGT_SCALE, dv2 = tgt[5] - pred[5] * DA_TGT_SCALE;
                     const double ex_m = sqrt(dx0*dx0 + dx1*dx1 + dx2*dx2);
                     const double ev_m = sqrt(dv0*dv0 + dv1*dv1 + dv2*dv2);
                     if(std::isfinite(ex_m) && sl.err_x_ml.size() < 65536u) {sl.err_x_ml.push_back(ex_m);}
@@ -800,7 +801,7 @@ static inline void ml_dist_audit_before_closing_kick(int ss_mode, bool primary_w
                 for(int d = 0; d < 6; d++) {if(!std::isfinite(tgt[d]) || fabs(tgt[d]) > 10.0) {fin_ok = false; break;}}
                 if(fin_ok && sl.train_n_rows < 512) {
                     for(int d = 0; d < ML_DA_KIN_IN; d++) {sl.train_rows.push_back(rec.feat[d]);}
-                    for(int d = 0; d < ML_DA_KIN_OUT; d++) {sl.train_rows.push_back(tgt[d]);}
+                    for(int d = 0; d < ML_DA_KIN_OUT; d++) {sl.train_rows.push_back(tgt[d] / DA_TGT_SCALE);}
                     sl.train_rows.push_back(1.0);
                     sl.train_n_rows++;
                 }

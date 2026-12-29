@@ -2321,25 +2321,29 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
      * committing ANY frozen-exterior-gravity Mode 2 recovery (covers ordinary close, density-contact
      * interrupt, discrete-event interrupt, domain-decomp interrupt, and pre-restart drain!). */
     if(pc.meta.G_const > 0.0 && dt_el > 0.0) {
-        const double xc_el[3] = {
-            pc.meta.x_com[0] + pc.meta.v_com[0] * dt_el + 0.5 * pc.meta.a_com[0] * dt_el * dt_el,
-            pc.meta.x_com[1] + pc.meta.v_com[1] * dt_el + 0.5 * pc.meta.a_com[1] * dt_el * dt_el,
-            pc.meta.x_com[2] + pc.meta.v_com[2] * dt_el + 0.5 * pc.meta.a_com[2] * dt_el * dt_el
-        };
-        const double vc_el[3] = {
-            pc.meta.v_com[0] + pc.meta.a_com[0] * dt_el,
-            pc.meta.v_com[1] + pc.meta.a_com[1] * dt_el,
-            pc.meta.v_com[2] + pc.meta.a_com[2] * dt_el
-        };
-        double loc_r_el = std::max(pc.meta.r_cut, pc.open_r_env);
+        double xc_el[3], vc_el[3], ac_el[3], dxc_el[3];
+        const bool is_cosmo_el = (All.ComovingIntegrationOn != 0 && pc.open_cwf.active && cwf_el.active);
+        if(is_cosmo_el) {
+            cwf_el.advance_com(pc.open_x_c0, pc.open_v_c0, pc.open_g_c0, xc_el, vc_el);
+            for(int d = 0; d < 3; d++) {
+                ac_el[d]  = pc.open_g_c0[d];
+                dxc_el[d] = xc_el[d] - pc.open_x_c0[d];
+            }
+            cf_wrap_delta(dxc_el[0], dxc_el[1], dxc_el[2]);
+        } else {
+            for(int d = 0; d < 3; d++) {
+                dxc_el[d] = pc.meta.v_com[d] * dt_el + 0.5 * pc.meta.a_com[d] * dt_el * dt_el;
+                xc_el[d]  = pc.meta.x_com[d] + dxc_el[d];
+                vc_el[d]  = pc.meta.v_com[d] + pc.meta.a_com[d] * dt_el;
+                ac_el[d]  = pc.meta.a_com[d];
+            }
+        }
+        const double inv_a0_el = is_cosmo_el ? (1.0 / std::max(1.0e-12, pc.open_cwf.a0)) : 1.0;
+        const double inv_a1_el = is_cosmo_el ? (1.0 / std::max(1.0e-12, cwf_el.a1)) : 1.0;
+        double loc_r_el = std::max(is_cosmo_el ? (pc.meta.r_cut * inv_a0_el) : pc.meta.r_cut, pc.open_r_env);
         double loc_dr_el = 0.0;
         double loc_h_min = (pc.open_h_soft_min > 0.0) ? pc.open_h_soft_min : 1.0e30;
         double loc_h_max = pc.open_h_soft_max;
-        const double dxc_el[3] = {
-            pc.meta.v_com[0] * dt_el + 0.5 * pc.meta.a_com[0] * dt_el * dt_el,
-            pc.meta.v_com[1] * dt_el + 0.5 * pc.meta.a_com[1] * dt_el * dt_el,
-            pc.meta.v_com[2] * dt_el + 0.5 * pc.meta.a_com[2] * dt_el * dt_el
-        };
         for(int k = 0; k < n_local; k++) {
             const int i = pc.member_indices[(size_t)k];
             if(i >= 0 && i < NumPart && P[i].Mass > 0.0) {
@@ -2355,13 +2359,18 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
             }
             const double d_rec = cf_wrapped_dist(rec_out[(size_t)k].x1, xc_el);
             if(std::isfinite(d_rec) && d_rec > loc_r_el) {loc_r_el = d_rec;}
-            double drx = (rec_out[(size_t)k].x1[0] - pc.open_states[(size_t)k].x[0]) - dxc_el[0];
-            double dry = (rec_out[(size_t)k].x1[1] - pc.open_states[(size_t)k].x[1]) - dxc_el[1];
-            double drz = (rec_out[(size_t)k].x1[2] - pc.open_states[(size_t)k].x[2]) - dxc_el[2];
+            const double x0_k[3] = {
+                is_cosmo_el ? (pc.open_x_c0[0] + pc.open_states[(size_t)k].x[0] * inv_a0_el) : pc.open_states[(size_t)k].x[0],
+                is_cosmo_el ? (pc.open_x_c0[1] + pc.open_states[(size_t)k].x[1] * inv_a0_el) : pc.open_states[(size_t)k].x[1],
+                is_cosmo_el ? (pc.open_x_c0[2] + pc.open_states[(size_t)k].x[2] * inv_a0_el) : pc.open_states[(size_t)k].x[2]
+            };
+            double drx = (rec_out[(size_t)k].x1[0] - x0_k[0]) - dxc_el[0];
+            double dry = (rec_out[(size_t)k].x1[1] - x0_k[1]) - dxc_el[1];
+            double drz = (rec_out[(size_t)k].x1[2] - x0_k[2]) - dxc_el[2];
             cf_wrap_delta(drx, dry, drz);
             const double dr_k = std::sqrt(drx*drx + dry*dry + drz*drz);
             if(std::isfinite(dr_k) && dr_k > loc_dr_el) {loc_dr_el = dr_k;}
-            const double h_rec = ml_cf_evolved_grav_soft_kernel(pc.open_states[(size_t)k], rec_out[(size_t)k].rho1);
+            const double h_rec = ml_cf_evolved_grav_soft_kernel(pc.open_states[(size_t)k], rec_out[(size_t)k].rho1) * inv_a1_el;
             if(h_rec > 0.0 && std::isfinite(h_rec)) {
                 if(h_rec < loc_h_min) {loc_h_min = h_rec;}
                 if(h_rec > loc_h_max) {loc_h_max = h_rec;}
@@ -2377,9 +2386,6 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
         for(int b = 0; b < TIMEBINS; b++) {
             if(TimeBinActive[b]) {n_act_cur_el += TimeBinCount[b];}
         }
-        /* Populate exact restored-member exclusion mask for the near-field scan (rollback clears
-         * pc.is_inflight before calling recovery; reusing pc.is_inflight keeps O(M_local) work
-         * and prevents counting pocket members as exterior mass!). */
         int mask_ok_loc = 1, mask_ok_all = 0;
         try {
             if(pc.is_inflight.size() < (size_t)std::max(0, NumPart)) {
@@ -2398,7 +2404,7 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
         const double r_cert_el = 1.01 * glob_r_el + glob_dr_el;
         const int rec_g_cap = cf_allow_full_grid_rebuild() ? 0 : std::max(4096, 16 * n_act_cur_el);
         const CfExtGravCert rec_cert = cf_certify_exterior_gravity_bound(
-            xc_el, vc_el, pc.meta.a_com, r_cert_el,
+            xc_el, vc_el, ac_el, r_cert_el,
             pc.open_n_members, pc.open_M_tot, pc.meta.G_const, dt_el,
             std::max(1.0e-6, pc.open_v_char), glob_h_min, glob_h_max,
             /*v_tol_frac=*/0.05, rec_g_cap, /*is_closing=*/true,
@@ -7515,39 +7521,48 @@ static void cf_close_due_windows(void)
          * (covers both gas AND collisionless pockets against mid-window exterior perturbers!). */
         CfExtGravCert ext_grav_cert = CF_EXT_GRAV_OK;
         if(pc.meta.G_const > 0.0 && pc.open_dt_phys > 0.0) {
-            const double dt_el_g = std::max(0.0, (double)((int64_t)All.Ti_Current - pc.open_ti_beg) * All.Timebase_interval);
-            const double xc1_g[3] = {
-                pc.meta.x_com[0] + pc.meta.v_com[0] * dt_el_g + 0.5 * pc.meta.a_com[0] * dt_el_g * dt_el_g,
-                pc.meta.x_com[1] + pc.meta.v_com[1] * dt_el_g + 0.5 * pc.meta.a_com[1] * dt_el_g * dt_el_g,
-                pc.meta.x_com[2] + pc.meta.v_com[2] * dt_el_g + 0.5 * pc.meta.a_com[2] * dt_el_g * dt_el_g
-            };
-            const double vc1_g[3] = {
-                pc.meta.v_com[0] + pc.meta.a_com[0] * dt_el_g,
-                pc.meta.v_com[1] + pc.meta.a_com[1] * dt_el_g,
-                pc.meta.v_com[2] + pc.meta.a_com[2] * dt_el_g
-            };
-            /* Collectively reduce exact max member radius about closing certification center xc1_g
-             * and native kernel-radius softening bounds across live & proposed states! */
-            double loc_r1_env = std::max(pc.meta.r_cut, pc.open_r_env);
+            const bool is_cosmo_cl = (All.ComovingIntegrationOn != 0 && pc.open_cwf.active);
+            double xc1_g[3], vc1_g[3], ac1_g[3], dxc1_g[3];
+            if(is_cosmo_cl) {
+                pc.open_cwf.advance_com(pc.open_x_c0, pc.open_v_c0, pc.open_g_c0, xc1_g, vc1_g);
+                for(int d = 0; d < 3; d++) {
+                    ac1_g[d]  = pc.open_g_c0[d];
+                    dxc1_g[d] = xc1_g[d] - pc.open_x_c0[d];
+                }
+                cf_wrap_delta(dxc1_g[0], dxc1_g[1], dxc1_g[2]);
+            } else {
+                const double dt_el_g = std::max(0.0, (double)((int64_t)All.Ti_Current - pc.open_ti_beg) * All.Timebase_interval);
+                for(int d = 0; d < 3; d++) {
+                    dxc1_g[d] = pc.meta.v_com[d] * dt_el_g + 0.5 * pc.meta.a_com[d] * dt_el_g * dt_el_g;
+                    xc1_g[d]  = pc.meta.x_com[d] + dxc1_g[d];
+                    vc1_g[d]  = pc.meta.v_com[d] + pc.meta.a_com[d] * dt_el_g;
+                    ac1_g[d]  = pc.meta.a_com[d];
+                }
+            }
+            const double inv_a0_cl = is_cosmo_cl ? (1.0 / std::max(1.0e-12, pc.open_cwf.a0)) : 1.0;
+            const double inv_a1_cl = is_cosmo_cl ? (1.0 / std::max(1.0e-12, pc.open_cwf.a1)) : 1.0;
+            double loc_r1_env = std::max(is_cosmo_cl ? (pc.meta.r_cut * inv_a0_cl) : pc.meta.r_cut, pc.open_r_env);
             double loc_dr1_real = 0.0;
             double loc_h1_min = (pc.open_h_soft_min > 0.0) ? pc.open_h_soft_min : 1.0e30;
             double loc_h1_max = pc.open_h_soft_max;
-            const double dxc1_g[3] = {
-                pc.meta.v_com[0] * dt_el_g + 0.5 * pc.meta.a_com[0] * dt_el_g * dt_el_g,
-                pc.meta.v_com[1] * dt_el_g + 0.5 * pc.meta.a_com[1] * dt_el_g * dt_el_g,
-                pc.meta.v_com[2] * dt_el_g + 0.5 * pc.meta.a_com[2] * dt_el_g * dt_el_g
-            };
             for(size_t k = 0; k < pc.member_indices.size(); k++) {
                 const int i = pc.member_indices[k];
+                double x0_k[3] = {0.0, 0.0, 0.0};
+                if(k < pc.open_states.size()) {
+                    for(int d = 0; d < 3; d++) {
+                        x0_k[d] = is_cosmo_cl ? (pc.open_x_c0[d] + pc.open_states[k].x[d] * inv_a0_cl)
+                                              : pc.open_states[k].x[d];
+                    }
+                }
                 if(i >= 0 && i < NumPart && P[i].Mass > 0.0) {
                     double pi_c[3];
                     cf_current_pos(i, pi_c);
                     const double d_live = cf_wrapped_dist(pi_c, xc1_g);
                     if(std::isfinite(d_live) && d_live > loc_r1_env) {loc_r1_env = d_live;}
                     if(k < pc.open_states.size()) {
-                        double drx = (pi_c[0] - pc.open_states[k].x[0]) - dxc1_g[0];
-                        double dry = (pi_c[1] - pc.open_states[k].x[1]) - dxc1_g[1];
-                        double drz = (pi_c[2] - pc.open_states[k].x[2]) - dxc1_g[2];
+                        double drx = (pi_c[0] - x0_k[0]) - dxc1_g[0];
+                        double dry = (pi_c[1] - x0_k[1]) - dxc1_g[1];
+                        double drz = (pi_c[2] - x0_k[2]) - dxc1_g[2];
                         cf_wrap_delta(drx, dry, drz);
                         const double dr_l = std::sqrt(drx*drx + dry*dry + drz*drz);
                         if(std::isfinite(dr_l) && dr_l > loc_dr1_real) {loc_dr1_real = dr_l;}
@@ -7562,13 +7577,13 @@ static void cf_close_due_windows(void)
                     const double d_prop = cf_wrapped_dist(pc.proposed_out[k].x1, xc1_g);
                     if(std::isfinite(d_prop) && d_prop > loc_r1_env) {loc_r1_env = d_prop;}
                     if(k < pc.open_states.size()) {
-                        double drx = (pc.proposed_out[k].x1[0] - pc.open_states[k].x[0]) - dxc1_g[0];
-                        double dry = (pc.proposed_out[k].x1[1] - pc.open_states[k].x[1]) - dxc1_g[1];
-                        double drz = (pc.proposed_out[k].x1[2] - pc.open_states[k].x[2]) - dxc1_g[2];
+                        double drx = (pc.proposed_out[k].x1[0] - x0_k[0]) - dxc1_g[0];
+                        double dry = (pc.proposed_out[k].x1[1] - x0_k[1]) - dxc1_g[1];
+                        double drz = (pc.proposed_out[k].x1[2] - x0_k[2]) - dxc1_g[2];
                         cf_wrap_delta(drx, dry, drz);
                         const double dr_p = std::sqrt(drx*drx + dry*dry + drz*drz);
                         if(std::isfinite(dr_p) && dr_p > loc_dr1_real) {loc_dr1_real = dr_p;}
-                        const double h_prop = ml_cf_evolved_grav_soft_kernel(pc.open_states[k], pc.proposed_out[k].rho1);
+                        const double h_prop = ml_cf_evolved_grav_soft_kernel(pc.open_states[k], pc.proposed_out[k].rho1) * inv_a1_cl;
                         if(h_prop > 0.0 && std::isfinite(h_prop)) {
                             if(h_prop < loc_h1_min) {loc_h1_min = h_prop;}
                             if(h_prop > loc_h1_max) {loc_h1_max = h_prop;}
@@ -7589,7 +7604,7 @@ static void cf_close_due_windows(void)
             const double r_cert_close = 1.01 * glob_r1_env + glob_dr1_real;
             const int close_g_cap = cf_allow_full_grid_rebuild()
                                   ? 0 : std::max(4096, 16 * n_act_cur_g);
-            ext_grav_cert = cf_certify_exterior_gravity_bound(xc1_g, vc1_g, pc.meta.a_com, r_cert_close,
+            ext_grav_cert = cf_certify_exterior_gravity_bound(xc1_g, vc1_g, ac1_g, r_cert_close,
                                                               pc.open_n_members, pc.open_M_tot,
                                                               pc.meta.G_const, pc.open_dt_phys,
                                                               std::max(1.0e-6, pc.open_v_char),

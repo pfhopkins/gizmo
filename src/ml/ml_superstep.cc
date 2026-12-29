@@ -1013,7 +1013,7 @@ static inline bool ss_pre_cool_capture_needed(void)
 #if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || defined(STELLAR_DILATION_LOCAL_FRAME)
     return false;
 #endif
-    if(g_ss_ctx.window_open || ml_ss_mp_coord::g_cf_open_count > 0 ||
+    if((g_ss_ctx.window_open && g_ss_ctx.window_has_gas) || ml_ss_mp_coord::g_cf_open_count > 0 ||
        g_ss_ctx.pending_recovery_unmask_grav || g_ss_ctx.pending_modeb_e2_close ||
        ml_ss_mp_coord::cf_has_pending_bndry_reconcile() ||
        ml_ss_mp_coord::cf_has_any_active_calibration()) {
@@ -3613,7 +3613,7 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
             const double dpy = new_pos[1] - old_pos[1];
             const double dpz = new_pos[2] - old_pos[2];
             const double derr = sqrt(dpx*dpx + dpy*dpy + dpz*dpz);
-            if(!std::isfinite(derr) || derr > 1.0e-4 * hi) {need_tree_rb_loc = 1;}
+            if(!std::isfinite(derr) || derr > 0.25 * hi) {need_tree_rb_loc = 1;}
             const double mi = (double)P[i].Mass;
             for(int d = 0; d < 3; d++) {
                 P[i].dp[d] += mi * (new_vel[d] - old_vel[d]);
