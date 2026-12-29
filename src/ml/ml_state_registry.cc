@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -775,6 +777,23 @@ constexpr bool valid_catalogue()
 
 static_assert(valid_catalogue(), "The state catalogue must describe each native byte range once.");
 
+// Declaration/catalogue metadata derived once from the same publication SSOT as
+// FullPhysics; selected foreground validation is O(number of requested fields).
+constexpr auto selected_particle_writable = [] {
+    std::array<bool, field_count> result{};
+    for(size_t i = 0; i < field_count; ++i) {
+        const Field &field = catalogue[i];
+        if(field.storage != Storage::Particle || field.role == Role::Identity) {continue;}
+        bool writable = true;
+        const size_t end = field.offset + field.element_bytes * field.elements;
+        for(const auto &range : particle_exclusions) {
+            if(field.offset < range.end && range.begin < end) {writable = false; break;}
+        }
+        result[i] = writable;
+    }
+    return result;
+}();
+
 uint64_t layout_identity()
 {
     static const uint64_t id = [] {
@@ -927,28 +946,6 @@ bool valid_snapshot(const Snapshot &snapshot)
            snapshot.bytes.validation_entries == bytes.validation_entries &&
            (bytes.particles == 0 || snapshot.particles) && (bytes.cells == 0 || snapshot.cells) &&
            (!snapshot.owner_bound || !snapshot.count || snapshot.owner_tokens);
-}
-
-bool valid_selection(const RestoreFields &selection, size_t num_gas)
-{
-    if(selection.particle_mode == ParticleRestore::FullPhysics) {
-        if(selection.particle_count != 0) {return false;}
-        return num_gas == 0 || selection.cells == CellRestore::Physics;
-    }
-    if((selection.particle_count && !selection.particle_indices) ||
-       selection.particle_count > field_count) {return false;}
-    bool seen[field_count]{};
-    bool restores_mass = false;
-    for(size_t k = 0; k < selection.particle_count; ++k) {
-        const size_t index = selection.particle_indices[k];
-        if(index >= field_count || seen[index]) {return false;}
-        const Field &field = catalogue[index];
-        if(field.storage != Storage::Particle || field.role == Role::Identity ||
-           field.offset == wakeup_offset || field.offset == timebin_offset) {return false;}
-        restores_mass |= field.offset == offsetof(particle_data, Mass);
-        seen[index] = true;
-    }
-    return num_gas == 0 || restores_mass == (selection.cells == CellRestore::Physics);
 }
 
 } // namespace
@@ -1177,17 +1174,83 @@ bool captured_timebin(const Snapshot &snapshot, size_t member, int &timebin)
     return true;
 }
 
+SelectionStatus PreparedRestore::reserve_selection(size_t selected_capacity)
+{
+    if(ready_) {return SelectionStatus::Busy;}
+    // A valid selection cannot contain more than the actual compiled catalogue.
+    // Reject an impossible request before value-initializing arbitrary memory.
+    if(selected_capacity > field_count) {return SelectionStatus::Invalid;}
+    const uint64_t schema = layout_identity();
+    if(selection_epoch_ != std::numeric_limits<uint64_t>::max() &&
+       selection_schema_ == schema && fields_.size() >= selected_capacity &&
+       (selected_capacity == 0 || seen_fields_.size() == field_count)) {
+        return SelectionStatus::Ready;
+    }
+    if(selected_capacity > std::numeric_limits<size_t>::max() / sizeof(size_t) ||
+       field_count > std::numeric_limits<size_t>::max() / sizeof(uint64_t)) {
+        return SelectionStatus::NeedsPreparation;
+    }
+    try {
+        std::vector<size_t> indices(selected_capacity);
+        std::vector<uint64_t> seen(selected_capacity ? field_count : 0, 0);
+        fields_.swap(indices);
+        seen_fields_.swap(seen);
+    } catch(const std::bad_alloc &) {return SelectionStatus::NeedsPreparation;}
+      catch(const std::length_error &) {return SelectionStatus::NeedsPreparation;}
+    selection_schema_ = schema;
+    selection_epoch_ = 0;
+    return SelectionStatus::Ready;
+}
+
+bool PreparedRestore::prepare_selection(const RestoreFields &selection, size_t num_gas)
+{
+    selection_status_ = SelectionStatus::Invalid;
+    if(selection.cells != CellRestore::Preserve && selection.cells != CellRestore::Physics) {return false;}
+    if(selection.particle_mode == ParticleRestore::FullPhysics) {
+        if(selection.particle_count || (num_gas && selection.cells != CellRestore::Physics)) {return false;}
+        selection_status_ = SelectionStatus::Ready;
+        return true;
+    }
+    if(selection.particle_mode != ParticleRestore::SelectedFields ||
+       (selection.particle_count && !selection.particle_indices) ||
+       selection.particle_count > field_count) {return false;}
+    if(selection.particle_count && (selection_schema_ != layout_identity() ||
+       fields_.size() < selection.particle_count || seen_fields_.size() != field_count)) {
+        selection_status_ = SelectionStatus::NeedsPreparation;
+        return false;
+    }
+    if(selection.particle_count && selection_epoch_ == std::numeric_limits<uint64_t>::max()) {
+        selection_status_ = SelectionStatus::Exhausted;
+        return false;
+    }
+    if(selection.particle_count) {++selection_epoch_;}
+    bool restores_mass = false;
+    for(size_t k = 0; k < selection.particle_count; ++k) {
+        const size_t index = selection.particle_indices[k];
+        if(index >= field_count || seen_fields_[index] == selection_epoch_) {return false;}
+        const Field &field = catalogue[index];
+        if(!selected_particle_writable[index]) {return false;}
+        restores_mass |= field.offset == offsetof(particle_data, Mass);
+        seen_fields_[index] = selection_epoch_;
+        fields_[k] = index;
+    }
+    if(num_gas && restores_mass != (selection.cells == CellRestore::Physics)) {return false;}
+    field_count_ = selection.particle_count;
+    selection_status_ = SelectionStatus::Ready;
+    return true;
+}
+
 bool prepare_restore(const OwnedArrays &arrays, const Members &members, const Snapshot &snapshot,
                      const RestoreFields &fields,
                      const ValidationWorkspace &workspace, PreparedRestore &prepared)
 {
     prepared.clear();
-    static_assert(field_count <= PreparedRestore::max_fields);
     size_t num_gas = 0;
     if(!valid_snapshot(snapshot) || members.count != snapshot.count ||
        snapshot.owner_bound != (members.ownership != nullptr) ||
+       !prepared.prepare_selection(fields, snapshot.gas_count) ||
        !validate_members(arrays, members, workspace, num_gas, false) ||
-       num_gas != snapshot.gas_count || !valid_selection(fields, num_gas)) {
+       num_gas != snapshot.gas_count) {
         return false;
     }
 
@@ -1225,10 +1288,6 @@ bool prepare_restore(const OwnedArrays &arrays, const Members &members, const Sn
     prepared.required_cell_slots_ = required_cell_slots;
     prepared.snapshot_ = snapshot;
     prepared.particle_mode_ = fields.particle_mode;
-    for(size_t f = 0; f < fields.particle_count; ++f) {
-        prepared.fields_[f] = static_cast<uint16_t>(fields.particle_indices[f]);
-    }
-    prepared.field_count_ = fields.particle_count;
     prepared.restore_cells_ = restore_cells;
     prepared.ready_ = true;
     return true;
@@ -1237,6 +1296,7 @@ bool prepare_restore(const OwnedArrays &arrays, const Members &members, const Sn
 void PreparedRestore::clear()
 {
     ready_ = false;
+    selection_status_ = SelectionStatus::Ready;
     arrays_ = {};
     rows_ = nullptr;
     ownership_ = nullptr;
@@ -1449,8 +1509,46 @@ bool self_test_all(MPI_Comm comm)
         rf_sel.particle_count = 1;
         rf_sel.cells = CellRestore::Preserve;
         PreparedRestore prep_sel{};
+        if(prep_sel.reserve_selection(n_cat) != SelectionStatus::Ready) {ok = 0;}
         if(!prepare_restore(owned, mem, snap, rf_sel, ws, prep_sel) || !prep_sel.apply() ||
            p_live[0].Pos[0] != orig_p0_pos0 || p_live[0].Vel[1] != 888.0) {ok = 0;}
+    }
+
+    // Distinct prepared selections retain private lists until their one-shot apply.
+    const Field *f_vel = find_field("Vel", Storage::Particle);
+    const Field *f_dp = find_field("dp", Storage::Particle);
+    if(!f_pos || !f_vel || !f_dp) {ok = 0;}
+    else {
+        size_t pos_idx = size_t(f_pos - cat), vel_idx = size_t(f_vel - cat);
+        const size_t dp_idx = size_t(f_dp - cat);
+        PreparedRestore pos_plan, vel_plan, small_plan;
+        if(pos_plan.reserve_selection(n_cat) != SelectionStatus::Ready ||
+           vel_plan.reserve_selection(n_cat) != SelectionStatus::Ready ||
+           small_plan.reserve_selection(1) != SelectionStatus::Ready) {ok = 0;}
+        RestoreFields pos_fields{ParticleRestore::SelectedFields, &pos_idx, 1, CellRestore::Preserve};
+        RestoreFields vel_fields{ParticleRestore::SelectedFields, &vel_idx, 1, CellRestore::Preserve};
+        p_live[0].Pos[0] = 111.0; p_live[0].Vel[1] = 222.0;
+        if(!prepare_restore(owned, mem, snap, pos_fields, ws, pos_plan) ||
+           !prepare_restore(owned, mem, snap, vel_fields, ws, vel_plan)) {ok = 0;}
+        pos_idx = n_cat; vel_idx = dp_idx;
+        if(pos_plan.reserve_selection(std::numeric_limits<size_t>::max()) != SelectionStatus::Busy ||
+           !pos_plan.apply() || p_live[0].Pos[0] != orig_p0_pos0 || p_live[0].Vel[1] != 222.0 ||
+           !vel_plan.apply() || p_live[0].Vel[1] != orig_p0_vel1) {ok = 0;}
+        size_t two_fields[] = {size_t(f_pos - cat), size_t(f_vel - cat)};
+        RestoreFields pair{ParticleRestore::SelectedFields, two_fields, 2, CellRestore::Preserve};
+        if(prepare_restore(owned, mem, snap, pair, ws, small_plan) ||
+           small_plan.selection_status() != SelectionStatus::NeedsPreparation || small_plan.apply()) {ok = 0;}
+        two_fields[1] = two_fields[0];
+        if(prepare_restore(owned, mem, snap, pair, ws, pos_plan) ||
+           pos_plan.selection_status() != SelectionStatus::Invalid || pos_plan.apply()) {ok = 0;}
+        RestoreFields native_field{ParticleRestore::SelectedFields, &dp_idx, 1, CellRestore::Preserve};
+        if(prepare_restore(owned, mem, snap, native_field, ws, pos_plan) || pos_plan.apply() ||
+           p_live[0].dp[0] != 123.0) {ok = 0;}
+        pos_idx = size_t(f_pos - cat);
+        if(!prepare_restore(owned, mem, snap, pos_fields, ws, pos_plan)) {ok = 0;}
+        pos_plan.cancel();
+        if(pos_plan.apply() || !prepare_restore(owned, mem, snap, pos_fields, ws, pos_plan) ||
+           !pos_plan.apply()) {ok = 0;}
     }
 
     int cap_tb = -1, cap_wk = -1;

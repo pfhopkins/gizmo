@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 #include <mpi.h>
 #include "ml_owner_identity.h"
 
@@ -204,11 +205,25 @@ bool hash_field(const Snapshot &snapshot, size_t field, size_t row, uint64_t &ha
 bool captured_wakeup(const Snapshot &snapshot, size_t member, int &wakeup);
 bool captured_timebin(const Snapshot &snapshot, size_t member, int &timebin);
 
+enum class SelectionStatus : uint8_t { Ready, NeedsPreparation, Busy, Invalid, Exhausted };
+
 class PreparedRestore {
 public:
     PreparedRestore() = default;
     PreparedRestore(const PreparedRestore &) = delete;
     PreparedRestore &operator=(const PreparedRestore &) = delete;
+    PreparedRestore(PreparedRestore &&) = delete;
+    PreparedRestore &operator=(PreparedRestore &&) = delete;
+
+    /* Explicit startup/admitted-idle preparation for SelectedFields only. Binds
+     * the actual compiled schema; all prepare/apply/cancel operations retain
+     * storage and never allocate. A ready plan returns Busy without mutation.
+     * Persistent selected clients prepare once before their foreground path.
+     * FullPhysics, including a default-constructed plan, needs no reservation. */
+    SelectionStatus reserve_selection(size_t selected_capacity);
+    /* Selection-validation result; other preflight failures still use bool return. */
+    SelectionStatus selection_status() const { return selection_status_; }
+    void cancel() { clear(); }
 
     /* One-shot apply. Caller reconciles scheduler sidecars and device coherence.
      * Owner-bound plans retain an immutable Binding/stamp through apply; the
@@ -220,15 +235,19 @@ private:
     friend bool prepare_restore(const OwnedArrays &, const Members &, const Snapshot &,
                                 const RestoreFields &, const ValidationWorkspace &, PreparedRestore &);
     void clear();
+    bool prepare_selection(const RestoreFields &, size_t num_gas);
 
-    static constexpr size_t max_fields = 256;
     OwnedArrays arrays_{};
     const int *rows_ = nullptr;
     const ml_owner::Binding *ownership_ = nullptr;
     uint64_t ownership_stamp_ = 0;
     size_t required_cell_slots_ = 0;
     Snapshot snapshot_{};
-    std::array<uint16_t, max_fields> fields_{};
+    std::vector<size_t> fields_;
+    std::vector<uint64_t> seen_fields_;
+    uint64_t selection_schema_ = 0;
+    uint64_t selection_epoch_ = 0;
+    SelectionStatus selection_status_ = SelectionStatus::Ready;
     size_t field_count_ = 0;
     ParticleRestore particle_mode_ = ParticleRestore::FullPhysics;
     bool restore_cells_ = false;
