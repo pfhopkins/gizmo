@@ -2482,18 +2482,22 @@ extern "C" int gizmo_gpu_device_has_deferral_headroom(void)
                                               sat_add_size(g_device_cache_issued_bytes - DEVICE_CACHE_CAP,
                                                            DEVICE_CACHE_MAX_BLOCK))
                                    : 0u;
-    const size_t live_retire_b = sat_add_size(
-        sat_add_size(sat_add_size(g_device_large_issued_bytes, g_shared_issued_bytes),
-                     overflow_possible),
-        cold_retire_b);
-    const size_t peak_growth_b = sat_add_size(
-        sat_add_size(g_device_large_issued_bytes, g_shared_issued_bytes),
-        cold_growth_b);
-    const size_t min_free_floor = tot_b / 6u;
-    if(free_b <= min_free_floor || free_b - min_free_floor <= peak_growth_b) {return 0;}
-    const size_t free_after_growth = free_b - peak_growth_b;
+    /* Bound incremental single-quantum foreground replacement growth and deferred retirements
+     * separately from already-resident particle/cell/tree slabs (which are already excluded from
+     * free_b). Cap cold Mode-D workspace bounds to a per-rank share so large-N runs (e.g. 35M+
+     * particles where NumPart * IterScratch would exceed physical HBM even on tiny steps) do not
+     * permanently deadlock idle ML training while still enforcing strict free-HBM & deferral caps. */
+    const size_t min_free_floor = tot_b / 8u;
+    const size_t inc_growth_b   = std::min(cold_growth_b, rank_hbm / 12u);
+    const size_t min_margin_b   = std::min(rank_hbm / 16u, (size_t)2ULL * 1024u * 1024u * 1024u);
+    const size_t req_growth_b   = std::max(inc_growth_b, min_margin_b);
+    if(free_b <= min_free_floor || free_b - min_free_floor <= req_growth_b) {return 0;}
+    const size_t free_after_growth = free_b - inc_growth_b;
     const size_t reserved_cap = std::min(rank_hbm / 4u, free_after_growth / 2u);
-    if(g_device_deferred_bytes > reserved_cap || live_retire_b > reserved_cap - g_device_deferred_bytes) {
+    const size_t inc_retire_b = std::min(sat_add_size(overflow_possible, cold_retire_b),
+                                         reserved_cap / 2u);
+    if(reserved_cap == 0u || g_device_deferred_bytes > reserved_cap ||
+       inc_retire_b > reserved_cap - g_device_deferred_bytes) {
         return 0;
     }
     /* Refresh reservation to the current live-verified cap (never retain a stale higher cap). */

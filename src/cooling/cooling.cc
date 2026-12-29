@@ -9154,6 +9154,18 @@ static void ml_cooling_update_fmol_single_cell(int i, int slot_k, const double *
     kc[i].MolecularMassFraction = Get_Gas_Molecular_Mass_Fraction(
         i, T_post, hi_post, ne_i, sqrt(DMAX(0.0, shield)) * (CoolTables.gJH0 / 2.29e-10), kp, kc);
 #endif
+    /* Refresh molecular mean molecular weight, temperature, and EOS pressure consistently
+     * so cold/molecular gas (10 K - 2500 K) reflects exact H2 mu (~2.3) instead of atomic mu (~1.22). */
+    double xH0_m = hi_post;
+    double ne_m  = DMAX(0.0, DMIN(2.0, (double)kc[i].Ne));
+    const double rho_cgs = (double)kc[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
+    const double mu_mol = Get_Gas_Mean_Molecular_Weight_mu(T_post, rho_cgs, &xH0_m, &ne_m, 0.0, i, kp, kc);
+    if(isfinite(mu_mol) && mu_mol > 0.1 && mu_mol < 10.0) {
+        kc[i].MeanMolecularWeight = (MyFloat)mu_mol;
+        kc[i].Temperature         = (MyFloat)kc[i].gas_temperature_from_u((double)kc[i].InternalEnergy);
+        const struct EosTableView eos_tab = eos_tables_view();
+        set_eos_pressure_impl(i, kp, kc, &eos_tab);
+    }
 }
 #endif
 

@@ -281,12 +281,15 @@ static uint64_t     g_next_task_id = 1;
 static uint64_t     g_loaded_task_id = 0;
 static int          g_loaded_n_use = 0;
 
-/* Conservative per-phase idle-window duration estimator (8-sample rolling ring -> p25 lower quartile) */
-constexpr int ML_PHASE_HIST = 8;
+/* Conservative per-phase idle-window duration estimator (32-sample rolling ring -> p10 / p25)
+ * with closed-loop per-phase adaptive quantum caps that halve immediately on window overrun. */
+constexpr int ML_PHASE_HIST = 32;
 static double g_phase_t0[ML_IDLE_N_PHASES] = {0};
 static bool   g_phase_open[ML_IDLE_N_PHASES] = {false};
 static double g_phase_dur_ms[ML_IDLE_N_PHASES][ML_PHASE_HIST] = {{0}};
 static int    g_phase_dur_cnt[ML_IDLE_N_PHASES] = {0};
+static double g_phase_cap_ms[ML_IDLE_N_PHASES] = {0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10};
+static int    g_phase_clean_streak[ML_IDLE_N_PHASES] = {0};
 static double g_est_fixed_ms = 0.08; /* conservative H2D + holdout/publish overhead */
 static double g_est_step_ms  = 0.04; /* conservative per-Adam-step cost on 16 SMs */
 static int    g_pending_n_steps  = 0;
@@ -393,6 +396,32 @@ static double ml_phase_p25_ms(int phase_id)
     for(int i = 0; i < n; i++) {tmp[i] = g_phase_dur_ms[phase_id][i];}
     std::sort(tmp, tmp + n);
     return tmp[n / 4];
+}
+
+static double ml_phase_p10_ms(int phase_id)
+{
+    if(phase_id < 0 || phase_id >= ML_IDLE_N_PHASES) {return 0.0;}
+    const int n = std::min(g_phase_dur_cnt[phase_id], ML_PHASE_HIST);
+    if(n <= 0) {return 0.0;}
+    double tmp[ML_PHASE_HIST];
+    for(int i = 0; i < n; i++) {tmp[i] = g_phase_dur_ms[phase_id][i];}
+    std::sort(tmp, tmp + n);
+    return tmp[n / 10];
+}
+
+static inline double ml_phase_max_cap_ms(int phase_id)
+{
+    /* Strictly CPU/MPI wait phases may scale up to 1.0 ms (0.5 ms per indivisible launch) once
+     * >= 8 measured windows prove sustained idle headroom; DOMAIN runs foreground GPU kernels
+     * so it stays bounded at 0.25 ms; short GPU-adjacent phases stay locked at 0.10 ms. */
+    if(phase_id == ML_IDLE_PHASE_TREEWAIT || phase_id == ML_IDLE_PHASE_NLR_WAIT ||
+       phase_id == ML_IDLE_PHASE_COOLING) {
+        return 1.00;
+    }
+    if(phase_id == ML_IDLE_PHASE_DOMAIN) {
+        return 0.25;
+    }
+    return 0.10;
 }
 
 } /* anonymous namespace */
@@ -531,7 +560,12 @@ void ml_engine_release_device_pools(void)
         g_legacy_queued_count = 0;
         g_loaded_task_id = 0;
         g_loaded_n_use = 0;
-        for(int p = 0; p < ML_IDLE_N_PHASES; p++) {g_phase_open[p] = false; g_phase_dur_cnt[p] = 0;}
+        for(int p = 0; p < ML_IDLE_N_PHASES; p++) {
+            g_phase_open[p] = false;
+            g_phase_dur_cnt[p] = 0;
+            g_phase_cap_ms[p] = 0.10;
+            g_phase_clean_streak[p] = 0;
+        }
         /* Strict teardown order: destroy Kokkos execution space BEFORE destroying native CUDA/HIP stream. */
         g_bg_stream.destroy();
         g_train_space = nullptr;
@@ -703,12 +737,33 @@ void ml_engine_idle_window_end(int phase_id)
         g_phase_dur_ms[phase_id][idx] = dt_ms;
         g_phase_dur_cnt[phase_id]++;
     }
-    /* Non-blocking completion/quarantine harvest at phase end (zero blocking fences, zero deferred-free drains). */
+    /* Non-blocking completion/quarantine harvest at phase end (zero blocking fences, zero deferred-free drains).
+     * Closed-loop overrun control: if a quantum launched in this phase is still running after the
+     * phase closes, immediately halve this phase's adaptive budget toward 0.10 ms. */
     if(g_bg_stream_quarantined || g_dag_has_work) {
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
         MlSmokeHostTimer smoke_host_t(&g_smoke_hook_end_ms[phase_id]);
 #endif
+        const bool had_ours = (g_dag_inflight_gslot >= 0 && g_dag_inflight_phase == phase_id);
         (void)ml_engine_dag_poll();
+        if(had_ours) {
+            const bool still_ours = (g_dag_inflight_gslot >= 0 && g_dag_inflight_phase == phase_id);
+            if(still_ours) {
+                g_phase_cap_ms[phase_id] = std::max(0.10, 0.50 * g_phase_cap_ms[phase_id]);
+                g_phase_clean_streak[phase_id] = 0;
+            } else {
+                g_phase_clean_streak[phase_id]++;
+                const double max_cap = ml_phase_max_cap_ms(phase_id);
+                if(g_phase_dur_cnt[phase_id] >= 8 && max_cap > 0.10 && g_phase_clean_streak[phase_id] >= 4) {
+                    const double p10_allow = 0.25 * ml_phase_p10_ms(phase_id);
+                    const double grown = std::min(max_cap, std::max(0.20, 1.35 * g_phase_cap_ms[phase_id]));
+                    if(p10_allow > g_phase_cap_ms[phase_id]) {
+                        g_phase_cap_ms[phase_id] = std::min(grown, p10_allow);
+                    }
+                    g_phase_clean_streak[phase_id] = 0;
+                }
+            }
+        }
     }
 }
 
@@ -4840,6 +4895,9 @@ static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool c
              * slot's measured per-row cost (launch overhead included), plus a reserve for the optimizer
              * update on the chunk that ends the step. A slot refused on cost 64 times in a row drops its
              * estimates and recalibrates. Steps of one block keep the whole-step rules. */
+            constexpr double ML_ENGINE_MAX_SINGLE_LAUNCH_MS = 0.50;
+            const double launch_budget_ms = std::min(q_budget_ms, ML_ENGINE_MAX_SINGLE_LAUNCH_MS);
+            const double launch_hard_ms   = std::min(q_hard_ms,   ML_ENGINE_MAX_SINGLE_LAUNCH_MS);
             const double fixed_ms  = g_dag_stats.est_fixed_ms;
             const bool   slot_meas = (cand.est_step_ms > 0.0);
             const double est_step  = slot_meas ? cand.est_step_ms : g_dag_stats.est_step_ms;
@@ -4847,24 +4905,24 @@ static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool c
             const bool   multi_blk = (rows > ML_TRAIN_SMALL_STEP_ROWS);
             bool whole = false;
             if(cand.rows_done == 0 && (slot_meas || !multi_blk)) {
-                int fit_steps = (est_step > 1.0e-6 && q_budget_ms - fixed_ms > 0.0)
-                              ? (int)floor((q_budget_ms - fixed_ms) / est_step) : 0;
-                if(fit_steps < 1 && fixed_ms + est_step <= q_hard_ms) {fit_steps = 1;}
+                int fit_steps = (est_step > 1.0e-6 && launch_budget_ms - fixed_ms > 0.0)
+                              ? (int)floor((launch_budget_ms - fixed_ms) / est_step) : 0;
+                if(fit_steps < 1 && fixed_ms + est_step <= launch_hard_ms) {fit_steps = 1;}
                 if(fit_steps >= 1) {
                     cand_q_steps = std::min(cand_q_steps, cold_phase_or_est ? 1 : fit_steps);
                     whole = true;
                 }
             } else if(cand.rows_done == 0 && cand.est_row_ms > 0.0 &&
-                      cand.est_row_ms * (double)rows + ML_TRAIN_UPDATE_RESERVE_MS <= q_hard_ms) {
+                      cand.est_row_ms * (double)rows + ML_TRAIN_UPDATE_RESERVE_MS <= launch_hard_ms) {
                 cand_q_steps = 1;
                 whole = true;
             }
-            if(!whole && !multi_blk && !slot_meas && cand.rows_done == 0 && q_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS) {
+            if(!whole && !multi_blk && !slot_meas && cand.rows_done == 0 && launch_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS) {
                 cand_q_steps = 1;
                 whole = true;
             }
             if(!whole && !multi_blk) {
-                if(slot_meas && fixed_ms + est_step > ML_ENGINE_HARD_QUANTUM_CAP_MS) {
+                if(slot_meas && fixed_ms + est_step > std::max(ML_ENGINE_HARD_QUANTUM_CAP_MS, launch_hard_ms)) {
                     res.mutates_cost_refusals = true;
                 }
                 return res;
@@ -4878,18 +4936,18 @@ static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool c
                 };
                 int chunk_rows = 0;
                 if(row_meas) {
-                    int r = std::min(rem_rows, (int)floor(q_budget_ms / cand.est_row_ms));
+                    int r = std::min(rem_rows, (int)floor(launch_budget_ms / cand.est_row_ms));
                     if(r < rem_rows) {r = (r / ML_TRAIN_ROW_BLOCK) * ML_TRAIN_ROW_BLOCK;}
-                    while(r > 0 && chunk_cost(r) > q_budget_ms) {
+                    while(r > 0 && chunk_cost(r) > launch_budget_ms) {
                         r = (r >= rem_rows && rem_rows % ML_TRAIN_ROW_BLOCK) ? (rem_rows / ML_TRAIN_ROW_BLOCK) * ML_TRAIN_ROW_BLOCK
                                                                              : r - ML_TRAIN_ROW_BLOCK;
                     }
-                    chunk_rows = (r >= min_rows) ? r : ((chunk_cost(min_rows) <= q_hard_ms) ? min_rows : 0);
-                } else if(q_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS) {
+                    chunk_rows = (r >= min_rows) ? r : ((chunk_cost(min_rows) <= launch_hard_ms) ? min_rows : 0);
+                } else if(launch_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS) {
                     chunk_rows = min_rows;
                 }
                 if(chunk_rows < min_rows) {
-                    if(row_meas && chunk_cost(min_rows) > ML_ENGINE_HARD_QUANTUM_CAP_MS) {
+                    if(row_meas && chunk_cost(min_rows) > std::max(ML_ENGINE_HARD_QUANTUM_CAP_MS, launch_hard_ms)) {
                         res.mutates_cost_refusals = true;
                     }
                     if(cand.rows_done > 0) {
@@ -4903,13 +4961,16 @@ static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool c
                 if(cand.rows_done == 0 && cand_rows >= rows) {cand_rows = 0;}
             }
         } else if(stg == ML_DAG_FREEZE) {
-            if(ml_engine_mpi_ntask() > 1 && phase_id != ML_IDLE_PHASE_TREEWAIT && cand.freeze_defers < 64) {
+            const double freeze_ms = g_dag_stats.est_fixed_ms + 0.00005 * (double)std::max(0, gst.collect_n);
+            const bool long_phase_ready = (phase_id >= 0 && phase_id < ML_IDLE_N_PHASES &&
+                                           g_phase_dur_cnt[phase_id] >= 8 && half_avail_ms >= 2.0 * freeze_ms);
+            if(ml_engine_mpi_ntask() > 1 && phase_id != ML_IDLE_PHASE_TREEWAIT &&
+               !long_phase_ready && cand.freeze_defers < 64) {
                 res.mutates_freeze_defers = true;
                 return res;
             }
-            constexpr double ML_ENGINE_FREEZE_CAP_MS = 0.50;
-            const double freeze_ms = g_dag_stats.est_fixed_ms + 0.00005 * (double)std::max(0, gst.collect_n);
-            const double freeze_budget_ms = std::min(ML_ENGINE_FREEZE_CAP_MS, half_avail_ms);
+            const double freeze_cap_ms = long_phase_ready ? 1.00 : 0.50;
+            const double freeze_budget_ms = std::min(freeze_cap_ms, half_avail_ms);
             if(freeze_budget_ms < freeze_ms) {return res;}
         } else if(stg == ML_DAG_VALIDATE) {
             constexpr int    ML_VAL_MAX_CHUNK    = 512;
@@ -4996,18 +5057,23 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     const bool force_interfere = false;
 #endif
 
-    /* Budget-filtered candidate selection with stage-universal 100 us admission target:
-     * evaluate stage-specific conservative cost BEFORE picking the winner so an over-budget
-     * stage never head-of-line blocks a lighter stage that fits the current idle window. */
+    /* Budget-filtered candidate selection with phase-adaptive self-regulating quantum cap:
+     * starts conservatively at 0.10 / 0.20 ms until >= 8 measured windows prove sustained idle
+     * duration (p10) on CPU/MPI wait phases, and halves immediately on any measured overrun. */
     constexpr double ML_ENGINE_TARGET_QUANTUM_MS   = 0.10;
     constexpr double ML_ENGINE_HARD_QUANTUM_CAP_MS = 0.20;
     const bool check_budget = (!ignore_budget && !is_explicit);
-    const double raw_avail_ms = check_budget ? ml_phase_p25_ms(phase_id) : 1.0e30;
+    const bool phase_valid  = (phase_id >= 0 && phase_id < ML_IDLE_N_PHASES);
+    const bool phase_warm   = check_budget && phase_valid && (g_phase_dur_cnt[phase_id] >= 8);
+    const double raw_avail_ms  = check_budget ? (phase_warm ? ml_phase_p10_ms(phase_id) : ml_phase_p25_ms(phase_id)) : 1.0e30;
     const double half_avail_ms = check_budget ? (0.50 * raw_avail_ms) : 1.0e30;
-    const double q_budget_ms   = check_budget ? std::min(ML_ENGINE_TARGET_QUANTUM_MS, half_avail_ms) : 1.0e30;
-    const double q_hard_ms     = check_budget ? std::min(ML_ENGINE_HARD_QUANTUM_CAP_MS, half_avail_ms) : 1.0e30;
+    const double phase_cap     = (phase_warm && phase_valid) ? std::max(ML_ENGINE_TARGET_QUANTUM_MS, g_phase_cap_ms[phase_id])
+                                                             : ML_ENGINE_TARGET_QUANTUM_MS;
+    const double q_budget_ms   = check_budget ? std::min(phase_cap, phase_warm ? (0.25 * raw_avail_ms) : half_avail_ms) : 1.0e30;
+    const double q_hard_cap    = std::max(ML_ENGINE_HARD_QUANTUM_CAP_MS, 1.50 * phase_cap);
+    const double q_hard_ms     = check_budget ? std::min(q_hard_cap, phase_warm ? (0.35 * raw_avail_ms) : half_avail_ms) : 1.0e30;
     const bool cold_phase_or_est = check_budget &&
-        ((phase_id >= 0 && phase_id < ML_IDLE_N_PHASES && g_phase_dur_cnt[phase_id] < 4) ||
+        ((phase_valid && g_phase_dur_cnt[phase_id] < 4) ||
          g_stage_gpu_lat[ML_DAG_TRAIN_QUANTUM].count < 1);
     /* Bounded background SM/CU occupancy (1,024 active threads across both CUDA & HIP at lowest
      * hardware stream priority): 32x32 on CUDA (~21.6% of GB200 SMs, empirically 72.9 us median

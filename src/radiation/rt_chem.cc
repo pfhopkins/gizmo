@@ -332,8 +332,10 @@ void rt_update_chemistry(void)
     bool ml_rtchem_needs_host = false;
     if(ml_rtchem_on) {
         ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_COOLING);
+        ml_engine_idle_window_begin(ML_IDLE_PHASE_COOLING);
         ml_op_rtchem_prepare_standalone_step(n_active);
         ml_rtchem_needs_host = ml_op_rtchem_is_published() || ml_op_rtchem_wants_live_capture();
+        ml_engine_idle_window_end(ML_IDLE_PHASE_COOLING);
     }
 #else
     const bool ml_rtchem_needs_host = false;
