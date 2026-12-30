@@ -5965,8 +5965,9 @@ static bool mode_b_answer_entry_group(
                 if(s.pack_rows[k].output_offset < 0) {continue;}
                 const size_t length = (size_t)transaction.rows[k].length;
                 const uint64_t credit = s.queries[k].reply_capacity_bytes;
-                if(credit < sizeof(NlrModeBEntryReplyRecord)
-                   || length > (credit - sizeof(NlrModeBEntryReplyRecord)) / sizeof(Packed)) {
+                constexpr size_t entry_padding = alignof(Packed) - 1;
+                if(credit < sizeof(NlrModeBEntryReplyRecord) + entry_padding
+                   || length > (credit - sizeof(NlrModeBEntryReplyRecord) - entry_padding) / sizeof(Packed)) {
                     s.pack_rows[k].output_offset = -1; // this query keeps its exact Scalar answer
                     continue;
                 }
@@ -7116,6 +7117,8 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                 __FILE__, __LINE__, __FUNCTION__);
         }
         const size_t top_leaves = NTopleaves > 0 ? (size_t)NTopleaves : 0;
+        /* Export CSR has one record per peer/active and unique top-leaf nodes.
+         * Batches charge full-envelope chunks; an oversized active ships alone. */
         entry_call.max_peer_queries = std::max((size_t)bunch + 1,
             (top_leaves + NODELISTLENGTH - 1) / NODELISTLENGTH + 1);
         entry_call.query_window_queries = std::max(entry_call.max_peer_queries,
@@ -10096,7 +10099,8 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                     }
                 } else if(use_device_writeback && gnl_borrowed && !gizmo_gpu_memory_is_host_coherent()) {
                     /* The resident writeback consumes these accumulators on the same
-                     * execution stream and drains it before either buffer is reused. */
+                     * stream; the pending marker also drains a stop before writeback. */
+                    pair_fence_pending = true;
                     Kokkos::parallel_for(Spec::loop_name, n, flat_kernel);
                     if(gizmo_gpu_check_last_error(Spec::loop_name, n, c0)) {
                         Kokkos::DefaultExecutionSpace().fence("modea_pair_launch_error");
