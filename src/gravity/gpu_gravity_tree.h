@@ -733,6 +733,12 @@ int  gpu_gravity_tree_walk_hot_field_spans(int n, int suns_cap, int foreign_cap,
                                            struct gpu_gravity_tree_walk_field_span_t *out, int max_out);
 uint64_t gpu_tree_foreign_mutation_generation(void);
 void     gpu_tree_note_foreign_mutation(void);
+uint64_t gpu_tree_local_static_mutation_generation(void);
+void     gpu_tree_note_local_static_mutation(void);
+uint64_t gpu_tree_nextnode_mutation_generation(void);
+void     gpu_tree_note_nextnode_mutation(void);
+void     gpu_tree_note_topleaf_patch(int mirror_slot);
+int      gpu_tree_topleaf_patch_hi_for_gen(long treebuild_gen);
 int  gpu_gravity_tree_rebind_soa(int n, int suns_cap, int foreign_cap,
                                  void *walk_base, void *build_base, void *foreign_base,
                                  int *nextnode_aux, struct gpu_gravity_tree_soa_t *out_soa);

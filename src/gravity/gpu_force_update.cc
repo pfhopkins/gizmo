@@ -3462,8 +3462,10 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
     const auto tree = mirror ? *gpu_gravity_tree_soa() : gpu_gravity_tree_soa_t{};
     const int base = All.TreeNodeIndexBase;
     const int top_cap = can_defer ? (2 * IMAX(NTopnodes, 1)) : IMAX(NTopnodes, 1);
+    /* 4096-entry floor on non-deferred small batches prevents overflow-triggered full
+     * host-tree refreshes when count is tiny and ancestor chains exceed 64 nodes. */
     const int min_changed = can_defer ? (int)std::min<long long>(Numnodestree, std::max<long long>(64LL * count, 65536LL))
-                                      : (int)std::min<long long>(Numnodestree, 64LL * count);
+                                      : (int)std::min<long long>(Numnodestree, std::max<long long>(64LL * count, 4096LL));
     const int changed_cap = min_changed;
     const size_t scratch_bytes = (size_t(changed_cap) + top_cap + 4) * sizeof(int);
     const size_t host_off = (scratch_bytes + alignof(HostTreeBound) - 1) & ~(size_t(alignof(HostTreeBound)) - 1);

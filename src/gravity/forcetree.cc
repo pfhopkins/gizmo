@@ -2959,6 +2959,7 @@ void force_add_element_to_tree(int iparent, int ichild)
         mode_b_host_tree_invalidate();
         return;
     }
+    gpu_tree_note_nextnode_mutation();
     int no = Nextnode[iparent];
     Nextnode[iparent] = ichild; // insert new particle into linked list
     Nextnode[ichild] = no; // order correctly
@@ -6902,6 +6903,7 @@ void force_refresh_node_moments(void)
 {
     int i, k, no;
     grav_host_tree_invalidate();
+    gpu_tree_note_local_static_mutation();
     mode_b_host_tree_invalidate(false);   /* node moments change independently of the particle rows */
     gpu_gravity_tree_ensure_host_aos("force_refresh_node_moments");   /* re-stamps the node arrays' times and kicks */
     PRINT_STATUS("Refreshing tree node moments (presently allocated=%g MB)", AllocatedBytes / (1024.0 * 1024.0));

@@ -6,6 +6,7 @@
 #include "../../declarations/allvars.h"
 #include "../../core/proto.h"
 #include "../../declarations/gpu_rng.h"
+#include "../../gravity/gpu_gravity_tree.h"
 #include "../../mesh/kernel.h"
 /*!
 * This file was originally part of the GADGET3 code developed by Volker Springel.
@@ -184,6 +185,8 @@ int subfind_loctree_treebuild(int npart, struct unbind_data *mp)
     }
 
   /* now compute the multipole moments recursively */
+  gpu_tree_note_local_static_mutation();
+  gpu_tree_note_nextnode_mutation();
   last = -1;
   subfind_loctree_update_node_recursive(All.TreeNodeIndexBase, -1, -1);
 

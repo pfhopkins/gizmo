@@ -889,6 +889,7 @@ extern "C" int gpu_moment_refresh_ex(int active_root_node, int writeback_aos, in
 {
     (void) active_root_node; /* reserved hook, currently unused */
     if(Numnodestree <= 0) {return 0;}
+    gpu_tree_note_local_static_mutation();
 
     int n          = Numnodestree;       /* number of internal nodes [0..n) in SoA */
     int tree_base    = All.TreeNodeIndexBase;

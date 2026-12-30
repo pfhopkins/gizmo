@@ -2239,6 +2239,10 @@ struct TreeRearrangeBatch {
         }
 
         /* Publish exact Nextnode[slot] for every touched particle slot (superseding any scan rewrite). */
+        if(!slots.empty()) {
+            gpu_tree_note_local_static_mutation();
+            gpu_tree_note_nextnode_mutation();
+        }
         ModeBHostTreeMutableView hmv_tail = {};
         const int have_hmv_tail = mode_b_host_tree_mutable_view_if_ready(&hmv_tail);
         for(size_t k = 0; k < slots.size(); k++) {

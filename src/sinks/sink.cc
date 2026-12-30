@@ -47,9 +47,66 @@ void sink_note_wind_spawn_possible(void) { g_sink_unspawned_gt1_possible = true;
 void sink_note_wind_spawn_checked_quiet(void) { g_sink_unspawned_gt1_possible = false; }
 #endif
 
+/* Helper: whether the closing half-step kick drain may safely defer past sink_accretion()
+ * into a guaranteed downstream collective stop poll (requires !FOF via the macro, checked
+ * dynamically as well for defense-in-depth). */
+static bool sink_defer_second_kick_allowed(void)
+{
+#if GIZMO_DEFER_SECOND_KICK_PAST_MECHFB && GIZMO_POST_SINK_COLLECTIVE_STOP_POLL_GUARANTEED
+    const bool fof_due_now =
+#if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
+        (All.Time >= All.TimeNextOnTheFlyFoF);
+#else
+        false;
+#endif
+    return !fof_due_now;
+#else
+    return false;
+#endif
+}
+
+static void sink_prepare_ctrl_drain(void)
+{
+    if(sink_defer_second_kick_allowed()) {
+        gizmo_drain_selfshield_async_only();
+        (void)gpu_second_halfstep_kick_try_finish_if_ready();
+    } else {
+        gizmo_stop_poll_local_drains();
+    }
+}
+
+#if defined(SINK_WIND_SPAWN) && defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
+void sink_check_mech_sne_spawn_ready_local(void)
+{
+    static int s_scanned_step = -1;
+    static integertime s_scanned_ti = -1;
+    if(Max_Unspawned_MassUnits_fromSink >= 2.0) {return;}
+    if(s_scanned_step == All.NumCurrentTiStep && s_scanned_ti == All.Ti_Current) {return;}
+    s_scanned_step = All.NumCurrentTiStep;
+    s_scanned_ti = All.Ti_Current;
+    if(!step_active_has_any_type(1u << 4)) {return;}
+    /* step_materialize_active() drains any deferred second half-kick before host P[] reads
+     * (also required on CUDA concurrentManagedAccess==0). Acquire the full fire_sn_spawn_ready()
+     * read set: Mass/Type (FG_GEOM), unspawned_*_mass (FG_SINK), and StellarAge (FG_STELLAR). */
+    step_materialize_active();
+    particle_arena::wait_host_ready(
+        particle_arena::fields(particle_arena::FG_STELLAR)
+        | particle_arena::fields(particle_arena::FG_SINK)
+        | particle_arena::fields(particle_arena::FG_GEOM),
+        "sink:sne_spawn");
+    OTH_HOST_ACQ_IF(!ActiveParticleList.empty());
+    for(int i : ActiveParticleList) {
+        if(fire_sn_spawn_ready(i)) {
+            Max_Unspawned_MassUnits_fromSink = DMAX(Max_Unspawned_MassUnits_fromSink, 2.);
+            break;
+        }
+    }
+}
+#endif
+
 /*  This is the parent routine for the sink (black hole, star, planet, etc) physics modules.
  *  It is called in calculate_non_standard_physics in run.c.
- *  Returns true when the post-sink stop poll (and, under SINK_WIND_SPAWN without
+ *  Returns true when the post-sink stop poll (and, under SINK_WIND_SPAWN including
  *  GALSF_FB_MECHANICAL_SNE_SPAWN, the global Max_Unspawned_MassUnits_fromSink check) has
  *  either been performed collectively or is provably deferred to a guaranteed downstream
  *  collective stop poll (GIZMO_POST_SINK_COLLECTIVE_STOP_POLL_GUARANTEED, with no FoF due),
@@ -97,38 +154,24 @@ bool sink_accretion(double *out_max_unspawned_glob)
             sink_write_summary_log();
             PRINT_STATUS(" ..closing sink operations");
             /* Return true (deferring stop poll to the next guaranteed collective in
-             * calculate_non_standard_physics) ONLY under the shared macro guard and
-             * when no on-the-fly FoF is due on this step. */
-#if GIZMO_DEFER_SECOND_KICK_PAST_MECHFB && GIZMO_POST_SINK_COLLECTIVE_STOP_POLL_GUARANTEED
-            const bool fof_due_now =
-#if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
-                (All.Time >= All.TimeNextOnTheFlyFoF);
-#else
-                false;
-#endif
-            if(!fof_due_now) {
+             * calculate_non_standard_physics) ONLY when deferral is guaranteed safe. */
+            if(sink_defer_second_kick_allowed()) {
                 gizmo_drain_selfshield_async_only();
                 (void)gpu_second_halfstep_kick_try_finish_if_ready();
                 return true;
             }
-#endif
             return false;
         }
     }
     sink_start();              /* allocates and cleans SinkTempInfo struct */
 
-#if defined(SINK_WIND_SPAWN) && !defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
+#if defined(SINK_WIND_SPAWN)
     /* Fuse active-sink presence, controlled-stop vote, and Max_Unspawned_MassUnits_fromSink
-     * into one MPI_Allreduce so quiet sink steps avoid a second collective in run.cc.
-     * Under verified downstream collective polls (TRANSPORT_SUBCYCLE/COOLING/GALSF with no
-     * intervening host-only collective), overlap any still-running second kick across this
-     * MPI_Allreduce; active-sink steps drain unconditionally right after, and quiet-sink
-     * steps drain before transport_subcycle_prepare_topology() / cooling / SF. */
-#if GIZMO_DEFER_SECOND_KICK_PAST_MECHFB && (defined(TRANSPORT_SUBCYCLE) || defined(COOLING) || defined(GALSF))
-    gizmo_drain_selfshield_async_only();
-    (void)gpu_second_halfstep_kick_try_finish_if_ready();
-#else
-    gizmo_stop_poll_local_drains();
+     * (including Type-4 mechanical SNe spawn readiness when GALSF_FB_MECHANICAL_SNE_SPAWN is
+     * enabled) into one MPI_Allreduce so quiet sink steps avoid a second collective in run.cc. */
+    sink_prepare_ctrl_drain();
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+    sink_check_mech_sne_spawn_ready_local();
 #endif
     const double loc_sink_ctrl[3] = {
         (N_active_loc_Sink > 0) ? 1.0 : 0.0,
@@ -162,12 +205,7 @@ bool sink_accretion(double *out_max_unspawned_glob)
     g_sink_unspawned_gt1_possible = true;
     gpu_finish_second_halfstep_kick();
 #else
-#if GIZMO_DEFER_SECOND_KICK_PAST_MECHFB && (defined(TRANSPORT_SUBCYCLE) || defined(COOLING) || defined(GALSF))
-    gizmo_drain_selfshield_async_only();
-    (void)gpu_second_halfstep_kick_try_finish_if_ready();
-#else
-    gizmo_stop_poll_local_drains();
-#endif
+    sink_prepare_ctrl_drain();
     int any_active_sink_local = gizmo_controlled_stop_local_reason() ? 2 : (N_active_loc_Sink > 0);
     int any_active_sink_global = 0;
     MPI_Allreduce(&any_active_sink_local, &any_active_sink_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
@@ -190,15 +228,8 @@ bool sink_accretion(double *out_max_unspawned_glob)
         }
         sink_end();
         PRINT_STATUS(" ..closing sink operations");
-#if defined(SINK_WIND_SPAWN)
-        return false; /* GALSF_FB_MECHANICAL_SNE_SPAWN still checks active star spawn in run.cc */
-#else
         return true;  /* quiet sink stop vote done; any still-deferred second kick drains before transport/cooling/SF */
-#endif
     }
-#ifdef SINK_WIND_SPAWN
-    g_sink_unspawned_gt1_possible = true;
-#endif
     gpu_finish_second_halfstep_kick();
 #endif
 

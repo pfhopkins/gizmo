@@ -5,6 +5,7 @@
  * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 
+#include <atomic>
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -124,6 +125,8 @@ static void free_arrays_(bool invalidate_stamps = true)
     {
         gpu_gravity_soa_invalidate_drift_stamp_();
         gpu_gravity_soa_invalidate_born_stamp_();
+        gpu_tree_note_local_static_mutation();
+        gpu_tree_note_nextnode_mutation();
     }
     /* Role-pure 3-slab release: batch async host-prefetch on at most 3 slabs behind ONE
      * stream synchronization before freeing, instead of one wait per managed allocation. */
@@ -289,10 +292,31 @@ static int tree_soa_suns_cap_for(int n)
  *   - Slab C (foreign_base): foreign_leaf_{tag,type,zeta,soft}[foreign_cap]
  * When out_soa != NULL, populates every field pointer from the provided slab bases.
  * Returns 1 on success, 0 on size_t overflow. */
-static uint64_t g_tree_foreign_mut_gen = 0;
+static std::atomic<uint64_t> g_tree_foreign_mut_gen{0};
+static std::atomic<uint64_t> g_tree_local_static_mut_gen{0};
+static std::atomic<uint64_t> g_tree_nextnode_mut_gen{0};
+static long                  g_tree_topleaf_patch_gen = -1;
+static int                   g_tree_topleaf_patch_hi = -1;
 
-extern "C" uint64_t gpu_tree_foreign_mutation_generation(void) {return g_tree_foreign_mut_gen;}
-extern "C" void gpu_tree_note_foreign_mutation(void) {++g_tree_foreign_mut_gen;}
+extern "C" uint64_t gpu_tree_foreign_mutation_generation(void) {return g_tree_foreign_mut_gen.load(std::memory_order_relaxed);}
+extern "C" void gpu_tree_note_foreign_mutation(void) {g_tree_foreign_mut_gen.fetch_add(1, std::memory_order_relaxed);}
+extern "C" uint64_t gpu_tree_local_static_mutation_generation(void) {return g_tree_local_static_mut_gen.load(std::memory_order_relaxed);}
+extern "C" void gpu_tree_note_local_static_mutation(void) {g_tree_local_static_mut_gen.fetch_add(1, std::memory_order_relaxed);}
+extern "C" uint64_t gpu_tree_nextnode_mutation_generation(void) {return g_tree_nextnode_mut_gen.load(std::memory_order_relaxed);}
+extern "C" void gpu_tree_note_nextnode_mutation(void) {g_tree_nextnode_mut_gen.fetch_add(1, std::memory_order_relaxed);}
+extern "C" void gpu_tree_note_topleaf_patch(int mirror_slot)
+{
+    const long gen = force_treebuild_generation();
+    if(g_tree_topleaf_patch_gen != gen) {
+        g_tree_topleaf_patch_gen = gen;
+        g_tree_topleaf_patch_hi = -1;
+    }
+    if(mirror_slot > g_tree_topleaf_patch_hi) {g_tree_topleaf_patch_hi = mirror_slot;}
+}
+extern "C" int gpu_tree_topleaf_patch_hi_for_gen(long treebuild_gen)
+{
+    return (g_tree_topleaf_patch_gen == treebuild_gen) ? g_tree_topleaf_patch_hi : -1;
+}
 
 static int tree_soa_layout_ex_(int n, int suns_cap, int foreign_cap,
                                size_t *walk_bytes_out, size_t *build_bytes_out, size_t *foreign_bytes_out,

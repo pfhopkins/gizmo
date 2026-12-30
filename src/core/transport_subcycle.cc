@@ -1227,6 +1227,7 @@ static int transport_subcycle_reuse_kept_topology(void)
             }
             if(!pruned_gpu_or_fast && prune_ok) {
                 transport_subcycle_gpu_finish_setup();
+                offsets = gizmo_sym_csr_offsets();
                 neighbors = gizmo_sym_neighbor_list.neighbors;
                 gizmo_sym_neighbor_list_device.num_active = -1;  /* host pairs become authoritative */
                 new_n_act = 0;

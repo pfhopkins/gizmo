@@ -515,6 +515,7 @@ int gpu_scatter_foreign_pseudo_nodes(const GpuPseudoForeignSlot *slots, const Do
 extern "C" int gpu_scatter_pseudo_to_soa(void)
 {
     if(NTopleaves <= 0 || NTask <= 1 || gpu_gravity_tree_host_aos_stale()) {return 0;}
+    gpu_tree_note_local_static_mutation();
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !Nodes_base || !Extnodes_base) {printf("gpu_scatter_pseudo_to_soa: SoA null\n"); return 1;}
@@ -1774,6 +1775,7 @@ int gpu_pseudo_publication_drain()
 extern "C" int gpu_topnode_moment_resum(long *root_count, bool finalize)
 {
     if(NTask <= 1 || NTopnodes <= 0) {return 0;}
+    gpu_tree_note_local_static_mutation();
     const int device_status = gpu_topnode_moment_resum_device(root_count, finalize);
     if(device_status == 2) {return 2;}
     if(device_status == 0) {return 0;}
@@ -2257,6 +2259,13 @@ extern "C" int gpu_tree_remap_walk_pointers(const int *keys, const int *vals, in
     const int me = ThisTask;
     using Exec = Kokkos::DefaultExecutionSpace;
     const Exec exec;
+    /* Invalidate cache generations before mutating device launches so a faulted kernel
+     * can never leave a stale warm stamp over partially rewritten tree links. */
+    if(n_foreign > 0 && npairs > 0) {gpu_tree_note_foreign_mutation();}
+    if(npairs > 0 || nslots > 0) {
+        gpu_tree_note_local_static_mutation();
+        gpu_tree_note_nextnode_mutation();
+    }
     try {
         if(npairs > 0) {
             const int64_t node_begin = (int64_t)part_scan_end + n_pseudo;
@@ -2309,7 +2318,6 @@ extern "C" int gpu_tree_remap_walk_pointers(const int *keys, const int *vals, in
     }
     const int error = gizmo_gpu_check_last_error("tree_remap_walk_pointers", nslots);
     gizmo_gpu_free_device_unfenced(lists);
-    if(!error && n_foreign > 0 && npairs > 0) {gpu_tree_note_foreign_mutation();}
     return error ? -1 : 1;
 }
 
@@ -2322,6 +2330,7 @@ extern "C" int gpu_set_soa_nextnode(int abs_idx, int new_nextnode)
     if(k < 0) {return 1;}
     soa->nextnode[k] = new_nextnode;
     if(k >= MaxNodes) {gpu_tree_note_foreign_mutation();}
+    else {gpu_tree_note_local_static_mutation();}
     return 0;
 }
 
@@ -2338,6 +2347,7 @@ extern "C" int gpu_set_soa_sibling(int abs_idx, int new_sibling)
     if(k < 0) {return 1;}
     soa->sibling[k] = new_sibling;
     if(k >= MaxNodes) {gpu_tree_note_foreign_mutation();}
+    else {gpu_tree_note_local_static_mutation();}
     return 0;
 }
 
@@ -3347,6 +3357,17 @@ extern "C" int gpu_let_patch_install_soa(const int *wire_abs_idx, const struct L
         }
         if(nu > 0 && !gizmo_gpu_copy_to_device_staged_batch(uploads, nu)) {return 1;}
 
+        /* Record patched topleaf range and foreign mutation BEFORE mutating kernels so any
+         * launch/execution fault remains strictly fail-closed for S3 warm caches. */
+        if(n_wires > 0 || n_parents > 0) {
+            for(int j = 0; j < n_parents; ++j) {
+                if(parents[j].is_topleaf) {
+                    const int k = parents[j].foreign_no - tree_base;
+                    if(k >= 0 && k < max_nodes) {gpu_tree_note_topleaf_patch(k);}
+                }
+            }
+            gpu_tree_note_foreign_mutation();
+        }
         Kokkos::DefaultExecutionSpace ex;
         if(n_wires > 0) {
             Kokkos::parallel_for("let_patch_install_wires", Kokkos::RangePolicy<>(ex, 0, n_wires),
@@ -3376,7 +3397,6 @@ extern "C" int gpu_let_patch_install_soa(const int *wire_abs_idx, const struct L
         }
         ex.fence("let_patch_install_soa");
         const int fail = gizmo_gpu_check_last_error("let_patch_install_soa", n_wires + n_parents) != 0;
-        if(!fail && (n_wires > 0 || n_parents > 0)) {gpu_tree_note_foreign_mutation();}
         return fail;
     } catch(...) {
         try {Kokkos::fence("let_patch_install_soa_recover");} catch(...) {}

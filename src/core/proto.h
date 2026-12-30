@@ -1218,6 +1218,9 @@ bool sink_accretion(double *out_max_unspawned_glob);
 #if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN)
 void sink_note_wind_spawn_possible(void);
 void sink_note_wind_spawn_checked_quiet(void);
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+void sink_check_mech_sne_spawn_ready_local(void);
+#endif
 #endif
 /* Single source of truth for whether calculate_non_standard_physics() guarantees a
  * collective stop poll after sink_accretion() with no unchecked intervening collective

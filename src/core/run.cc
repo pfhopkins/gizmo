@@ -653,9 +653,22 @@ void run(void)
            velocity change since the last kick -- the second half-kick and the end-of-step writers (winds,
            cooling back-reaction, sink drag) -- was to these same synchronous particles. */
         bool bounds_batch_drained = false;
-        gpu_step_raise_tree_bounds_begin_batch();
         StepActiveDeviceView active;
-        if(step_borrow_active_device(active)) {
+        const bool has_dev_active = step_borrow_active_device(active);
+        int woken_count_hint = 0;
+        (void)step_woken_device_ids(&woken_count_hint);
+        const bool need_active_bounds =
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+            (has_dev_active && active.count > 0);
+#else
+            false;
+#endif
+        /* Open a deferred motion-bound batch only when BOTH active and woken GPU
+         * passes will launch; a single pass <= 256 particles then hits the 1-kernel
+         * zero-DMA step_raise_tree_motion_small path directly. */
+        const bool use_bounds_batch = need_active_bounds && (woken_count_hint > 0);
+        if(use_bounds_batch) {gpu_step_raise_tree_bounds_begin_batch();}
+        if(has_dev_active) {
             if(active.count) {
                 gpu_step_sidx_raise_motion_device(active.ids, active.count);
                 bool drained = false;
@@ -669,7 +682,7 @@ void run(void)
                     OTH_HOST_ACQ_SITE(ActiveBoundsHost, true);
                     step_materialize_active();
                     gravity_note_radius_growth_rates(ActiveParticleList.data(), active.count);
-                    gpu_step_raise_tree_bounds_begin_batch();
+                    if(use_bounds_batch) {gpu_step_raise_tree_bounds_begin_batch();}
                 }
             }
         } else {
@@ -682,7 +695,7 @@ void run(void)
             OTH_HOST_ACQ_SITE(ActiveBoundsHost, active_count > 0);
             gpu_step_sidx_raise_motion(ActiveParticleList.data(), active_count);
             gravity_note_radius_growth_rates(ActiveParticleList.data(), active_count);
-            gpu_step_raise_tree_bounds_begin_batch();
+            if(use_bounds_batch) {gpu_step_raise_tree_bounds_begin_batch();}
         }
         {
             int count = 0;
@@ -1346,12 +1359,7 @@ void calculate_non_standard_physics(void)
         if(!sink_stop_polled)
         {
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
-            if(step_active_has_any_type(1u << 4)) {
-                step_materialize_active();
-                for(int i : ActiveParticleList) {
-                    if(fire_sn_spawn_ready(i)) {Max_Unspawned_MassUnits_fromSink = DMAX(Max_Unspawned_MassUnits_fromSink, 2.); break;}
-                }
-            }
+            sink_check_mech_sne_spawn_ready_local();
 #endif
             gizmo_stop_poll_local_drains();
             double sink_red_loc[2] = {Max_Unspawned_MassUnits_fromSink,
@@ -1370,6 +1378,7 @@ void calculate_non_standard_physics(void)
         if(Max_Unspawned_MassUnits_fromSink_global > 1)
         {
             gpu_finish_second_halfstep_kick();
+            gizmo_exit_bad_stop_if_requested("run:before_wind_spawn");
             spawn_sink_wind_feedback();
             rearrange_particle_sequence(0, true);
             Max_Unspawned_MassUnits_fromSink=Max_Unspawned_MassUnits_fromSink_global=0.;
