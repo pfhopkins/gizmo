@@ -9108,7 +9108,6 @@ struct TransportTiledFlux {
     static constexpr bool long_rows = rows_per_team == 1;
     struct Row {
         TransportCachedCenter center;
-        transport_substep_out sum;
         int64_t begin, end, pair_shift;
         int aa;
     };
@@ -9149,7 +9148,6 @@ struct TransportTiledFlux {
                 const int64_t end = offsets[aa + 1];
                 if((end - begin > transport_flux_serial_degree) == long_rows) {
                     row.aa = aa;
-                    row.sum = {};
                     if(begin < end) {
                         const int span = transport_tiled_row_span(levels, aa);
                         hydro_substep_load_center(row.center, cells[active[aa]], span, inv_a3inv);
@@ -9164,30 +9162,38 @@ struct TransportTiledFlux {
         }
         team.team_barrier();
 
-        // Accumulate each lane's strided edge subset in lane-private registers with
-        // zero inner barriers and zero cross-row max_degree lockstep, then reduce once
-        // across Width lanes in LDS.
-        transport_substep_out lane_sum = {};
+        // Accumulate each lane's strided edge subset directly into its private LDS
+        // slot tile.edges[rank] — zero inner barriers, zero cross-row max_degree
+        // lockstep, and 32-bit edge offset so TransportTiledFlux<16> stays <= 128 VGPRs
+        // (2 waves/SIMD on gfx90a, 0 spills), then fold once per row after 1 barrier.
+        tile.edges[rank] = {};
         if(row.aa >= 0) {
-            const auto &c = row.center;
-            for(int64_t edge = row.begin + lane; edge < row.end; edge += Width) {
+            const int deg = (int)(row.end - row.begin);
+            for(int d = lane; d < deg; d += Width) {
+#ifdef __HIPCC__
+                /* Prevent LICM from hoisting row.center out of LDS into VGPRs across the loop. */
+                asm volatile("" ::: "memory");
+#endif
+                const int64_t edge = row.begin + (int64_t)d;
                 if(edge < geom_pairs && geom[edge].Face_Area_Norm > 0.0) {
+                    transport_substep_out pair = {};
                     hydro_accumulate_neighbor_substep_cached(
-                        c.local, lane_sum, neighbors[edge + row.pair_shift],
-                        c.V_i, c.V_i_phys, c.inv_V_i_phys, inv_a3inv, inv_atime,
-                        c.size, geom[edge], cells, cells);
+                        row.center.local, pair, neighbors[edge + row.pair_shift],
+                        row.center.V_i, row.center.V_i_phys, row.center.inv_V_i_phys, inv_a3inv, inv_atime,
+                        row.center.size, geom[edge], cells, cells);
+                    hydro_substep_fold_pair(tile.edges[rank], pair);
                 }
             }
         }
-        tile.edges[rank] = lane_sum;
         team.team_barrier();
-        for(int off = Width / 2; off > 0; off >>= 1) {
-            if(lane < off) {
-                hydro_substep_fold_pair(tile.edges[rank], tile.edges[rank + off]);
+        if(lane == 0 && row.aa >= 0) {
+            transport_substep_out sum = tile.edges[slot * Width];
+#pragma nounroll
+            for(int k = 1; k < Width; ++k) {
+                hydro_substep_fold_pair(sum, tile.edges[slot * Width + k]);
             }
-            team.team_barrier();
+            out[row.aa] = sum;
         }
-        if(lane == 0 && row.aa >= 0) {out[row.aa] = tile.edges[slot * Width];}
     }
 };
 #endif

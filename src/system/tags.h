@@ -142,4 +142,5 @@
 #define TAG_KETJU_RESULT             336      /*!< gravity/ketju/ketju_coupling.cc: their end states back */
 #define TAG_PM_ROCFFT_FWD            337      /*!< gravity/gpu_force_update.cc: pipelined non-periodic PM forward x->y slab transpose */
 #define TAG_PM_ROCFFT_REV            338      /*!< gravity/gpu_force_update.cc: pipelined non-periodic PM reverse y->x slab transpose */
+#define TAG_GHOST_SPARSE_RECV_CNT    339      /*!< mesh/ghost_exchange.cc: sparse P2P post-receiver ghost count exchange over envelope peer graph */
 

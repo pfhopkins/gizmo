@@ -603,7 +603,6 @@ void star_formation_parent_routine(void)
 #endif
                         P[i].Sink_Mdot = 0;
                         P[i].DensityAroundParticle = CellP[i].Density;
-                        gpu_finish_second_halfstep_kick();
                         host_walk_shadow_update_particle(i);
                     } else {
 #endif /* closes ifdef(SINK_SEED_FROM_LOCALGAS) */
@@ -1254,7 +1253,6 @@ void assign_wind_kick_from_sf_routine(int i, double sm, double dtime, double pvt
         dir /= norm;
         {auto dv_kick = v * All.cf_atime * dir; P[i].Vel += dv_kick; P[i].dp += dv_kick * P[i].Mass;}
 #if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
-        gpu_finish_second_halfstep_kick();
         host_walk_shadow_update_particle(i);
 #endif
         for(j = 0; j < 3; j++)

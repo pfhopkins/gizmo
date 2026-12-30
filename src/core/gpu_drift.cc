@@ -3962,7 +3962,7 @@ int gpu_kicks_run(bool all_particles, int mode, bool defer_completion)
         pending_first_kick_count = n_active;
         return 1;
     }
-    if(defer_completion && kmode == 1 && discrete_active) {
+    if(defer_completion && kmode == 1 && discrete_active && shadow_d == nullptr) {
         if(!second_kick_event) {second_kick_event = gizmo_gpu_stream_event_create();}
         second_kick_event_recorded = second_kick_event && gizmo_gpu_stream_event_record(second_kick_event) == 0;
         pending_second_kick_count = n_active;

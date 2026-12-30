@@ -8191,24 +8191,29 @@ static void transport_substep_cr_inplace_prepare_partition(const int *active_d, 
         }
         Kokkos::parallel_scan("tsub_cr_inplace_part_dev",
             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_act),
-            KOKKOS_LAMBDA(const int aa, int &running, const bool final) {
+            KOKKOS_LAMBDA(const int aa, uint64_t &running, const bool final) {
                 const int i = active_d[aa];
-                const int is_e = (i >= 0 && i < bmp_span && d_send_bmp[i] != 0) ? 1 : 0;
+                const uint64_t is_e = (i >= 0 && i < bmp_span && d_send_bmp[i] != 0) ? 1ULL : 0ULL;
+#ifdef SINK_CR_INJECTION_AT_TERMINATION
+                const uint64_t is_sink = (i >= 0 && i < n_gas && C_d[i].Sink_CR_Energy_Available_For_Injection > 0) ? 1ULL : 0ULL;
+#else
+                const uint64_t is_sink = 0ULL;
+#endif
+                const uint64_t inc = is_e | (is_sink << 32);
                 if(final) {
-                    const int w = running;
-                    const int w_after = w + is_e;
+                    const int w = (int)(running & 0xffffffffULL);
+                    const uint64_t total_after = running + inc;
+                    const int w_after = (int)(total_after & 0xffffffffULL);
                     if(is_e) {d_exp[w] = aa;}
                     else     {d_int[aa - w] = aa;}
                     for(int bk = 0; bk < kbounds.n; ++bk) {
                         if(aa + 1 == kbounds.row[bk]) {d_meta[bk] = w_after;}
                     }
-#ifdef SINK_CR_INJECTION_AT_TERMINATION
-                    if(i >= 0 && i < n_gas && C_d[i].Sink_CR_Energy_Available_For_Injection > 0) {
-                        Kokkos::atomic_max(&d_meta[TSUB_CR_INPLACE_MAX_BOUNDS], 1);
+                    if(aa + 1 == n_act) {
+                        d_meta[TSUB_CR_INPLACE_MAX_BOUNDS] = ((total_after >> 32) != 0ULL) ? 1 : 0;
                     }
-#endif
                 }
-                running += is_e;
+                running += inc;
             });
         if constexpr (!pin_ok) {
             Kokkos::deep_copy(exec,

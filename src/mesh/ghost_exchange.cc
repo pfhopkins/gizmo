@@ -941,7 +941,6 @@ static int gx_drift_distinct_begin(void)
 
 static int gx_drift_distinct_add(const int *idx, int n, integertime t_now)
 {
-    gpu_finish_second_halfstep_kick();
     int shadow_n = 0;
     const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
     try {
@@ -1014,7 +1013,6 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
         return 1;
     }
 
-    gpu_finish_second_halfstep_kick();
     int shadow_n = 0;
     const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
 
@@ -4370,7 +4368,6 @@ static void gx_walk_export_discover(
             res->device_send_slots = nullptr;
         }
     };
-    scratch.trim_if_large();
 
     /* The send set grows as it is filled, so whether it could be built is known only
      * now.  Agree it here, where every rank arrives whichever backend it used, before
@@ -4390,7 +4387,6 @@ static void gx_walk_export_discover(
          * that sent us envelopes) overlapped with an unconditional MPI_Iallreduce of
          * gate_vote — eliminates the O(NTask) 72 B/peer MPI_Alltoall while preserving
          * exact global receiver_ok_all and cold-probe symmetry. */
-        static constexpr int GX_SPARSE_RECV_CNT_MPI_TAG = 331;
         int p2p_send_vals[GX_FUSED_CTRL_MAX_TASKS];
         MPI_Request p2p_reqs[2 * GX_FUSED_CTRL_MAX_TASKS];
         int n_req = 0, n_s = 0;
@@ -4398,13 +4394,13 @@ static void gx_walk_export_discover(
         res->fused_recv_count[ThisTask] = (receiver_ok && send_set && send_set->count) ? send_set->count[ThisTask] : 0;
         for(int t = 0; t < NTask; ++t) {
             if(t == ThisTask || sc[t] <= 0) {continue;}
-            MPI_Irecv(&res->fused_recv_count[t], 1, MPI_INT, t, GX_SPARSE_RECV_CNT_MPI_TAG,
+            MPI_Irecv(&res->fused_recv_count[t], 1, MPI_INT, t, TAG_GHOST_SPARSE_RECV_CNT,
                       MPI_COMM_WORLD, &p2p_reqs[n_req++]);
         }
         for(int t = 0; t < NTask; ++t) {
             if(t == ThisTask || rc[t] <= 0) {continue;}
             p2p_send_vals[n_s] = (receiver_ok && send_set && send_set->count) ? send_set->count[t] : 0;
-            MPI_Isend(&p2p_send_vals[n_s], 1, MPI_INT, t, GX_SPARSE_RECV_CNT_MPI_TAG,
+            MPI_Isend(&p2p_send_vals[n_s], 1, MPI_INT, t, TAG_GHOST_SPARSE_RECV_CNT,
                       MPI_COMM_WORLD, &p2p_reqs[n_req++]);
             ++n_s;
         }
@@ -4415,6 +4411,8 @@ static void gx_walk_export_discover(
     } else {
         MPI_Allreduce(gate_vote, gate_all, gate_words, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
     }
+    /* Trim scratch ONLY after sparse P2P finishes reading sc[]/rc[]. */
+    scratch.trim_if_large();
     const int receiver_ok_all = (int) gate_all[0];
     source_reach_map_gate_apply(gate_all + 1, search_mode != NGB_SEARCH_ONEWAY);
     if(receiver_ok_all && search_mode == NGB_SEARCH_SYMMETRIC && gate_all[1 + SOURCE_REACH_GATE_STOPPED] == 0) {
@@ -4616,7 +4614,6 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
             step_materialize_active();
             OTH_HOST_ACQ_IF(search_mode == NGB_SEARCH_SYMMETRIC && request_mask == GHOST_TYPE_0 && !ActiveParticleList.empty());
             OTH_HOT_DEP_IF(search_mode == NGB_SEARCH_SYMMETRIC && request_mask == GHOST_TYPE_0 && !ActiveParticleList.empty());
-            gpu_finish_second_halfstep_kick();
             int shadow_n = 0;
             const auto *shadow = host_walk_shadow_ptr(&shadow_n);
             auto requests = [&](long kk) {
