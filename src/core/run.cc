@@ -361,6 +361,10 @@ void run(void)
 #endif
 
         find_timesteps();		/* find-timesteps */
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        /* the first evaluation booked no pairwise exchange (no cell had a timestep yet): repeat it now that each face knows its step, so the first opening half-kick has its half */
+        if(All.NumCurrentTiStep == 0 && RestartFlag != 1) {compute_hydro_densities_and_forces();}
+#endif
 
         /* Controlled-stop check (Wave-CBE 2026-05-28). find_timesteps()
          * just ran gizmo_collect_controlled_stop() on every rank; if any

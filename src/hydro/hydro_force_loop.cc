@@ -83,6 +83,9 @@ GHOST_WRITEBACK_BUNDLE_BEGIN(hydro_force)
     GHOST_WRITEBACK_PARTICLE_MAX(wakeup)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     GHOST_WRITEBACK_GAS_ADD(dMass)
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    GHOST_WRITEBACK_GAS_ADD(dMassSync)
+#endif
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
     GHOST_WRITEBACK_GAS_ADD_VEC3(dHydroMomentum)
     GHOST_WRITEBACK_GAS_ADD(dHydroEnergy)
@@ -93,6 +96,9 @@ GHOST_WRITEBACK_BUNDLE_BEGIN(hydro_force)
 #endif
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
     GHOST_WRITEBACK_GAS_ADD(dVolume)
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    GHOST_WRITEBACK_GAS_ADD(dVolumeSync)
+#endif
 #endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
     GHOST_WRITEBACK_GAS_ADD_ARRAY(Dyield, NUM_METAL_SPECIES)
@@ -277,6 +283,9 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
                     const int j = nl + g;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                     kc[j].dMass = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+                    kc[j].dMassSync = 0;
+#endif
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
                     kc[j].dHydroMomentum = {};
                     kc[j].dHydroEnergy   = 0;
@@ -287,6 +296,9 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
 #endif
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
                     kc[j].dVolume = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+                    kc[j].dVolumeSync = 0;
+#endif
 #endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
                     for(int k = 0; k < NUM_METAL_SPECIES; k++) {kc[j].Dyield[k] = 0;}
@@ -310,6 +322,9 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
                 int j = num_local + g;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                 CellP[j].dMass = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+                CellP[j].dMassSync = 0;
+#endif
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
                 CellP[j].dHydroMomentum = {};
                 CellP[j].dHydroEnergy   = 0;
@@ -320,6 +335,9 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
 #endif
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
                 CellP[j].dVolume = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+                CellP[j].dVolumeSync = 0;
+#endif
 #endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
                 for(int k = 0; k < NUM_METAL_SPECIES; k++) {CellP[j].Dyield[k] = 0;}
@@ -463,6 +481,9 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 #endif
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
     CellP[i].dVolume  += out->dVolume;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    CellP[i].dVolumeSync += out->dVolumeSync;
+#endif
 #endif
 #if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
     CellP[i].DtInternalEnergy_FromConduction += out->DtInternalEnergy_FromConduction;
@@ -470,6 +491,9 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     CellP[i].DtMass       += out->DtMass;
     CellP[i].dMass        += out->dMass;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    CellP[i].dMassSync += out->dMassSync;
+#endif
     CellP[i].GravWorkTerm += out->GravWorkTerm;
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
     CellP[i].dHydroMomentum += out->dHydroMomentum;
@@ -669,6 +693,9 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
 #endif
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
         kc[i].dVolume          += out.dVolume;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        kc[i].dVolumeSync      += out.dVolumeSync;
+#endif
 #endif
 #if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
         kc[i].DtInternalEnergy_FromConduction += out.DtInternalEnergy_FromConduction;
@@ -676,6 +703,9 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         kc[i].DtMass       += out.DtMass;
         kc[i].dMass        += out.dMass;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        kc[i].dMassSync += out.dMassSync;
+#endif
         kc[i].GravWorkTerm += out.GravWorkTerm;
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
         kc[i].dHydroMomentum += out.dHydroMomentum;
@@ -837,9 +867,15 @@ int hydro_force_preloop_gpu(void)
 #if !HYDRO_REGULAR_GRID_CONSERVED_UPDATE
         kc[i].dMass = 0;
 #endif
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        kc[i].dMassSync = 0;
+#endif
 #endif
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
         kc[i].DtVolume = 0; kc[i].dVolume = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        kc[i].dVolumeSync = 0;
+#endif
 #endif
 #if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
         kc[i].ElasticImpedanceNeighbour = 0;
@@ -1209,6 +1245,9 @@ int hydro_force_final_gpu(void)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
             kc[i].DtMass = 0;
             kc[i].dMass = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+            kc[i].dMassSync = 0;
+#endif
             kc[i].GravWorkTerm = {};
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
             kc[i].dHydroMomentum = {};
@@ -1221,6 +1260,9 @@ int hydro_force_final_gpu(void)
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
             kc[i].DtVolume = 0;
             kc[i].dVolume = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+            kc[i].dVolumeSync = 0;
+#endif
 #endif
             kc[i].DtInternalEnergy = 0;
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)

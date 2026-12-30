@@ -336,6 +336,9 @@ struct HydroForceSpec
         local.InternalEnergyPred  = kc[i].InternalEnergyPred;
         local.SoundSpeed          = kc[i].effective_soundspeed();
         local.dt_hydrostep_i      = get_particle_timestep_in_physical(i, kp);
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        local.Ti_begstep_i = kp[i].Ti_begstep; local.dt_step_i = kp[i].dt_step; local.dt_step_prev_i = kp[i].dt_step_prev;
+#endif
         local.DrkernNgbFactor     = kp[i].DrkernNgbFactor;
 #ifdef EOS_ANEOS
         local.Temperature         = kc[i].Temperature;
@@ -670,6 +673,9 @@ struct HydroForceSpec
 #endif
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
         MERGE_ADD(dVolume);
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        MERGE_ADD(dVolumeSync);
+#endif
 #endif
 #if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
         MERGE_MAX(ElasticImpedanceNeighbour);
@@ -680,6 +686,9 @@ struct HydroForceSpec
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         MERGE_ADD(DtMass);
         MERGE_ADD(dMass);
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        MERGE_ADD(dMassSync);
+#endif
         for(int kv = 0; kv < 3; kv++) { dst.GravWorkTerm[kv] += src.GravWorkTerm[kv]; }
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
         for(int kv = 0; kv < 3; kv++) { dst.dHydroMomentum[kv] += src.dHydroMomentum[kv]; }

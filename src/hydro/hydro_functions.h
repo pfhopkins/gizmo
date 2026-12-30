@@ -688,6 +688,16 @@ void hydro_accumulate_neighbor(
             out.dMass += 0.5 * dmass_holder; mass_flux_accepted *= 0.5;
         } else {mass_flux_accepted = 0;}
         out.DtMass += Fluxes.rho;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        {
+            /* a face whose step has changed: the mass that completes its opening half-kick, booked with the same sharing as dMass (see hydro_timebin_face_sync_halfstep) */
+            const double dt_sync_mass = unit_integertime_in_physical(j, P) * hydro_timebin_face_sync_halfstep(All.Ti_Current, local.Ti_begstep_i, local.dt_step_i, local.dt_step_prev_i, P[j].Ti_begstep, P[j].dt_step, P[j].dt_step_prev);
+            if(dt_sync_mass != 0.0) {
+                if(local.dt_hydrostep_i < dt_hydrostep_j_loc) {out.dMassSync += Fluxes.rho * dt_sync_mass;}
+                else if(local.dt_hydrostep_i == dt_hydrostep_j_loc) {out.dMassSync += 0.5 * Fluxes.rho * dt_sync_mass;}
+            }
+        }
+#endif
         /* mass dm moved from x_j to x_i changes the potential energy by -dm g.(x_i-x_j); the thermal energy of the cell
            that transfers it repays that, so the pair's total energy is conserved (normalised per unit mass in hydro_toplevel) */
         out.GravWorkTerm += kernel.dp * mass_flux_accepted;
@@ -740,9 +750,15 @@ void hydro_accumulate_neighbor(
         sv_in.dgcl_reg_alpha    = (double)(HYDRO_DGCL_REG_ALPHA);
 #endif
         sv_in.include_mfm_sm    = HYDRO_SWEPT_VOLUME_INCLUDE_MFM_SM && !Riemann_out.S_M_is_unsigned_wavespeed;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        sv_in.dt_sync = unit_integertime_in_physical(j, P) * hydro_timebin_face_sync_halfstep(All.Ti_Current, local.Ti_begstep_i, local.dt_step_i, local.dt_step_prev_i, P[j].Ti_begstep, P[j].dt_step, P[j].dt_step_prev);
+#endif
         const hydro_swept_volume_pair_out sv_out = hydro_compute_swept_volume_pair(sv_in);
         const double wt_face_sum = sv_out.dt_volume_rate_i;
         out.dVolume += sv_out.dvolume_i;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        out.dVolumeSync += sv_out.dvolume_sync_i;
+#endif
 #else
         double wt_face_sum = Face_Area_Norm * (-face_area_dot_vel + face_vel_i);
 #ifdef HYDRO_MESHLESS_FINITE_MASS
@@ -857,6 +873,15 @@ void hydro_accumulate_neighbor(
             HYDRO_ATOMIC_ADD(&CellP[j].dMass, (MyDouble)(-0.5 * dmass_holder));
         }
         /* if dt_i > dt_j: j will handle this pair when it's active */
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        {
+            const double dt_sync_mass = unit_integertime_in_physical(j, P) * hydro_timebin_face_sync_halfstep(All.Ti_Current, local.Ti_begstep_i, local.dt_step_i, local.dt_step_prev_i, P[j].Ti_begstep, P[j].dt_step, P[j].dt_step_prev);
+            if(dt_sync_mass != 0.0) {
+                if(local.dt_hydrostep_i < dt_hydrostep_j_loc) {HYDRO_ATOMIC_ADD(&CellP[j].dMassSync, (MyDouble)(-Fluxes.rho * dt_sync_mass));}
+                else if(local.dt_hydrostep_i == dt_hydrostep_j_loc) {HYDRO_ATOMIC_ADD(&CellP[j].dMassSync, (MyDouble)(-0.5 * Fluxes.rho * dt_sync_mass));}
+            }
+        }
+#endif
 #endif
     }
     }
@@ -902,8 +927,14 @@ void hydro_accumulate_neighbor(
             sv_in.dgcl_reg_alpha    = (double)(HYDRO_DGCL_REG_ALPHA);
 #endif
             sv_in.include_mfm_sm    = HYDRO_SWEPT_VOLUME_INCLUDE_MFM_SM && !Riemann_out.S_M_is_unsigned_wavespeed;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+            sv_in.dt_sync = unit_integertime_in_physical(j, P) * hydro_timebin_face_sync_halfstep(All.Ti_Current, local.Ti_begstep_i, local.dt_step_i, local.dt_step_prev_i, P[j].Ti_begstep, P[j].dt_step, P[j].dt_step_prev);
+#endif
             const hydro_swept_volume_pair_out sv_out = hydro_compute_swept_volume_pair(sv_in);
             HYDRO_ATOMIC_ADD(&CellP[j].dVolume, (MyDouble)sv_out.dvolume_j_crossbin);
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+            if(sv_out.dvolume_sync_j_crossbin != 0.0) {HYDRO_ATOMIC_ADD(&CellP[j].dVolumeSync, (MyDouble)sv_out.dvolume_sync_j_crossbin);}
+#endif
         }
     }
 #endif

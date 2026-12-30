@@ -421,6 +421,9 @@ void hydro_final_operations_and_cleanup(void)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                 CellP[i].DtMass = 0;
                 CellP[i].dMass = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+                CellP[i].dMassSync = 0;
+#endif
                 CellP[i].GravWorkTerm = {};
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
                 CellP[i].dHydroMomentum = {};
@@ -440,6 +443,9 @@ void hydro_final_operations_and_cleanup(void)
 #endif
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
                 CellP[i].DtVolume = 0; CellP[i].dVolume = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+                CellP[i].dVolumeSync = 0;
+#endif
 #endif
 #ifdef MAGNETIC
                 CellP[i].DtB = {};
@@ -562,12 +568,18 @@ void hydro_force_initial_operations_preloop(void)
 #if !HYDRO_REGULAR_GRID_CONSERVED_UPDATE
             CellP[i].dMass = 0;
 #endif
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+            CellP[i].dMassSync = 0;
+#endif
 #endif
 #ifdef GENERAL_RELATIVITY
             CellP[i].DtVolume = 0; CellP[i].DtMomentum = {}; CellP[i].DtEnergy = 0;
 #endif
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
             CellP[i].DtVolume = 0; CellP[i].dVolume = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+            CellP[i].dVolumeSync = 0;
+#endif
 #endif
 #if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
             CellP[i].ElasticImpedanceNeighbour = 0; /* set again by this force evaluation; an inactive cell keeps its value */
