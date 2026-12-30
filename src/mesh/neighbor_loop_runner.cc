@@ -2863,7 +2863,9 @@ struct ModeBNativeBatchRole {
                     const double h = (double)actives[row].h_search, cached = epoch_io->cached_radius[row];
                     if(span.call_token != foreign.call_token ||
                        span.call_slot != epoch_io->call_slot[row] ||
-                       !(h > 0.0) || !(std::isfinite)(h) || epoch_io->radii[row] != h ||
+                       !(h > 0.0) || !(std::isfinite)(h) || !(std::isfinite)(epoch_io->radii[row]) ||
+                       static_cast<std::decay_t<decltype(actives[row].h_search)>>(epoch_io->radii[row]) !=
+                           actives[row].h_search ||
                        !(std::isfinite)(span.covered_radius) || h > span.covered_radius ||
                        (epoch_io->is_interior[row] &&
                         (!(cached > 0.0) || !(std::isfinite)(cached) || h > cached ||
@@ -4407,6 +4409,14 @@ static bool mode_b_native_prepare_peer(
                      * a request to substitute a root walk. */
                     if(missing_counts[mi] == 0) {continue;}
                     if(missing_counts[mi] < 0 || missing_counts[mi] > NODELISTLENGTH) {return false;}
+                    /* A skipped start node is not a complete-envelope witness. */
+                    if(All.TreeNodeIndexBase <= 0 || !Nodes || !Nextnode) {return false;}
+                    for(int ni = 0; ni < missing_counts[mi]; ++ni) {
+                        const int node = missing_nodes[mi * NODELISTLENGTH + (size_t)ni];
+                        if(node < All.TreeNodeIndexBase
+                           || node - All.TreeNodeIndexBase >= Numnodestree
+                           || node - All.TreeNodeIndexBase >= MaxNodes) {return false;}
+                    }
                     const auto &active = missing_actives[mi];
                     const double pos[3] = {(double)active.pos[0], (double)active.pos[1], (double)active.pos[2]};
                     const double h = complete_raw_radii[(size_t)missing[mi]];
@@ -5907,7 +5917,6 @@ static bool mode_b_answer_entry_group(
         s.starts.resize(peers.size() + 1); s.capacities.resize(peers.size());
         s.used.resize(peers.size()); s.builders.resize(peers.size());
         size_t row = 0;
-        bool want_entries = false;
         for(size_t pp = 0; pp < peers.size(); ++pp) {
             s.starts[pp] = row;
             for(size_t qi = 0; qi < spans[pp].count; ++qi, ++row) {
@@ -5932,7 +5941,6 @@ static bool mode_b_answer_entry_group(
                     fault("invalid entry owner coverage"); return false;
                 }
                 s.pack_rows[row].output_offset = entry ? 0 : -1;
-                want_entries = want_entries || entry;
                 s.nnodes[row] = entry ? q.full_n_nodes : q.n_nodes;
                 /* Keep original physics snapshots unmodified. Only this double
                  * array carries the advertised envelope into discovery. */
@@ -5945,7 +5953,9 @@ static bool mode_b_answer_entry_group(
         s.starts.back() = row;
         ModeBPeerNativePrepared<Spec> transaction(ws.peer_native_rows,
             ws.peer_native_staged_ids, ws.peer_native_drift_ids);
-        bool native_ready = want_entries && peer_cache && peer_cache->native_owner && ctx.P == P &&
+        /* Scalar-only groups retain the admitted device pair route as well;
+         * reply residency must not send an otherwise native group to the CPU. */
+        bool native_ready = peer_cache && peer_cache->native_owner && ctx.P == P &&
             nlr_spec_mode_b_device_eval_allowed<Spec>(ctx) &&
             mode_b_native_prepare_peer<Spec>(*peer_cache, s.discovery, s.nodes, s.nnodes,
                 s.keys, type_mask, false, true, transaction, true, s.coverage.data());
@@ -5954,9 +5964,20 @@ static bool mode_b_answer_entry_group(
             for(size_t k = 0; k < count; ++k) {
                 if(s.pack_rows[k].output_offset < 0) {continue;}
                 const size_t length = (size_t)transaction.rows[k].length;
+                const uint64_t credit = s.queries[k].reply_capacity_bytes;
+                if(credit < sizeof(NlrModeBEntryReplyRecord)
+                   || length > (credit - sizeof(NlrModeBEntryReplyRecord)) / sizeof(Packed)) {
+                    s.pack_rows[k].output_offset = -1; // this query keeps its exact Scalar answer
+                    continue;
+                }
                 if(length > (size_t)INT_MAX - packed_count) {native_ready = false; break;}
                 s.pack_rows[k].output_offset = (int)packed_count;
                 packed_count += length;
+            }
+            for(size_t k = 0; k < count; ++k) {
+                if(s.pack_rows[k].output_offset < 0 && s.queries[k].n_nodes == 0) {
+                    transaction.rows[k].length = 0; // authoritative empty Scalar subset
+                }
             }
             try {
                 if(native_ready && packed_count > s.packed.capacity()) {
@@ -6104,6 +6125,7 @@ struct ModeBEntryCallState<Spec, true> {
     std::vector<NlrModeBEntryReplyRecord> scalar_records;
     uint64_t call_token = 0;
     bool metadata_ready = false, payload_ready = false, origin_ready = false;
+    bool native_sums = false;
     bool first_round = true;
     size_t max_peer_queries = 0, query_window_queries = 0, owner_wire_bytes = 0;
 };
@@ -6596,6 +6618,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
     }
 #endif
 
+    [[maybe_unused]] bool suppress_local_epoch_replay = false;
     auto run_self_drift_cache_eval = [&](Exchange *progress_xch) {
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
         if constexpr (nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> && nlr_local_epochs<Spec>::value) {
@@ -6605,6 +6628,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                        ctx, cs, neighbor_type_mask, nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale,
                        nullptr, accums_out, [&]() {if(progress_xch) {progress_xch->progress();}})) {
                     self_native_transaction.commit();
+                    if constexpr (ForeignWire) {entry_call.native_sums = self_native_role.foreign.rows != nullptr;}
                     publish_native_local_epoch();
                     self_native_ready = false;
                     return;
@@ -6736,7 +6760,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                                 ModeBFusedLocalEpochKernelIO<Spec> le_io;
                                 ModeBFusedLocalEpochKernelIO<Spec> *le_io_ptr = nullptr;
                                 if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
-                                    if(prep_ok && local_epoch_state != nullptr && use_cache &&
+                                    if(prep_ok && !suppress_local_epoch_replay && local_epoch_state != nullptr && use_cache &&
                                        subgroup_slots != nullptr && args.active_list != nullptr &&
                                        args.active_call_slot != nullptr &&
                                        local_epoch_state->slot_radii != nullptr &&
@@ -7072,7 +7096,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
     };
 
     bool self_eval_done = false;
-    if(!defer_self_eval) {
+    if(!defer_self_eval && !ForeignWire) {
         run_self_drift_cache_eval(nullptr);
         self_eval_done = true;
     }
@@ -7128,10 +7152,12 @@ static void mode_b_remote_evaluate_into_buffer_impl(
         any_more_rounds = 0;
         long long round_env_count = 0;
         if constexpr (ForeignWire) {
-            if(!entry_call.payload_ready) {
+            if(!entry_call.payload_ready || gizmo_controlled_stop_local_reason()) {
                 (void)xch.stop_before_payloads(0, &any_more_rounds);
-                gizmo_request_controlled_stop(7711, "Mode B entry wire payload admission failed",
-                                              __FILE__, __LINE__, __FUNCTION__);
+                if(!gizmo_controlled_stop_local_reason()) {
+                    gizmo_request_controlled_stop(7711, "Mode B entry wire payload admission failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
                 return;
             }
             entry_call.plan.reset_after_completion();
@@ -7153,140 +7179,395 @@ static void mode_b_remote_evaluate_into_buffer_impl(
             }
         }
 #endif
-        std::vector<std::vector<Envelope>> queries_per_peer(nt);
-
-        if(N > 0 && nt > 1) {
-            int aa = cursor;
-            std::vector<int> &pruned_nodes = ws.pruned_nodes;
-            pruned_nodes.clear();
-            for(; aa < N; aa++) {
-                const bool from_cache = (use_cache && aa_miss_idx[aa] < 0);
-                const NlrFusedExportRec *recs_base = nullptr;
-                const int *nodes_base = nullptr;
-                int r0 = 0, r1 = 0;
-                double export_built_h = (double)actives[aa].h_search;
-                if(from_cache) {
-                    const int slot = subgroup_slots[aa];
-                    recs_base  = iter_cache->csr_recs.data();
-                    nodes_base = iter_cache->csr_nodes.data();
-                    r0 = iter_cache->rec_off[(size_t)slot];
-                    r1 = r0 + iter_cache->rec_cnt[(size_t)slot];
-                    export_built_h = iter_cache->cached_radius[(size_t)slot];
-                } else {
-                    const int mi = use_cache ? aa_miss_idx[aa] : aa;
-                    recs_base  = csr_recs.data();
-                    nodes_base = csr_nodes.data();
-                    r0 = csr_rec_off[mi];
-                    r1 = csr_rec_off[mi + 1];
-                    if(use_envelope) {export_built_h = miss_walk_radii[mi];}
-                }
-                const double h_q = (double)actives[aa].h_search;
-                const bool prune_env_nodes = (use_envelope && export_built_h > h_q);
-                double pos_aa[3] = {0.0, 0.0, 0.0};
-                if(prune_env_nodes) {
-                    pos_aa[0] = (double)actives[aa].pos[0];
-                    pos_aa[1] = (double)actives[aa].pos[1];
-                    pos_aa[2] = (double)actives[aa].pos[2];
-                }
-                long long add = 0;
-                for(int r = r0; r < r1; r++)
-                    add += (recs_base[r].n_nodes + NODELISTLENGTH - 1) / NODELISTLENGTH
-                        + (ForeignWire ? 1 : 0);
-                if(round_env_count > 0 && round_env_count + add > bunch) break;
-                if(round_env_count == 0 && add > bunch) {
-                    nlr_warn_once_rank0("modeb_oversize_active",
-                        "[mode_b B2a caller=%s] single active's export set (%lld envelopes, "
-                        "~%lld bytes) exceeds CommChunkSize bunch (%lld envelopes); shipping a solo "
-                        "oversized round — cap ineffective for this call (raise CommChunkSize).",
-                        Spec::loop_name, add, add * kEnvPairBytes, bunch);
-                }
-                long long actual_add = 0;
-                for(int rr = r0; rr < r1; rr++) {
-                    const NlrFusedExportRec& rec = recs_base[rr];
-                    const int p = rec.peer;
-                    const int* nd = &nodes_base[rec.node_off];
-                    int nn = rec.n_nodes;
-                    if constexpr (ForeignWire) {
-                        Envelope prototype{};
-                        prototype.origin_slot = aa;
-                        prototype.origin_rank = rank;
-                        prototype.active = actives[aa];
-                        prototype.call_token = entry_call.call_token;
-                        prototype.layout_generation = particle_arena::layout_stamp().generation;
-                        prototype.ti_current = All.Ti_Current;
-                        prototype.coverage_radius = export_built_h;
-                        prototype.request_kind = NlrModeBReplyKind::Scalar;
-                        const double position[3] = {(double)actives[aa].pos[0],
-                            (double)actives[aa].pos[1], (double)actives[aa].pos[2]};
-                        const size_t previous = queries_per_peer[p].size();
-                        mode_b_append_entry_queries(prototype, nd, nn, position, queries_per_peer[p]);
-                        actual_add += (long long)(queries_per_peer[p].size() - previous);
-                        ++diag_export_qr;
-                        diag_node_appends += nn;
-                        continue;
+        std::vector<std::vector<Envelope>> queries_per_peer;
+        try {
+            queries_per_peer.resize((size_t)nt);
+            if(N > 0 && nt > 1) {
+                int aa = cursor;
+                std::vector<int> &pruned_nodes = ws.pruned_nodes;
+                pruned_nodes.clear();
+                for(; aa < N; aa++) {
+                    const bool from_cache = (use_cache && aa_miss_idx[aa] < 0);
+                    const NlrFusedExportRec *recs_base = nullptr;
+                    const int *nodes_base = nullptr;
+                    int r0 = 0, r1 = 0;
+                    double export_built_h = (double)actives[aa].h_search;
+                    if(from_cache) {
+                        const int slot = subgroup_slots[aa];
+                        recs_base  = iter_cache->csr_recs.data();
+                        nodes_base = iter_cache->csr_nodes.data();
+                        r0 = iter_cache->rec_off[(size_t)slot];
+                        r1 = r0 + iter_cache->rec_cnt[(size_t)slot];
+                        export_built_h = iter_cache->cached_radius[(size_t)slot];
+                    } else {
+                        const int mi = use_cache ? aa_miss_idx[aa] : aa;
+                        recs_base  = csr_recs.data();
+                        nodes_base = csr_nodes.data();
+                        r0 = csr_rec_off[mi];
+                        r1 = csr_rec_off[mi + 1];
+                        if(use_envelope) {export_built_h = miss_walk_radii[mi];}
                     }
+                    const double h_q = (double)actives[aa].h_search;
+                    const bool prune_env_nodes = (use_envelope && export_built_h > h_q);
+                    double pos_aa[3] = {0.0, 0.0, 0.0};
                     if(prune_env_nodes) {
-                        pruned_nodes.clear();
-                        for(int k = 0; k < nn; k++) {
-                            if(mode_b_oneway_node_overlaps_query(pos_aa, h_q, nd[k])) {
-                                pruned_nodes.push_back(nd[k]);
-                            }
-                        }
-                        nn = (int)pruned_nodes.size();
-                        if(nn == 0) continue;
-                        nd = pruned_nodes.data();
+                        pos_aa[0] = (double)actives[aa].pos[0];
+                        pos_aa[1] = (double)actives[aa].pos[1];
+                        pos_aa[2] = (double)actives[aa].pos[2];
                     }
-                    diag_export_qr++; diag_node_appends += nn;
-                    const int n_chunks = (nn + NODELISTLENGTH - 1) / NODELISTLENGTH;
-                    constexpr bool kSymPeerCacheSpec =
-                        nlr_spec_modeb_sym_step_cache_producer_v<Spec> ||
-                        nlr_spec_modeb_sym_step_cache_consumer_v<Spec>;
-                    constexpr bool kFixedIterPeerCacheSpec = nlr_spec_modeb_fixed_iter_peer_cache_v<Spec>;
-                    const bool sym_key_ok = kSymPeerCacheSpec &&
-                        !prune_env_nodes &&
-                        args.active_list != nullptr &&
-                        args.active_list[aa] >= 0 &&
-                        (n_chunks == 1 || ((from_cache || populate_cache) && n_chunks <= 4096));
-                    const bool fixed_iter_key_ok = kFixedIterPeerCacheSpec &&
-                        use_cache && subgroup_slots != nullptr && subgroup_slots[aa] >= 0 &&
-                        !prune_env_nodes &&
-                        (n_chunks == 1 || ((from_cache || populate_cache) && n_chunks <= 4096));
-                    int chunk_idx = 0;
-                    for(int c = 0; c < nn; c += NODELISTLENGTH, chunk_idx++) {
-                        int64_t env_cache_slot = -1;
-                        if(use_envelope && subgroup_slots != nullptr) {
-                            /* Iterative envelope pruning can shift nodes across chunk boundaries,
-                             * so restrict envelope peer-cache keying to single-chunk exports. */
-                            if(subgroup_slots[aa] >= 0 && n_chunks == 1) {
-                                env_cache_slot = (int64_t)subgroup_slots[aa] << 12;
-                            }
-                        } else if(sym_key_ok && chunk_idx >= 0 && chunk_idx < 4096) {
-                            env_cache_slot = ((int64_t)args.active_list[aa] << 12) | (int64_t)chunk_idx;
-                        } else if(fixed_iter_key_ok && chunk_idx >= 0 && chunk_idx < 4096) {
-                            env_cache_slot = ((int64_t)subgroup_slots[aa] << 12) | (int64_t)chunk_idx;
-                        }
-                        Envelope env;
-                        env.origin_slot = aa;
-                        env.origin_rank = rank;
-                        int cnt = 0;
-                        for(; cnt < NODELISTLENGTH && (c + cnt) < nn; cnt++) {
-                            env.NodeList[cnt] = nd[c + cnt];
-                        }
-                        env.n_nodes = cnt;
-                        env.cache_slot = env_cache_slot;
-                        for(int t = cnt; t < NODELISTLENGTH; t++) env.NodeList[t] = -1;
-                        env.active = actives[aa];
-                        queries_per_peer[p].push_back(env);
-                        actual_add++;
+                    long long add = 0;
+                    for(int r = r0; r < r1; r++)
+                        add += (recs_base[r].n_nodes + NODELISTLENGTH - 1) / NODELISTLENGTH
+                            + (ForeignWire ? 1 : 0);
+                    if(round_env_count > 0 && round_env_count + add > bunch) break;
+                    if(round_env_count == 0 && add > bunch) {
+                        nlr_warn_once_rank0("modeb_oversize_active",
+                            "[mode_b B2a caller=%s] single active's export set (%lld envelopes, "
+                            "~%lld bytes) exceeds CommChunkSize bunch (%lld envelopes); shipping a solo "
+                            "oversized round — cap ineffective for this call (raise CommChunkSize).",
+                            Spec::loop_name, add, add * kEnvPairBytes, bunch);
                     }
+                    long long actual_add = 0;
+                    for(int rr = r0; rr < r1; rr++) {
+                        const NlrFusedExportRec& rec = recs_base[rr];
+                        const int p = rec.peer;
+                        const int* nd = &nodes_base[rec.node_off];
+                        int nn = rec.n_nodes;
+                        if constexpr (ForeignWire) {
+                            Envelope prototype{};
+                            prototype.origin_slot = aa;
+                            prototype.origin_rank = rank;
+                            prototype.active = actives[aa];
+                            prototype.call_token = entry_call.call_token;
+                            prototype.layout_generation = particle_arena::layout_stamp().generation;
+                            prototype.ti_current = All.Ti_Current;
+                            prototype.coverage_radius = export_built_h;
+                            prototype.request_kind = NlrModeBReplyKind::Scalar;
+                            const double position[3] = {(double)actives[aa].pos[0],
+                                (double)actives[aa].pos[1], (double)actives[aa].pos[2]};
+                            const size_t previous = queries_per_peer[p].size();
+                            mode_b_append_entry_queries(prototype, nd, nn, position, queries_per_peer[p]);
+                            actual_add += (long long)(queries_per_peer[p].size() - previous);
+                            ++diag_export_qr;
+                            diag_node_appends += nn;
+                            continue;
+                        }
+                        if(prune_env_nodes) {
+                            pruned_nodes.clear();
+                            for(int k = 0; k < nn; k++) {
+                                if(mode_b_oneway_node_overlaps_query(pos_aa, h_q, nd[k])) {
+                                    pruned_nodes.push_back(nd[k]);
+                                }
+                            }
+                            nn = (int)pruned_nodes.size();
+                            if(nn == 0) continue;
+                            nd = pruned_nodes.data();
+                        }
+                        diag_export_qr++; diag_node_appends += nn;
+                        const int n_chunks = (nn + NODELISTLENGTH - 1) / NODELISTLENGTH;
+                        constexpr bool kSymPeerCacheSpec =
+                            nlr_spec_modeb_sym_step_cache_producer_v<Spec> ||
+                            nlr_spec_modeb_sym_step_cache_consumer_v<Spec>;
+                        constexpr bool kFixedIterPeerCacheSpec = nlr_spec_modeb_fixed_iter_peer_cache_v<Spec>;
+                        const bool sym_key_ok = kSymPeerCacheSpec &&
+                            !prune_env_nodes &&
+                            args.active_list != nullptr &&
+                            args.active_list[aa] >= 0 &&
+                            (n_chunks == 1 || ((from_cache || populate_cache) && n_chunks <= 4096));
+                        const bool fixed_iter_key_ok = kFixedIterPeerCacheSpec &&
+                            use_cache && subgroup_slots != nullptr && subgroup_slots[aa] >= 0 &&
+                            !prune_env_nodes &&
+                            (n_chunks == 1 || ((from_cache || populate_cache) && n_chunks <= 4096));
+                        int chunk_idx = 0;
+                        for(int c = 0; c < nn; c += NODELISTLENGTH, chunk_idx++) {
+                            int64_t env_cache_slot = -1;
+                            if(use_envelope && subgroup_slots != nullptr) {
+                                /* Iterative envelope pruning can shift nodes across chunk boundaries,
+                                 * so restrict envelope peer-cache keying to single-chunk exports. */
+                                if(subgroup_slots[aa] >= 0 && n_chunks == 1) {
+                                    env_cache_slot = (int64_t)subgroup_slots[aa] << 12;
+                                }
+                            } else if(sym_key_ok && chunk_idx >= 0 && chunk_idx < 4096) {
+                                env_cache_slot = ((int64_t)args.active_list[aa] << 12) | (int64_t)chunk_idx;
+                            } else if(fixed_iter_key_ok && chunk_idx >= 0 && chunk_idx < 4096) {
+                                env_cache_slot = ((int64_t)subgroup_slots[aa] << 12) | (int64_t)chunk_idx;
+                            }
+                            Envelope env;
+                            env.origin_slot = aa;
+                            env.origin_rank = rank;
+                            int cnt = 0;
+                            for(; cnt < NODELISTLENGTH && (c + cnt) < nn; cnt++) {
+                                env.NodeList[cnt] = nd[c + cnt];
+                            }
+                            env.n_nodes = cnt;
+                            env.cache_slot = env_cache_slot;
+                            for(int t = cnt; t < NODELISTLENGTH; t++) env.NodeList[t] = -1;
+                            env.active = actives[aa];
+                            queries_per_peer[p].push_back(env);
+                            actual_add++;
+                        }
+                    }
+                    round_env_count += actual_add;
                 }
-                round_env_count += actual_add;
+                cursor = aa;
+            } else {
+                cursor = N;
             }
-            cursor = aa;
-        } else {
-            cursor = N;
+        } catch(const std::bad_alloc &) {
+            if constexpr (ForeignWire) {
+                entry_call.payload_ready = false;
+                (void)xch.stop_before_payloads(0, &any_more_rounds);
+                gizmo_request_controlled_stop(7711, "Mode B outgoing query admission failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                return;
+            } else {
+                throw;
+            }
         }
 
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+        if constexpr (ForeignWire) {
+            const auto wire_fault = [&](const char *what) {
+                bounded_peer_exchange_capacity_protocol_fault(what, -1, 0, 0);
+            };
+            constexpr size_t scalar_credit = sizeof(NlrModeBEntryReplyRecord)
+                + sizeof(AccumData) + alignof(AccumData) - 1;
+            bool offer_entries = entry_call.first_round && cursor == N && !self_eval_done
+                && self_native_ready && self_native_role.epoch_io
+                && native_le_io.envelope_mode && native_le_io.check_pos;
+            size_t query_total = 0, peer_total = 0;
+            for(int p = 0; p < nt; ++p) {
+                entry_call.record_offsets[(size_t)p] = query_total;
+                if(p == rank) {
+                    if(!queries_per_peer[(size_t)p].empty()) {wire_fault("entry self query was not excluded"); return;}
+                    continue;
+                }
+                const size_t count = queries_per_peer[(size_t)p].size();
+                if(count > SIZE_MAX - query_total) {wire_fault("entry origin query inventory overflow"); return;}
+                query_total += count;
+                peer_total += count != 0;
+            }
+            if(peer_total > SIZE_MAX / sizeof(NlrModeBEntryReplyHeader)) {
+                wire_fault("entry origin header inventory overflow"); return;
+            }
+            const size_t headers = peer_total * sizeof(NlrModeBEntryReplyHeader);
+            size_t desired_credit = scalar_credit;
+            if(offer_entries && query_total && comm_chunk_bytes() > headers) {
+                desired_credit = std::max(scalar_credit, (comm_chunk_bytes() - headers) / query_total);
+            }
+            try {
+                entry_call.scalar_records.resize(query_total); // BEFORE posting any query
+                for(int p = 0; p < nt; ++p) {
+                    auto &queries = queries_per_peer[(size_t)p];
+                    if(p == rank || queries.empty()) {continue;}
+                    size_t credit = offer_entries ? desired_credit : scalar_credit;
+                    bool peer_entries = offer_entries;
+                    if(queries.size() > ((size_t)INT_MAX - sizeof(NlrModeBEntryReplyHeader)) / credit) {
+                        credit = scalar_credit; peer_entries = false;
+                    }
+                    if(queries.size() > ((size_t)INT_MAX - sizeof(NlrModeBEntryReplyHeader)) / credit) {
+                        entry_call.payload_ready = false; break;
+                    }
+                    size_t capacity = sizeof(NlrModeBEntryReplyHeader) + queries.size() * credit;
+                    if(!xch.reserve_reply_wire(p, capacity)) {
+                        credit = scalar_credit; peer_entries = false;
+                        capacity = sizeof(NlrModeBEntryReplyHeader) + queries.size() * credit;
+                        if(!xch.reserve_reply_wire(p, capacity)) {entry_call.payload_ready = false; break;}
+                    }
+                    entry_call.reply_caps[(size_t)p] = capacity;
+                    for(auto &query : queries) {
+                        const int slot = query.origin_slot;
+                        if(slot < 0 || slot >= N || entry_call.rows[(size_t)slot].expected_queries == INT_MAX) {
+                            wire_fault("entry origin row inventory invalid"); return;
+                        }
+                        ++entry_call.rows[(size_t)slot].expected_queries;
+                        query.reply_capacity_bytes = credit;
+                        query.request_kind = peer_entries && query.full_n_nodes > 0
+                            && (std::isfinite)(query.coverage_radius)
+                            && query.coverage_radius >= (double)query.active.h_search
+                            ? NlrModeBReplyKind::Entries : NlrModeBReplyKind::Scalar;
+                    }
+                    typename ModeBForeignDensityPlan<Spec>::PeerInput peer;
+                    peer.owner_rank = p; peer.queries = queries.data();
+                    peer.query_count = queries.size(); peer.capacity_bytes = capacity;
+                    entry_call.peers.push_back(peer);
+                }
+                entry_call.replies.resize(entry_call.peers.size());
+            } catch(const std::bad_alloc &) {entry_call.payload_ready = false;}
+            if(!entry_call.payload_ready) {
+                (void)xch.stop_before_payloads(0, &any_more_rounds);
+                if(!gizmo_controlled_stop_local_reason()) {
+                    gizmo_request_controlled_stop(7711, "Mode B scalar reply admission failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
+                return;
+            }
+            const size_t held_wire = xch.retained_payload_bytes();
+            entry_call.origin_ready = offer_entries && held_wire <= SIZE_MAX - entry_call.owner_wire_bytes
+                && entry_call.plan.prepare(entry_call.rows.data(), entry_call.rows.size(),
+                    entry_call.peers.data(), entry_call.peers.size(), rank, nt,
+                    entry_call.call_token, particle_arena::layout_stamp().generation, All.Ti_Current,
+                    held_wire + entry_call.owner_wire_bytes);
+            if(!entry_call.origin_ready) {
+                /* Optional retained/decoded capacity refused: keep this exact
+                 * query schema and already-admitted Scalar receive minimum. */
+                for(auto &queries : queries_per_peer) {
+                    for(auto &query : queries) {query.request_kind = NlrModeBReplyKind::Scalar;}
+                }
+            }
+            entry_call.native_sums = false;
+            int agreed_flags = 0;
+            const int round_flags = (cursor < N ? MODE_D_MORE_ACTIVES : 0) |
+                (gizmo_controlled_stop_local_reason() ? MODE_D_STOP : 0);
+            const auto begin_status = xch.begin(queries_per_peer, entry_call.reply_caps,
+                                                round_flags, &agreed_flags);
+            if(begin_status == Exchange::BeginStatus::Unreserved) {
+                wire_fault("entry round violated pre-post admission"); return;
+            }
+            if(begin_status == Exchange::BeginStatus::Stopped || (agreed_flags & MODE_D_STOP)) {
+                if(!gizmo_controlled_stop_local_reason()) {
+                    gizmo_request_controlled_stop(7711, "Mode B entry peer requested stop",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
+                return; // agreed STOP posted no query/reply payload anywhere
+            }
+            any_more_rounds = (agreed_flags & MODE_D_MORE_ACTIVES) != 0;
+            if(xch.has_payload()) {
+                while(xch.next_group()) {
+                    if(!mode_b_answer_entry_group<Spec>(xch, entry_call.owner, ws,
+                            peer_cache, ctx, cs, neighbor_type_mask)) {
+                        wire_fault("eligible entry owner answer was refused"); return;
+                    }
+                }
+            }
+            /* ALL owner answers are posted before waiting on our own entries.
+             * Complete/retire MPI before local epochs or fallback local work. */
+            if(!xch.finish()) {wire_fault("entry round finish failed"); return;}
+            if(gizmo_controlled_stop_local_reason()) {
+                if(any_more_rounds) {entry_call.first_round = false; continue;}
+                return;
+            }
+            const auto &actual = xch.actual_reply_bytes();
+            if(actual.size() != (size_t)nt || entry_call.record_offsets.size() != (size_t)nt ||
+               entry_call.replies.size() != entry_call.peers.size()) {
+                wire_fault("entry origin metadata shape contradiction"); return;
+            }
+            /* Validate EVERY complete packet before ANY self numerical work;
+             * codec outputs are caller-preallocated and preserve peer/query order. */
+            size_t pp = 0, record_cursor = 0;
+            for(int p = 0; p < nt; ++p) {
+                const auto &queries = queries_per_peer[(size_t)p];
+                if(p == rank || queries.empty()) {
+                    if(actual[(size_t)p]) {wire_fault("entry reply without query"); return;}
+                    continue;
+                }
+                if(pp >= entry_call.peers.size()) {wire_fault("entry peer plan missing query span"); return;}
+                const auto &peer = entry_call.peers[pp];
+                if(peer.owner_rank != p || peer.query_count != queries.size() || peer.queries != queries.data() ||
+                   entry_call.record_offsets[(size_t)p] != record_cursor ||
+                   record_cursor > entry_call.scalar_records.size() ||
+                   queries.size() > entry_call.scalar_records.size() - record_cursor ||
+                   actual[(size_t)p] > peer.capacity_bytes) {
+                    wire_fault("entry packet/query preflight mismatch"); return;
+                }
+                const void *packet = xch.reply_data(p);
+                auto *records = entry_call.scalar_records.data() + record_cursor;
+                if(!nlr_mode_b_validate_entry_reply<ActiveData, AccumData,
+                        NlrModeBForeignEntry<typename Spec::ModeBCacheEntry>>(
+                        packet, actual[(size_t)p], queries.data(), queries.size(), rank, p, records)) {
+                    wire_fault("invalid complete entry reply packet"); return;
+                }
+                NlrModeBEntryReplyHeader header;
+                std::memcpy(&header, packet, sizeof(header));
+                if(!header.owner_layout_generation || header.owner_num_local < 0) {
+                    wire_fault("entry reply owner stamp missing"); return;
+                }
+                for(size_t qi = 0; qi < queries.size(); ++qi) {
+                    if(records[qi].origin_slot < 0 || records[qi].origin_slot >= N) {
+                        wire_fault("entry reply origin slot out of range"); return;
+                    }
+                    if(!entry_call.origin_ready && records[qi].kind != NlrModeBReplyKind::Scalar) {
+                        wire_fault("entry payload without admitted origin plan"); return;
+                    }
+                }
+                entry_call.replies[pp] = {packet, actual[(size_t)p]};
+                record_cursor += queries.size(); ++pp;
+            }
+            if(pp != entry_call.peers.size() || record_cursor != entry_call.scalar_records.size()) {
+                wire_fault("entry origin record inventory mismatch"); return;
+            }
+            if(entry_call.origin_ready &&
+               !entry_call.plan.decode(entry_call.replies.data(), entry_call.replies.size())) {
+                wire_fault("entry origin decode/coverage failed"); return;
+            }
+            bool any_handled = false;
+            if(entry_call.origin_ready) {
+                for(int aa = 0; aa < N; ++aa) {
+                    if(!entry_call.plan.handles((size_t)aa)) {continue;}
+                    any_handled = true;
+                    if(self_native_ready) {
+                        if(!self_native_role.epoch_io || native_le_interior.size() != (size_t)N ||
+                           native_le_cached_r.size() != (size_t)N) {
+                            wire_fault("entry projection lacks native epoch copies"); return;
+                        }
+                        /* COPIES only: never widen original retained local mask
+                         * or mutate iter_cache's owned coverage certificate. */
+                        native_le_interior[(size_t)aa] = (unsigned char)entry_call.plan.local_epoch((size_t)aa);
+                        native_le_cached_r[(size_t)aa] = std::min(native_le_cached_r[(size_t)aa],
+                            entry_call.plan.covered_radius((size_t)aa));
+                    }
+                }
+            }
+            if(any_handled) {
+                if(self_eval_done) {wire_fault("entry row local sum already consumed"); return;}
+                suppress_local_epoch_replay = true; // fallback must remain CURRENT only
+                if(self_native_ready) {self_native_role.foreign = entry_call.plan.host_view();}
+            }
+            if(!self_eval_done) {
+                run_self_drift_cache_eval(nullptr); // exactly once, AFTER all MPI completed
+                self_eval_done = true;
+            }
+            if(gizmo_controlled_stop_local_reason()) {
+                if(any_more_rounds) {entry_call.first_round = false; continue;}
+                return;
+            }
+            if(any_handled && !entry_call.native_sums) {
+                /* Native refusal was pre-enqueue. Append the SAME typed run
+                 * evaluator to stock CURRENT local sums, never after_iter here. */
+                auto host_ctx = ctx;
+                host_ctx.host_only = 1;
+                const auto foreign = entry_call.plan.host_device_view();
+                for(int aa = 0; aa < N; ++aa) {
+                    if(!entry_call.plan.handles((size_t)aa)) {continue;}
+                    auto active = actives[aa];
+                    if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
+                        Spec::bind_active_to_eval_context(host_ctx, active);
+                    }
+                    mode_b_add_foreign_density_runs<Spec>(foreign, aa, host_ctx, active, accums_out[aa], cs);
+                }
+            }
+            pp = 0;
+            for(int p = 0; p < nt; ++p) {
+                if(p == rank || queries_per_peer[(size_t)p].empty()) {continue;}
+                const auto *data = static_cast<const unsigned char *>(entry_call.replies[pp++].data);
+                const size_t offset = entry_call.record_offsets[(size_t)p];
+                for(size_t qi = 0; qi < queries_per_peer[(size_t)p].size(); ++qi) {
+                    const auto &record = entry_call.scalar_records[offset + qi];
+                    const int slot = record.origin_slot;
+                    if(slot < 0 || slot >= N) {wire_fault("entry reply origin slot out of range"); return;}
+                    if(entry_call.origin_ready && entry_call.plan.handles((size_t)slot)) {continue;}
+                    if(record.kind != NlrModeBReplyKind::Scalar) {
+                        wire_fault("unhandled Entry row after validated decode"); return;
+                    }
+                    AccumData scalar;
+                    std::memcpy(&scalar, data + (size_t)record.payload_offset, sizeof(scalar));
+                    Spec::merge_accum(accums_out[slot], scalar);
+                }
+            }
+            entry_call.first_round = false;
+        } else
+#endif
+        {
         xch.begin(queries_per_peer, cursor < N, &any_more_rounds);
         if(!xch.has_payload()) {
             if(defer_self_eval && !self_eval_done) {
@@ -7456,6 +7737,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                 }
             }
         }
+        }
     } while(any_more_rounds);
 }
 
@@ -7476,6 +7758,18 @@ static void mode_b_remote_evaluate_into_buffer(
     ModeBNeighborCacheSnapshot *retain = nullptr,
     ModeBFusedLocalEpochSlotState<Spec> *local_epoch_state = nullptr)
 {
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    if constexpr (ModeBForeignDensityEligible<Spec>::value && !gizmo_gpu_default_space_is_host()) {
+        /* Iteration is globally scheduled by the unchanged Mode-B driver.
+         * Local admission changes request_kind, never this shared wire ABI. */
+        if(NTask > 1 && iter_index >= 1) {
+            mode_b_remote_evaluate_into_buffer_impl<Spec, true>(args, radii, cs, ctx,
+                neighbor_type_mask, accums_out, iter_cache, subgroup_slots, populate_cache,
+                iter_index, peer_cache, peer_cache_populate, retain, local_epoch_state);
+            return;
+        }
+    }
+#endif
     mode_b_remote_evaluate_into_buffer_impl<Spec, false>(args, radii, cs, ctx,
         neighbor_type_mask, accums_out, iter_cache, subgroup_slots, populate_cache,
         iter_index, peer_cache, peer_cache_populate, retain, local_epoch_state);
