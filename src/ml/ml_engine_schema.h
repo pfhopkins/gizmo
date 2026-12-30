@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cmath>
 #include <climits>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -466,6 +467,13 @@ enum StatisticsFault : StatisticsFaults {
 // All states are caller-owned, generation-pinned PODs. Tiles use validated
 // prepared extents and private accumulators; concurrent callers combine states
 // in separately admitted reductions. These helpers never launch or allocate.
+GIZMO_ML_SCHEMA_INLINE bool finite_double(double x)
+{
+    static_assert(sizeof(double)==sizeof(uint64_t),"ml_schema::math::finite_double requires 64-bit IEEE-754 double");
+    uint64_t bits=0;
+    std::memcpy(&bits,&x,sizeof(bits));
+    return (bits & 0x7ff0000000000000ULL)!=0x7ff0000000000000ULL;
+}
 struct Moments {
     Count count=0;
     double mean=0, m2=0, minimum=HUGE_VAL, maximum=-HUGE_VAL;
@@ -473,7 +481,7 @@ struct Moments {
 };
 GIZMO_ML_SCHEMA_INLINE void moments_push(Moments &s,double x)
 {
-    if(!std::isfinite(x)) {s.faults|=StatsNonFinite; return;}
+    if(!finite_double(x)) {s.faults|=StatsNonFinite; return;}
     if(s.count==UINT64_MAX) {s.faults|=StatsOverflow; return;}
     if(!s.count) {s.mean=x; s.m2=0; s.minimum=x; s.maximum=x; s.count=1; return;}
     const Count n=s.count+1;
@@ -481,7 +489,7 @@ GIZMO_ML_SCHEMA_INLINE void moments_push(Moments &s,double x)
     const double mean=s.mean+delta/double(n);
     s.m2+=delta*(x-mean); s.mean=mean; s.count=n;
     if(x<s.minimum) {s.minimum=x;} if(x>s.maximum) {s.maximum=x;}
-    if(!std::isfinite(s.mean) || !std::isfinite(s.m2) || s.m2<0) {s.faults|=StatsArithmetic;}
+    if(!finite_double(s.mean) || !finite_double(s.m2) || s.m2<0) {s.faults|=StatsArithmetic;}
 }
 GIZMO_ML_SCHEMA_INLINE StatisticsFaults moments_tile(const double *records,Count stride,
     Count column,Count rows,Tile tile,Moments &state)
@@ -505,7 +513,7 @@ GIZMO_ML_SCHEMA_INLINE Moments moments_merge(Moments a,Moments b)
     a.m2+=b.m2+delta*delta*(double(a.count)*fraction);
     a.count=n; a.faults=faults;
     if(b.minimum<a.minimum) {a.minimum=b.minimum;} if(b.maximum>a.maximum) {a.maximum=b.maximum;}
-    if(!std::isfinite(a.mean) || !std::isfinite(a.m2) || a.m2<0) {a.faults|=StatsArithmetic;}
+    if(!finite_double(a.mean) || !finite_double(a.m2) || a.m2<0) {a.faults|=StatsArithmetic;}
     return a;
 }
 struct Normalization {
@@ -518,22 +526,22 @@ GIZMO_ML_SCHEMA_INLINE StatisticsFaults normalization_summary(Moments s,bool sam
 {
     if(s.faults) {return s.faults;}
     if(s.count<Count(sample_variance ? 2 : 1)) {return StatsIncomplete;}
-    if(!std::isfinite(s.mean) || !std::isfinite(s.m2) || !std::isfinite(s.minimum) ||
-       !std::isfinite(s.maximum) || s.minimum>s.maximum || s.m2<0) {return StatsArithmetic;}
+    if(!finite_double(s.mean) || !finite_double(s.m2) || !finite_double(s.minimum) ||
+       !finite_double(s.maximum) || s.minimum>s.maximum || s.m2<0) {return StatsArithmetic;}
     const double variance=s.m2/double(s.count-Count(sample_variance));
     const double deviation=::sqrt(variance);
-    if(!std::isfinite(variance) || !std::isfinite(deviation) || variance<0) {return StatsArithmetic;}
+    if(!finite_double(variance) || !finite_double(deviation) || variance<0) {return StatsArithmetic;}
     out={s.count,s.mean,variance,deviation,s.minimum,s.maximum}; return 0;
 }
 GIZMO_ML_SCHEMA_INLINE StatisticsFaults normalization_apply_tile(const double *records,
     Count stride,Count column,Count rows,double mean,double inverse_scale,double *output,Tile tile)
 {
     if(!valid_tile(tile,rows) || !stride || column>=stride || (tile.begin!=tile.end && (!records || !output))) {return StatsBadTile;}
-    if(!std::isfinite(mean) || !std::isfinite(inverse_scale)) {return StatsNonFinite;}
+    if(!finite_double(mean) || !finite_double(inverse_scale)) {return StatsNonFinite;}
     StatisticsFaults faults=0;
     for(Count row=tile.begin;row<tile.end;++row) {
         const double value=affine_d012(records[row*stride+column],mean,inverse_scale).value;
-        if(!std::isfinite(value)) {faults|=StatsNonFinite; output[row]=0;}
+        if(!finite_double(value)) {faults|=StatsNonFinite; output[row]=0;}
         else {output[row]=value;}
     }
     return faults;
@@ -544,7 +552,7 @@ GIZMO_ML_SCHEMA_INLINE StatisticsFaults normalization_apply_tile(const double *r
 struct SquaredNorm { Count count=0; double scale=0, squares=1; StatisticsFaults faults=0; };
 GIZMO_ML_SCHEMA_INLINE void squared_norm_push(SquaredNorm &s,double x)
 {
-    if(!std::isfinite(x)) {s.faults|=StatsNonFinite; return;}
+    if(!finite_double(x)) {s.faults|=StatsNonFinite; return;}
     if(s.count==UINT64_MAX) {s.faults|=StatsOverflow; return;}
     ++s.count;
     const double magnitude=::fabs(x);
@@ -553,7 +561,7 @@ GIZMO_ML_SCHEMA_INLINE void squared_norm_push(SquaredNorm &s,double x)
         const double ratio=s.scale/magnitude;
         s.squares=1+s.squares*ratio*ratio; s.scale=magnitude;
     } else {const double ratio=magnitude/s.scale; s.squares+=ratio*ratio;}
-    if(!std::isfinite(s.squares)) {s.faults|=StatsArithmetic;}
+    if(!finite_double(s.squares)) {s.faults|=StatsArithmetic;}
 }
 GIZMO_ML_SCHEMA_INLINE StatisticsFaults squared_norm_tile(const double *values,Count count,Tile tile,SquaredNorm &state)
 {
@@ -573,15 +581,15 @@ GIZMO_ML_SCHEMA_INLINE SquaredNorm squared_norm_merge(SquaredNorm a,SquaredNorm 
         const double ratio=a.scale/b.scale;
         a.squares=b.squares+a.squares*ratio*ratio; a.scale=b.scale;
     } else {const double ratio=b.scale/a.scale; a.squares+=b.squares*ratio*ratio;}
-    if(!std::isfinite(a.squares)) {a.faults|=StatsArithmetic;}
+    if(!finite_double(a.squares)) {a.faults|=StatsArithmetic;}
     return a;
 }
 GIZMO_ML_SCHEMA_INLINE StatisticsFaults global_clip_factor(SquaredNorm s,double limit,double &out)
 {
     if(s.faults) {return s.faults;}
     if(!s.count) {return StatsIncomplete;}
-    if(!std::isfinite(s.scale) || !std::isfinite(s.squares) || s.scale<0 || s.squares<1) {return StatsArithmetic;}
-    if(!std::isfinite(limit) || limit<0) {return StatsNonFinite;}
+    if(!finite_double(s.scale) || !finite_double(s.squares) || s.scale<0 || s.squares<1) {return StatsArithmetic;}
+    if(!finite_double(limit) || limit<0) {return StatsNonFinite;}
     // limit=0 means an explicitly disabled clip, not a hardwired threshold.
     double factor=1;
     if(limit>0 && s.scale>0) {
@@ -598,7 +606,7 @@ GIZMO_ML_SCHEMA_INLINE ErrorValidation error_copy_tile(const double *source,doub
     StatisticsFaults faults=0;
     for(Count i=tile.begin;i<tile.end;++i) {
         const double error=source[i];
-        if(!std::isfinite(error)) {faults|=StatsNonFinite; scratch[i]=0;}
+        if(!finite_double(error)) {faults|=StatsNonFinite; scratch[i]=0;}
         else if(error<0) {faults|=StatsNegativeError; scratch[i]=0;}
         else {scratch[i]=error;}
     }
@@ -697,7 +705,7 @@ GIZMO_ML_SCHEMA_INLINE StatisticsFaults validation_summary(const double *sorted,
     const Count n=cursor.count;
     const double median=n%2 ? sorted[n/2] : 0.5*(sorted[n/2-1]+sorted[n/2]);
     const double p95=sorted[legacy_p95_index(n)],maximum=sorted[n-1];
-    if(!std::isfinite(median) || !std::isfinite(p95) || !std::isfinite(maximum)) {return StatsArithmetic;}
+    if(!finite_double(median) || !finite_double(p95) || !finite_double(maximum)) {return StatsArithmetic;}
     out={n,median,p95,maximum}; return 0;
 }
 

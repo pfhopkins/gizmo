@@ -29,11 +29,14 @@ struct GroupIdentity {Count producer=0, incarnation=0, issuer=0, root=0;};
 struct ObservationIdentity {Count producer=0, occurrence_high=0, occurrence_low=0;};
 struct Priority {Count primary=0, secondary=0;};
 struct SelectionKey {Priority priority{}; ObservationIdentity observation{};};
+enum class PartitionMode : std::uint32_t { LineageHash=0, TemporalBlock=1 };
 struct FrozenRule {
     Count schema=0, units=0, context=0, group_namespace=0;
     Count operator_salt=0, priority_salt=0, version=0;
     Count rule_generation=0, sampling_epoch=0, catalog_generation=0;
     double holdout_fraction=0;
+    PartitionMode partition_mode=PartitionMode::LineageHash;
+    Count split_tick=0, gap_steps=4;
 };
 using Faults=std::uint32_t;
 enum Fault : Faults {
@@ -51,14 +54,15 @@ struct AttemptIdentity {
 };
 enum class EpochReason : std::uint32_t {
     Initial, GenuineOOD, SchemaChange, GroupAuthorityChange,
-    TopologyAuthorityChange, RestartWithoutReservoir
+    TopologyAuthorityChange, RestartWithoutReservoir, HoldoutModeChange
 };
 struct EpochTransition {
     Count previous=0, next=0;
     EpochReason reason=EpochReason::Initial;
     // Existing Engine 1/2 decides genuine semantic dependency transitions,
     // never an ordinary domain/Peano/cache numbering change. New epochs discard old
-    // reservoir candidates and reset cutoff, never redraw partition membership.
+    // reservoir candidates and reset cutoff. Epoch counters never reseed the
+    // group hash; HoldoutModeChange is an explicit caller-owned cold transition.
 };
 
 GIZMO_ML_FREEZE_INLINE bool equal(GroupIdentity a,GroupIdentity b)
@@ -93,18 +97,23 @@ GIZMO_ML_FREEZE_INLINE Count value_bits(const double *value)
 }
 GIZMO_ML_FREEZE_INLINE bool valid(FrozenRule r)
 {
-    return r.schema && r.units && r.context && r.group_namespace && r.version &&
+    const bool lineage=r.partition_mode==PartitionMode::LineageHash;
+    const bool mode=(r.version==1 && lineage) ||
+        (r.version==2 && (lineage || r.partition_mode==PartitionMode::TemporalBlock));
+    return r.schema && r.units && r.context && r.group_namespace && mode &&
         r.rule_generation && r.sampling_epoch && r.catalog_generation &&
         (value_bits(&r.holdout_fraction)&UINT64_C(0x7ff0000000000000))!=UINT64_C(0x7ff0000000000000) &&
         r.holdout_fraction>=0 && r.holdout_fraction<=1;
 }
-// Exclusion/warm-start semantics: epoch, priority, catalog and publication
-// generation do NOT change group membership. Compare full fields, not hashes.
+// Partition policy excludes the monotone temporal cursor. Epoch, priority,
+// catalog and publication counters never reseed group membership. Compare full
+// fields, not hashes; TemporalBlock row classification separately uses split_tick.
 GIZMO_ML_FREEZE_INLINE bool same_partition_rule(FrozenRule a,FrozenRule b)
 {
     return a.schema==b.schema && a.units==b.units && a.context==b.context &&
         a.group_namespace==b.group_namespace && a.operator_salt==b.operator_salt &&
-        a.version==b.version && value_bits(&a.holdout_fraction)==value_bits(&b.holdout_fraction);
+        a.version==b.version && value_bits(&a.holdout_fraction)==value_bits(&b.holdout_fraction) &&
+        a.partition_mode==b.partition_mode && a.gap_steps==b.gap_steps;
 }
 GIZMO_ML_FREEZE_INLINE bool same_sampling_rule(FrozenRule a,FrozenRule b)
 {
@@ -112,7 +121,16 @@ GIZMO_ML_FREEZE_INLINE bool same_sampling_rule(FrozenRule a,FrozenRule b)
         a.sampling_epoch==b.sampling_epoch && a.catalog_generation==b.catalog_generation;
 }
 GIZMO_ML_FREEZE_INLINE bool same_rule_publication(FrozenRule a,FrozenRule b)
-{return same_sampling_rule(a,b) && a.rule_generation==b.rule_generation;}
+{return same_sampling_rule(a,b) && a.rule_generation==b.rule_generation && a.split_tick==b.split_tick;}
+GIZMO_ML_FREEZE_INLINE bool equal(FrozenRule a,FrozenRule b)
+{return same_rule_publication(a,b);}
+// Continuation of one semantic/sampling epoch, not permission to discard/reset
+// one. Each held pool still authenticates its OWN exact rule publication.
+GIZMO_ML_FREEZE_INLINE bool valid_successor(FrozenRule previous,FrozenRule next)
+{
+    return valid(previous) && valid(next) && same_sampling_rule(previous,next) &&
+        (next.partition_mode!=PartitionMode::TemporalBlock || next.split_tick>=previous.split_tick);
+}
 GIZMO_ML_FREEZE_INLINE Count hash_word(Count h,Count value)
 {for(unsigned b=0;b<8;++b) {h=(h^((value>>(8*b))&255))*UINT64_C(1099511628211);} return h;}
 GIZMO_ML_FREEZE_INLINE Count mix(Count value)
@@ -131,7 +149,8 @@ GIZMO_ML_FREEZE_INLINE Count rule_seed(Count domain,FrozenRule r,Count salt)
 // an observation identity. Correlated histories need a real portable group.
 GIZMO_ML_FREEZE_INLINE Faults partition_group(FrozenRule r,GroupIdentity group,bool &holdout)
 {
-    if(!valid(r)) {return BadRule;}
+    // A group alone has no interval: TemporalBlock callers use classify_row.
+    if(!valid(r) || r.partition_mode!=PartitionMode::LineageHash) {return BadRule;}
     Count h=hash_word(rule_seed(UINT64_C(0x47524f55505f5631),r,r.operator_salt),r.group_namespace);
     h=hash_word(h,group.producer); h=hash_word(h,group.incarnation);
     h=hash_word(h,group.issuer); h=hash_word(h,group.root);
@@ -191,17 +210,49 @@ struct RowMeta {
     // Each source rule_generation authenticates against THAT pool's rule.
     Count route=0, pool=0, row=0, rule_generation=0;
     std::uint32_t flags=0;
+    Count ti_begin=0, dti=0;
+    double weight=1.0;
 };
 GIZMO_ML_FREEZE_INLINE SelectionKey selection_key(const RowMeta &row)
 {return {row.priority,row.observation};}
+// Shared producer/FREEZE classification. Errors preserve both outputs. The
+// producer's scientific eligibility is never inferred from an admissible time.
+GIZMO_ML_FREEZE_INLINE Faults classify_row(FrozenRule rule,const RowMeta &row,bool &eligible,bool &holdout)
+{
+    if(!valid(rule)) {return BadRule;}
+    // Test IEEE sign/nonzero/finite bits without an FP comparison: positive
+    // subnormals remain valid even when the caller's arithmetic flushes them.
+    const Count weight=value_bits(&row.weight);
+    if((weight&UINT64_C(0x8000000000000000)) || !(weight&UINT64_C(0x7fffffffffffffff)) ||
+       (weight&UINT64_C(0x7ff0000000000000))==UINT64_C(0x7ff0000000000000)) {return NonFinite;}
+    bool next_eligible=(row.flags&Eligible)!=0,next_holdout=false;
+    if(rule.partition_mode==PartitionMode::LineageHash) {
+        const auto faults=partition_group(rule,row.group,next_holdout);
+        if(faults) {return faults;}
+    } else {
+        bool train=false;
+        // Both classes require an actually representable completed interval.
+        // Overflow/zero duration and gap rows are ordinary ineligible rows.
+        if(row.dti && row.ti_begin<=UINT64_MAX-row.dti) {
+            train=row.ti_begin+row.dti<=rule.split_tick;
+            if(!train && rule.gap_steps<=(UINT64_MAX-rule.split_tick)/row.dti) {
+                next_holdout=row.ti_begin>=rule.split_tick+rule.gap_steps*row.dti;
+            }
+        }
+        next_eligible=next_eligible && (train || next_holdout);
+    }
+    eligible=next_eligible; holdout=next_holdout; return 0;
+}
 // Metadata conflict is independent of payload comparison and must be checked
 // in GLOBAL identity order before any stratum-primary selection order.
 GIZMO_ML_FREEZE_INLINE bool same_observation_metadata(const RowMeta &a,const RowMeta &b)
 {
     // Applied cutoff generations authenticate each source independently; they
     // are receipt provenance, not immutable scientific observation content.
+    // Times are explicit content; weight is sampling provenance of the chosen
+    // replay representative and deliberately does not create a conflict.
     return equal(a.observation,b.observation) && equal(a.group,b.group) && a.route==b.route &&
-        ((a.flags^b.flags)&(Eligible|Holdout))==0;
+        ((a.flags^b.flags)&(Eligible|Holdout))==0 && a.ti_begin==b.ti_begin && a.dti==b.dti;
 }
 enum class Order : std::uint32_t { Observation, Selection, Group };
 struct RowIndexLess {
@@ -219,8 +270,10 @@ struct RowIndexLess {
         }
         if(order==Order::Group) {
             if(!equal(x.group,y.group)) {return less(x.group,y.group);}
+            const bool xh=(x.flags&Holdout)!=0,yh=(y.flags&Holdout)!=0;
+            if(xh!=yh) {return xh<yh;}
             if(x.route!=y.route) {return x.route<y.route;}
-            return less(x.observation,y.observation);
+            return less(selection_key(x),selection_key(y));
         }
         if(x.route!=y.route) {return x.route<y.route;}
         const bool xh=(x.flags&Holdout)!=0,yh=(y.flags&Holdout)!=0;
@@ -318,7 +371,7 @@ struct AuxLayout {
     Slice<Control> control{};
     Slice<Completion> completion{};
     Memory memory{};
-    // Numeric retained A/B payloads are externally owned numeric views: each retained*stride
+    // Numeric retained A/B payloads are external model-slot views: each retained*stride
     // doubles, charged once there. Producer pool/pending payloads and independent
     // controls remain external leased allocations, charged by their owners.
 };

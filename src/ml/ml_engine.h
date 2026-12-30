@@ -26,6 +26,7 @@
 #ifdef ML_NEURAL_POTENTIAL
 #include <mpi.h>
 #include "ml_backend.h"
+#include "ml_engine_schema_dag.h"
 
 constexpr int ML_MLP_IN      = 3;
 constexpr int ML_MLP_H1      = 16;
@@ -1638,6 +1639,7 @@ inline bool ml_engine_quiesce_slot_leases(int op_id, int slot_id,
 
 extern "C" int ml_engine_bg_stream_is_busy(void);
 extern "C" long long ml_engine_bg_stream_query_count(void);
+const void *ml_engine_get_bg_exec_for_launch(void);
 
 #endif /* ML_NEURAL_POTENTIAL */
 

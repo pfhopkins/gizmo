@@ -175,6 +175,7 @@ struct MlSmokeHostTimer {
 #endif
 static long long g_phase_completions[ML_IDLE_N_PHASES] = {0};
 static int       g_dag_inflight_gslot = -1;
+static bool      g_dag_inflight_is_schema = false;
 static int       g_dag_inflight_phase = -1;
 
 struct MlStageLatTracker {
@@ -213,6 +214,7 @@ struct MlStageLatTracker {
 };
 static MlStageLatTracker g_stage_host_lat[ML_DAG_N_STAGES];
 static MlStageLatTracker g_stage_gpu_lat[ML_DAG_N_STAGES];
+static uint64_t          g_dag_next_token = 1ULL;
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
 /* Fault-injection toggles for Epoch 1 quarantine unit tests (0 = disabled). */
@@ -525,6 +527,7 @@ int ml_engine_consume_hermite_publish_ready(void)
 {
     const int r = g_hermite_publish_ready;
     g_hermite_publish_ready = 0;
+    ml_schema_dag::attrition_consume_hermite();
     return r;
 }
 
@@ -532,11 +535,18 @@ void ml_engine_hermite_reduce_import_tally(const long long local[3], long long t
                                            int carry_readiness, MPI_Comm comm)
 {
     if(carry_readiness) {
-        long long loc4[4] = {local[0], local[1], local[2], ml_engine_has_staged_publish() ? 1LL : 0LL};
-        long long tot4[4] = {0, 0, 0, 0};
-        MPI_Allreduce(loc4, tot4, 4, MPI_LONG_LONG, MPI_SUM, comm);
-        for(int k = 0; k < 3; k++) {total[k] = tot4[k];}
-        ml_engine_set_hermite_publish_ready(tot4[3] > 0 ? 1 : 0);
+        constexpr int kNW = 4 + ml_schema_dag::ML_SCHEMA_ATTR_WORDS;
+        long long attr_loc[ml_schema_dag::ML_SCHEMA_ATTR_WORDS]{};
+        ml_schema_dag::attrition_snapshot_hermite(attr_loc);
+        long long loc_v[kNW]{};
+        long long tot_v[kNW]{};
+        loc_v[0] = local[0]; loc_v[1] = local[1]; loc_v[2] = local[2];
+        loc_v[3] = ml_engine_has_staged_publish() ? 1LL : 0LL;
+        for(int w = 0; w < ml_schema_dag::ML_SCHEMA_ATTR_WORDS; w++) {loc_v[4 + w] = attr_loc[w];}
+        MPI_Allreduce(loc_v, tot_v, kNW, MPI_LONG_LONG, MPI_SUM, comm);
+        for(int k = 0; k < 3; k++) {total[k] = tot_v[k];}
+        ml_engine_set_hermite_publish_ready(tot_v[3] > 0 ? 1 : 0);
+        ml_schema_dag::attrition_stash_hermite(tot_v + 4);
     } else {
         MPI_Allreduce(local, total, 3, MPI_LONG_LONG, MPI_SUM, comm);
     }
@@ -544,6 +554,7 @@ void ml_engine_hermite_reduce_import_tally(const long long local[3], long long t
 
 void ml_engine_release_device_pools(void)
 {
+    ml_schema_dag::release_device_pools();
     ml_engine_release_generic_pools();
     if(g_inited || g_stream_inited) {
         if(g_train_space) {
@@ -629,6 +640,12 @@ extern "C" int ml_engine_bg_stream_is_busy(void)
 extern "C" long long ml_engine_bg_stream_query_count(void)
 {
     return g_stat_bg_stream_queries.load(std::memory_order_relaxed);
+}
+
+const void *ml_engine_get_bg_exec_for_launch(void)
+{
+    if(!g_train_space) {return nullptr;}
+    return static_cast<const void *>(&ml_bg_space_for_launch());
 }
 
 namespace { void ml_dag_print_op_summary_rank0(void); }
@@ -717,13 +734,16 @@ void ml_engine_finalize(void)
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
     ml_engine_smoke_print_summary();
 #endif
+    ml_schema_dag::print_summary_rank0(MPI_COMM_WORLD);
     ml_engine_release_device_pools();
 }
 
 void ml_engine_idle_window_begin(int phase_id)
 {
     if(phase_id < 0 || phase_id >= ML_IDLE_N_PHASES) {return;}
-    if(!g_dag_has_work && !g_bg_stream_quarantined && g_legacy_queued_count == 0 && !g_job_inflight) {return;}
+    if(!g_dag_has_work && !g_bg_stream_quarantined && g_legacy_queued_count == 0 &&
+       !g_job_inflight && !ml_schema_dag::has_runnable_work() &&
+       !ml_schema_dag::any_slot_quarantined() && !ml_schema_dag::has_transport_work()) {return;}
     g_phase_t0[phase_id] = MPI_Wtime();
     g_phase_open[phase_id] = true;
 }
@@ -741,7 +761,11 @@ void ml_engine_idle_window_end(int phase_id)
     /* Non-blocking completion/quarantine harvest at phase end (zero blocking fences, zero deferred-free drains).
      * Closed-loop overrun control: if a quantum launched in this phase is still running after the
      * phase closes, immediately halve this phase's adaptive budget toward 0.10 ms. */
-    if(g_bg_stream_quarantined || g_dag_has_work) {
+    if(ml_schema_dag::has_transport_work()) {
+        ml_schema_dag::progress_transport_and_staging();
+    }
+    if(g_bg_stream_quarantined || g_dag_has_work ||
+       ml_schema_dag::has_runnable_work() || ml_schema_dag::any_slot_quarantined()) {
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
         MlSmokeHostTimer smoke_host_t(&g_smoke_hook_end_ms[phase_id]);
 #endif
@@ -817,8 +841,13 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
      * never run synchronous training inside foreground idle hooks (explicit/step-boundary APIs remain). */
     if(!is_explicit) {return false;}
 #endif
+    /* Non-blocking transport progress for non-owner senders & owner recv pools before empty-work exit */
+    if(ml_schema_dag::has_transport_work()) {
+        ml_schema_dag::progress_transport_and_staging();
+    }
     /* O(1) empty-queue fast return before any stream query, event query, slot scan, or allocation. */
-    if(!is_explicit && !g_dag_has_work && !g_bg_stream_quarantined) {return false;}
+    if(!is_explicit && !g_dag_has_work && !g_bg_stream_quarantined &&
+       !ml_schema_dag::has_runnable_work() && !ml_schema_dag::any_slot_quarantined()) {return false;}
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
     MlSmokeHostTimer smoke_host_t((phase_id >= 0 && phase_id < ML_IDLE_N_PHASES) ? &g_smoke_hook_disp_ms[phase_id] : nullptr);
     {ML_SMOKE_PROF_DECL(sp_w, 0);
@@ -829,7 +858,8 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
     }
 #endif
     if(g_job_inflight || ml_engine_dag_is_inflight() || g_bg_stream_quarantined) {return false;}
-    if(ml_engine_num_operators() > 0 && ml_engine_dag_dispatch(phase_id, false)) {
+    if((ml_engine_num_operators() > 0 || ml_schema_dag::total_schema_slots() > 0) &&
+       ml_engine_dag_dispatch(phase_id, false)) {
         g_stat_idle_dispatches++;
         return true;
     }
@@ -2319,7 +2349,7 @@ void ml_engine_preflight_bytes(long long *device_bytes, long long *pinned_host_b
 
 bool ml_engine_has_staged_publish(void)
 {
-    return g_staged_count > 0;
+    return (g_staged_count > 0) || ml_schema_dag::has_staged_publish();
 }
 
 bool ml_engine_init_runtime(void)
@@ -2327,11 +2357,47 @@ bool ml_engine_init_runtime(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
     gizmo_gpu_register_ml_memory_hooks();
 #endif
-    /* Zero registered operators (e.g., standalone Arm B empty queue): allocate 0 bytes and
-     * create no secondary stream or GPU events so empty-queue builds have zero runtime overhead. */
-    if(ml_engine_num_operators() <= 0) {return true;}
-    if(!ml_engine_init_stream_only()) {return false;}
-    return ml_engine_alloc_generic_pools();
+    const int n_leg_ops = ml_engine_num_operators();
+    const int n_sch_ops = ml_schema_dag::num_schema_operators();
+    /* Collective transport + uniform-registration check & MPI_Comm_dup FIRST,
+     * BEFORE any rank-local stream/pool failure exits, followed by ONE collective MPI_Allreduce(MIN). */
+    const double cur_tb  =
+#ifndef GIZMO_ML_STANDALONE_TEST
+        All.TimeBegin;
+#else
+        0.0;
+#endif
+    const double cur_tbi =
+#ifndef GIZMO_ML_STANDALONE_TEST
+        All.Timebase_interval;
+#else
+        1.0e-3;
+#endif
+    const uint64_t cur_ti =
+#ifndef GIZMO_ML_STANDALONE_TEST
+        (uint64_t)All.Ti_Current;
+#else
+        0ULL;
+#endif
+    const int cur_como =
+#ifndef GIZMO_ML_STANDALONE_TEST
+        All.ComovingIntegrationOn;
+#else
+        0;
+#endif
+    if(!ml_schema_dag::init_runtime_collective(MPI_COMM_WORLD, n_leg_ops,
+                                               cur_tb, cur_tbi, cur_ti, cur_como)) {
+        return false;
+    }
+    const uint64_t sch_max_tok = ml_schema_dag::max_committed_request_token();
+    if(sch_max_tok >= g_dag_next_token) {g_dag_next_token = sch_max_tok + 1ULL;}
+    if(n_leg_ops <= 0 && n_sch_ops <= 0) {return true;}
+    int local_ok = 1;
+    if(!ml_engine_init_stream_only()) {local_ok = 0;}
+    if(local_ok && n_leg_ops > 0 && !ml_engine_alloc_generic_pools()) {local_ok = 0;}
+    int all_ok = 0;
+    MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    return (all_ok == 1);
 }
 
 
@@ -3431,17 +3497,34 @@ bool ml_engine_stage_publish_candidate(int op_id, int slot_id,
     return true;
 }
 
+namespace { static void ml_bg_stream_enter_quarantine(int gslot, int stage); }
+
 int ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch)
 {
-    /* Step 1: Fast 1-int MPI_Allreduce(MAX) ready-flag check (zero Allgather when idle) */
-    int local_cnt = g_staged_count;
+    /* Step 1: Fast 1-int MPI_Allreduce(MAX) ready-flag check across BOTH legacy & schema slots */
+    int local_cnt = g_staged_count + (ml_schema_dag::has_staged_publish() ? 1 : 0);
     int max_cnt = 0;
     MPI_Allreduce(&local_cnt, &max_cnt, 1, MPI_INT, MPI_MAX, comm);
     if(max_cnt <= 0) {return 0;}
-    if(!ml_registry_owner_digest_matches(comm)) {
-        ml_clear_staged_candidates();
-        return 0;
+    const bool digest_ok = ml_registry_owner_digest_matches(comm);
+    int schema_committed = 0;
+    {
+        MlBgSubmitGuard pub_bg_guard;
+        const void *bg_ptr = g_train_space ? static_cast<const void *>(&ml_bg_space_for_launch()) : nullptr;
+        schema_committed = ml_schema_dag::collective_publish_schema_slots(comm, current_topology_epoch, digest_ok, bg_ptr);
     }
+    if(ml_schema_dag::any_slot_quarantined() && !g_bg_stream_quarantined) {
+        ml_bg_stream_enter_quarantine(-1, ML_DAG_PUBLISH);
+    }
+    if(!digest_ok) {
+        ml_clear_staged_candidates();
+        return schema_committed;
+    }
+    int leg_local_cnt = g_staged_count;
+    int leg_max_cnt = 0;
+    MPI_Allreduce(&leg_local_cnt, &leg_max_cnt, 1, MPI_INT, MPI_MAX, comm);
+    if(leg_max_cnt <= 0) {return schema_committed;}
+    local_cnt = leg_local_cnt;
 
     int my_rank = 0, n_ranks = 1;
     MPI_Comm_rank(comm, &my_rank);
@@ -3737,7 +3820,7 @@ int ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch)
     }
 
     ml_clear_staged_candidates();
-    return committed;
+    return committed + schema_committed;
 }
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
@@ -4098,7 +4181,6 @@ struct MlDagSlot
 };
 
 static MlDagSlot     g_dag_slots[ML_MAX_SLOTS_TOTAL];
-static uint64_t      g_dag_next_token = 1ULL;
 static int           g_dag_inflight_stage = -1;
 static int           g_dag_inflight_steps = 0;
 static int           g_dag_inflight_val_nhold = 0;
@@ -4208,7 +4290,8 @@ static int ml_dag_next_ready_stage(const MlDagSlot &ds);
 
 static void ml_dag_recompute_has_work(void)
 {
-    if(g_dag_inflight_gslot >= 0 || g_bg_stream_quarantined) {
+    if(g_dag_inflight_gslot >= 0 || g_bg_stream_quarantined ||
+       ml_schema_dag::has_runnable_work() || ml_schema_dag::any_slot_quarantined()) {
         g_dag_has_work = 1;
         return;
     }
@@ -4297,6 +4380,7 @@ static void ml_bg_stream_enter_quarantine(int gslot, int stage)
     g_dag_end_ev_recorded     = false;
     g_dag_timing_valid        = false;
     g_dag_inflight_had_init   = false;
+    g_dag_inflight_is_schema  = false;
     g_dag_inflight_gslot      = -1;
     g_dag_inflight_stage      = -1;
     g_dag_inflight_phase      = -1;
@@ -4308,11 +4392,11 @@ static void ml_bg_stream_enter_quarantine(int gslot, int stage)
 
 static void ml_dag_finish_inflight_stage(void)
 {
-    const int gs    = g_dag_inflight_gslot;
-    const int stage = g_dag_inflight_stage;
-    const int phase = g_dag_inflight_phase;
+    const int gs          = g_dag_inflight_gslot;
+    const bool was_schema = g_dag_inflight_is_schema;
+    const int stage       = g_dag_inflight_stage;
+    const int phase       = g_dag_inflight_phase;
     if(gs < 0 || gs >= ML_MAX_SLOTS_TOTAL) {return;}
-    MlDagSlot &ds = g_dag_slots[gs];
 
     const int n_steps_done = g_dag_inflight_steps;
     const int chunk_rows   = g_dag_inflight_rows;
@@ -4322,6 +4406,7 @@ static void ml_dag_finish_inflight_stage(void)
     const bool had_init    = g_dag_inflight_had_init;
     const bool timing_ok   = g_dag_timing_valid;
 
+    g_dag_inflight_is_schema  = false;
     g_dag_inflight_had_init   = false;
     g_dag_end_ev_recorded     = false;
     g_dag_timing_valid        = false;
@@ -4345,6 +4430,19 @@ static void ml_dag_finish_inflight_stage(void)
             if(stage >= 0 && stage < ML_DAG_N_STAGES) {g_stage_gpu_lat[stage].record(gpu_ms);}
         }
     }
+
+    if(was_schema) {
+        if(gpu_ms > 0.0) {
+            ml_schema_dag::report_quantum_latency_ms(gs, stage, n_steps_done, gpu_ms);
+            if(phase >= 0 && phase < ML_IDLE_N_PHASES && gpu_ms > g_phase_cap_ms[phase] * 1.25) {
+                g_phase_cap_ms[phase] = std::max(0.10, 0.5 * g_phase_cap_ms[phase]);
+            }
+        }
+        (void)ml_schema_dag::poll_inflight(true);
+        return;
+    }
+
+    MlDagSlot &ds = g_dag_slots[gs];
 
     if(stage == ML_DAG_FREEZE) {
         ds.nodes[ML_DAG_FREEZE].state = ML_TASK_DONE;
@@ -4529,7 +4627,7 @@ void ml_dag_destroy_events_internal(void)
 bool ml_engine_step_cpu_bounded(void)
 {
 #if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
-    if(!g_gen_pools_alloc || !g_dag_has_work) {return false;}
+    if((!g_gen_pools_alloc || !g_dag_has_work) && !ml_schema_dag::has_runnable_work()) {return false;}
     return ml_engine_dag_dispatch(ML_IDLE_PHASE_EXPLICIT, false);
 #else
     return false;
@@ -4674,6 +4772,7 @@ void ml_engine_dag_reset(void)
      * live-pool reset can never silently lose g_dag_end_ev; events are destroyed strictly at pool teardown. */
     g_dag_end_ev_recorded     = false;
     g_dag_timing_valid        = false;
+    g_dag_inflight_is_schema  = false;
     g_dag_inflight_gslot      = -1;
     g_dag_inflight_stage      = -1;
     g_dag_inflight_phase      = -1;
@@ -4701,6 +4800,10 @@ uint64_t ml_engine_alloc_request_token(void)
         if(g_gen_slots[s].last_committed_request_token >= g_dag_next_token) {
             g_dag_next_token = g_gen_slots[s].last_committed_request_token + 1ULL;
         }
+    }
+    const uint64_t sch_max = ml_schema_dag::max_committed_request_token();
+    if(sch_max >= g_dag_next_token) {
+        g_dag_next_token = sch_max + 1ULL;
     }
     return g_dag_next_token++;
 }
@@ -4774,11 +4877,13 @@ bool ml_engine_dag_cancel(int op_id, int slot_id, uint64_t max_token)
 bool ml_engine_dag_poll(void)
 {
     /* Unified quarantine recovery: raw non-blocking stream query proves hardware completion
-     * (MUST NOT call allocator-facing ml_engine_bg_stream_is_busy() which returns 1 while quarantined!). */
+     * AND schema ring-event readiness proves all slot FIFO events finished. */
     if(g_bg_stream_quarantined) {
-        if(!g_train_space || ml_engine_bg_stream_raw_is_busy()) {
+        if(!g_train_space || ml_engine_bg_stream_raw_is_busy() ||
+           !ml_schema_dag::quarantine_recovery_ready(true)) {
             return false; /* still busy or unconfirmable: retain stream & slot ownership */
         }
+        ml_schema_dag::quarantine_recover_complete();
         const int q_gs  = g_bg_quarantine_gslot;
         const int q_stg = g_bg_quarantine_stage;
         g_bg_stream_quarantined     = false;
@@ -4796,7 +4901,16 @@ bool ml_engine_dag_poll(void)
     }
 
     if(g_dag_inflight_gslot < 0) {
-        return false;
+        if(ml_schema_dag::any_slot_quarantined()) {
+            ml_bg_stream_enter_quarantine(-1, ML_DAG_PUBLISH);
+            return false;
+        }
+        const bool progressed = ml_schema_dag::poll_inflight(true);
+        if(ml_schema_dag::any_slot_quarantined()) {
+            ml_bg_stream_enter_quarantine(-1, ML_DAG_PUBLISH);
+            return false;
+        }
+        return progressed;
     }
     if(g_dag_end_ev_created && g_dag_end_ev_recorded) {
         int st = g_dag_end_ev.query();
@@ -4809,7 +4923,10 @@ bool ml_engine_dag_poll(void)
         if(st == GIZMO_GPU_EVENT_NOT_READY) {return false;}
         if(st == GIZMO_GPU_EVENT_ERROR) {
             /* Post-enqueue query error: enter unified quarantine without blocking host fence! */
-            const int gs    = g_dag_inflight_gslot;
+            if(g_dag_inflight_is_schema) {
+                ml_schema_dag::mark_slot_quarantined(g_dag_inflight_gslot);
+            }
+            const int gs    = g_dag_inflight_is_schema ? -1 : g_dag_inflight_gslot;
             const int stage = (g_dag_inflight_stage >= 0 && g_dag_inflight_stage < ML_DAG_N_STAGES)
                             ? g_dag_inflight_stage : ML_DAG_TRAIN_QUANTUM;
             ml_bg_stream_enter_quarantine(gs, stage);
@@ -5053,7 +5170,8 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     (void)ml_engine_dag_poll();
     if(g_job_inflight || g_dag_inflight_gslot >= 0 || g_bg_stream_quarantined) {return false;}
     const bool is_explicit = (phase_id == ML_IDLE_PHASE_EXPLICIT);
-    if(!g_gen_pools_alloc) {
+    const bool has_schema_work = ml_schema_dag::has_runnable_work();
+    if(!g_gen_pools_alloc && !has_schema_work) {
         /* Production non-explicit dispatches NEVER allocate pools lazily; pools must be
          * preallocated once at startup via ml_engine_init_runtime(). */
         if(!is_explicit) {return false;}
@@ -5108,25 +5226,34 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
 #endif
     MlDagSlotAdmission adms[ML_MAX_SLOTS_TOTAL];
     bool any_ready_unfiltered = false;
-    const bool needs_idle_check = ml_dag_eval_all_admissions(
-        phase_id, check_budget, force_interfere, is_explicit, cold_phase_or_est,
-        half_avail_ms, q_budget_ms, q_hard_ms, bg_teams, adms, any_ready_unfiltered);
+    const bool leg_needs_idle = g_gen_pools_alloc
+        ? ml_dag_eval_all_admissions(
+              phase_id, check_budget, force_interfere, is_explicit, cold_phase_or_est,
+              half_avail_ms, q_budget_ms, q_hard_ms, bg_teams, adms, any_ready_unfiltered)
+        : false;
+    const ml_schema_dag::SchemaDispatchCandidate sch_cand = has_schema_work
+        ? ml_schema_dag::eval_best_candidate(check_budget, q_budget_ms, q_hard_ms)
+        : ml_schema_dag::SchemaDispatchCandidate{};
+    if(sch_cand.ready) {any_ready_unfiltered = true;}
+    const bool needs_idle_check = leg_needs_idle || sch_cand.can_launch;
     if(check_budget && !needs_idle_check) {
         /* Apply refusal counters even on fast-exit so a single noisy GPU latency spike
          * (e.g. RestartFlag=1 warm-up) resets est_step_ms after 64 refusals instead of
          * permanently deadlocking training for 66,000+ idle windows! */
-        for(int s = 0; s < g_gen_slots_alloc; s++) {
-            const MlDagSlotAdmission &adm = adms[s];
-            if(!adm.ready || adm.can_launch) {continue;}
-            MlDagSlot &cand = g_dag_slots[s];
-            if(adm.mutates_cost_refusals && ++cand.cost_refusals >= 64) {
-                cand.est_step_ms   = -1.0;
-                cand.est_row_ms    = -1.0;
-                cand.cost_refusals = 0;
-                if(g_dag_stats.est_step_ms > 0.08) {g_dag_stats.est_step_ms = 0.05;}
+        if(g_gen_pools_alloc) {
+            for(int s = 0; s < g_gen_slots_alloc; s++) {
+                const MlDagSlotAdmission &adm = adms[s];
+                if(!adm.ready || adm.can_launch) {continue;}
+                MlDagSlot &cand = g_dag_slots[s];
+                if(adm.mutates_cost_refusals && ++cand.cost_refusals >= 64) {
+                    cand.est_step_ms   = -1.0;
+                    cand.est_row_ms    = -1.0;
+                    cand.cost_refusals = 0;
+                    if(g_dag_stats.est_step_ms > 0.08) {g_dag_stats.est_step_ms = 0.05;}
+                }
+                if(adm.mutates_owner_refusals) {ml_dag_owner_refused(cand, s);}
+                if(adm.mutates_freeze_defers)  {cand.freeze_defers++;}
             }
-            if(adm.mutates_owner_refusals) {ml_dag_owner_refused(cand, s);}
-            if(adm.mutates_freeze_defers)  {cand.freeze_defers++;}
         }
         if(any_ready_unfiltered) {g_stat_budget_skips++;}
         return false;
@@ -5150,41 +5277,44 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     int best_rows = 0;
     double best_score = -1.0e30;
     const int owner_snap = g_dag_train_owner_gslot;
-    for(int s = 0; s < g_gen_slots_alloc; s++) {
-        /* Reuse cached pass-1 admission; re-evaluate only if an earlier slot just released
-         * split-step ownership (1-in-256 refusal drop) so a waiting slot can launch immediately. */
-        const MlDagSlotAdmission adm = (g_dag_train_owner_gslot == owner_snap)
-            ? adms[s]
-            : ml_dag_eval_slot_admission(s, phase_id, check_budget, force_interfere, is_explicit,
-                                         cold_phase_or_est, half_avail_ms, q_budget_ms, q_hard_ms, bg_teams);
-        if(!adm.ready) {continue;}
-        MlDagSlot &cand = g_dag_slots[s];
-        if(adm.geo_update) {
-            cand.step_rows       = adm.geo_rows;
-            cand.step_teams      = adm.geo_teams;
-            cand.geo_teams_limit = bg_teams;
-        }
-        if(!adm.can_launch) {
-            if(adm.mutates_cost_refusals && ++cand.cost_refusals >= 64) {
-                cand.est_step_ms   = -1.0;
-                cand.est_row_ms    = -1.0;
-                cand.cost_refusals = 0;
-                if(g_dag_stats.est_step_ms > 0.08) {g_dag_stats.est_step_ms = 0.05;}
+    if(g_gen_pools_alloc) {
+        for(int s = 0; s < g_gen_slots_alloc; s++) {
+            /* Reuse cached pass-1 admission; re-evaluate only if an earlier slot just released
+             * split-step ownership (1-in-256 refusal drop) so a waiting slot can launch immediately. */
+            const MlDagSlotAdmission adm = (g_dag_train_owner_gslot == owner_snap)
+                ? adms[s]
+                : ml_dag_eval_slot_admission(s, phase_id, check_budget, force_interfere, is_explicit,
+                                             cold_phase_or_est, half_avail_ms, q_budget_ms, q_hard_ms, bg_teams);
+            if(!adm.ready) {continue;}
+            MlDagSlot &cand = g_dag_slots[s];
+            if(adm.geo_update) {
+                cand.step_rows       = adm.geo_rows;
+                cand.step_teams      = adm.geo_teams;
+                cand.geo_teams_limit = bg_teams;
             }
-            if(adm.mutates_owner_refusals) {ml_dag_owner_refused(cand, s);}
-            if(adm.mutates_freeze_defers)  {cand.freeze_defers++;}
-            continue;
-        }
-        const double score = cand.active_req.priority + 0.25 * (double)cand.age_dispatches;
-        if(score > best_score) {
-            best_score = score;
-            best_gslot = s;
-            best_stage = adm.stage;
-            best_clamped_steps = adm.q_steps;
-            best_rows = adm.rows;
+            if(!adm.can_launch) {
+                if(adm.mutates_cost_refusals && ++cand.cost_refusals >= 64) {
+                    cand.est_step_ms   = -1.0;
+                    cand.est_row_ms    = -1.0;
+                    cand.cost_refusals = 0;
+                    if(g_dag_stats.est_step_ms > 0.08) {g_dag_stats.est_step_ms = 0.05;}
+                }
+                if(adm.mutates_owner_refusals) {ml_dag_owner_refused(cand, s);}
+                if(adm.mutates_freeze_defers)  {cand.freeze_defers++;}
+                continue;
+            }
+            const double score = cand.active_req.priority + 0.25 * (double)cand.age_dispatches;
+            if(score > best_score) {
+                best_score = score;
+                best_gslot = s;
+                best_stage = adm.stage;
+                best_clamped_steps = adm.q_steps;
+                best_rows = adm.rows;
+            }
         }
     }
-    if(best_gslot < 0) {
+    const bool pick_schema = sch_cand.can_launch && (best_gslot < 0 || sch_cand.score > best_score);
+    if(!pick_schema && best_gslot < 0) {
         if(any_ready_unfiltered && check_budget) {
             g_stat_budget_skips++;
         }
@@ -5195,8 +5325,57 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
 #endif
     if(check_budget && g_deferral_headroom_cb && !g_deferral_headroom_cb()) {
         g_stat_budget_skips++;
-        if(best_stage == ML_DAG_TRAIN_QUANTUM) {ml_dag_owner_refused(g_dag_slots[best_gslot], best_gslot);}
+        if(!pick_schema && best_stage == ML_DAG_TRAIN_QUANTUM) {
+            ml_dag_owner_refused(g_dag_slots[best_gslot], best_gslot);
+        }
         return false;
+    }
+
+    if(pick_schema) {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+        const bool sync_now_s = is_explicit;
+        if(!g_train_space || (!sync_now_s && !g_dag_end_ev_created)) {return false;}
+#else
+        const bool sync_now_s = true;
+#endif
+        MlBgSubmitGuard bg_submit_guard_s;
+        void *bg_ptr_s = g_train_space ? static_cast<void *>(&ml_bg_space_for_launch()) : nullptr;
+        bool q_ent = false; int q_gs = -1, q_st = -1;
+        int disp_stage = sch_cand.stage, disp_steps = 0;
+        const bool ran = ml_schema_dag::dispatch_one_quantum(
+            sch_cand.gslot, sch_cand.q_steps, sync_now_s, bg_ptr_s,
+            g_dag_start_ev_created ? &g_dag_start_ev : nullptr,
+            g_dag_end_ev_created   ? &g_dag_end_ev   : nullptr,
+            q_ent, q_gs, q_st, &disp_stage, &disp_steps);
+        if(q_ent) {
+            /* Schema slots recover via ml_schema_dag::quarantine_recover_complete(); pass -1 so
+             * recovery NEVER corrupts an unrelated legacy g_dag_slots[q_gs] slot! */
+            ml_bg_stream_enter_quarantine(-1, q_st);
+            return true;
+        }
+        if(!ran) {return false;}
+        g_dag_stats.quanta_dispatched++;
+        if(phase_id >= 0 && phase_id < ML_IDLE_N_PHASES) {g_phase_dispatches[phase_id]++;}
+        if(sync_now_s) {
+            if(g_dag_start_ev_created && g_dag_end_ev_created) {
+                const double sec = GizmoGpuEvent::elapsed_seconds(g_dag_start_ev, g_dag_end_ev);
+                if(sec > 0.0 && std::isfinite(sec)) {
+                    const double gpu_ms = 1.0e3 * sec;
+                    if(disp_stage >= 0 && disp_stage < ML_DAG_N_STAGES) {g_stage_gpu_lat[disp_stage].record(gpu_ms);}
+                    ml_schema_dag::report_quantum_latency_ms(sch_cand.gslot, disp_stage, disp_steps, gpu_ms);
+                }
+            }
+            if(phase_id >= 0 && phase_id < ML_IDLE_N_PHASES) {g_phase_completions[phase_id]++;}
+        } else {
+            g_dag_inflight_is_schema  = true;
+            g_dag_inflight_gslot      = sch_cand.gslot;
+            g_dag_inflight_stage      = disp_stage;
+            g_dag_inflight_phase      = phase_id;
+            g_dag_inflight_steps      = disp_steps;
+            g_dag_end_ev_recorded     = g_dag_end_ev_created;
+            g_dag_timing_valid        = (g_dag_start_ev_created && g_dag_end_ev_created);
+        }
+        return true;
     }
 
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
@@ -5266,6 +5445,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         }
         g_dag_end_ev_recorded   = rec_end;
         g_dag_timing_valid      = (rec_start && rec_end);
+        g_dag_inflight_is_schema = false;
         g_dag_inflight_gslot    = best_gslot;
         g_dag_inflight_stage      = ML_DAG_FREEZE;
         g_dag_inflight_phase      = phase_id;
@@ -5344,6 +5524,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         }
         g_dag_end_ev_recorded   = rec_end;
         g_dag_timing_valid      = (rec_start && rec_end);
+        g_dag_inflight_is_schema = false;
         g_dag_inflight_gslot    = best_gslot;
         g_dag_inflight_stage    = ML_DAG_TRAIN_QUANTUM;
         g_dag_inflight_phase    = phase_id;
@@ -5382,6 +5563,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         }
         g_dag_end_ev_recorded     = rec_end;
         g_dag_timing_valid        = (rec_start && rec_end);
+        g_dag_inflight_is_schema  = false;
         g_dag_inflight_gslot      = best_gslot;
         g_dag_inflight_stage      = ML_DAG_VALIDATE;
         g_dag_inflight_phase      = phase_id;
@@ -5436,6 +5618,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         }
         g_dag_end_ev_recorded   = rec_end;
         g_dag_timing_valid      = (rec_start && rec_end);
+        g_dag_inflight_is_schema = false;
         g_dag_inflight_gslot    = best_gslot;
         g_dag_inflight_stage    = ML_DAG_PUBLISH;
         g_dag_inflight_phase      = phase_id;
@@ -6284,6 +6467,7 @@ bool ml_engine_save_gml2(FILE *fd)
         }
     }
     if(fwrite(&fhash, sizeof(fhash), 1, fd) != 1) {return false;}
+    if(!ml_schema_dag::save_v3_and_sidecar(fd)) {return false;}
     return true;
   } catch(...) {
     return false;
@@ -6295,6 +6479,7 @@ bool ml_engine_load_gml2_staged(FILE *fd, bool saw_eof)
     g_gml2_staged_records.clear();
     if(saw_eof) {
         g_gml2_staged_mode = 1; /* legacy EOF */
+        (void)ml_schema_dag::load_v3_and_sidecar_staged(nullptr, true);
         return true;
     }
     if(!fd) {g_gml2_staged_mode = -1; return false;}
@@ -6397,6 +6582,10 @@ bool ml_engine_load_gml2_staged(FILE *fd, bool saw_eof)
 
     g_gml2_staged_records = std::move(recs);
     g_gml2_staged_mode = 2;
+    if(!ml_schema_dag::load_v3_and_sidecar_staged(fd, false)) {
+        g_gml2_staged_mode = -1;
+        return false;
+    }
     return true;
   } catch(...) {
     g_gml2_staged_records.clear();
@@ -6673,7 +6862,10 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
 
     g_gml2_staged_mode = 0;
     g_gml2_staged_records.clear();
-    return all_h2d_ok == 1;
+    const bool sch_ok = ml_schema_dag::after_restart_read_collective(comm);
+    const uint64_t sch_max_tok = ml_schema_dag::max_committed_request_token();
+    if(sch_max_tok >= g_dag_next_token) {g_dag_next_token = sch_max_tok + 1ULL;}
+    return (all_h2d_ok == 1) && sch_ok;
 }
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
@@ -8884,7 +9076,8 @@ bool ml_engine_self_test_epoch1_quarantine_and_local(MPI_Comm comm)
     op.opt                  = {ML_OPT_ADAM, 0.02, 0.0, 10.0};
     op.gate                 = {2.0, 4.0, 8.0, 2.0, 0.05};
     const int id = ml_engine_register_operator(op, false);
-    int ok = (id >= 0 && ml_engine_set_slot_owner(id, 0, my_rank) && ml_engine_init_runtime()) ? 1 : 0;
+    const bool rt_init_ok = ml_engine_init_runtime(); /* Unconditional collective call */
+    int ok = (id >= 0 && ml_engine_set_slot_owner(id, 0, my_rank) && rt_init_ok) ? 1 : 0;
     if(!all_ok(ok)) {return false;}
 
     /* Stage 400 samples (n_train=320 >= 2 * 113 params) */

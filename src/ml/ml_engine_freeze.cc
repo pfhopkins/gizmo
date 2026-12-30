@@ -233,14 +233,16 @@ KOKKOS_INLINE_FUNCTION Count route_begin(const Submission &s,Count route,bool ho
     }
     return lo;
 }
-KOKKOS_INLINE_FUNCTION Count group_begin(const Submission &s,GroupIdentity group,Count route,bool with_route)
+KOKKOS_INLINE_FUNCTION Count group_begin(const Submission &s,GroupIdentity group,bool hold,Count route,bool with_route)
 {
     const auto *indices=index_source(s); Count lo=0,hi=s.expected.rows;
     while(lo<hi) {
         const Count middle=lo+(hi-lo)/2,original=indices[middle];
         if(original>=s.expected.rows) {fail(s,BadSpan); return 0;}
         const auto &r=s.workspace.rows.data[original];
-        if(less(r.group,group) || (with_route && equal(r.group,group) && r.route<route)) {lo=middle+1;} else {hi=middle;}
+        const bool same_group=equal(r.group,group),rh=(r.flags&Holdout)!=0;
+        if(less(r.group,group) || (same_group && (rh<hold ||
+           (rh==hold && with_route && r.route<route)))) {lo=middle+1;} else {hi=middle;}
     }
     return lo;
 }
@@ -285,7 +287,7 @@ KOKKOS_INLINE_FUNCTION void check_pool(const Submission &s,Count i)
     if(!pool_current(s,i)) {return;}
     const auto &d=s.workspace.pools.data[i]; const auto p=d.expected; const auto &e=s.expected;
     if((p.flags&~(pool_ready|pool_new)) || !p.source_identity || !p.resource_generation || !p.buffer_generation || !p.source_generation ||
-       !valid(p.rule) || !same_sampling_rule(p.rule,e.rule) || p.schema!=e.rule.schema || p.units!=e.rule.units ||
+       !valid_successor(p.rule,e.rule) || p.schema!=e.rule.schema || p.units!=e.rule.units ||
        p.context!=e.rule.context || p.columns!=e.columns ||
        p.row_stride<p.columns || p.rows>p.metadata_count || !address_ok(p.metadata,p.metadata_count,sizeof(RowMeta)) ||
        (p.metadata_count && reinterpret_cast<std::uintptr_t>(p.metadata)%alignof(RowMeta)) ||
@@ -356,11 +358,11 @@ KOKKOS_INLINE_FUNCTION void row_work(const Submission &s,Pass pass,Count i)
         if(row>=p.rows) {fail(s,BadSpan); return;}
         auto meta=p.metadata[row];
         if(meta.route>=e.strata || meta.rule_generation!=p.rule.rule_generation) {fail(s,BadCatalog|BadRule); return;}
-        bool hold=false; Priority priority{};
-        const auto faults=partition_group(e.rule,meta.group,hold)|observation_priority(e.rule,meta.observation,priority);
+        bool eligible=false,hold=false; Priority priority{};
+        const auto faults=classify_row(e.rule,meta,eligible,hold)|observation_priority(e.rule,meta.observation,priority);
         if(faults) {fail(s,faults); return;}
         meta.pool=pool; meta.row=row; meta.priority=priority;
-        meta.flags=(meta.flags&Eligible)|((p.flags&pool_new) ? NewOffer : 0)|(hold ? Holdout : 0);
+        meta.flags=(eligible ? Eligible : 0)|((p.flags&pool_new) ? NewOffer : 0)|(hold ? Holdout : 0);
         w.rows.data[i]=meta;
     } else if(sorting(pass.primitive)) {
         if(e.rows<=1) {return;}
@@ -405,7 +407,7 @@ KOKKOS_INLINE_FUNCTION void row_work(const Submission &s,Pass pass,Count i)
         if(!active(s,original,pass.scope)) {return;}
         const auto row=w.rows.data[original]; if(row.route>=e.strata) {fail(s,BadCatalog); return;}
         const Count split=(row.flags&Holdout) ? 1 : 0;
-        const Count group=group_begin(s,row.group,0,false),route=group_begin(s,row.group,row.route,true);
+        const Count group=group_begin(s,row.group,split!=0,0,false),route=group_begin(s,row.group,split!=0,row.route,true);
         const Count *counts=prefix_source(s); const Count before_group=group ? counts[group-1] : 0,before_route=route ? counts[route-1] : 0;
         if(counts[i]-before_group==1) {Kokkos::atomic_increment(&w.summaries[pass.scope].data[2*e.strata+split].groups);}
         if(counts[i]-before_route==1) {Kokkos::atomic_increment(&w.summaries[pass.scope].data[2*row.route+split].groups);}

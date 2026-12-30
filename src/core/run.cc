@@ -171,6 +171,7 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 #endif
     ml_pm_finalize();
     ml_op_cooling_finalize();
+    ml_engine_transport_retain_local();
     ml_engine_release_device_pools();
 #endif
     gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
@@ -492,13 +493,20 @@ void run(void)
          * if a workload exposes drift in moment-sensitive diagnostics. */
         long long add_elem_calls_global = 0;
 #if defined(ML_NEURAL_POTENTIAL) && !defined(HERMITE_INTEGRATION)
-        /* Piggyback 1 model-readiness bit onto existing step-boundary MPI_Allreduce (0 extra collectives). */
-        long long ml_step_sync_loc[2]  = {ForceAddElementToTree_CallsSinceBuild,
-                                          ml_engine_has_staged_publish() ? 1LL : 0LL};
-        long long ml_step_sync_glob[2] = {0, 0};
-        MPI_Allreduce(ml_step_sync_loc, ml_step_sync_glob, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        /* Piggyback 1 model-readiness bit + per-slot snapshot-subtract attrition counters onto existing
+         * step-boundary MPI_Allreduce (0 extra collectives). */
+        constexpr int kMlSyncN = 2 + ml_schema_dag::ML_SCHEMA_ATTR_WORDS;
+        long long ml_attr_snap[ml_schema_dag::ML_SCHEMA_ATTR_WORDS]{};
+        ml_engine_schema_attrition_snapshot_non_hermite(ml_attr_snap);
+        long long ml_step_sync_loc[kMlSyncN]{};
+        long long ml_step_sync_glob[kMlSyncN]{};
+        ml_step_sync_loc[0] = ForceAddElementToTree_CallsSinceBuild;
+        ml_step_sync_loc[1] = ml_engine_has_staged_publish() ? 1LL : 0LL;
+        for(int w = 0; w < ml_schema_dag::ML_SCHEMA_ATTR_WORDS; w++) {ml_step_sync_loc[2 + w] = ml_attr_snap[w];}
+        MPI_Allreduce(ml_step_sync_loc, ml_step_sync_glob, kMlSyncN, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         add_elem_calls_global = ml_step_sync_glob[0];
         const int ml_pub_ready_global = (ml_step_sync_glob[1] > 0) ? 1 : 0;
+        const long long *ml_attr_glob = ml_step_sync_glob + 2;
 #else
         MPI_Allreduce(&ForceAddElementToTree_CallsSinceBuild, &add_elem_calls_global,
                       1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
@@ -532,7 +540,9 @@ void run(void)
             const int ml_pub_ready_now = ml_engine_consume_hermite_publish_ready();
 #else
             const int ml_pub_ready_now = ml_pub_ready_global;
+            ml_engine_schema_attrition_commit_non_hermite(ml_attr_glob);
 #endif
+            ml_engine_schema_note_step_timebin(All.HighestOccupiedTimeBin, (uint64_t)All.Ti_Current, All.Time);
             if(ml_pub_ready_now) {
                 long long ml_decomps = 0, ml_rearranges = 0;
                 ghost_exchange_topology_stamp(&ml_decomps, &ml_rearranges);

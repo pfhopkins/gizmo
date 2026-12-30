@@ -309,6 +309,7 @@ int main(int argc, char **argv)
 #ifdef ML_NEURAL_POTENTIAL
   ml_pm_finalize();
   ml_op_cooling_finalize();
+  ml_engine_finalize_transport();
   ml_engine_finalize();
 #endif
 #ifdef GALSF_RESOLVEDISM_RECORDS

@@ -55,6 +55,11 @@ void ml_op_cooling_finalize(void);
 bool ml_op_cooling_standalone_compile_supported(void);
 bool ml_op_cooling_standalone_enabled(void);
 
+/* Unified schema-backed full-output GPU cooling operator (H = next_pow2(max(D_in, D_out, 64)))
+ * and CHIMES pre/post conservation-projection rejection unit test. */
+bool ml_op_cooling_register_schema_full_output(int n_aux_all, MPI_Comm comm);
+bool ml_op_cooling_test_chimes_constraint_rejection(void);
+
 #ifdef COOLING
 /* Collective pre-step hook (MUST be called by ALL MPI ranks before any N_active == 0 early return):
  * checks previous step's global OOD rate and performs collective Engine 1 training/retraining if needed. */
