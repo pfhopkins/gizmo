@@ -426,30 +426,36 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
     std::vector<int> xpmem_send_off, xpmem_recv_off;
     int xpmem_send_tot = 0, xpmem_recv_tot = 0;
     if(!skip_round2 && !sliced) {
-        if(r2_send_host && ns > 0) {
+        const size_t r2_fixed_cap = hydro_reverse_r2_host_max_bytes / record_bytes;
+        if(r2_send_host && ns > 0 && (size_t)ns <= r2_fixed_cap) {
             try {
-                if(wire.pin_r2_send.extent(0) < (size_t)ns) {
+                /* Allocate once at fixed cap (never hipHostFree an MPI-registered pinned buffer mid-run). */
+                if(wire.pin_r2_send.extent(0) == 0) {
                     wire.pin_r2_send = decltype(wire.pin_r2_send)(
-                        Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_pin_r2_send"), ns);
+                        Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_pin_r2_send"), r2_fixed_cap);
                 }
-                r2_send_pin = true;
+                r2_send_pin = (wire.pin_r2_send.extent(0) >= (size_t)ns);
             } catch(const std::exception &) {
                 r2_send_pin = false;
             }
         }
-        if(r2_recv_host && nr > 0) {
+        if(r2_recv_host && nr > 0 && (size_t)nr <= r2_fixed_cap) {
             try {
-                if(wire.pin_r2_recv.extent(0) < (size_t)nr) {
+                if(wire.pin_r2_recv.extent(0) == 0) {
                     wire.pin_r2_recv = decltype(wire.pin_r2_recv)(
-                        Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_pin_r2_recv"), nr);
+                        Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_pin_r2_recv"), r2_fixed_cap);
                 }
-                r2_recv_pin = true;
+                r2_recv_pin = (wire.pin_r2_recv.extent(0) >= (size_t)nr);
             } catch(const std::exception &) {
                 r2_recv_pin = false;
             }
         }
         if(on_window && gizmo_use_intranode_xpmem_pin()) {
-            if(!r2_send_host && ns_rem > 0) {
+            constexpr size_t hydro_reverse_xpmem_max_bytes = 8ULL * 1024ULL * 1024ULL;
+            const size_t xpmem_cap_from_bytes = hydro_reverse_xpmem_max_bytes / record_bytes;
+            const size_t xpmem_fixed_cap = (window_records > 0)
+                ? std::min((size_t)window_records, xpmem_cap_from_bytes) : 0;
+            if(!r2_send_host && ns_rem > 0 && xpmem_fixed_cap > 0) {
                 xpmem_send_off.assign((size_t)n_peers, -1);
                 for(int peer = 0; peer < n_peers; ++peer) {
                     if(wire.send_inline[peer].inline_n > 0 || !gizmo_peer_is_same_node(ranks[peer])) {continue;}
@@ -460,20 +466,20 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
                         xpmem_send_tot += pt;
                     }
                 }
-                if(xpmem_send_tot > 0 && xpmem_send_tot <= window_records) {
+                if(xpmem_send_tot > 0 && (size_t)xpmem_send_tot <= xpmem_fixed_cap) {
                     try {
-                        if(wire.pin_xpmem_send.extent(0) < (size_t)xpmem_send_tot) {
+                        if(wire.pin_xpmem_send.extent(0) == 0) {
                             wire.pin_xpmem_send = decltype(wire.pin_xpmem_send)(
                                 Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_pin_xpmem_send"),
-                                xpmem_send_tot);
+                                xpmem_fixed_cap);
                         }
-                        xpmem_send_pin = true;
+                        xpmem_send_pin = (wire.pin_xpmem_send.extent(0) >= (size_t)xpmem_send_tot);
                     } catch(const std::exception &) {
                         xpmem_send_pin = false;
                     }
                 }
             }
-            if(!r2_recv_host && nr_rem > 0) {
+            if(!r2_recv_host && nr_rem > 0 && xpmem_fixed_cap > 0) {
                 xpmem_recv_off.assign((size_t)n_peers, -1);
                 for(int peer = 0; peer < n_peers; ++peer) {
                     if(wire.recv_inline[peer].inline_n > 0 || !gizmo_peer_is_same_node(ranks[peer])) {continue;}
@@ -484,14 +490,14 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
                         xpmem_recv_tot += pt;
                     }
                 }
-                if(xpmem_recv_tot > 0 && xpmem_recv_tot <= window_records) {
+                if(xpmem_recv_tot > 0 && (size_t)xpmem_recv_tot <= xpmem_fixed_cap) {
                     try {
-                        if(wire.pin_xpmem_recv.extent(0) < (size_t)xpmem_recv_tot) {
+                        if(wire.pin_xpmem_recv.extent(0) == 0) {
                             wire.pin_xpmem_recv = decltype(wire.pin_xpmem_recv)(
                                 Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_pin_xpmem_recv"),
-                                xpmem_recv_tot);
+                                xpmem_fixed_cap);
                         }
-                        xpmem_recv_pin = true;
+                        xpmem_recv_pin = (wire.pin_xpmem_recv.extent(0) >= (size_t)xpmem_recv_tot);
                     } catch(const std::exception &) {
                         xpmem_recv_pin = false;
                     }

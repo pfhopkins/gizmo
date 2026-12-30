@@ -4764,6 +4764,13 @@ extern "C" int gizmo_gpu_stream_event_record(void *ev_ptr)
     return ev->record(Kokkos::DefaultExecutionSpace());
 }
 
+int gizmo_gpu_stream_event_record_on_exec(void *ev_ptr, const Kokkos::DefaultExecutionSpace &space)
+{
+    if(!ev_ptr) {return -1;}
+    GizmoGpuEvent *ev = (GizmoGpuEvent *)ev_ptr;
+    return ev->record(space);
+}
+
 extern "C" int gizmo_gpu_stream_event_query(void *ev_ptr)
 {
     if(!ev_ptr) {return 1;}

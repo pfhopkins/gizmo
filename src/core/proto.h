@@ -1591,6 +1591,7 @@ void ghost_refresh_stride_plan_print_diag(unsigned long long topo_calls,
                                           unsigned long long topo_smooth_rounds);
 /* Call after synchronizing the default stream that reads the shared receive buffers. */
 void ghost_plan_device_recv_fenced(void);
+void ghost_stride_plan_device_recv_fenced(void);
 int  ghost_refresh_stride_plan_gpu_direct_ready(void);
 void ghost_refresh_stride_plan_clear(void);
 void ghost_refresh_stride_plan_release_all(void);

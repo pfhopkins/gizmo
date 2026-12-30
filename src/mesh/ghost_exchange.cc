@@ -58,6 +58,8 @@
 #include "ghost_exchange_spec.h"
 #include "../hydro/hydro_corridor.h"
 #include "mode_b_local_walker.h"
+
+extern int gizmo_gpu_stream_event_record_on_exec(void *ev_ptr, const Kokkos::DefaultExecutionSpace &space);
 #include "source_reach_map.h"   /* demand gate: a flood seen here requests the map */
 #ifdef _OPENMP
 #include <omp.h>                 /* threaded sender export + receiver walk below */
@@ -6324,7 +6326,7 @@ static int gx_plan_recv_reader_record_on_exec(const Kokkos::DefaultExecutionSpac
         slot.reader_done = gizmo_gpu_stream_event_create();
     }
     if(!slot.reader_done
-       || static_cast<GizmoGpuEvent *>(slot.reader_done)->record(exec) != 0) {
+       || gizmo_gpu_stream_event_record_on_exec(slot.reader_done, exec) != 0) {
         try {
             exec.fence("gx_plan_recv_slot_fallback_fence");
             slot.in_use = 0;
@@ -6546,6 +6548,12 @@ void ghost_plan_device_recv_fenced(void)
         for(auto &slot : wire->recv) {slot.in_use = 0;}
         wire->stage_recv.in_use = 0;
     }
+}
+
+void ghost_stride_plan_device_recv_fenced(void)
+{
+    for(auto &slot : g_stride_bufs.recv) {slot.in_use = 0;}
+    g_stride_bufs.stage_recv.in_use = 0;
 }
 
 static size_t gx_plan_flat_class_cap_bytes(const GhostStridePlan &plan, int c)
@@ -11417,7 +11425,9 @@ int ghost_corridor_plan_begin_async(int range_id, size_t rb, int local_aborted)
 
 int ghost_corridor_plan_finish_async(const struct ghost_compact_record *rec)
 {
-    return gx_plan_finish_async_impl(g_corridor_plan, g_corridor_bufs, rec, /*record_tsub_diag=*/true);
+    return gx_plan_finish_async_on_exec_impl(Kokkos::DefaultExecutionSpace(), g_corridor_plan,
+                                             g_corridor_bufs, rec, /*record_tsub_diag=*/true,
+                                             nullptr, nullptr);
 }
 
 void ghost_refresh_stride_plan_print_diag(unsigned long long topo_calls,

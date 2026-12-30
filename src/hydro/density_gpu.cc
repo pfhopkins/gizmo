@@ -1999,9 +1999,12 @@ void hydro_substep_dev_cache_get_kick_views(int *n_csr_rows_out, int **dev_activ
 int hydro_substep_dev_staging_is_warm(int n_act, int64_t n_pairs)
 {
     if(n_act <= 0) {return 1;}
+    if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     if(!g_substep_dev_out || g_substep_dev_out_alloc_cap < n_act) {return 0;}
+#endif
     const auto &native = gizmo_sym_neighbor_list_device;
-    const bool native_ready = (native.valid && native.offsets && native.active_indices
+    const bool native_ready = (native.offsets && native.d_active
                                && (native.neighbors || n_pairs == 0)
                                && native.num_active == n_act && native.total_pairs == n_pairs);
     if(native_ready) {return 1;}
