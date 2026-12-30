@@ -262,6 +262,11 @@ struct WsStepState {
     integertime  ro_dti_top         = 0;
     bool         pm_synced_at_t0    = true;
     integertime  ti_pm_nat_at_t0    = 0;
+#ifdef SUPER_TIMESTEP_DIFFUSION
+    bool         sts_boundary_at_t0 = true;
+    integertime  sts_min_gas_ro_ti_at_t0 = TIMEBASE;
+    long long    sts_skip_cnt       = 0;
+#endif
     long long    parity_checked_steps = 0;
     long long    parity_mismatch_tot  = 0;
     bool         parity_failed        = false;
@@ -1509,7 +1514,7 @@ static void ws_open_capture_slots(double dt_disp)
         if(dti_top > TIMEBASE / (integertime)K) {continue;}
         const integertime dti_macro = (integertime)K * dti_top;
 #ifdef SUPER_TIMESTEP_DIFFUSION
-        if(All.TotN_gas > 0 && dti_macro > min_gas_ro_ti_glob) {continue;}
+        if(!g_wss.sts_boundary_at_t0 || (All.TotN_gas > 0 && dti_macro > g_wss.sts_min_gas_ro_ti_at_t0)) {continue;}
 #endif
         const integertime t1 = t0 + dti_macro;
         const bool ok_out = (All.Ti_nextoutput < 0 || t1 < All.Ti_nextoutput) && (t1 <= TIMEBASE);
@@ -1538,6 +1543,9 @@ static void ws_open_capture_slots(double dt_disp)
         const int stride = (NumPart > (int)loc_quota) ? (NumPart / (int)loc_quota) : 1;
         for(int i = 0; i < NumPart && cand_idx.size() < loc_quota; i += stride) {
             if(P[i].Mass <= 0.0) {continue;}
+#ifdef KETJU_REGULARIZATION
+            if(P[i].KetjuIntegrated != 0) {continue;}
+#endif
             cand_idx.push_back(i);
         }
     }
@@ -1587,7 +1595,7 @@ static void ws_open_capture_slots(double dt_disp)
         const int K = WS_K_LIST[k];
         const integertime dti_macro = (integertime)K * dti_top;
 #ifdef SUPER_TIMESTEP_DIFFUSION
-        if(All.TotN_gas > 0 && dti_macro > min_gas_ro_ti_glob) {continue;}
+        if(!g_wss.sts_boundary_at_t0 || (All.TotN_gas > 0 && dti_macro > g_wss.sts_min_gas_ro_ti_at_t0)) {continue;}
 #endif
         const integertime t1 = t0 + dti_macro;
 
@@ -1902,6 +1910,9 @@ static void ws_emit_summary(const char *tag)
                g_wss.parity_checked_steps, g_wss.parity_mismatch_tot, g_wss.parity_failed ? 1 : 0);
         printf("[ML_WS_STEP] maxrank_overhead_s: ro_bins=%.3f prop=%.3f ckpt=%.3f item1=%.3f restore=%.3f capture=%.3f\n",
                max_w[0], max_w[1], max_w[2], max_w[3], max_w[4], max_w[5]);
+#ifdef SUPER_TIMESTEP_DIFFUSION
+        printf("[ML_WS_STEP] super_timestep_diffusion_skips=%lld\n", g_wss.sts_skip_cnt);
+#endif
         for(int k = 0; k < WS_NK_ALL; ++k) {
             printf("  K=%2d: cap_win=%lld cap_rows=%lld preimg(ok=%lld dis=%lld) pub_gen=%llu cm=0x%llx | macro(att=%lld com=%lld rej_pre=%lld rej_it1=%lld rej_post=%lld boff=%lld defer=%lld aud=%lld pass=%lld fail=%lld drop=%lld)\n",
                    WS_K_LIST[k], g_wss.captured_windows[k], g_wss.captured_rows_submitted[k],
@@ -2015,28 +2026,32 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
 
     ws_compute_global_kinematics();
     if(!ws_run_readonly_native_bins(dt_disp)) {return;}
+#ifdef SUPER_TIMESTEP_DIFFUSION
+    /* Cache super-step cycle boundary & minimum native gas step BEFORE blocked_t0 return so both
+     * deployment and post-find_timesteps capture read consistent t_0 values. */
+    {
+        integertime min_gas_ro_ti_loc = TIMEBASE;
+        int all_sts_boundary_loc = 1;
+        for(int i = 0; i < N_gas; ++i) {
+            if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+            if(CellP[i].Super_Timestep_j != 0) {all_sts_boundary_loc = 0;}
+            const integertime gti = g_wss.h_ro_ti[(size_t)i];
+            if(gti > 0 && gti < min_gas_ro_ti_loc) {min_gas_ro_ti_loc = gti;}
+        }
+        int all_sts_boundary_glob = 0;
+        MPI_Allreduce(&all_sts_boundary_loc, &all_sts_boundary_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        long long min_gti_loc_ll = (long long)min_gas_ro_ti_loc;
+        long long min_gti_glob_ll = 0;
+        MPI_Allreduce(&min_gti_loc_ll, &min_gti_glob_ll, 1, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+        g_wss.sts_boundary_at_t0      = (all_sts_boundary_glob != 0);
+        g_wss.sts_min_gas_ro_ti_at_t0 = (integertime)min_gti_glob_ll;
+    }
+#endif
     /* Suppress immediate retry at rolled-back t0 (while pending_audit.active already returned
      * above before O(N) work, so no new capture windows open during audit replay). */
     if(t0 == g_wss.blocked_t0) {return;}
-
 #ifdef SUPER_TIMESTEP_DIFFUSION
-    /* Admit macro-steps ONLY at collectively verified super-step cycle boundaries (Super_Timestep_j == 0)
-     * and compute the global minimum native gas step so diffusion stability is never violated. */
-    integertime min_gas_ro_ti_loc = TIMEBASE;
-    int all_sts_boundary_loc = 1;
-    for(int i = 0; i < N_gas; ++i) {
-        if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
-        if(CellP[i].Super_Timestep_j != 0) {all_sts_boundary_loc = 0;}
-        const integertime gti = g_wss.h_ro_ti[(size_t)i];
-        if(gti > 0 && gti < min_gas_ro_ti_loc) {min_gas_ro_ti_loc = gti;}
-    }
-    int all_sts_boundary_glob = 0;
-    MPI_Allreduce(&all_sts_boundary_loc, &all_sts_boundary_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    if(!all_sts_boundary_glob) {return;}
-    long long min_gti_loc_ll = (long long)min_gas_ro_ti_loc;
-    long long min_gti_glob_ll = 0;
-    MPI_Allreduce(&min_gti_loc_ll, &min_gti_glob_ll, 1, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
-    const integertime min_gas_ro_ti_glob = (integertime)min_gti_glob_ll;
+    if(!g_wss.sts_boundary_at_t0) {g_wss.sts_skip_cnt++; return;}
 #endif
 
     const integertime dti_top = g_wss.ro_dti_top;
@@ -2056,7 +2071,10 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
         if(dti_top > TIMEBASE / (integertime)K) {continue;}
         const integertime dti_macro = (integertime)K * dti_top;
 #ifdef SUPER_TIMESTEP_DIFFUSION
-        if(All.TotN_gas > 0 && dti_macro > min_gas_ro_ti_glob) {continue;}
+        if(!g_wss.sts_boundary_at_t0 || (All.TotN_gas > 0 && dti_macro > g_wss.sts_min_gas_ro_ti_at_t0)) {
+            g_wss.sts_skip_cnt++;
+            continue;
+        }
 #endif
         const integertime t1 = t0 + dti_macro;
         /* Strictly forbid snapshot / ledger_output() writes inside [t0, t1] so rejected macro steps never emit output rows. */
