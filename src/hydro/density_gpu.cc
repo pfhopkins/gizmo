@@ -9110,6 +9110,7 @@ struct TransportTiledFlux {
         TransportCachedCenter center;
         int64_t begin, end, pair_shift;
         int aa;
+        volatile int slot_idx;
     };
     struct Tile {
         Row rows[rows_per_team];
@@ -9141,6 +9142,7 @@ struct TransportTiledFlux {
 
         if(lane == 0) {
             row.aa = -1;
+            row.slot_idx = slot;
             row.begin = row.end = 0;
             if(q < count) {
                 const int aa = long_rows && long_ids ? long_ids[q] : (row_map ? row_map[q] : q);
@@ -9170,17 +9172,16 @@ struct TransportTiledFlux {
         if(row.aa >= 0) {
             const int deg = (int)(row.end - row.begin);
             for(int d = lane; d < deg; d += Width) {
-#ifdef __HIPCC__
-                /* Prevent LICM from hoisting row.center out of LDS into VGPRs across the loop. */
-                asm volatile("" ::: "memory");
-#endif
-                const int64_t edge = row.begin + (int64_t)d;
+                /* Keep row.center loaded from LDS rather than LICM-hoisted into VGPRs
+                 * (pure portable C++, zero inline asm, zero spills, 2 waves/SIMD on gfx90a). */
+                const Row &r = tile.rows[row.slot_idx];
+                const int64_t edge = r.begin + (int64_t)d;
                 if(edge < geom_pairs && geom[edge].Face_Area_Norm > 0.0) {
                     transport_substep_out pair = {};
                     hydro_accumulate_neighbor_substep_cached(
-                        row.center.local, pair, neighbors[edge + row.pair_shift],
-                        row.center.V_i, row.center.V_i_phys, row.center.inv_V_i_phys, inv_a3inv, inv_atime,
-                        row.center.size, geom[edge], cells, cells);
+                        r.center.local, pair, neighbors[edge + r.pair_shift],
+                        r.center.V_i, r.center.V_i_phys, r.center.inv_V_i_phys, inv_a3inv, inv_atime,
+                        r.center.size, geom[edge], cells, cells);
                     hydro_substep_fold_pair(tile.edges[rank], pair);
                 }
             }
