@@ -1403,7 +1403,10 @@ struct ModeBForeignDensityDevice<Spec, true> {
  * from row.length before enqueue. False positives remain for SAME pair body.
  * Packet caps must use sizeof(Packed), not sizeof(Entry). */
 /* Reuse the wire codec's actual typed object; no lookalike layout/memcpy cast. */
-struct ModeBForeignOwnerPackRow { int output_offset = -1; }; /* -1: Scalar */
+struct ModeBForeignOwnerPackRow {
+    int output_offset = -1; /* -1: Scalar */
+    int scalar_slot = -1;  /* dense Scalar slot in the staged plan only */
+};
 
 template<typename Spec, bool = ModeBForeignDensityEligible<Spec>::value>
 struct ModeBForeignOwnerHost {};
@@ -1431,6 +1434,16 @@ static bool mode_b_owner_packs_row(const ModeBForeignOwnerDevice<Spec> &pack, in
         return pack.rows && pack.rows[row].output_offset >= 0;
     }
     return false;
+}
+
+template<typename Spec>
+KOKKOS_INLINE_FUNCTION
+static int mode_b_owner_scalar_slot(const ModeBForeignOwnerDevice<Spec> &pack, int row)
+{
+    if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+        if(pack.rows) {return pack.rows[row].scalar_slot;}
+    }
+    return row;
 }
 
 /* Preserve local partial first, then original owner/query run order. Each run
@@ -1827,9 +1840,10 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
                     }
                 }
                 if(mode_b_owner_packs_row<Spec>(owner_pack, aa)) {return;}
+                const int scalar_slot = mode_b_owner_scalar_slot<Spec>(owner_pack, aa);
                 AccumData local;
                 Spec::zero_accum(local);
-                ActiveData a = d_active_ptr[aa];
+                ActiveData a = d_active_ptr[scalar_slot];
                 (void)dctx;
                 (void)targets;
                 if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
@@ -1852,7 +1866,7 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
                     NeighborData nb = Spec::load_neighbor(dctx, j, id, a);
                     Spec::pair_kernel(a, nb, local, scatter, cs);
                 }
-                d_out_ptr[aa] = local;
+                d_out_ptr[scalar_slot] = local;
             });
     } else {
 #if defined(KOKKOS_ENABLE_HIP)
@@ -1880,7 +1894,8 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
                 const int lane = team.team_rank();
                 /* Uniform across this team, before any barrier/scratch use. */
                 if(mode_b_owner_packs_row<Spec>(owner_pack, aa)) {return;}
-                ActiveData a = d_active_ptr[aa];
+                const int scalar_slot = mode_b_owner_scalar_slot<Spec>(owner_pack, aa);
+                ActiveData a = d_active_ptr[scalar_slot];
                 (void)dctx;
                 (void)targets;
                 if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
@@ -1913,15 +1928,15 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
                 if constexpr (sizeof(AccumData) <= kModeBTeamRegAccumMaxBytes) {
                     AccumData local;
                     eval_lane(local);
-                    d_scratch_ptr[(size_t)aa * 32u + (size_t)lane] = local;
+                    d_scratch_ptr[(size_t)scalar_slot * 32u + (size_t)lane] = local;
                 } else {
-                    eval_lane(d_scratch_ptr[(size_t)aa * 32u + (size_t)lane]);
+                    eval_lane(d_scratch_ptr[(size_t)scalar_slot * 32u + (size_t)lane]);
                 }
                 team.team_barrier();
                 if(lane == 0) {
-                    Spec::zero_accum(d_out_ptr[aa]);
+                    Spec::zero_accum(d_out_ptr[scalar_slot]);
                     for(int t = 0; t < 32; t++) {
-                        Spec::merge_accum(d_out_ptr[aa], d_scratch_ptr[(size_t)aa * 32u + (size_t)t]);
+                        Spec::merge_accum(d_out_ptr[scalar_slot], d_scratch_ptr[(size_t)scalar_slot * 32u + (size_t)t]);
                     }
                 }
             });
@@ -2800,6 +2815,7 @@ struct ModeBNativeBatchRole {
     ModeBForeignOwnerHost<Spec> owner_pack;
     size_t owner_plan_offset = 0, owner_output_offset = 0, owner_entry_count = 0;
     int owner_entry_rows = 0, owner_pack_width = 0;
+    size_t scalar_count = 0;
     size_t foreign_entries_offset = 0, foreign_indices_offset = 0, foreign_scalars_offset = 0;
     size_t foreign_scalar_count = 0;
     size_t foreign_runs_offset = 0, foreign_rows_offset = 0;
@@ -2913,15 +2929,17 @@ struct ModeBNativeBatchRole {
 
     bool layout_owner_pack(size_t &cursor) {
         owner_entry_count = 0; owner_entry_rows = 0; owner_pack_width = 0;
+        scalar_count = rows->size();
         if constexpr (ModeBForeignDensityEligible<Spec>::value) {
             if(!owner_pack.rows) {return true;}
             using Packed = typename ModeBForeignOwnerHost<Spec>::Packed;
             static_assert(std::is_trivially_copyable_v<Packed>, "packed entry must transfer as bytes");
             /* Owner answers and origin epoch consumption are different roles. */
             if(epoch_io || foreign.rows || owner_pack.rows->size() != rows->size()) {return false;}
+            scalar_count = 0;
             for(size_t k = 0; k < rows->size(); ++k) {
                 const int offset = (*owner_pack.rows)[k].output_offset;
-                if(offset == -1) {continue;}
+                if(offset == -1) {++scalar_count; continue;}
                 const size_t length = (size_t)(*rows)[k].length;
                 if(offset < 0 || (size_t)offset != owner_entry_count ||
                    length > (size_t)INT_MAX - owner_entry_count) {return false;}
@@ -3007,11 +3025,11 @@ struct ModeBNativeBatchRole {
             if(foreign.rows) {run_epoch = true;}
         }
         constexpr size_t cap = ModeBDeviceEvalPool::kRetainPinCapBytes;
-        if(!(append(cursor, active_offset, rows->size(), sizeof(ActiveData), cap)
-            && append(cursor, row_offset, rows->size(), sizeof(ModeBNativePairRow), cap)
+        if(!(append(cursor, row_offset, rows->size(), sizeof(ModeBNativePairRow), cap)
             && append(cursor, ids_offset, staged_ids->size(), sizeof(int), cap)
             && append(cursor, drift_offset, drift_ids->size(), sizeof(int), cap))) {return false;}
-        if(!layout_foreign(cursor) || !layout_owner_pack(cursor)) {return false;}
+        if(!layout_foreign(cursor) || !layout_owner_pack(cursor) ||
+           !append(cursor, active_offset, scalar_count, sizeof(ActiveData), cap)) {return false;}
         if(!run_epoch) {return true;}
         return append(cursor, epoch_pidx, rows->size(), sizeof(int), cap)
             && append(cursor, epoch_cslot, rows->size(), sizeof(int), cap)
@@ -3020,15 +3038,10 @@ struct ModeBNativeBatchRole {
             && (!epoch_io->check_pos || append(cursor, epoch_cached_pos, rows->size(), 3u * sizeof(double), cap));
     }
 
-    bool layout_outputs(size_t &cursor) {
+    bool layout_seeds(size_t &cursor) {
         if(count() == 0) {return true;}
         constexpr size_t cap = ModeBDeviceEvalPool::kRetainPinCapBytes;
-        if(!append(cursor, accum_offset, rows->size(), sizeof(AccumData), cap) ||
-           !append(cursor, status_offset, 1u, sizeof(ModeBNativeBatchStatus), cap)) {return false;}
-        if constexpr (ModeBForeignDensityEligible<Spec>::value) {
-            if(owner_pack.rows && !append(cursor, owner_output_offset, owner_entry_count,
-                    sizeof(typename ModeBForeignOwnerHost<Spec>::Packed), cap)) {return false;}
-        }
+        if(!append(cursor, status_offset, 1u, sizeof(ModeBNativeBatchStatus), cap)) {return false;}
         if(!run_epoch) {return true;}
         return append(cursor, epoch_radii, rows->size(), sizeof(double), cap)
             && append(cursor, epoch_scratch, rows->size(), sizeof(IterScratch), cap)
@@ -3037,16 +3050,45 @@ struct ModeBNativeBatchRole {
             && append(cursor, epoch_stop, 1u, sizeof(unsigned long long), cap);
     }
 
+    bool layout_outputs(size_t &cursor) {
+        if(count() == 0) {return true;}
+        constexpr size_t cap = ModeBDeviceEvalPool::kRetainPinCapBytes;
+        if(!append(cursor, accum_offset, scalar_count, sizeof(AccumData), cap)) {return false;}
+        if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+            if(owner_pack.rows && !append(cursor, owner_output_offset, owner_entry_count,
+                    sizeof(typename ModeBForeignOwnerHost<Spec>::Packed), cap)) {return false;}
+        }
+        return true;
+    }
+
     bool layout_scratch(size_t &cursor) {
-        if(count() == 0 || row_serial || run_epoch || owner_entry_rows == count()) {return true;}
-        return append(cursor, scratch_offset, rows->size(), 32u * sizeof(AccumData),
+        if(count() == 0 || row_serial || run_epoch || scalar_count == 0) {return true;}
+        return append(cursor, scratch_offset, scalar_count, 32u * sizeof(AccumData),
                       ModeBDeviceEvalPool::kRetainCapBytes);
     }
 
     void pack(ModeBNativeBatchArena &arena) const {
         if(count() == 0) {return;}
         auto *base = static_cast<unsigned char*>(arena.pinned);
-        memcpy(base + active_offset, actives, rows->size() * sizeof(ActiveData));
+        bool dense_owner = false;
+        if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+            if(owner_pack.rows) {
+                dense_owner = true;
+                auto *plan = reinterpret_cast<ModeBForeignOwnerPackRow*>(base + owner_plan_offset);
+                size_t scalar_slot = 0;
+                for(size_t row = 0; row < rows->size(); ++row) {
+                    plan[row].output_offset = (*owner_pack.rows)[row].output_offset;
+                    plan[row].scalar_slot = -1;
+                    if(plan[row].output_offset == -1) {
+                        plan[row].scalar_slot = (int)scalar_slot;
+                        memcpy(base + active_offset + scalar_slot * sizeof(ActiveData),
+                               actives + row, sizeof(ActiveData));
+                        ++scalar_slot;
+                    }
+                }
+            }
+        }
+        if(!dense_owner) {memcpy(base + active_offset, actives, rows->size() * sizeof(ActiveData));}
         memcpy(base + row_offset, rows->data(), rows->size() * sizeof(ModeBNativePairRow));
         if(!staged_ids->empty()) {memcpy(base + ids_offset, staged_ids->data(), staged_ids->size() * sizeof(int));}
         if(!drift_ids->empty()) {memcpy(base + drift_offset, drift_ids->data(), drift_ids->size() * sizeof(int));}
@@ -3064,26 +3106,6 @@ struct ModeBNativeBatchRole {
                                                 foreign.runs->size() * sizeof(ModeBForeignDensityRun));}
                 memcpy(base + foreign_rows_offset, foreign.rows->data(),
                        foreign.rows->size() * sizeof(ModeBForeignDensityRow));
-            }
-        }
-        if constexpr (ModeBForeignDensityEligible<Spec>::value) {
-            if(owner_pack.rows) {
-                memcpy(base + owner_plan_offset, owner_pack.rows->data(),
-                       owner_pack.rows->size() * sizeof(ModeBForeignOwnerPackRow));
-                AccumData zero;
-                Spec::zero_accum(zero);
-                for(size_t k = 0; k < rows->size(); ++k) {
-                    if((*owner_pack.rows)[k].output_offset >= 0) {
-                        memcpy(base + accum_offset + k * sizeof(AccumData), &zero, sizeof(zero));
-                    }
-                }
-            }
-        }
-        if(!has_numerical_work()) {
-            AccumData zero;
-            Spec::zero_accum(zero);
-            for(size_t row = 0; row < rows->size(); ++row) {
-                memcpy(base + accum_offset + row * sizeof(AccumData), &zero, sizeof(zero));
             }
         }
         if(run_epoch) {
@@ -3208,7 +3230,26 @@ struct ModeBNativeBatchRole {
 #endif
             host_walk_shadow_mark_dirty_epoch();
         }
-        memcpy(out, base + accum_offset, rows->size() * sizeof(AccumData));
+        bool dense_owner = false;
+        if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+            if(owner_pack.rows) {
+                dense_owner = true;
+                size_t scalar_slot = 0;
+                for(size_t row = 0; row < rows->size(); ++row) {
+                    if((*owner_pack.rows)[row].output_offset >= 0) {Spec::zero_accum(out[row]);}
+                    else {
+                        if(has_numerical_work()) {
+                            memcpy(out + row, base + accum_offset + scalar_slot * sizeof(AccumData), sizeof(AccumData));
+                        } else {Spec::zero_accum(out[row]);}
+                        ++scalar_slot;
+                    }
+                }
+            }
+        }
+        if(!dense_owner) {
+            if(has_numerical_work()) {memcpy(out, base + accum_offset, rows->size() * sizeof(AccumData));}
+            else {for(size_t row = 0; row < rows->size(); ++row) {Spec::zero_accum(out[row]);}}
+        }
         if constexpr (ModeBForeignDensityEligible<Spec>::value) {
             if(owner_pack.rows && owner_entry_count) {
                 memcpy(owner_pack.output, base + owner_output_offset,
@@ -3261,6 +3302,8 @@ static bool mode_b_native_evaluate_roles(
         return true;
     }
     const size_t output_offset = cursor;
+    if(!peer.layout_seeds(cursor) || !self.layout_seeds(cursor)) {return false;}
+    const size_t input_bytes = cursor;
     if(!peer.layout_outputs(cursor) || !self.layout_outputs(cursor)) {return false;}
     const size_t pinned_bytes = cursor;
     if(!peer.layout_scratch(cursor) || !self.layout_scratch(cursor)) {return false;}
@@ -3268,12 +3311,12 @@ static bool mode_b_native_evaluate_roles(
         (self.drift_ids && !self.drift_ids->empty())) && gpu_drift_prepare_unique_async() != 0) {return false;}
     ModeBNativeBatchArena arena(owner);
     if(!arena.reserve(cursor, pinned_bytes)) {return false;}
-    /* Initialize alignment gaps too: one H2D also carries empty-role identities
-     * and both status words, rather than adding separate memset kernels. */
-    memset(arena.pinned, 0, pinned_bytes);
+    /* The single H2D prefix ends after mutable seeds. The D2H suffix starts
+     * at those same seeds, followed by computed outputs; scratch is device-only. */
+    memset(arena.pinned, 0, input_bytes);
     peer.pack(arena);
     self.pack(arena);
-    arena.enqueue_inputs(pinned_bytes);
+    arena.enqueue_inputs(input_bytes);
     peer.enqueue(ctx, cs, type_mask, policy, jscale, arena);
     self.enqueue(ctx, cs, type_mask, policy, jscale, arena);
     arena.enqueue_outputs(output_offset, pinned_bytes - output_offset);
@@ -4244,7 +4287,22 @@ struct NlrModeBPeerIterCache {
     }
 };
 
+template<typename Spec>
+struct ModeBBorrowedRawReceipt;
+
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+/* Call-local complete raw spans, borrowed only until the existing transaction
+ * and workspace retire. Prefixes retain original true-h start-node lineage. */
+template<typename Spec>
+struct ModeBBorrowedRawReceipt {
+    const std::vector<ModeBNativePairRow> *rows = nullptr;
+    const std::vector<int> *staged_ids = nullptr, *prefix_lengths = nullptr;
+    const typename Spec::ActiveData *actives = nullptr;
+    const std::vector<double> *coverage = nullptr;
+    integertime ti_current = -1;
+    uint64_t layout_generation = 0;
+};
+
 /* Prepared before either numerical role is submitted. cand_data remains the
  * conserved HOST shadow: DeviceRows offsets name the SAME positions in ids/keep.
  * Unpublished suffixes are rolled back on admission refusal. */
@@ -4338,7 +4396,8 @@ static bool mode_b_native_prepare_peer(
     const std::vector<NlrModeBPeerIterCache::Key> &keys,
     unsigned int type_mask, bool populate, bool exact_match,
     ModeBPeerNativePrepared<Spec> &prepared, bool complete_raw = false,
-    const double *complete_raw_radii = nullptr)
+    const double *complete_raw_radii = nullptr,
+    const int *raw_prefix_nodes = nullptr, int *raw_prefix_lengths = nullptr)
 {
     const size_t count = actives.size();
     ModeBNativeRows *owner = cache.native_owner;
@@ -4347,7 +4406,16 @@ static bool mode_b_native_prepare_peer(
        owner->layout.generation != particle_arena::layout_stamp().generation ||
        count > (size_t)INT_MAX || keys.size() != count || nnodes.size() != count ||
        count > SIZE_MAX / NODELISTLENGTH || nodelist.size() != count * NODELISTLENGTH ||
-       (complete_raw && count && !complete_raw_radii)) {return false;}
+       (complete_raw && count && !complete_raw_radii) ||
+       ((raw_prefix_nodes || raw_prefix_lengths) &&
+        (!complete_raw || !raw_prefix_nodes || !raw_prefix_lengths))) {return false;}
+    if(raw_prefix_nodes) {
+        for(size_t k = 0; k < count; ++k) {
+            if(raw_prefix_nodes[k] < 0 || raw_prefix_nodes[k] > nnodes[k] ||
+               nnodes[k] > NODELISTLENGTH) {return false;}
+            raw_prefix_lengths[k] = -1;
+        }
+    }
     /* Receiving-only ranks can have self N==0: they must initialize their own
      * call regions here rather than relying on the self preparation path. */
     if(!owner->prepare_regions() || cache.native_region >= owner->buffers.size()) {return false;}
@@ -4407,7 +4475,10 @@ static bool mode_b_native_prepare_peer(
                 for(size_t mi = 0; mi < missing.size(); ++mi) {
                     /* Empty true-h/full-node requests are explicit ZERO, not
                      * a request to substitute a root walk. */
-                    if(missing_counts[mi] == 0) {continue;}
+                    if(missing_counts[mi] == 0) {
+                        if(raw_prefix_lengths) {raw_prefix_lengths[(size_t)missing[mi]] = 0;}
+                        continue;
+                    }
                     if(missing_counts[mi] < 0 || missing_counts[mi] > NODELISTLENGTH) {return false;}
                     /* A skipped start node is not a complete-envelope witness. */
                     if(All.TreeNodeIndexBase <= 0 || !Nodes || !Nextnode) {return false;}
@@ -4420,11 +4491,18 @@ static bool mode_b_native_prepare_peer(
                     const auto &active = missing_actives[mi];
                     const double pos[3] = {(double)active.pos[0], (double)active.pos[1], (double)active.pos[2]};
                     const double h = complete_raw_radii[(size_t)missing[mi]];
+                    size_t prefix = size_t(-1);
                     mode_b_walk_from_start_nodes_raw(pos, h, type_mask,
                         Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
                         missing_nodes.data() + mi * NODELISTLENGTH, missing_counts[mi], candidates[mi],
                         nlr_spec_symmetric_j_radius_scale<Spec>(),
-                        ModeBRawShadowPolicy::IgnoreForConservativeRaw);
+                        ModeBRawShadowPolicy::IgnoreForConservativeRaw,
+                        raw_prefix_nodes ? raw_prefix_nodes[(size_t)missing[mi]] : 0,
+                        raw_prefix_lengths ? &prefix : nullptr);
+                    if(raw_prefix_lengths) {
+                        if(prefix == size_t(-1) || prefix > candidates[mi].size() || prefix > (size_t)INT_MAX) {return false;}
+                        raw_prefix_lengths[(size_t)missing[mi]] = (int)prefix;
+                    }
                 }
             }
         }
@@ -4524,10 +4602,58 @@ struct NlrPeerAnswerHostWalk {
                        const std::vector<NlrModeBPeerIterCache::Key> *peer_cache_keys = nullptr,
                        bool peer_cache_populate = true,
                        bool peer_cache_exact_match = false,
-                       ModeBNeighborCacheSnapshot *retain = nullptr)
+                       ModeBNeighborCacheSnapshot *retain = nullptr,
+                       const ModeBBorrowedRawReceipt<Spec> *raw_receipt = nullptr)
     {
         const int K = (int)peer_actives.size();
         if(K <= 0) return;
+        bool have_raw_valid = false;
+        int fused_admission_count = K;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+        if(raw_receipt) {
+            fused_admission_count = 0;
+            const int num_local = ghost_get_num_local();
+            bool valid = raw_receipt->rows && raw_receipt->staged_ids && raw_receipt->prefix_lengths && raw_receipt->coverage &&
+                raw_receipt->actives == peer_actives.data() && ctx.P == P &&
+                peer_nnodes.size() == peer_actives.size() && peer_replies_out.size() == peer_actives.size() &&
+                raw_receipt->ti_current == All.Ti_Current &&
+                raw_receipt->layout_generation == particle_arena::layout_stamp().generation &&
+                raw_receipt->rows->size() == peer_actives.size() &&
+                raw_receipt->coverage->size() == peer_actives.size() &&
+                raw_receipt->prefix_lengths->size() == peer_actives.size();
+            for(int k = 0; valid && k < K; ++k) {
+                const auto &row = (*raw_receipt->rows)[(size_t)k];
+                const int prefix = (*raw_receipt->prefix_lengths)[(size_t)k];
+                const double h = (double)peer_actives[k].h_search;
+                valid = row.storage == ModeBRowStorage::HostRows && row.offset >= 0 && row.length >= 0 &&
+                    prefix >= 0 && prefix <= row.length && peer_nnodes[k] >= 0 &&
+                    peer_nnodes[k] <= NODELISTLENGTH && (peer_nnodes[k] != 0 || prefix == 0) &&
+                    (size_t)row.offset <= raw_receipt->staged_ids->size() &&
+                    (size_t)row.length <= raw_receipt->staged_ids->size() - (size_t)row.offset &&
+                    (std::isfinite)(h) && (std::isfinite)((*raw_receipt->coverage)[(size_t)k]) &&
+                    (*raw_receipt->coverage)[(size_t)k] >= h &&
+                    (row.filter_query.h_search == (*raw_receipt->coverage)[(size_t)k] ||
+                     (row.length == prefix && row.filter_query.h_search == h));
+                for(int d = 0; valid && d < 3; ++d) {
+                    valid = (std::isfinite)(row.filter_query.pos[d]) &&
+                        row.filter_query.pos[d] == (double)peer_actives[k].pos[d];
+                }
+                for(int j = 0; valid && j < prefix; ++j) {
+                    const int id = (*raw_receipt->staged_ids)[(size_t)row.offset + (size_t)j];
+                    valid = id >= 0 && id < num_local;
+                }
+                if(valid && peer_nnodes[k] > 0) {++fused_admission_count;}
+            }
+            if(!valid) {
+                gizmo_fatal_hard_exit_reviewed(7791, "invalid borrowed Mode B raw receipt before drift",
+                                               __FILE__, __LINE__, __FUNCTION__);
+                return;
+            }
+            have_raw_valid = true;
+        }
+#else
+        (void)raw_receipt;
+#endif
 
         /* Wave 74W: discrete-HBM 1-fence fused filter+drift+eval for peer answer batches.
          * Strictly bypasses peer_cache population (P0-1) so unfiltered raw leaves can never
@@ -4539,43 +4665,54 @@ struct NlrPeerAnswerHostWalk {
             !gizmo_gpu_default_space_is_host() &&
             !gizmo_gpu_memory_is_host_coherent() &&
             ctx.P == P &&
-            K >= nlr_spec_modeb_fused_min_n<Spec>() &&
+            fused_admission_count >= nlr_spec_modeb_fused_min_n<Spec>() &&
             (peer_cache == nullptr || peer_cache->n_entries == 0u) &&
 #ifdef _OPENMP
             !omp_in_parallel() && omp_get_level() == 0 &&
 #endif
             nlr_spec_mode_b_device_eval_allowed<Spec>(ctx);
-        if(try_fused_peer) {
+        if(try_fused_peer || have_raw_valid) {
             const int num_local = ghost_get_num_local();
             std::vector<std::vector<int>> cand_peer_raw((size_t)K);
-            if(num_local > 0) {
-                if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
-                    nlr_prepare_mode_b_particle_shadow<Spec>(K);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+            if(have_raw_valid) {
+                for(int k = 0; k < K; ++k) {
+                    const auto &row = (*raw_receipt->rows)[(size_t)k];
+                    const auto begin = raw_receipt->staged_ids->begin() + row.offset;
+                    cand_peer_raw[(size_t)k].assign(begin, begin + (*raw_receipt->prefix_lengths)[(size_t)k]);
                 }
+            }
+#endif
+            if(num_local > 0) {
                 const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
                 const mode_b_radius_policy_t rpol = nlr_spec_modeb_sym_step_cache_policy_v<Spec>;
-                const bool use_omp = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
-                                                             (long long)K * nlr_spec_modeb_omp_work_per_active_v<Spec>);
-                if(use_omp) { mode_b_host_tree_ensure_for_host_fallback_if_worth((long)K); }
-                const int omp_chunk = nlr_modeb_omp_chunk(K, MODEB_OMP_CHUNK_RECV);
+                if(!have_raw_valid) {
+                    if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
+                        nlr_prepare_mode_b_particle_shadow<Spec>(K);
+                    }
+                    const bool use_omp = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
+                                                                 (long long)K * nlr_spec_modeb_omp_work_per_active_v<Spec>);
+                    if(use_omp) { mode_b_host_tree_ensure_for_host_fallback_if_worth((long)K); }
+                    const int omp_chunk = nlr_modeb_omp_chunk(K, MODEB_OMP_CHUNK_RECV);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, omp_chunk) if(use_omp)
 #endif
-                for(int k = 0; k < K; k++) {
-                    const auto& active = peer_actives[k];
-                    const double h_q = (double)active.h_search;
-                    if(h_q <= 0) continue;
-                    std::vector<int>& cands = cand_peer_raw[k];
-                    cands.reserve(64);
-                    double pos_arr[3] = {(double)active.pos[0], (double)active.pos[1], (double)active.pos[2]};
-                    if(peer_nnodes[k] > 0) {
-                        mode_b_walk_from_start_nodes_raw(pos_arr, h_q, neighbor_type_mask,
-                                                         Spec::search_mode, rpol,
-                                                         &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
-                                                         peer_nnodes[k], cands, jscale);
-                    } else {
-                        mode_b_local_neighbor_walk_raw(pos_arr, h_q, neighbor_type_mask,
-                                                       Spec::search_mode, rpol, cands, jscale);
+                    for(int k = 0; k < K; k++) {
+                        const auto& active = peer_actives[k];
+                        const double h_q = (double)active.h_search;
+                        if(h_q <= 0) continue;
+                        std::vector<int>& cands = cand_peer_raw[k];
+                        cands.reserve(64);
+                        double pos_arr[3] = {(double)active.pos[0], (double)active.pos[1], (double)active.pos[2]};
+                        if(peer_nnodes[k] > 0) {
+                            mode_b_walk_from_start_nodes_raw(pos_arr, h_q, neighbor_type_mask,
+                                                             Spec::search_mode, rpol,
+                                                             &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
+                                                             peer_nnodes[k], cands, jscale);
+                        } else {
+                            mode_b_local_neighbor_walk_raw(pos_arr, h_q, neighbor_type_mask,
+                                                           Spec::search_mode, rpol, cands, jscale);
+                        }
                     }
                 }
                 size_t total_raw = 0;
@@ -4588,7 +4725,7 @@ struct NlrPeerAnswerHostWalk {
                     raw_off[(size_t)k + 1u] = (int)total_raw;
                 }
                 const size_t min_raw = nlr_spec_modeb_fused_min_raw<Spec>();
-                if(count_ok && total_raw >= min_raw) {
+                if(try_fused_peer && count_ok && total_raw >= min_raw) {
                     std::vector<int> raw(total_raw);
                     std::vector<ModeBDeviceQuery> q((size_t)K);
                     const bool pack_omp = (K >= 2) &&
@@ -5913,6 +6050,7 @@ static bool mode_b_answer_entry_group(
         s.queries.resize(count); s.true_actives.resize(count); s.discovery.resize(count);
         s.replies.resize(count); s.coverage.resize(count);
         s.nodes.resize(count * NODELISTLENGTH); s.nnodes.resize(count);
+        s.fallback_slots.resize(count); s.fallback_nnodes.assign(count, -1);
         s.keys.assign(count, NlrModeBPeerIterCache::empty_key()); s.pack_rows.assign(count, {});
         s.starts.resize(peers.size() + 1); s.capacities.resize(peers.size());
         s.used.resize(peers.size()); s.builders.resize(peers.size());
@@ -5940,8 +6078,17 @@ static bool mode_b_answer_entry_group(
                    q.coverage_radius < (double)q.active.h_search || q.full_n_nodes <= 0)) {
                     fault("invalid entry owner coverage"); return false;
                 }
+                if(entry) {
+                    if(q.n_nodes > q.full_n_nodes) {fault("entry owner true-h prefix exceeds full nodes"); return false;}
+                    for(int k = 0; k < q.n_nodes; ++k) {
+                        if(q.NodeList[k] != q.full_nodes[k]) {
+                            fault("entry owner true-h nodes are not an envelope prefix"); return false;
+                        }
+                    }
+                }
                 s.pack_rows[row].output_offset = entry ? 0 : -1;
                 s.nnodes[row] = entry ? q.full_n_nodes : q.n_nodes;
+                s.fallback_slots[row] = q.n_nodes;
                 /* Keep original physics snapshots unmodified. Only this double
                  * array carries the advertised envelope into discovery. */
                 s.coverage[row] = entry ? q.coverage_radius : (double)q.active.h_search;
@@ -5955,10 +6102,14 @@ static bool mode_b_answer_entry_group(
             ws.peer_native_staged_ids, ws.peer_native_drift_ids);
         /* Scalar-only groups retain the admitted device pair route as well;
          * reply residency must not send an otherwise native group to the CPU. */
-        bool native_ready = peer_cache && peer_cache->native_owner && ctx.P == P &&
+        const integertime raw_ti = All.Ti_Current;
+        const uint64_t raw_layout = particle_arena::layout_stamp().generation;
+        const bool raw_prepared = peer_cache && peer_cache->native_owner && ctx.P == P &&
             nlr_spec_mode_b_device_eval_allowed<Spec>(ctx) &&
             mode_b_native_prepare_peer<Spec>(*peer_cache, s.discovery, s.nodes, s.nnodes,
-                s.keys, type_mask, false, true, transaction, true, s.coverage.data());
+                s.keys, type_mask, false, true, transaction, true, s.coverage.data(),
+                s.fallback_slots.data(), s.fallback_nnodes.data());
+        bool native_ready = raw_prepared;
         size_t packed_count = 0;
         if(native_ready) {
             for(size_t k = 0; k < count; ++k) {
@@ -5976,8 +6127,9 @@ static bool mode_b_answer_entry_group(
                 packed_count += length;
             }
             for(size_t k = 0; k < count; ++k) {
-                if(s.pack_rows[k].output_offset < 0 && s.queries[k].n_nodes == 0) {
-                    transaction.rows[k].length = 0; // authoritative empty Scalar subset
+                if(s.pack_rows[k].output_offset < 0) {
+                    transaction.rows[k].length = s.fallback_nnodes[k];
+                    transaction.rows[k].filter_query.h_search = (double)s.true_actives[k].h_search;
                 }
             }
             try {
@@ -6065,7 +6217,12 @@ static bool mode_b_answer_entry_group(
              * native or reinterpret already published results. */
             if(!native_done) {transaction.rollback();}
         }
-        if(!native_done) {
+        if(!native_done && raw_prepared) {
+            const ModeBBorrowedRawReceipt<Spec> raw{&transaction.rows, &transaction.staged_ids,
+                &s.fallback_nnodes, s.true_actives.data(), &s.coverage, raw_ti, raw_layout};
+            NlrPeerAnswerHostWalk<Spec>::answer(ctx, cs, s.true_actives, s.nodes, s.fallback_slots,
+                type_mask, s.replies, nullptr, nullptr, false, false, nullptr, &raw);
+        } else if(!native_done) {
             s.fallback_actives.clear(); s.fallback_nodes.clear(); s.fallback_nnodes.clear(); s.fallback_slots.clear();
             for(size_t k = 0; k < count; ++k) {
                 const auto &q = s.queries[k];

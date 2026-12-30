@@ -448,6 +448,8 @@ void mode_b_walk_from_start_nodes(const double pos[3],
  * retain the original refreshing shadow pre-prune policy. */
 enum class ModeBRawShadowPolicy { RefreshExisting, IgnoreForConservativeRaw };
 
+/* Optional prefix length is relative to the appended row. It is valid only
+ * after every start node was traversed; size_t(-1) denotes incomplete input. */
 void mode_b_walk_from_start_nodes_raw(const double pos[3],
                                       double h_q,
                                       unsigned int type_mask,
@@ -457,7 +459,8 @@ void mode_b_walk_from_start_nodes_raw(const double pos[3],
                                       int n_nodes,
                                       std::vector<int>& out,
                                       double j_reach_scale = 1.0,
-                                      ModeBRawShadowPolicy shadow_policy = ModeBRawShadowPolicy::RefreshExisting);
+                                      ModeBRawShadowPolicy shadow_policy = ModeBRawShadowPolicy::RefreshExisting,
+                                      int prefix_nodes = 0, size_t *prefix_length = nullptr);
 
 /* Minimum raw-candidate count to enter mode_b_gpu_filter_drift_filter():
  * 1024 on discrete-HBM GPUs (where host drift+filter pays cross-interconnect

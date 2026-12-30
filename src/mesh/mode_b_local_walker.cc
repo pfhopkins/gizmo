@@ -1940,24 +1940,33 @@ void mode_b_walk_from_start_nodes_raw(const double pos[3],
                                       const int *node_list,
                                       int n_nodes,
                                       std::vector<int>& out,
-                                      double j_reach_scale, ModeBRawShadowPolicy shadow_policy)
+                                      double j_reach_scale, ModeBRawShadowPolicy shadow_policy,
+                                      int prefix_nodes, size_t *prefix_length)
 {
+    if(prefix_length) {*prefix_length = size_t(-1);}
+    if(prefix_length && (prefix_nodes < 0 || prefix_nodes > n_nodes)) {return;}
+    if(prefix_length && n_nodes == 0) {*prefix_length = 0; return;}
     if(All.TreeNodeIndexBase <= 0 || Nodes == NULL || Nextnode == NULL) return;
+    const size_t row_begin = out.size();
+    size_t prefix_count = 0;
+    bool complete = true;
     const int tree_base = All.TreeNodeIndexBase;
     const int foreign_start = tree_base + MaxNodes;
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
     const bool sparse_soa = !hv && gpu_gravity_tree_host_aos_stale();
     for(int k = 0; k < n_nodes; k++) {
         const int nl = node_list[k];
-        if(nl < 0) break;
-        if(nl < tree_base || nl >= foreign_start) continue;
+        if(nl < 0) {complete = false; break;}
+        if(nl < tree_base || nl >= foreign_start) {complete = false; continue;}
         const int nl_off = nl - tree_base;
-        if(nl_off >= Numnodestree) {continue;}
+        if(nl_off >= Numnodestree) {complete = false; continue;}
         const int start = hv ? hv->nodes[nl_off].nextnode
             : sparse_soa ? gpu_gravity_tree_soa()->nextnode[nl_off] : Nodes[nl].u.d.nextnode;
         mode_b_walk_impl(pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
                          start, true, &out, nullptr, nullptr, true, shadow_policy);
+        if(prefix_length && k + 1 == prefix_nodes) {prefix_count = out.size() - row_begin;}
     }
+    if(prefix_length && complete) {*prefix_length = prefix_count;}
 }
 
 int mode_b_oneway_node_overlaps_query(const double pos[3], double h_q, int node_no)
