@@ -1424,6 +1424,7 @@ struct DeviceRegionImpl {
     bool inflight = false, poisoned = false, captured = false, leased = false, prepared = false;
     DeviceNativeView target{};
     RegionTag capture_tag{}, pending_capture_tag{};
+    DeviceNativeControl capture_native{}, pending_capture_native{};
     DeviceRegionStatus last{}, capture_summary{};
     DeviceRegionCode host_failure = DeviceRegionCode::Ready;
     RegionBuffer<unsigned char> particle_image, cell_image, valid;
@@ -1998,6 +1999,7 @@ DeviceRegionCode DeviceRegionSnapshot::poll(DeviceRegionStatus &status)
             if(region->captured) {
                 region->capture_summary = region->last;
                 region->capture_tag = region->pending_capture_tag;
+                region->capture_native = region->pending_capture_native;
             }
         } else if(region->last.stage == DeviceRegionStage::Prepare) {region->prepared = region->last.faults == 0;}
     }
@@ -2014,7 +2016,8 @@ DeviceRegionImage DeviceRegionSnapshot::image() const
     return {region->particle_image.data(), region->cell_image.data(), region->tokens.data(), region->scheduler.data(),
         region->fields.data(), region->extents.data(), region->capture_summary.members, region->capture_summary.gas_count,
         region->layout.field_count, region->layout.extent_count, region->capture_summary.generation,
-        region->layout.schema, region->layout.source_identity};
+        region->layout.schema, region->layout.source_identity, region->capture_claims.data(),
+        region->capture_native, region->capture_summary.members != 0};
 }
 DeviceRegionCode DeviceRegionSnapshot::retain_image()
 {
@@ -2061,6 +2064,7 @@ DeviceRegionCode capture_device(DeviceExecutionRef execution, DeviceMemberReques
     const uint64_t generation = ++snapshot.capture_generation_;
     region->count = request.count; region->captured = false;
     region->capture_tag = {}; region->pending_capture_tag = {};
+    region->capture_native = {}; region->pending_capture_native = {};
     region->last = {generation, 0, request.count, 0, DeviceRegionStage::Capture};
     region->host_failure = DeviceRegionCode::Ready;
     if(!request.count) {
@@ -2074,6 +2078,7 @@ DeviceRegionCode capture_device(DeviceExecutionRef execution, DeviceMemberReques
         region->host_failure = auth == DeviceRegionCode::Ready ? DeviceRegionCode::Stale : auth;
         return region->host_failure;
     }
+    region->pending_capture_native = native.expected;
     return enqueue_region(*region, [&] {
     begin_region(*region, DeviceRegionStage::Capture, generation, request.count);
     const auto scheduler = region->scheduler;
@@ -2120,7 +2125,9 @@ DeviceRegionCode prepare_restore_device(DeviceExecutionRef execution, DeviceMemb
 {
     auto *region = static_cast<DeviceRegionImpl *>(snapshot.impl_);
     if(!region) {return DeviceRegionCode::NeedsPreparation;}
-    if(region->inflight || region->leased || region->observations || plan.snapshot_) {return DeviceRegionCode::Busy;}
+    // Restore preparation changes only target claims/rows and private work
+    // buffers. Detached capture readers may remain pinned through landing.
+    if(region->inflight || region->leased || plan.snapshot_) {return DeviceRegionCode::Busy;}
     if(region->poisoned) {return DeviceRegionCode::IntegrityFault;}
     if(!region->same_execution(execution)) {return DeviceRegionCode::NeedsPreparation;}
     if(!region->captured || request.count != region->capture_summary.members || (request.count && !request.rows)) {
@@ -2191,6 +2198,351 @@ DeviceRegionCode restore_device(DeviceExecutionRef execution, DeviceRestorePlan 
     // Enqueue success is NOT apply success. Engine 2 must consume this pinned
     // final status after native completion and before its EXISTING outcome vote.
     });
+}
+
+namespace {
+using SelectedControl = Kokkos::View<DeviceSelectedControl, RegionMemory>;
+using SelectedStatus = Kokkos::View<DeviceSelectedStatus, RegionMemory>;
+using SelectedPinnedStatus = Kokkos::View<DeviceSelectedStatus, GIZMO_KOKKOS_PINNED_HOST_SPACE>;
+enum class SelectedWork { None, Build, Release };
+struct SelectedImpl {
+    RegionExec exec;
+    RegionBuffer<size_t> token_index, row_index;
+    SelectedControl control;
+    SelectedStatus status;
+    SelectedPinnedStatus host_status;
+    DeviceSelectedMemory bytes{};
+    DeviceSelectedControl expected{};
+    DeviceSelectedStatus last{};
+    DeviceRegionSnapshot *source = nullptr;
+    size_t pins = 0;
+    bool inflight = false, ready = false, poisoned = false, event_created = false;
+    SelectedWork work = SelectedWork::None;
+    GizmoGpuEvent completion;
+    explicit SelectedImpl(const RegionExec &instance) : exec(instance) {}
+    ~SelectedImpl() {if(event_created) {completion.destroy();}}
+    bool same_execution(DeviceExecutionRef ref) const
+    {const auto *instance = region_execution(ref); return instance && instance->impl_instance_id() == exec.impl_instance_id();}
+};
+bool selected_buckets(size_t count, size_t &out)
+{
+    out = count ? region_hash_capacity(count) : 0;
+    return !count || out != 0;
+}
+auto selected_range(const RegionExec &exec, size_t count)
+{
+    return Kokkos::Experimental::require(RegionRange(exec, 0, count, Kokkos::ChunkSize(1)),
+        Kokkos::Experimental::WorkItemProperty::HintLightWeight);
+}
+struct SelectedClear {
+    SelectedControl control;
+    SelectedStatus status;
+    RegionBuffer<size_t> tokens, rows;
+    DeviceSelectedControl image;
+    DeviceNativeView empty_native{};
+    KOKKOS_INLINE_FUNCTION void operator()(size_t i) const
+    {
+        if(i < image.buckets) {
+            tokens(i) = 0;
+            rows(i) = 0;
+        }
+        if(!i) {
+            control() = {};
+            status() = {image.generation, image.capture_generation, 0, image.members, false};
+            if(!image.members && image.capture_native_valid) {
+                const auto &native = empty_native.expected;
+                constexpr uint64_t compiled = region_layout_fingerprint();
+                if(!device_native_current(empty_native) || !native.layout_epoch || !native.placement_epoch ||
+                   !native.owner_epoch || native.layout_fingerprint != compiled ||
+                   native.particle_stride != sizeof(particle_data) || native.cell_stride != sizeof(gas_cell_data) ||
+                   (native.num_owned && !native.particles) || (native.cell_slots && !native.cells)) {
+                    status().faults = selected_bad_source;
+                }
+            }
+        }
+    }
+};
+struct SelectedBuild {
+    SelectedStatus status;
+    RegionBuffer<size_t> tokens, rows;
+    DeviceSelectedControl image;
+    KOKKOS_INLINE_FUNCTION void operator()(size_t i) const
+    {
+        if(i >= image.members) {return;}
+        const auto &claim = image.capture_claims[i];
+        const size_t row = image.scheduler[i].row;
+        if(!claim.handle || !claim.version || !claim.token.incarnation || !claim.token.serial) {
+            Kokkos::atomic_fetch_or(&status().faults, selected_bad_owner); return;
+        }
+        if(row >= image.capture_native.num_owned) {
+            Kokkos::atomic_fetch_or(&status().faults, selected_bad_row); return;
+        }
+        size_t slot = selected_token_hash(claim.token) & (image.buckets - 1);
+        bool token_done = false, row_done = false;
+        for(size_t visited = 0; visited < image.buckets; ++visited) {
+            const size_t prior = Kokkos::atomic_compare_exchange(&tokens(slot), size_t(0), i + 1);
+            if(!prior) {token_done = true; break;}
+            if(prior > image.members || device_token_equal(image.capture_claims[prior - 1].token, claim.token)) {
+                Kokkos::atomic_fetch_or(&status().faults, selected_duplicate_token); token_done = true; break;
+            }
+            slot = (slot + 1) & (image.buckets - 1);
+        }
+        slot = device_owner_hash(row) & (image.buckets - 1);
+        for(size_t visited = 0; visited < image.buckets; ++visited) {
+            const size_t prior = Kokkos::atomic_compare_exchange(&rows(slot), size_t(0), i + 1);
+            if(!prior) {row_done = true; break;}
+            if(prior > image.members || image.scheduler[prior - 1].row == row) {
+                Kokkos::atomic_fetch_or(&status().faults, selected_duplicate_row); row_done = true; break;
+            }
+            slot = (slot + 1) & (image.buckets - 1);
+        }
+        if(!token_done || !row_done) {Kokkos::atomic_fetch_or(&status().faults, selected_bad_owner);}
+    }
+};
+struct SelectedFinish {
+    SelectedControl control;
+    SelectedStatus status;
+    DeviceSelectedControl image;
+    bool release = false;
+    DeviceNativeView empty_native{};
+    KOKKOS_INLINE_FUNCTION void operator()(size_t) const
+    {
+        if(release) {
+            control() = {};
+            status() = {image.generation, image.capture_generation, 0, 0, true};
+        } else {
+            if(!image.members && image.capture_native_valid && !device_native_current(empty_native)) {
+                status().faults |= selected_bad_source;
+            }
+            auto published = image;
+            published.flags = status().faults ? 0 : 1;
+            control() = published;
+            status().complete = true;
+        }
+    }
+};
+[[noreturn]] void selected_integrity_failure(SelectedImpl &set, const char *reason)
+{
+    set.poisoned = true;
+    // Same mid-protocol OWN-GPU failure policy as registry region operations.
+    // No allocator or ordinary preparation failure is routed through this path.
+    gizmo_fatal_hard_exit_reviewed(90009007, reason, __FILE__, __LINE__, __func__);
+    std::terminate();
+}
+DeviceRegionCode selected_completion(SelectedImpl &set)
+{
+    try {
+        Kokkos::deep_copy(set.exec, set.host_status, set.status);
+        if(set.completion.record(set.exec)) {selected_integrity_failure(set, "registry selected-set own completion record failed");}
+    } catch(...) {selected_integrity_failure(set, "registry selected-set own status transfer failed");}
+    return DeviceRegionCode::Pending;
+}
+} // namespace
+
+bool device_selected_memory(size_t capacity, DeviceSelectedMemory &out)
+{
+    out = {};
+    DeviceSelectedMemory next{}; next.capacity = capacity;
+    if(!selected_buckets(capacity, next.hash_slots) || next.hash_slots > size_t(-1) / (2 * sizeof(size_t))) {return false;}
+    next.index_bytes = 2 * next.hash_slots * sizeof(size_t);
+    if(next.index_bytes > size_t(-1) - sizeof(DeviceSelectedControl) - sizeof(DeviceSelectedStatus)) {return false;}
+    next.backend_bytes = next.index_bytes + sizeof(DeviceSelectedControl) + sizeof(DeviceSelectedStatus);
+    next.pinned_bytes = sizeof(DeviceSelectedStatus);
+    next.host_control_bytes = sizeof(SelectedImpl);
+    out = next; return true;
+}
+DeviceSelectedMemory DeviceSelectedSet::memory() const
+{
+    const auto *set = static_cast<const SelectedImpl *>(impl_);
+    if(!set) {return {};}
+    return set->bytes;
+}
+DeviceRegionCode DeviceSelectedSet::reserve(DeviceExecutionRef ref, size_t capacity)
+{
+    auto *old = static_cast<SelectedImpl *>(impl_);
+    if(old && old->poisoned) {return DeviceRegionCode::IntegrityFault;}
+    if(old && (old->source || old->inflight || old->pins)) {return DeviceRegionCode::Busy;}
+    const auto *instance = region_execution(ref);
+    if(!instance || !Kokkos::is_initialized() || Kokkos::is_finalized()) {return DeviceRegionCode::Invalid;}
+    if(old && old->same_execution(ref) && capacity <= old->bytes.capacity) {return DeviceRegionCode::Ready;}
+    DeviceSelectedMemory bytes{};
+    if(!device_selected_memory(capacity, bytes)) {return DeviceRegionCode::NeedsPreparation;}
+    size_t host = bytes.host_control_bytes;
+    if(bytes.pinned_bytes > size_t(-1) - host) {return DeviceRegionCode::NeedsPreparation;}
+    host += bytes.pinned_bytes;
+    size_t device = bytes.backend_bytes;
+    if constexpr(std::is_same_v<RegionMemory, Kokkos::HostSpace>) {
+        if(device > size_t(-1) - host) {return DeviceRegionCode::NeedsPreparation;}
+        host += device; device = 0;
+    }
+    // Old reservation remains live and already reduces actual free headroom.
+    if(!gizmo_tree_speculative_grow_fits(host, device)) {return DeviceRegionCode::NeedsPreparation;}
+    SelectedImpl *next = nullptr;
+    bool submitted = false;
+    try {
+        next = new SelectedImpl(*instance); next->bytes = bytes;
+        next->token_index = RegionBuffer<size_t>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlss_tokens"), bytes.hash_slots);
+        next->row_index = RegionBuffer<size_t>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlss_rows"), bytes.hash_slots);
+        next->control = SelectedControl(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlss_control"));
+        next->status = SelectedStatus(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlss_status"));
+        next->host_status = SelectedPinnedStatus(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlss_host"));
+        if(next->completion.create()) {delete next; return DeviceRegionCode::NeedsPreparation;}
+        next->event_created = true;
+        // Warm exact dispatch primitives on an empty detached descriptor. No
+        // image/native data are read; the explicit startup/idle fence is charged.
+        submitted = true;
+        Kokkos::parallel_for("mlss_clear", selected_range(next->exec, 1), SelectedClear{next->control, next->status, next->token_index, next->row_index, {}});
+        Kokkos::parallel_for("mlss_build", selected_range(next->exec, 1), SelectedBuild{next->status, next->token_index, next->row_index, {}});
+        Kokkos::parallel_for("mlss_finish", selected_range(next->exec, 1), SelectedFinish{next->control, next->status, {}});
+        if(next->completion.record(next->exec)) {throw std::runtime_error("selected preparation event record failed");}
+        next->exec.fence("mlss_prep");
+    } catch(...) {
+        if(next) {
+            if(submitted) {
+                try {next->exec.fence("mlss_fail");}
+                catch(...) {selected_integrity_failure(*next, "registry selected-set private idle preparation could not drain");}
+            }
+            delete next;
+        }
+        return DeviceRegionCode::NeedsPreparation;
+    }
+    next->last.complete = true;
+    impl_ = next; delete old;
+    return DeviceRegionCode::Ready;
+}
+DeviceRegionCode DeviceSelectedSet::build(DeviceExecutionRef ref, DeviceRegionSnapshot &source, DeviceNativeView empty_native)
+{
+    auto *set = static_cast<SelectedImpl *>(impl_);
+    if(!set) {return DeviceRegionCode::NeedsPreparation;}
+    if(set->poisoned) {return DeviceRegionCode::IntegrityFault;}
+    if(set->source || set->inflight || set->pins) {return DeviceRegionCode::Busy;}
+    if(!set->same_execution(ref)) {return DeviceRegionCode::Invalid;}
+    if(generation_ == UINT64_MAX) {return DeviceRegionCode::Exhausted;}
+    const auto retained = source.retain_image();
+    if(retained != DeviceRegionCode::Ready) {return retained;}
+    const auto image = source.image();
+    size_t buckets = 0;
+    DeviceRegionCode rejected = DeviceRegionCode::Ready;
+    if(image.count > set->bytes.capacity || !selected_buckets(image.count, buckets)) {rejected = DeviceRegionCode::NeedsPreparation;}
+    else if(!image.generation || (image.count && (!image.capture_claims || !image.scheduler ||
+        !image.capture_native_valid || !native_identity_domain_valid(image.capture_native.identity_source) ||
+        image.count > image.capture_native.num_owned || image.schema != image.capture_native.schema ||
+        image.source_identity != image.capture_native.source_identity))) {rejected = DeviceRegionCode::Invalid;}
+    else if(!image.count && empty_native.control &&
+        (empty_native.expected.schema != image.schema || empty_native.expected.source_identity != image.source_identity)) {
+        rejected = DeviceRegionCode::Invalid;
+    }
+    if(rejected != DeviceRegionCode::Ready) {
+        // No payload reader escaped or device work was submitted. The retained
+        // instance's last OBSERVED completion is sufficient for this empty use.
+        const auto released = source.release_image(set->completion);
+        if(released != DeviceRegionCode::Ready) {
+            set->source = &source;
+            selected_integrity_failure(*set, "registry selected-set retained idle completion was lost");
+        }
+        return rejected;
+    }
+    auto &expected = set->expected;
+    expected = {image.capture_claims, image.scheduler, set->token_index.data(), set->row_index.data(),
+        image.count, buckets, ++generation_, image.generation, image.capture_native, 1, image.capture_native_valid};
+    if(!image.count && empty_native.control) {
+        expected.capture_native = empty_native.expected;
+        expected.capture_native_valid = true; // not exposed until GPU validation and OWN completion
+    }
+    set->source = &source; set->ready = false; set->work = SelectedWork::Build; set->inflight = true;
+    set->last = {generation_, image.generation, 0, image.count, false};
+    try {
+        Kokkos::parallel_for("mlss_clear", selected_range(set->exec, std::max(size_t(1), buckets)), SelectedClear{set->control, set->status, set->token_index, set->row_index, expected, image.count ? DeviceNativeView{} : empty_native});
+        Kokkos::parallel_for("mlss_build", selected_range(set->exec, std::max(size_t(1), image.count)), SelectedBuild{set->status, set->token_index, set->row_index, expected});
+        Kokkos::parallel_for("mlss_finish", selected_range(set->exec, 1), SelectedFinish{set->control, set->status, expected, false, image.count ? DeviceNativeView{} : empty_native});
+        return selected_completion(*set);
+    } catch(...) {selected_integrity_failure(*set, "registry selected-set partial build enqueue failed");}
+}
+DeviceRegionCode DeviceSelectedSet::poll(DeviceSelectedStatus &out)
+{
+    out = {};
+    auto *set = static_cast<SelectedImpl *>(impl_);
+    if(!set) {return DeviceRegionCode::NeedsPreparation;}
+    if(set->poisoned) {out = set->last; return DeviceRegionCode::IntegrityFault;}
+    if(set->inflight) {
+        const int event = set->completion.query();
+        if(event == GIZMO_GPU_EVENT_NOT_READY) {return DeviceRegionCode::Pending;}
+        if(event != GIZMO_GPU_EVENT_COMPLETE) {selected_integrity_failure(*set, "registry selected-set own completion query failed");}
+        const auto status = set->host_status();
+        if(!status.complete || status.generation != set->expected.generation ||
+           status.capture_generation != set->expected.capture_generation ||
+           status.members != (set->work == SelectedWork::Build ? set->expected.members : 0)) {
+            selected_integrity_failure(*set, "registry selected-set own completion receipt mismatch");
+        }
+        set->last = status; set->inflight = false;
+        if(set->work == SelectedWork::Build) {set->ready = !status.faults;}
+        else {
+            if(set->source->release_image(set->completion) != DeviceRegionCode::Ready) {
+                selected_integrity_failure(*set, "registry selected-set source pin release lost own completion");
+            }
+            set->source = nullptr; set->expected = {}; set->ready = false;
+        }
+        set->work = SelectedWork::None;
+    }
+    out = set->last;
+    return out.faults ? DeviceRegionCode::Invalid : DeviceRegionCode::Ready;
+}
+DeviceRegionCode DeviceSelectedSet::acquire(DeviceSelectedLease &lease)
+{
+    auto *set = static_cast<SelectedImpl *>(impl_);
+    if(!set) {return DeviceRegionCode::NeedsPreparation;}
+    if(set->poisoned) {return DeviceRegionCode::IntegrityFault;}
+    if(set->inflight || lease.set_) {return DeviceRegionCode::Busy;}
+    if(!set->ready || !set->source) {return DeviceRegionCode::NeedsPreparation;}
+    if(set->pins == size_t(-1)) {return DeviceRegionCode::Exhausted;}
+    ++set->pins; lease.set_ = this; lease.generation_ = set->expected.generation;
+    return DeviceRegionCode::Ready;
+}
+DeviceSelectedView DeviceSelectedLease::view() const
+{
+    const auto *set = set_ ? static_cast<const SelectedImpl *>(set_->impl_) : nullptr;
+    if(!set || set->poisoned || set->inflight || !set->ready || generation_ != set->expected.generation) {return {};}
+    return {set->control.data(), set->expected};
+}
+DeviceRegionCode DeviceSelectedLease::release(const GizmoGpuEvent &completed)
+{
+    if(!set_) {return DeviceRegionCode::Ready;}
+    auto *set = static_cast<SelectedImpl *>(set_->impl_);
+    if(set->poisoned) {return DeviceRegionCode::IntegrityFault;}
+    if(!set->pins || generation_ != set->expected.generation) {return DeviceRegionCode::Invalid;}
+    const int event = completed.query();
+    if(event == GIZMO_GPU_EVENT_NOT_READY) {return DeviceRegionCode::Pending;}
+    if(event != GIZMO_GPU_EVENT_COMPLETE) {return DeviceRegionCode::IntegrityFault;} // caller event may be retried
+    --set->pins; set_ = nullptr; generation_ = 0; return DeviceRegionCode::Ready;
+}
+DeviceSelectedLease::~DeviceSelectedLease()
+{if(set_) {std::terminate();}}
+DeviceRegionCode DeviceSelectedSet::release()
+{
+    auto *set = static_cast<SelectedImpl *>(impl_);
+    if(!set) {return DeviceRegionCode::Ready;}
+    if(set->poisoned) {return DeviceRegionCode::IntegrityFault;}
+    if(set->pins) {return DeviceRegionCode::Busy;}
+    if(set->inflight) {return DeviceRegionCode::Pending;}
+    if(!set->source) {return DeviceRegionCode::Ready;}
+    set->ready = false; set->work = SelectedWork::Release; set->inflight = true;
+    try {
+        Kokkos::parallel_for("mlss_close", selected_range(set->exec, 1), SelectedFinish{set->control, set->status, set->expected, true});
+        return selected_completion(*set);
+    } catch(...) {selected_integrity_failure(*set, "registry selected-set partial revoke enqueue failed");}
+}
+DeviceRegionCode DeviceSelectedSet::reclaim()
+{
+    auto *set = static_cast<SelectedImpl *>(impl_);
+    if(!set) {return DeviceRegionCode::Ready;}
+    if(set->poisoned) {return DeviceRegionCode::IntegrityFault;}
+    if(set->source || set->inflight || set->pins) {return DeviceRegionCode::Busy;}
+    if(!Kokkos::is_initialized() || Kokkos::is_finalized()) {return DeviceRegionCode::Invalid;}
+    delete set; impl_ = nullptr; return DeviceRegionCode::Ready;
+}
+DeviceSelectedSet::~DeviceSelectedSet()
+{
+    if(reclaim() != DeviceRegionCode::Ready) {std::terminate();}
 }
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS

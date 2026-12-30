@@ -307,6 +307,8 @@ struct DeviceNativeControl {
     size_t marker_stride = 0;
     const DeviceOwnerSlot *owner_slots = nullptr;
     size_t owner_capacity = 0; // native power-of-two open-addressed handle table
+    // Nonreused publication sequence per source: any row/owner remap advances
+    // layout_epoch. Source identities cannot be recycled while captures remain.
     uint64_t layout_epoch = 0, phase = 0, placement_epoch = 0, owner_epoch = 0;
     uint64_t layout_fingerprint = 0, schema = 0, source_identity = 0;
     uint32_t flags = 0;
@@ -489,6 +491,13 @@ struct DeviceRegionImage {
     const DeviceField *fields = nullptr; const size_t *extents = nullptr;
     size_t count = 0, gas_count = 0, field_count = 0, extent_count = 0;
     uint64_t generation = 0, schema = 0, source_identity = 0;
+    const DeviceOwnerClaim *capture_claims = nullptr;
+    // Historical publication, committed with the successful capture. Its
+    // pointer values are comparison metadata only: the image pin protects
+    // detached claims/state, never the native control or its backing storage.
+    // Live access requires an independently authenticated native lease.
+    DeviceNativeControl capture_native{};
+    bool capture_native_valid = false; // logical empty captures have no native publication
 };
 struct DeviceMemberRequest { const size_t *rows = nullptr; const MlParticleKey *keys = nullptr; size_t count = 0; };
 template<class Exec> inline const unsigned char device_execution_type = 0;
@@ -517,6 +526,8 @@ public:
     // DEVICE bytes, never a host Snapshot. Returns empty unless retain_image()
     // has established an observation pin. That pin covers every external reader
     // until release_image receives its recorded native completion event.
+    // Restore preparation/application preserve this detached image; recapture,
+    // reservation replacement and release remain forbidden while it is pinned.
     DeviceRegionImage image() const;
     DeviceRegionCode retain_image();
     DeviceRegionCode release_image(const GizmoGpuEvent &native_reader_completed);
@@ -558,6 +569,175 @@ template<class Exec> DeviceRegionCode prepare_restore_device(const Exec &exec, D
 {return prepare_restore_device(device_execution_ref(exec), members, snapshot, plan);}
 template<class Exec> DeviceRegionCode restore_device(const Exec &exec, DeviceRestorePlan &plan, uint64_t generation, bool yes)
 {return restore_device(device_execution_ref(exec), plan, generation, yes);}
+
+// Immutable selected-image index. Selected/Nonmember refer ONLY to this set,
+// never all enrolled owners. Native read authority is supplied by the caller.
+enum class DeviceSelectedMatch { Nonmember, Selected, StaleProtected, RequiresSource, Invalid };
+struct DeviceSelectedResult {
+    DeviceSelectedMatch match = DeviceSelectedMatch::Invalid;
+    size_t ordinal = size_t(-1);
+};
+struct DeviceSelectedStatus {
+    uint64_t generation = 0, capture_generation = 0, faults = 0;
+    size_t members = 0;
+    bool complete = false;
+};
+constexpr uint64_t selected_bad_owner = 1, selected_duplicate_token = 2,
+    selected_duplicate_row = 4, selected_bad_row = 8, selected_bad_source = 16;
+struct DeviceSelectedMemory {
+    size_t capacity = 0, hash_slots = 0, index_bytes = 0;
+    size_t backend_bytes = 0, pinned_bytes = 0, host_control_bytes = 0;
+    // Requested payload/control storage only; allocator bookkeeping and backend
+    // event-runtime overhead are excluded. Source image storage is charged once
+    // by its snapshot, not duplicated here. Reserve replacement budgets old+new.
+};
+struct DeviceSelectedControl {
+    const DeviceOwnerClaim *capture_claims = nullptr;
+    const DeviceSchedulerRow *scheduler = nullptr;
+    const size_t *token_index = nullptr, *row_index = nullptr;
+    size_t members = 0, buckets = 0;
+    uint64_t generation = 0, capture_generation = 0;
+    DeviceNativeControl capture_native{}; // historical comparison facts ONLY
+    uint32_t flags = 0;
+    bool capture_native_valid = false;
+};
+struct DeviceSelectedView {
+    // Valid ONLY under its live DeviceSelectedLease through the last reader's
+    // actual completion. Keeping a raw view after lease release grants nothing.
+    const DeviceSelectedControl *control = nullptr;
+    DeviceSelectedControl expected{};
+};
+static_assert(std::is_trivially_copyable<DeviceSelectedControl>::value &&
+    std::is_trivially_copyable<DeviceSelectedStatus>::value, "selected device descriptors must be passive");
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define GIZMO_ML_SELECTED_INLINE __host__ __device__ inline
+#else
+#define GIZMO_ML_SELECTED_INLINE inline
+#endif
+GIZMO_ML_SELECTED_INLINE uint64_t selected_token_hash(ml_owner::Token t)
+{return device_owner_hash(t.incarnation) ^ device_owner_hash(t.issuer + 1) ^ device_owner_hash(t.serial + 2);}
+// Exact source/layout compatibility, NOT historical phase/read authority.
+// Hash's inactive NativeRows addresses are intentionally never consulted.
+GIZMO_ML_SELECTED_INLINE bool selected_same_layout(const DeviceNativeControl &a, const DeviceNativeControl &b)
+{
+    if(!native_identity_domain_valid(a.identity_source) || !native_identity_domain_valid(b.identity_source) ||
+       a.source_identity != b.source_identity || a.schema != b.schema || a.layout_fingerprint != b.layout_fingerprint ||
+       a.layout_epoch != b.layout_epoch || a.particles != b.particles || a.cells != b.cells ||
+       a.particle_stride != b.particle_stride || a.cell_stride != b.cell_stride ||
+       a.num_owned != b.num_owned || a.cell_slots != b.cell_slots ||
+       a.identity_source.kind != b.identity_source.kind || a.identity_source.abi != b.identity_source.abi ||
+       a.identity_source.store_incarnation != b.identity_source.store_incarnation) {return false;}
+    return a.identity_source.kind == NativeIdentityKind::NativeRows
+        ? same_native_identity_source(a.identity_source, b.identity_source)
+        : (a.marker_base == b.marker_base && a.marker_stride == b.marker_stride &&
+           a.owner_slots == b.owner_slots && a.owner_capacity == b.owner_capacity);
+}
+GIZMO_ML_SELECTED_INLINE bool selected_view_current(const DeviceSelectedView &view)
+{
+    if(!view.control) {return false;}
+    const auto &a = *view.control, &b = view.expected;
+    return a.flags == 1 && b.flags == 1 && a.generation && a.generation == b.generation &&
+        a.capture_generation == b.capture_generation && a.members == b.members && a.buckets == b.buckets &&
+        a.capture_claims == b.capture_claims && a.scheduler == b.scheduler &&
+        a.token_index == b.token_index && a.row_index == b.row_index &&
+        a.capture_native_valid == b.capture_native_valid &&
+        (!a.capture_native_valid || selected_same_layout(a.capture_native, b.capture_native)) &&
+        (!b.members || (b.capture_claims && b.scheduler && b.token_index && b.row_index &&
+                       b.buckets && !(b.buckets & (b.buckets - 1))));
+}
+GIZMO_ML_SELECTED_INLINE DeviceSelectedResult selected_token_overlap(const DeviceSelectedView &view, ml_owner::Token token)
+{
+    if(!selected_view_current(view)) {return {};}
+    const auto &s = view.expected;
+    if(!s.members) {return {DeviceSelectedMatch::Nonmember, size_t(-1)};}
+    if(!token.incarnation || !token.serial) {return {};}
+    size_t slot = selected_token_hash(token) & (s.buckets - 1);
+    for(size_t visited = 0; visited < s.buckets; ++visited) {
+        const size_t stored = s.token_index[slot];
+        if(!stored) {return {DeviceSelectedMatch::Nonmember, size_t(-1)};}
+        if(stored > s.members) {return {};}
+        const size_t ordinal = stored - 1;
+        if(device_token_equal(s.capture_claims[ordinal].token, token)) {
+            return {DeviceSelectedMatch::Selected, ordinal}; // semantic version deliberately ignored
+        }
+        slot = (slot + 1) & (s.buckets - 1);
+    }
+    return {};
+}
+// Caller holds an actual CURRENT native readable lease through the query.
+// Historical addresses below are equality-only; the image pin never grants it.
+// StaleProtected/RequiresSource/Invalid MUST NOT be interpreted as a row miss.
+GIZMO_ML_SELECTED_INLINE DeviceSelectedResult selected_row_fence(const DeviceSelectedView &view, const DeviceNativeView &current, size_t row)
+{
+    if(!selected_view_current(view)) {return {};}
+    const auto &s = view.expected;
+    if(!s.capture_native_valid || !device_native_current(current) ||
+       !selected_same_layout(s.capture_native, current.expected) || row >= current.expected.num_owned) {
+        return {DeviceSelectedMatch::RequiresSource, size_t(-1)};
+    }
+    if(!s.members) {return {DeviceSelectedMatch::Nonmember, size_t(-1)};}
+    size_t slot = device_owner_hash(row) & (s.buckets - 1);
+    for(size_t visited = 0; visited < s.buckets; ++visited) {
+        const size_t stored = s.row_index[slot];
+        if(!stored) {return {DeviceSelectedMatch::Nonmember, size_t(-1)};}
+        if(stored > s.members) {return {};}
+        const size_t ordinal = stored - 1;
+        if(s.scheduler[ordinal].row == row) {
+            DeviceOwnerClaim claim;
+            const auto &captured = s.capture_claims[ordinal];
+            const bool same = device_native_claim(current, row, claim) && claim.handle == captured.handle &&
+                device_token_equal(claim.token, captured.token) && claim.version == captured.version;
+            return {same ? DeviceSelectedMatch::Selected : DeviceSelectedMatch::StaleProtected, ordinal};
+        }
+        slot = (slot + 1) & (s.buckets - 1);
+    }
+    return {};
+}
+#undef GIZMO_ML_SELECTED_INLINE
+class DeviceSelectedSet;
+class DeviceSelectedLease {
+public:
+    DeviceSelectedLease() = default;
+    ~DeviceSelectedLease();
+    DeviceSelectedLease(const DeviceSelectedLease &) = delete;
+    DeviceSelectedLease &operator=(const DeviceSelectedLease &) = delete;
+    DeviceSelectedView view() const;
+    DeviceRegionCode release(const GizmoGpuEvent &actual_consumer_completion);
+private:
+    DeviceSelectedSet *set_ = nullptr;
+    uint64_t generation_ = 0;
+    friend class DeviceSelectedSet;
+};
+class DeviceSelectedSet {
+public:
+    DeviceSelectedSet() = default;
+    ~DeviceSelectedSet();
+    DeviceSelectedSet(const DeviceSelectedSet &) = delete;
+    DeviceSelectedSet &operator=(const DeviceSelectedSet &) = delete;
+    // Startup/idle only: real headroom, allocation and dispatch prewarm fence.
+    // Replacement preserves old reservation on ordinary preparation failure.
+    DeviceRegionCode reserve(DeviceExecutionRef, size_t capacity);
+    template<class Exec> DeviceRegionCode reserve(const Exec &exec, size_t capacity)
+    {return reserve(device_execution_ref(exec), capacity);}
+    // Optional EMPTY-only source binding is independently authenticated on GPU;
+    // caller keeps its genuine readable lease/control alive through build completion.
+    // Omitted binding leaves empty row queries RequiresSource; token overlap is empty.
+    DeviceRegionCode build(DeviceExecutionRef, DeviceRegionSnapshot &, DeviceNativeView empty_native = {});
+    template<class Exec> DeviceRegionCode build(const Exec &exec, DeviceRegionSnapshot &source, DeviceNativeView empty_native = {})
+    {return build(device_execution_ref(exec), source, empty_native);}
+    DeviceRegionCode poll(DeviceSelectedStatus &);
+    DeviceRegionCode acquire(DeviceSelectedLease &);
+    // Busy while reader pins exist; Pending while build/revoke is unobserved.
+    // Own revoke completion releases the source image pin; backing stays prepared.
+    DeviceRegionCode release();
+    DeviceRegionCode reclaim(); // explicit startup/idle-only frees, no active pin/event
+    DeviceSelectedMemory memory() const;
+private:
+    void *impl_ = nullptr;
+    uint64_t generation_ = 0;
+    friend class DeviceSelectedLease;
+};
+bool device_selected_memory(size_t capacity, DeviceSelectedMemory &);
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
 bool self_test_all(MPI_Comm comm);
