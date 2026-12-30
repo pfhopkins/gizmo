@@ -1092,14 +1092,15 @@ void face_closure_projection_calc(void)
                         const double rz_new = red_glob[0];
                         const double gamma = red_glob[1];
                         if(!isfinite(rz_new) || !isfinite(gamma)) { cg0_breakdown = true; break; }
-                        if(rz_new <= cg0_tol || ((it + 1) % 25 == 0)) {
-                            /* True double-precision residual verification before stopping or every 25 iters: the
-                               single-reduction recurrence drifts from b - Ax, in double precision too. */
+                        if(rz_new <= cg0_tol || ((it + 1) % 25 == 0) || (it + 1 == max_cg0)) {
+                            /* True double-precision residual verification before stopping, every 25 iters, or at the hard cap:
+                               the single-reduction recurrence drifts from b - Ax, in double precision too. */
                             double rz_true = 0.0;
                             if(!phi_refresh_true_double_res(rz_true)) { need_retry = true; break; }
                             if(!isfinite(rz_true)) { cg0_breakdown = true; break; }
                             rz_glob = rz_true;
                             if(rz_true <= cg0_tol) { cg0_converged = true; break; }
+                            if(it + 1 == max_cg0) break;
                             if(!phi_1red_init_dir(delta)) { need_retry = true; break; }
                             continue;
                         }
@@ -1202,8 +1203,8 @@ void face_closure_projection_calc(void)
 #endif
                         cg0_iters = it + 1;
                         if(!isfinite(rz_new_glob)) { cg0_breakdown = true; break; }
-                        if(use_mixed_prec && (rz_new_glob <= cg0_tol || ((it + 1) % 25 == 0))) {
-                            /* True double-precision residual verification before stopping or every 25 iters. */
+                        if(use_mixed_prec && (rz_new_glob <= cg0_tol || ((it + 1) % 25 == 0) || (it + 1 == max_cg0))) {
+                            /* True double-precision residual verification before stopping, every 25 iters, or at the hard cap. */
                             double rz_true = 0.0;
                             if(!phi_refresh_true_double_res(rz_true)) { need_retry = true; break; }
                             if(!isfinite(rz_true)) { cg0_breakdown = true; break; }
@@ -1971,7 +1972,7 @@ void face_closure_projection_calc(void)
                                 step_col[kb] = 0;
                                 continue;
                             }
-                            if(red_glob[kb] <= cg1_tol[kb] || ((it + 1) % 25 == 0)) { /* single-reduction: always against b - Ax */
+                            if(red_glob[kb] <= cg1_tol[kb] || ((it + 1) % 25 == 0) || (it + 1 == max_cg1)) { /* single-reduction: always against b - Ax */
                                 verify_cols[kb] = 1;
                                 need_verify = true;
                             }
@@ -2165,7 +2166,7 @@ void face_closure_projection_calc(void)
                                 step_col[kb] = 0;
                                 continue;
                             }
-                            if(use_mixed_prec && (rz_new_glob[kb] <= cg1_tol[kb] || ((it + 1) % 25 == 0))) {
+                            if(use_mixed_prec && (rz_new_glob[kb] <= cg1_tol[kb] || ((it + 1) % 25 == 0) || (it + 1 == max_cg1))) {
                                 verify_cols[kb] = 1;
                                 need_verify = true;
                             }
@@ -2244,12 +2245,11 @@ void face_closure_projection_calc(void)
                 const bool lam_finite = fc_check_finite_flat(lam_x, n_rows, FC_D2);
                 const bool all_conv = col_converged[0] && col_converged[1] && col_converged[2];
                 const bool any_brk  = col_breakdown[0] || col_breakdown[1] || col_breakdown[2];
-                double cg1_worst = 0.0; /* largest squared residual over tolerance among the columns that did not converge */
+                double cg1_worst = 0.0; /* largest squared residual over tolerance across active/unconverged columns */
                 bool cg1_within_accept = true;
                 for(int kb = 0; kb < FC_D; kb++) {
-                    if(col_converged[kb]) continue;
-                    const double ratio = (cg1_tol[kb] > 0.0) ? rz_glob[kb] / cg1_tol[kb] : HUGE_VAL;
-                    if(!isfinite(ratio) || ratio > FC_CG_ACCEPT_FAC) cg1_within_accept = false;
+                    const double ratio = (cg1_tol[kb] > 0.0) ? rz_glob[kb] / cg1_tol[kb] : (col_converged[kb] ? 0.0 : HUGE_VAL);
+                    if(!col_converged[kb] && (!isfinite(ratio) || ratio > FC_CG_ACCEPT_FAC)) cg1_within_accept = false;
                     if(isfinite(ratio) && ratio > cg1_worst) cg1_worst = ratio;
                 }
                 const bool cg1_accept = lam_finite && !any_brk && !all_conv && cg1_within_accept;

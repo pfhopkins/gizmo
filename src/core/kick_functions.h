@@ -407,37 +407,45 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
 #endif
 #if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
 #ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
-    if(pp[i].Type == 0 && cell[i].dVolumeSync != 0 && (mode == 0 || (regular_closing_kick && timebin_active[pp[i].TimeBin])) && cell[i].Volume_ExplicitInt > 0 && isfinite(cell[i].Volume_ExplicitInt))
+    double dv_sync = 0;
+    if(pp[i].Type == 0 && cell[i].dVolumeSync != 0 && (mode == 0 || (regular_closing_kick && timebin_active[pp[i].TimeBin])))
     {
-        /* what completes an opening half-kick already made: all of it before this cell's volume is synchronised */
-        const double v_sync = cell[i].Volume_ExplicitInt + cell[i].dVolumeSync;
-        if(v_sync > 0.1 * cell[i].Volume_ExplicitInt) {cell[i].Volume_ExplicitInt = v_sync;}
+        /* what completes an opening half-kick already made: combined with dv_kick below before the volume floor so opposing terms cancel and any limiting is counted */
+        dv_sync = cell[i].dVolumeSync;
         cell[i].dVolumeSync = 0;
     }
-#endif
+    if(pp[i].Type == 0 && (cell[i].dVolume != 0 || dv_sync != 0) && cell[i].Volume_ExplicitInt > 0 && isfinite(cell[i].Volume_ExplicitInt))
+#else
     if(pp[i].Type == 0 && cell[i].dVolume != 0 && cell[i].Volume_ExplicitInt > 0 && isfinite(cell[i].Volume_ExplicitInt))
+#endif
     {
         double dv_kick = 0;
-        if(mode != 0)
+        if(cell[i].dVolume != 0)
         {
-            if(regular_closing_kick)
+            if(mode != 0)
             {
+                if(regular_closing_kick)
+                {
 #ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
-                if(timebin_active[pp[i].TimeBin]) {dv_kick = 0.5 * cell[i].dVolume;} /* as for the mass above: the closing half of what each face booked */
+                    if(timebin_active[pp[i].TimeBin]) {dv_kick = 0.5 * cell[i].dVolume;} /* as for the mass above: the closing half of what each face booked */
 #else
-                dv_kick = ((tend - tstart) * unit_integertime_in_physical(i, pp)) * cell[i].DtVolume * All.cf_a3inv;
-                if(dv_kick * cell[i].dVolume < 0) {dv_kick = 0;}
-                if(fabs(dv_kick) > fabs(cell[i].dVolume)) {dv_kick = cell[i].dVolume;}
+                    dv_kick = ((tend - tstart) * unit_integertime_in_physical(i, pp)) * cell[i].DtVolume * All.cf_a3inv;
+                    if(dv_kick * cell[i].dVolume < 0) {dv_kick = 0;}
+                    if(fabs(dv_kick) > fabs(cell[i].dVolume)) {dv_kick = cell[i].dVolume;}
 #endif
-                cell[i].dVolume -= dv_kick;
-            }
-        } else {
-            dv_kick = cell[i].dVolume;
+                    cell[i].dVolume -= dv_kick;
+                }
+            } else {
+                dv_kick = cell[i].dVolume;
 #ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
-            if(All.NumCurrentTiStep == 0) {dv_kick = 0.5 * cell[i].dVolume;} /* the first opening half-kick, as for the mass above */
+                if(All.NumCurrentTiStep == 0) {dv_kick = 0.5 * cell[i].dVolume;} /* the first opening half-kick, as for the mass above */
 #endif
-            cell[i].dVolume = 0;
+                cell[i].dVolume = 0;
+            }
         }
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        dv_kick += dv_sync;
+#endif
         const double v_old = cell[i].Volume_ExplicitInt;
         double v_kicked = v_old + dv_kick;
         if(v_kicked <= 0.1 * v_old) {

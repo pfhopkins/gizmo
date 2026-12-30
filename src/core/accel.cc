@@ -210,6 +210,25 @@ void compute_hydro_densities_and_forces(void)
     }
 }
 
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+/* Repeat only the hydro-force pair loop at t = 0 once timesteps have been assigned, so the first opening half-kick
+   has its booked dMass / dVolume without re-running non-idempotent feedback or radiation injections. */
+void compute_initial_hydro_forces_only(void)
+{
+    if(All.TotN_gas > 0)
+    {
+#ifndef HYDRO_PSEUDOSPECTRAL
+        gizmo_hydro_corridor_decide_mode();
+        gizmo_hydro_corridor_begin();
+        double t_bench_hydro_start = my_second(); double child0_hydro = CPU_ChildCharged;
+        hydro_force();
+        cpu_charge(CPU_HYDCOMPUTE, cpu_minus_children(timediff(t_bench_hydro_start, my_second()), child0_hydro));
+        gizmo_hydro_corridor_end();
+#endif
+    }
+}
+#endif
+
 
 
 #ifdef BOX_SHEARING

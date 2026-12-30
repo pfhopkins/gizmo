@@ -289,6 +289,9 @@ void init(void)
         ketju_init_particle(i);
 #endif
         P[i].Ti_begstep = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        P[i].dt_step_prev = 0;
+#endif
         P[i].Ti_current = (integertime)0;
         P[i].TimeBin = 0;
 #if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
@@ -731,7 +734,7 @@ void init(void)
         CellP[i].DtVolume = 0;
         CellP[i].dVolume = 0;
 #ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
-        CellP[i].dVolumeSync = 0; P[i].dt_step_prev = 0;
+        CellP[i].dVolumeSync = 0;
 #endif
         if((RestartFlag == 2 || RestartFlag == 0) && CellP[i].Density > 0) {
             CellP[i].Volume_ExplicitInt = P[i].Mass / CellP[i].Density;

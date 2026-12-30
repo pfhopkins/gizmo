@@ -4465,6 +4465,9 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
         P[i].Ti_current /= 2;
         host_walk_shadow_update_particle(i);
         P[i].dt_step /= 2;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        P[i].dt_step_prev /= 2;
+#endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
         if(P[i].Type == 0) {
             auto &crossing = CellP[i].CRShock;

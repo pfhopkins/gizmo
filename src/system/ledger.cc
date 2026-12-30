@@ -165,9 +165,14 @@ int ledger_mass_rows(double *val, long long *nonfinite) /* collective; rank 0 ge
         t = omp_get_thread_num();
 #endif
         struct ledger_sum *st = s + (size_t) t * LEDGER_MASS_NROWS;
-        double x[2] = {P[i].Mass, 0}; int r = (P[i].Type == 0) ? 0 : ((P[i].Type == 4) ? 1 : 2), nx = 1;
+        double x[3] = {P[i].Mass, 0, 0}; int r = (P[i].Type == 0) ? 0 : ((P[i].Type == 4) ? 1 : 2), nx = 1;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-        if(P[i].Type == 0) {x[0] = CellP[i].MassTrue; x[1] = CellP[i].dMass; nx = 2;} /* P.Mass is the drifted prediction */
+        if(P[i].Type == 0) {
+            x[0] = CellP[i].MassTrue; x[1] = CellP[i].dMass; nx = 2; /* P.Mass is the drifted prediction */
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+            x[2] = CellP[i].dMassSync; nx = 3;
+#endif
+        }
 #endif
         for(int k = 0; k < nx; k++) {if(isfinite(x[k])) {ledger_add_exact(st + r, x[k]);} else {bad[t]++;}}
 #if LEDGER_MASS_NROWS == 5

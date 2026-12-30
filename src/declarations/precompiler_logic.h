@@ -33,9 +33,6 @@
 #define HYDRO_EXACT_FACE_CLOSURE /* the dual-moment closure is built on the exact zeroth-moment closure */
 #endif
 
-#if defined(HYDRO_TIMEBIN_CONSISTENT_EXCHANGE) && !defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
-#error "HYDRO_TIMEBIN_CONSISTENT_EXCHANGE acts on the pairwise mass (HYDRO_MESHLESS_FINITE_VOLUME) and swept-volume (HYDRO_EXPLICIT_SWEPT_VOLUME) exchange: enable one of them."
-#endif
 #if defined(HYDRO_STENCIL_LIMITER_SIGNED_GATE) && !defined(HYDRO_STENCIL_ONLY_LIMITER)
 #error "HYDRO_STENCIL_LIMITER_SIGNED_GATE extends the smooth-face test of HYDRO_STENCIL_ONLY_LIMITER, which must be enabled as well"
 #endif
@@ -86,6 +83,10 @@
 #else
 #define HYDRO_MESHLESS_FINITE_MASS   /* otherwise default to MFM if nothing is specified */
 #endif
+#endif
+
+#if defined(HYDRO_TIMEBIN_CONSISTENT_EXCHANGE) && !defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+#error "HYDRO_TIMEBIN_CONSISTENT_EXCHANGE acts on the pairwise mass (HYDRO_MESHLESS_FINITE_VOLUME) and swept-volume (HYDRO_EXPLICIT_SWEPT_VOLUME) exchange: enable one of them."
 #endif
 
 /* ----- general relativity (gr/gr.h): Lupi 2023 (GR hydro). The metric is prescribed (no self-gravity) ----- */

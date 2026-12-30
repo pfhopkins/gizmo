@@ -423,6 +423,7 @@ void quadratic_gradient_pair_accumulate(struct quadratic_gradient_sums &S, const
 KOKKOS_INLINE_FUNCTION
 int quadratic_gradient_solve(const struct quadratic_gradient_sums &S, double h_i, double grad[3][3])
 {
+    if(!(h_i > 0)) {return 0;}
     double M[QUADGRAD_NQ][QUADGRAD_NQ], d[QUADGRAD_NQ], y[QUADGRAD_NQ], sol[3][NUMDIMS];
     int m = 0;
     for(int a = 0; a < QUADGRAD_NQ; a++) {for(int e = a; e < QUADGRAD_NQ; e++) {M[a][e] = M[e][a] = S.A[m++];}}

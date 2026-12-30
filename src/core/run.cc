@@ -362,8 +362,8 @@ void run(void)
 
         find_timesteps();		/* find-timesteps */
 #ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
-        /* the first evaluation booked no pairwise exchange (no cell had a timestep yet): repeat it now that each face knows its step, so the first opening half-kick has its half */
-        if(All.NumCurrentTiStep == 0 && RestartFlag != 1) {compute_hydro_densities_and_forces();}
+        /* the first evaluation booked no pairwise exchange (no cell had a timestep yet): repeat hydro_force now that each face knows its step, so the first opening half-kick has its half without re-running feedback/RT injections */
+        if(All.NumCurrentTiStep == 0 && RestartFlag != 1) {compute_initial_hydro_forces_only();}
 #endif
 
         /* Controlled-stop check (Wave-CBE 2026-05-28). find_timesteps()

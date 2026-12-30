@@ -691,7 +691,8 @@ void hydro_accumulate_neighbor(
 #ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
         {
             /* a face whose step has changed: the mass that completes its opening half-kick, booked with the same sharing as dMass (see hydro_timebin_face_sync_halfstep) */
-            const double dt_sync_mass = unit_integertime_in_physical(j, P) * hydro_timebin_face_sync_halfstep(All.Ti_Current, local.Ti_begstep_i, local.dt_step_i, local.dt_step_prev_i, P[j].Ti_begstep, P[j].dt_step, P[j].dt_step_prev);
+            const double unit_ti_i = (local.dt_step_i > 0) ? (local.dt_hydrostep_i / (double)local.dt_step_i) : unit_integertime_in_physical(j, P);
+            const double dt_sync_mass = unit_ti_i * hydro_timebin_face_sync_halfstep(All.Ti_Current, local.Ti_begstep_i, local.dt_step_i, local.dt_step_prev_i, P[j].Ti_begstep, P[j].dt_step, P[j].dt_step_prev);
             if(dt_sync_mass != 0.0) {
                 if(local.dt_hydrostep_i < dt_hydrostep_j_loc) {out.dMassSync += Fluxes.rho * dt_sync_mass;}
                 else if(local.dt_hydrostep_i == dt_hydrostep_j_loc) {out.dMassSync += 0.5 * Fluxes.rho * dt_sync_mass;}
@@ -751,7 +752,8 @@ void hydro_accumulate_neighbor(
 #endif
         sv_in.include_mfm_sm    = HYDRO_SWEPT_VOLUME_INCLUDE_MFM_SM && !Riemann_out.S_M_is_unsigned_wavespeed;
 #ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
-        sv_in.dt_sync = unit_integertime_in_physical(j, P) * hydro_timebin_face_sync_halfstep(All.Ti_Current, local.Ti_begstep_i, local.dt_step_i, local.dt_step_prev_i, P[j].Ti_begstep, P[j].dt_step, P[j].dt_step_prev);
+        const double unit_ti_i_sv = (local.dt_step_i > 0) ? (local.dt_hydrostep_i / (double)local.dt_step_i) : unit_integertime_in_physical(j, P);
+        sv_in.dt_sync = unit_ti_i_sv * hydro_timebin_face_sync_halfstep(All.Ti_Current, local.Ti_begstep_i, local.dt_step_i, local.dt_step_prev_i, P[j].Ti_begstep, P[j].dt_step, P[j].dt_step_prev);
 #endif
         const hydro_swept_volume_pair_out sv_out = hydro_compute_swept_volume_pair(sv_in);
         const double wt_face_sum = sv_out.dt_volume_rate_i;
@@ -875,7 +877,8 @@ void hydro_accumulate_neighbor(
         /* if dt_i > dt_j: j will handle this pair when it's active */
 #ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
         {
-            const double dt_sync_mass = unit_integertime_in_physical(j, P) * hydro_timebin_face_sync_halfstep(All.Ti_Current, local.Ti_begstep_i, local.dt_step_i, local.dt_step_prev_i, P[j].Ti_begstep, P[j].dt_step, P[j].dt_step_prev);
+            const double unit_ti_i = (local.dt_step_i > 0) ? (local.dt_hydrostep_i / (double)local.dt_step_i) : unit_integertime_in_physical(j, P);
+            const double dt_sync_mass = unit_ti_i * hydro_timebin_face_sync_halfstep(All.Ti_Current, local.Ti_begstep_i, local.dt_step_i, local.dt_step_prev_i, P[j].Ti_begstep, P[j].dt_step, P[j].dt_step_prev);
             if(dt_sync_mass != 0.0) {
                 if(local.dt_hydrostep_i < dt_hydrostep_j_loc) {HYDRO_ATOMIC_ADD(&CellP[j].dMassSync, (MyDouble)(-Fluxes.rho * dt_sync_mass));}
                 else if(local.dt_hydrostep_i == dt_hydrostep_j_loc) {HYDRO_ATOMIC_ADD(&CellP[j].dMassSync, (MyDouble)(-0.5 * Fluxes.rho * dt_sync_mass));}
@@ -928,7 +931,8 @@ void hydro_accumulate_neighbor(
 #endif
             sv_in.include_mfm_sm    = HYDRO_SWEPT_VOLUME_INCLUDE_MFM_SM && !Riemann_out.S_M_is_unsigned_wavespeed;
 #ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
-            sv_in.dt_sync = unit_integertime_in_physical(j, P) * hydro_timebin_face_sync_halfstep(All.Ti_Current, local.Ti_begstep_i, local.dt_step_i, local.dt_step_prev_i, P[j].Ti_begstep, P[j].dt_step, P[j].dt_step_prev);
+            const double unit_ti_i_sv = (local.dt_step_i > 0) ? (local.dt_hydrostep_i / (double)local.dt_step_i) : unit_integertime_in_physical(j, P);
+            sv_in.dt_sync = unit_ti_i_sv * hydro_timebin_face_sync_halfstep(All.Ti_Current, local.Ti_begstep_i, local.dt_step_i, local.dt_step_prev_i, P[j].Ti_begstep, P[j].dt_step, P[j].dt_step_prev);
 #endif
             const hydro_swept_volume_pair_out sv_out = hydro_compute_swept_volume_pair(sv_in);
             HYDRO_ATOMIC_ADD(&CellP[j].dVolume, (MyDouble)sv_out.dvolume_j_crossbin);

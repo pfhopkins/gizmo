@@ -982,6 +982,9 @@ bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_tu
                 d_need[j] = 0;
             }
             pp[i].Ti_begstep += pp[i].dt_step;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+            pp[i].dt_step_prev = pp[i].dt_step;
+#endif
             pp[i].dt_step = e.ti;
         });
         Kokkos::parallel_scan("gpu_timestep_compact_events", Kokkos::RangePolicy<>(exec, 0, count),
