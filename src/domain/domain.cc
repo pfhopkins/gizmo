@@ -1135,7 +1135,17 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
      * a bounded interval of decompositions instead of on each one. */
     {
         if(!allow_peano_order_cadence || DomainCallsSincePeanoOrder >= MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS)
-          {particles_ordered = peano_hilbert_order(); DomainCallsSincePeanoOrder = 0;}
+          {
+#ifdef ML_NEURAL_POTENTIAL
+            /* Pure-CPU Peano-Hilbert ordering window (strictly AFTER gpu_domain_first_bad_type()
+             * and BEFORE force_treeallocate()): close the preceding domain_decompose() window
+             * and dispatch a fresh idle-GPU quantum across the host sort/reorder phase. */
+            ml_engine_idle_window_end(ML_IDLE_PHASE_DOMAIN);
+            ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_DOMAIN);
+            ml_engine_idle_window_begin(ML_IDLE_PHASE_DOMAIN);
+#endif
+            particles_ordered = peano_hilbert_order(); DomainCallsSincePeanoOrder = 0;
+          }
         else
           {DomainCallsSincePeanoOrder++;}
     }

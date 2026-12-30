@@ -295,6 +295,7 @@ static double g_phase_dur_ms[ML_IDLE_N_PHASES][ML_PHASE_HIST] = {{0}};
 static int    g_phase_dur_cnt[ML_IDLE_N_PHASES] = {0};
 static double g_phase_cap_ms[ML_IDLE_N_PHASES] = {0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10};
 static int    g_phase_clean_streak[ML_IDLE_N_PHASES] = {0};
+static int    g_phase_quiet_streak[ML_IDLE_N_PHASES] = {0};
 static int    g_phase_overrun_cooldown[ML_IDLE_N_PHASES] = {0};
 static int    g_phase_overrun_backoff[ML_IDLE_N_PHASES] = {0};
 static double g_phase_overrun_cap_ms[ML_IDLE_N_PHASES] = {0.0};
@@ -424,17 +425,20 @@ static inline double ml_phase_max_cap_ms(int phase_id)
 {
     /* Adaptive ceiling (always further clamped by 0.25 * measured p10 idle duration and halved
      * immediately with exponential backoff on any real window overrun):
-     * - DOMAIN, TREEWAIT, NLR_WAIT, COOLING, GHOST: 16.0 ms ceiling (matched to <= 32 schema
-     *   steps / <= 160 kernel launches per dispatch; reached when measured p10 >= 64 ms).
+     * - DOMAIN, COOLING, GHOST: 16.0 ms ceiling (matched to <= 32 schema steps per dispatch).
      * - TREEBUILD: conservative 4.0 ms ceiling (brackets leaf-chain cleanup on bucketed builds).
+     * - TREEWAIT, NLR_WAIT: 2.0 ms ceiling for bimodal MPI wait loops so rare long waits cannot
+     *   launch multi-millisecond quanta that overrun subsequent short waits.
      * - TIMESTEP/EXPLICIT: locked at 0.10 ms because helper call sites lack paired window ends. */
     if(phase_id == ML_IDLE_PHASE_DOMAIN ||
-       phase_id == ML_IDLE_PHASE_TREEWAIT || phase_id == ML_IDLE_PHASE_NLR_WAIT ||
        phase_id == ML_IDLE_PHASE_COOLING || phase_id == ML_IDLE_PHASE_GHOST) {
         return 16.00;
     }
     if(phase_id == ML_IDLE_PHASE_TREEBUILD) {
         return 4.00;
+    }
+    if(phase_id == ML_IDLE_PHASE_TREEWAIT || phase_id == ML_IDLE_PHASE_NLR_WAIT) {
+        return 2.00;
     }
     return 0.10;
 }
@@ -603,6 +607,7 @@ void ml_engine_release_device_pools(void)
             g_phase_dur_cnt[p] = 0;
             g_phase_cap_ms[p] = 0.10;
             g_phase_clean_streak[p] = 0;
+            g_phase_quiet_streak[p] = 0;
             g_phase_overrun_cooldown[p] = 0;
             g_phase_overrun_backoff[p] = 0;
             g_phase_overrun_cap_ms[p] = 0.0;
@@ -823,6 +828,7 @@ void ml_engine_idle_window_end(int phase_id)
                         : rec_cap;
                     g_phase_cap_ms[phase_id] = std::max(0.10, 0.50 * rec_cap);
                     g_phase_clean_streak[phase_id] = 0;
+                    g_phase_quiet_streak[phase_id] = 0;
                     const int next_bo = (g_phase_overrun_backoff[phase_id] > 0)
                                       ? std::min(64, 2 * g_phase_overrun_backoff[phase_id]) : 4;
                     g_phase_overrun_backoff[phase_id]  = next_bo;
@@ -830,7 +836,9 @@ void ml_engine_idle_window_end(int phase_id)
                 }
             } else {
                 g_phase_clean_streak[phase_id]++;
-                /* Count down overrun cooldown ONLY on windows that actually launched and finished cleanly. */
+                g_phase_quiet_streak[phase_id] = 0;
+                /* Clean launched completion counts down overrun cooldown (see also the quiet
+                 * long-window recovery branch below when cap falls below a 1-step launch). */
                 if(g_phase_overrun_cooldown[phase_id] > 0) {g_phase_overrun_cooldown[phase_id]--;}
                 if(g_phase_overrun_cooldown[phase_id] == 0) {
                     if(g_phase_overrun_cap_ms[phase_id] > 0.0) {
@@ -857,9 +865,46 @@ void ml_engine_idle_window_end(int phase_id)
         } else if(g_phase_overrun_cap_ms[phase_id] <= 0.0 &&
                   g_phase_overrun_backoff[phase_id] == 0 &&
                   g_phase_overrun_cooldown[phase_id] == 0) {
-            /* Cold-start warmup before any overrun has occurred; once a phase overruns, only
-             * actual clean completions can count down cooldown or raise its cap. */
+            /* Cold-start warmup before any overrun has occurred (unchanged behavior). */
             ml_phase_step_cap_toward_p10(phase_id, max_cap, 4.00, max_cap);
+        } else if(!launched && !g_bg_stream_quarantined && g_dag_inflight_gslot < 0) {
+            /* Break closed-loop overrun starvation when a depressed cap falls below the minimum
+             * 1-step quantum cost so no launch can occur: genuinely long quiet windows count down
+             * cooldown and recover up to safe_ceil, and if rolling p10 strictly exceeds the old
+             * overrun cap a dedicated quiet-window streak slowly lifts overrun_cap (1.25x,
+             * backoff /= 2) without mixing with launched-completion streaks or oscillating. */
+            if(dt_ms >= std::max(0.50, 4.0 * g_phase_cap_ms[phase_id])) {
+                if(g_phase_overrun_cooldown[phase_id] > 0) {g_phase_overrun_cooldown[phase_id]--;}
+                if(g_phase_overrun_cooldown[phase_id] == 0) {
+                    if(g_phase_overrun_cap_ms[phase_id] > 0.0) {
+                        const double safe_ceil = std::max(0.10, 0.75 * g_phase_overrun_cap_ms[phase_id]);
+                        ml_phase_step_cap_toward_p10(phase_id, max_cap, 1.50, safe_ceil);
+                        const double p10_allow = std::min(max_cap, 0.25 * ml_phase_p10_ms(phase_id));
+                        if(g_phase_dur_cnt[phase_id] >= 3 &&
+                           dt_ms >= std::max(1.0, 4.0 * g_phase_overrun_cap_ms[phase_id]) &&
+                           p10_allow > g_phase_overrun_cap_ms[phase_id]) {
+                            g_phase_quiet_streak[phase_id]++;
+                            const int lift_req = 2 * std::max(4, g_phase_overrun_backoff[phase_id]);
+                            if(g_phase_quiet_streak[phase_id] >= lift_req) {
+                                g_phase_overrun_cap_ms[phase_id] = std::min(max_cap, 1.25 * g_phase_overrun_cap_ms[phase_id]);
+                                g_phase_overrun_backoff[phase_id] /= 2;
+                                g_phase_quiet_streak[phase_id] = 0;
+                                if(g_phase_overrun_backoff[phase_id] == 0 &&
+                                   g_phase_overrun_cap_ms[phase_id] >= max_cap) {
+                                    g_phase_overrun_cap_ms[phase_id] = 0.0;
+                                }
+                            }
+                        } else {
+                            g_phase_quiet_streak[phase_id] = 0;
+                        }
+                    } else {
+                        g_phase_quiet_streak[phase_id] = 0;
+                        ml_phase_step_cap_toward_p10(phase_id, max_cap, 4.00, max_cap);
+                    }
+                }
+            } else {
+                g_phase_quiet_streak[phase_id] = 0;
+            }
         }
     }
 }
@@ -5412,6 +5457,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         void *bg_ptr_s = g_train_space ? static_cast<void *>(&ml_bg_space_for_launch()) : nullptr;
         bool q_ent = false; int q_gs = -1, q_st = -1;
         int disp_stage = sch_cand.stage, disp_steps = 0;
+        const double th0_s = MPI_Wtime();
         const bool ran = ml_schema_dag::dispatch_one_quantum(
             sch_cand.gslot, sch_cand.q_steps, sync_now_s, bg_ptr_s,
             g_dag_start_ev_created ? &g_dag_start_ev : nullptr,
@@ -5424,6 +5470,9 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
             return true;
         }
         if(!ran) {return false;}
+        if(disp_stage >= 0 && disp_stage < ML_DAG_N_STAGES) {
+            g_stage_host_lat[disp_stage].record((MPI_Wtime() - th0_s) * 1000.0);
+        }
         g_dag_stats.quanta_dispatched++;
         if(phase_id >= 0 && phase_id < ML_IDLE_N_PHASES) {
             g_phase_dispatches[phase_id]++;

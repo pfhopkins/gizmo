@@ -63,12 +63,20 @@ constexpr uint64_t kWireMagicEof  = 0x4D4C53454F463030ULL;
 
 constexpr bool kExecIsDevice = !std::is_same<typename ExecSpace::memory_space, Kokkos::HostSpace>::value;
 
-/* Validation receipt copied once D2H from GPU VALIDATE stage (<= 640 bytes) */
+/* Validation receipt copied once D2H from GPU VALIDATE stage (<= 704 bytes).
+ * Compact first-failure fields support live owning-rank failure reporting until Pillar 1/2 sign-off. */
 struct ValidationReceipt {
     ml_schema::math::ValidationStatistics stats{};
     uint64_t cert_mask = 0;
     uint32_t ok        = 0;
     uint32_t nonfinite = 0;
+    uint32_t fail_stratum = 0;
+    uint32_t fail_comp    = 0;
+    /* 0=none, 1=rms, 2=bias, 3=max, 4=slope_cnt, 5=slope_var, 6=slope, 7=vec_rms, 8=no_strata_cnt, 9=nonfin_or_fault, 10=glob_med, 11=glob_p95, 12=glob_max */
+    uint32_t fail_kind    = 0;
+    uint32_t fail_pad     = 0;
+    double   fail_val     = 0.0;
+    double   fail_lim     = 0.0;
     uint64_t stratum_hold_cnt[ML_SCHEMA_MAX_STRATA]{};
 };
 
@@ -2457,9 +2465,11 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
              * max_abs <= tol_max (if > 0), preventing large-target vector-norm dilution! */
             const bool strata_comp_gate = (tol_med > 0.0 && tol_p95 <= 0.0);
             const double st_tol = strata_comp_gate ? tol_med : tol_p95;
+            uint64_t max_st_cnt = 0ULL;
             for(int s = 0; s < ML_SCHEMA_MAX_STRATA; s++) {
                 const uint64_t cnt = d_st_cnt[s];
                 d_rcpt->stratum_hold_cnt[s] = cnt;
+                if(cnt > max_st_cnt) {max_st_cnt = cnt;}
                 if(cnt >= static_cast<uint64_t>(ML_SCHEMA_MIN_HOLDOUT_STRATUM)) {
                     bool st_ok = true;
                     if(strata_comp_gate) {
@@ -2488,6 +2498,17 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                             const double eff_max = g.tol_max;
                             if(c_rms > eff_rms || c_bias > eff_bias ||
                                (eff_max > 0.0 && c_max > eff_max)) {
+                                if(d_rcpt->fail_kind == 0u) {
+                                    d_rcpt->fail_stratum = static_cast<uint32_t>(s);
+                                    d_rcpt->fail_comp    = static_cast<uint32_t>(o);
+                                    if(c_rms > eff_rms) {
+                                        d_rcpt->fail_kind = 1u; d_rcpt->fail_val = c_rms; d_rcpt->fail_lim = eff_rms;
+                                    } else if(c_bias > eff_bias) {
+                                        d_rcpt->fail_kind = 2u; d_rcpt->fail_val = c_bias; d_rcpt->fail_lim = eff_bias;
+                                    } else {
+                                        d_rcpt->fail_kind = 3u; d_rcpt->fail_val = c_max; d_rcpt->fail_lim = eff_max;
+                                    }
+                                }
                                 st_ok = false;
                                 break;
                             }
@@ -2495,8 +2516,27 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                                 const double mean_x  = d_st_cx[idx] * inv_n;
                                 const double var_x   = d_st_cx2[idx] * inv_n - mean_x * mean_x;
                                 const double cov_ex  = d_st_cex[idx] * inv_n - (d_st_cbias[idx] * inv_n) * mean_x;
-                                if(cnt < 2ULL || !(var_x > g.slope_min_var) ||
-                                   ::fabs(cov_ex / var_x) > g.tol_slope) {
+                                const bool cnt_bad   = (cnt < 2ULL);
+                                const bool var_bad   = (!cnt_bad && !(var_x > g.slope_min_var));
+                                const double slp     = (!cnt_bad && !var_bad) ? ::fabs(cov_ex / var_x) : 0.0;
+                                if(cnt_bad || var_bad || slp > g.tol_slope) {
+                                    if(d_rcpt->fail_kind == 0u) {
+                                        d_rcpt->fail_stratum = static_cast<uint32_t>(s);
+                                        d_rcpt->fail_comp    = static_cast<uint32_t>(o);
+                                        if(cnt_bad) {
+                                            d_rcpt->fail_kind = 4u;
+                                            d_rcpt->fail_val  = static_cast<double>(cnt);
+                                            d_rcpt->fail_lim  = 2.0;
+                                        } else if(var_bad) {
+                                            d_rcpt->fail_kind = 5u;
+                                            d_rcpt->fail_val  = var_x;
+                                            d_rcpt->fail_lim  = g.slope_min_var;
+                                        } else {
+                                            d_rcpt->fail_kind = 6u;
+                                            d_rcpt->fail_val  = slp;
+                                            d_rcpt->fail_lim  = g.tol_slope;
+                                        }
+                                    }
                                     st_ok = false;
                                     break;
                                 }
@@ -2504,7 +2544,15 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                         }
                     } else {
                         const double rms = ::sqrt(d_st_sq[s] / static_cast<double>(cnt));
-                        if(st_tol > 0.0 && rms > st_tol) {st_ok = false;}
+                        if(st_tol > 0.0 && rms > st_tol) {
+                            if(d_rcpt->fail_kind == 0u) {
+                                d_rcpt->fail_stratum = static_cast<uint32_t>(s);
+                                d_rcpt->fail_kind    = 7u;
+                                d_rcpt->fail_val     = rms;
+                                d_rcpt->fail_lim     = st_tol;
+                            }
+                            st_ok = false;
+                        }
                     }
                     if(st_ok) {cert_mask |= (1ULL << s);}
                 }
@@ -2517,6 +2565,27 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                    (tol_p95 <= 0.0 || vs.p95     <= tol_p95) &&
                    (tol_max <= 0.0 || vs.maximum <= tol_max));
             d_rcpt->ok = pass ? 1u : 0u;
+            if(!pass) {
+                if(d_rcpt->nonfinite != 0u || flt != 0u) {
+                    d_rcpt->fail_kind = 9u;
+                    d_rcpt->fail_val  = static_cast<double>(d_rcpt->nonfinite ? d_rcpt->nonfinite : flt);
+                    d_rcpt->fail_lim  = 0.0;
+                } else if(strata_comp_gate && cert_mask == 0ULL && d_rcpt->fail_kind == 0u) {
+                    d_rcpt->fail_kind = 8u;
+                    d_rcpt->fail_val  = static_cast<double>(max_st_cnt);
+                    d_rcpt->fail_lim  = static_cast<double>(ML_SCHEMA_MIN_HOLDOUT_STRATUM);
+                } else if(!strata_comp_gate && d_rcpt->fail_kind == 0u) {
+                    if(tol_med > 0.0 && vs.median > tol_med) {
+                        d_rcpt->fail_kind = 10u; d_rcpt->fail_val = vs.median; d_rcpt->fail_lim = tol_med;
+                    } else if(tol_p95 > 0.0 && vs.p95 > tol_p95) {
+                        d_rcpt->fail_kind = 11u; d_rcpt->fail_val = vs.p95; d_rcpt->fail_lim = tol_p95;
+                    } else if(tol_max > 0.0 && vs.maximum > tol_max) {
+                        d_rcpt->fail_kind = 12u; d_rcpt->fail_val = vs.maximum; d_rcpt->fail_lim = tol_max;
+                    }
+                }
+            } else {
+                d_rcpt->fail_kind = 0u;
+            }
         });
 
     Kokkos::deep_copy(bg_exec, bk.pin_val_rcpt, bk.dev_val_rcpt);
@@ -4737,6 +4806,16 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
             sl.dag_stage = ML_DAG_PUBLISH;
         } else {
             g_stats.val_attempts_fail++;
+            if(g_stats.val_attempts_fail <= 8) {
+                std::printf("ML_ENGINE_SCHEMA val_fail: rank=%d op=%d slot=%d n_hold=%llu cm=0x%llx "
+                            "st=%u c=%u k=%u v=%.4g lim=%.4g med=%.4g p95=%.4g\n",
+                            g_my_rank, sl.op_id, sl.slot_id,
+                            static_cast<unsigned long long>(sl.n_hold),
+                            static_cast<unsigned long long>(vr.cert_mask),
+                            vr.fail_stratum, vr.fail_comp, vr.fail_kind,
+                            vr.fail_val, vr.fail_lim, vr.stats.median, vr.stats.p95);
+                std::fflush(stdout);
+            }
             abort_attempt(false);
         }
         return finish_return(true);
