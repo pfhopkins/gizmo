@@ -82,6 +82,7 @@ struct ValidationReceipt {
 static_assert(sizeof(ValidationReceipt) <= 704, "ValidationReceipt must stay <= 704 bytes");
 
 static long long g_val_fail_log_cnt = 0;
+static long long g_val_pass_log_cnt = 0;
 
 /* SplitTH receipt copied once D2H from GPU SPLIT_TH stage */
 struct SplitTHReceipt {
@@ -1667,8 +1668,8 @@ static bool freeze_begin_device(SchemaSlotState &sl, const SchemaOpState &op, co
 static bool freeze_enqueue_batch_device(SchemaSlotState &sl, const ExecSpace &bg_exec, bool &out_finished)
 {
     out_finished = false;
-    constexpr uint64_t kRowTile = 4096ULL;
-    constexpr uint64_t kColTile = 64ULL;
+    constexpr uint64_t kRowTile = 8192ULL;
+    constexpr uint64_t kColTile = 128ULL;
 
     const double t0 = MPI_Wtime();
     const int batch = std::max(1, sl.freeze_batch_size);
@@ -2278,7 +2279,12 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
         OutputGateSpec g{};
         if(o < sl.slot_out_gates.size()) {g = sl.slot_out_gates[o];}
         if(!std::isfinite(g.scale) || g.scale <= 0.0) {g.scale = 1.0;}
-        if(!std::isfinite(g.asinh_s) || g.asinh_s < 0.0) {g.asinh_s = 0.0;}
+        if(g.level_in_col >= static_cast<int32_t>(D_in) ||
+           (g.level_in_col >= 0 && (!std::isfinite(g.level_in_half) || !std::isfinite(g.level_in_mid)))) {
+            g.level_in_col = -1;
+        }
+        /* Preserve finite negative asinh_s (log-ratio decode floor = -asinh_s) when level_in_col is valid */
+        if(!std::isfinite(g.asinh_s) || (g.asinh_s < 0.0 && g.level_in_col < 0)) {g.asinh_s = 0.0;}
         if(!std::isfinite(g.tol_rms) || g.tol_rms <= 0.0) {g.tol_rms = tol_med;}
         if(!std::isfinite(g.tol_rms_r) || g.tol_rms_r < 0.0) {g.tol_rms_r = 0.0;}
         if(!std::isfinite(g.tol_rms_f) || g.tol_rms_f < 0.0) {g.tol_rms_f = 0.0;}
@@ -2286,7 +2292,6 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
         if(!std::isfinite(g.tol_bias_r) || g.tol_bias_r < 0.0) {g.tol_bias_r = 0.0;}
         if(!std::isfinite(g.tol_bias_f) || g.tol_bias_f < 0.0) {g.tol_bias_f = 0.0;}
         if(!std::isfinite(g.tol_max) || g.tol_max <= 0.0) {g.tol_max = tol_max;}
-        if(g.level_in_col >= static_cast<int32_t>(D_in)) {g.level_in_col = -1;}
         if(!std::isfinite(g.level_min) || g.level_min <= 0.0) {g.level_min = 1.0e-4;}
         if(g.slope_in_col >= static_cast<int32_t>(D_in)) {g.slope_in_col = -1;}
         if(!std::isfinite(g.tol_slope) || g.tol_slope < 0.0) {g.tol_slope = 0.0;}
@@ -2412,6 +2417,15 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                                     const double zt = (yt_p > 8.0) ? 8.0 : ((yt_p < -8.0) ? -8.0 : yt_p);
                                     yp_p = g.asinh_s * ::sinh(zp);
                                     yt_p = g.asinh_s * ::sinh(zt);
+                                } else if(g.asinh_s < 0.0 && g.level_in_col >= 0) {
+                                    /* Scale-free log-ratio decode (flr = -g.asinh_s): d = (lvl0 + flr) * expm1(z) */
+                                    const double flr  = -g.asinh_s;
+                                    const double lv0  = row[g.level_in_col] * g.level_in_half + g.level_in_mid;
+                                    const double base = ((lv0 > 0.0) ? lv0 : 0.0) + flr;
+                                    const double zp   = (yp_p > 16.0) ? 16.0 : ((yp_p < -16.0) ? -16.0 : yp_p);
+                                    const double zt   = (yt_p > 16.0) ? 16.0 : ((yt_p < -16.0) ? -16.0 : yt_p);
+                                    yp_p = base * ::expm1(zp);
+                                    yt_p = base * ::expm1(zt);
                                 }
                                 const double d  = yp_p - yt_p;
                                 const double ad = ::fabs(d);
@@ -2609,8 +2623,6 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                         d_rcpt->fail_kind = 12u; d_rcpt->fail_val = vs.maximum; d_rcpt->fail_lim = tol_max;
                     }
                 }
-            } else {
-                d_rcpt->fail_kind = 0u;
             }
         });
 
@@ -3789,6 +3801,7 @@ void reset_all_for_test(void)
     g_v3_manifest_verified = false;
     g_stats = SchemaEngineStats{};
     g_val_fail_log_cnt = 0;
+    g_val_pass_log_cnt = 0;
     for(int w = 0; w < ML_SCHEMA_ATTR_WORDS; w++) {
         g_attr_local[w]     = 0;
         g_attr_snap_nh[w]   = 0;
@@ -4508,6 +4521,22 @@ static void finalize_validate_host(SchemaSlotState &sl)
     sl.certified_strata_mask = vr.cert_mask;
     if(vr.ok != 0u) {
         g_stats.val_attempts_pass++;
+        if(g_val_pass_log_cnt < 8) {
+            g_val_pass_log_cnt++;
+            int n_ge8 = 0;
+            for(int s = 0; s < ML_SCHEMA_MAX_STRATA; s++) {
+                if(vr.stratum_hold_cnt[s] >= static_cast<uint64_t>(ML_SCHEMA_MIN_HOLDOUT_STRATUM)) {n_ge8++;}
+            }
+            const uint64_t n_hold_used = std::min<uint64_t>(sl.n_hold, sl.active_backing->layout.spec.holdout_rows);
+            std::printf("ML_ENGINE_SCHEMA val_pass: rank=%d op=%d slot=%d n_hold=%llu n_ge8=%d cm=0x%llx "
+                        "first_uncert(st=%u c=%u k=%u v=%.4g lim=%.4g) med=%.4g p95=%.4g\n",
+                        g_my_rank, sl.op_id, sl.slot_id,
+                        static_cast<unsigned long long>(n_hold_used), n_ge8,
+                        static_cast<unsigned long long>(vr.cert_mask),
+                        vr.fail_stratum, vr.fail_comp, vr.fail_kind,
+                        vr.fail_val, vr.fail_lim, vr.stats.median, vr.stats.p95);
+            std::fflush(stdout);
+        }
         sl.dag_stage = ML_DAG_PUBLISH;
     } else {
         g_stats.val_attempts_fail++;
@@ -5338,10 +5367,10 @@ bool eval_batch_device(const SchemaModelLease &lease,
      * allocate a compact stream-scoped fallback scratch (n_teams * 2 * mw, never shared across streams). */
     using TeamPol = Kokkos::TeamPolicy<ExecSpace>;
     using TeamMem = typename TeamPol::member_type;
-    const uint64_t n_teams = std::min<uint64_t>(n_queries, 2048ULL);
     const size_t scr_elems = static_cast<size_t>(2ULL * mw);
     const size_t scr_bytes = scr_elems * sizeof(double);
     const bool use_shmem   = (kExecIsDevice && scr_bytes <= 32768u);
+    const uint64_t n_teams = std::min<uint64_t>(n_queries, use_shmem ? 16384ULL : 2048ULL);
     Kokkos::View<double*, ExecSpace> d_fallback_scr;
     if(!use_shmem) {
         try {
