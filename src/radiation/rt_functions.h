@@ -89,81 +89,66 @@ __attribute__((noinline))
 MyFloat dust_planck_mean_opacity(MyFloat Trad, MyFloat Tdust) {
     static constexpr int N_TRAD_loc = 15;
     static constexpr int N_TDUST_loc = 5;
-    static constexpr MyFloat Tdust_zones[5] = {160, 275, 425, 680, 1500};
-    static constexpr MyFloat logTrad_table[15] = {0.0,
-                                     0.2857142857142857,
-                                     0.5714285714285714,
-                                     0.8571428571428571,
-                                     1.1428571428571428,
-                                     1.4285714285714284,
-                                     1.7142857142857142,
-                                     2.0,
-                                     2.2857142857142856,
-                                     2.571428571428571,
-                                     2.8571428571428568,
-                                     3.142857142857143,
-                                     3.4285714285714284,
-                                     3.714285714285714,
-                                     4.0};
-    static constexpr MyFloat log_kappadust_table[5][15] = {
-        {-1.909515215033498, -1.5017616295543856, -1.2610211141587906,
-         -1.0643751130254193, -0.7661794028048912, -0.2485164276172981,
-         0.3936319485109052, 0.7185651396015793, 1.003536500936941,
-         1.0703750048744685, 1.185414318657744, 1.4334392971521788,
-         1.6154100043688104, 1.833331149478953, 2.2402919406422592},
-        {-2.0584711507666156, -1.639523808954471, -1.3937562378746238,
-         -1.217712452271845, -1.0035307263948003, -0.6537979484512214,
-         -0.14444336531252724, 0.33781494089162734, 0.6204502553977504,
-         0.7073792380378322, 0.817126602196553, 1.1620592165098858,
-         1.4775329387335934, 1.7314724407802422, 2.122441393841703},
-        {-2.092756656625387, -1.6688435106176933, -1.4197982288972344,
-         -1.2491484838263678, -1.0526101054461765, -0.7239962293949143,
-         -0.21897626943630635, 0.26791745490238816, 0.5498747399044497,
-         0.6380011931553505, 0.7545581854919681, 1.1204828950445178,
-         1.447717175478172, 1.6975481925473666, 2.066531977172171},
-        {-2.466846959771108, -1.9983094494283768, -1.7094791411944892,
-         -1.5454814504892613, -1.4403397374848839, -1.2856048236415571,
-         -0.8297121104893529, -0.28151883033918534, 0.004258175582704628,
-         0.12669094376131687, 0.31518820522515606, 0.8267768233252955,
-         1.2296194436753016, 1.4691152621947785, 1.6952767195239868},
-        {-3.7448342907548136, -3.298656729562377, -2.8766563714426696,
-         -2.4999445785716605, -2.1658033063307927, -1.8743193706624732,
-         -1.5588128589881036, -1.0606192296411485, -0.33965876540303136,
-         0.5368140402181846, 1.1915541410857275, 1.4384491935887818,
-         1.4792273276721044, 1.5197919949174217, 1.6603749111299055},
+    static constexpr double LOG2_10 = 3.32192809488736234787;
+    /* Pre-scaled base-2 Semenov 2003 table: log2(kappa) = log10(kappa) * log2(10),
+     * avoiding log10 / dlogT division / exp(*LN10) on every RT dust evaluation. */
+    static constexpr MyFloat log2_kappadust_table[5][15] = {
+        {-1.909515215033498 * LOG2_10, -1.5017616295543856 * LOG2_10, -1.2610211141587906 * LOG2_10,
+         -1.0643751130254193 * LOG2_10, -0.7661794028048912 * LOG2_10, -0.2485164276172981 * LOG2_10,
+          0.3936319485109052 * LOG2_10,  0.7185651396015793 * LOG2_10,  1.003536500936941 * LOG2_10,
+          1.0703750048744685 * LOG2_10,  1.185414318657744 * LOG2_10,   1.4334392971521788 * LOG2_10,
+          1.6154100043688104 * LOG2_10,  1.833331149478953 * LOG2_10,   2.2402919406422592 * LOG2_10},
+        {-2.0584711507666156 * LOG2_10, -1.639523808954471 * LOG2_10, -1.3937562378746238 * LOG2_10,
+         -1.217712452271845 * LOG2_10,  -1.0035307263948003 * LOG2_10, -0.6537979484512214 * LOG2_10,
+         -0.14444336531252724 * LOG2_10, 0.33781494089162734 * LOG2_10, 0.6204502553977504 * LOG2_10,
+          0.7073792380378322 * LOG2_10,  0.817126602196553 * LOG2_10,   1.1620592165098858 * LOG2_10,
+          1.4775329387335934 * LOG2_10,  1.7314724407802422 * LOG2_10,  2.122441393841703 * LOG2_10},
+        {-2.092756656625387 * LOG2_10,  -1.6688435106176933 * LOG2_10, -1.4197982288972344 * LOG2_10,
+         -1.2491484838263678 * LOG2_10, -1.0526101054461765 * LOG2_10, -0.7239962293949143 * LOG2_10,
+         -0.21897626943630635 * LOG2_10, 0.26791745490238816 * LOG2_10, 0.5498747399044497 * LOG2_10,
+          0.6380011931553505 * LOG2_10,  0.7545581854919681 * LOG2_10,  1.1204828950445178 * LOG2_10,
+          1.447717175478172 * LOG2_10,   1.6975481925473666 * LOG2_10,  2.066531977172171 * LOG2_10},
+        {-2.466846959771108 * LOG2_10,  -1.9983094494283768 * LOG2_10, -1.7094791411944892 * LOG2_10,
+         -1.5454814504892613 * LOG2_10, -1.4403397374848839 * LOG2_10, -1.2856048236415571 * LOG2_10,
+         -0.8297121104893529 * LOG2_10, -0.28151883033918534 * LOG2_10, 0.004258175582704628 * LOG2_10,
+          0.12669094376131687 * LOG2_10, 0.31518820522515606 * LOG2_10, 0.8267768233252955 * LOG2_10,
+          1.2296194436753016 * LOG2_10,  1.4691152621947785 * LOG2_10,  1.6952767195239868 * LOG2_10},
+        {-3.7448342907548136 * LOG2_10, -3.298656729562377 * LOG2_10,  -2.8766563714426696 * LOG2_10,
+         -2.4999445785716605 * LOG2_10, -2.1658033063307927 * LOG2_10, -1.8743193706624732 * LOG2_10,
+         -1.5588128589881036 * LOG2_10, -1.0606192296411485 * LOG2_10, -0.33965876540303136 * LOG2_10,
+          0.5368140402181846 * LOG2_10,  1.1915541410857275 * LOG2_10,  1.4384491935887818 * LOG2_10,
+          1.4792273276721044 * LOG2_10,  1.5197919949174217 * LOG2_10,  1.6603749111299055 * LOG2_10},
+    };
+    static constexpr double kappa_hi_table[5] = {
+        173.89694027682165, 132.56882098104245, 116.55528675218849, 49.576597752142739, 45.748294811586874
+    };
+    static constexpr double kappa_lo_table[5] = {
+        0.012316428357170789, 0.0087403505090065722, 0.0080768746597627995, 0.0034131316514745161, 0.00017995574226269462
     };
 
-    MyFloat logTmax = logTrad_table[N_TRAD_loc - 1], logTmin = logTrad_table[0];
-    MyFloat logT = log10(Trad);
-
-    int Tdust_idx;
-    for (Tdust_idx = 0; Tdust_idx < N_TDUST_loc; Tdust_idx++) {
-        if (Tdust < Tdust_zones[Tdust_idx]) {
-            break;
-        }
-    }
+    const int Tdust_idx_raw = (Tdust >= 160.0) + (Tdust >= 275.0) + (Tdust >= 425.0)
+                            + (Tdust >= 680.0) + (Tdust >= 1500.0);
+    int Tdust_idx = Tdust_idx_raw;
     if (Tdust_idx >= N_TDUST_loc) { // Tdust exceeds table max
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL) || defined(RT_INFRARED) || (defined(COOL_LOW_TEMPERATURES) && !defined(SINGLE_STAR_SINK_DYNAMICS))
-        Tdust_idx = N_TDUST_loc-1; // Tdust is hot but we have explicit grain model and need IR opacity to calculate dust-to-gas ratios, so return max table value
+        Tdust_idx = N_TDUST_loc - 1;
 #else
-        return MIN_REAL_NUMBER; // Tdust is hot so dust is sublimated; return smol value
+        return MIN_REAL_NUMBER;
 #endif
     }
 
-    static constexpr double LN10 = 2.30258509299404568402;
-    if (logT >= logTmax) {
-        return exp(log_kappadust_table[Tdust_idx][N_TRAD_loc - 1] * LN10);
-    }
-    if (logT <= logTmin) {
-        return exp(log_kappadust_table[Tdust_idx][0] * LN10);
-    }
+    if (Trad >= 1.0e4) {return (MyFloat)kappa_hi_table[Tdust_idx];}
+    if (!(Trad > 1.0)) {return (MyFloat)kappa_lo_table[Tdust_idx];}
 
-    MyFloat dlogT = logTrad_table[1] - logTrad_table[0];
-    int Trad_idx = (int)(N_TRAD_loc - 1) * logT / (logTmax - logTmin);
-    MyFloat wt1 = 1 - (logT - logTrad_table[Trad_idx]) / dlogT, wt2 = 1 - wt1;
-    MyFloat log_kappa = wt1 * log_kappadust_table[Tdust_idx][Trad_idx] +
-                        wt2 * log_kappadust_table[Tdust_idx][Trad_idx + 1];
-    return exp(log_kappa * LN10);
+    static constexpr double INV_DLOG2T = ((double)(N_TRAD_loc - 1) / 4.0) / LOG2_10;
+    const double u = log2((double)Trad) * INV_DLOG2T;
+    int Trad_idx = (int)u;
+    if (Trad_idx < 0) {Trad_idx = 0;}
+    if (Trad_idx > N_TRAD_loc - 2) {Trad_idx = N_TRAD_loc - 2;}
+    const double wt2 = u - (double)Trad_idx;
+    const double log2_kappa = log2_kappadust_table[Tdust_idx][Trad_idx]
+        + wt2 * (log2_kappadust_table[Tdust_idx][Trad_idx + 1] - log2_kappadust_table[Tdust_idx][Trad_idx]);
+    return (MyFloat)exp2(log2_kappa);
 }
 
 
@@ -1589,7 +1574,10 @@ double dust_dE_cooling_with_context(int i, double Tgas, double Tdust, double* Td
     (void)T_IR_final_out;
 #endif
     double dust_absorption = ctx.dust_absorption_nonIR;
-    dust_absorption += e_IR_final * rt_kappa_dust_abs_with_fdust(Tdust, T_IR_final, ctx.Zfac, fdust_ratio) * ctx.ir_abs_prefac;
+    const double kappa_dust_abs = (T_IR_final == Tdust)
+        ? kappa_dust_emission
+        : rt_kappa_dust_abs_with_fdust(Tdust, T_IR_final, ctx.Zfac, fdust_ratio);
+    dust_absorption += e_IR_final * kappa_dust_abs * ctx.ir_abs_prefac;
     double result = LambdaDust * ctx.lambda_to_dErad + dust_absorption - dust_emission;
 
     if(Tdust_fixedpoint_1) {
@@ -1628,16 +1616,21 @@ double rt_ir_lambdadust_impl(int i, double T, struct particle_data *pp, struct g
     };
     if((All.Time==0 )|| (!isfinite(cell[i].Dust_Temperature))) {Tdust=T;} else {Tdust = DMIN(MAX_DUST_TEMP, cell[i].Dust_Temperature);}
 
-    {
-        const double Tdust_eval0 = DMIN(MAX_DUST_TEMP, DMAX(Tdust, MIN_REAL_NUMBER));
-        dE = dE_guess = dust_dE_cooling_with_context(i, T, Tdust_eval0, &Tdust_fixedpoint_1, &Tdust_fixedpoint_2, pp, cell, cool_ctx, &last_T_IR_final);
-    }
+    const double Tdust_eval0 = DMIN(MAX_DUST_TEMP, DMAX(Tdust, MIN_REAL_NUMBER));
+    dE = dE_guess = dust_dE_cooling_with_context(i, T, Tdust_eval0, &Tdust_fixedpoint_1, &Tdust_fixedpoint_2, pp, cell, cool_ctx, &last_T_IR_final);
+    const double T_IR_final_0 = last_T_IR_final;
     if(Tdust_fixedpoint_1 <= 0) {Tdust_fixedpoint_1 = T;} // this means overshot to <0 from dust-gas coupling term, so set to equilibrium with gas temp as a guess
     if(Tdust_fixedpoint_1 > MAX_DUST_TEMP) {Tdust_fixedpoint_1 = MAX_DUST_TEMP;} // cap the guess
     if(Tdust_fixedpoint_2 > MAX_DUST_TEMP) {Tdust_fixedpoint_2 = MAX_DUST_TEMP;} // cap the guess
     /* a guess capped at the ceiling is not a usable start: with no dust there its residual is near zero, and starting from it would sublimate a cell that has its own dusty equilibrium */
-    if(Tdust_fixedpoint_1 > 0 && Tdust_fixedpoint_1 < MAX_DUST_TEMP) {dE1 = dust_dE_cooling_with_context(i, T, Tdust_fixedpoint_1, nullptr, nullptr, pp, cell, cool_ctx, &last_T_IR_final);} else {dE1 = MAX_REAL_NUMBER;}
-    if(Tdust_fixedpoint_2 > 0 && Tdust_fixedpoint_2 < MAX_DUST_TEMP) {dE2 = dust_dE_cooling_with_context(i, T, Tdust_fixedpoint_2, nullptr, nullptr, pp, cell, cool_ctx, &last_T_IR_final);} else {dE2 = MAX_REAL_NUMBER;}
+    if(Tdust_fixedpoint_1 > 0 && Tdust_fixedpoint_1 < MAX_DUST_TEMP) {
+        if(Tdust_fixedpoint_1 == Tdust_eval0) {dE1 = dE; last_T_IR_final = T_IR_final_0;}
+        else {dE1 = dust_dE_cooling_with_context(i, T, Tdust_fixedpoint_1, nullptr, nullptr, pp, cell, cool_ctx, &last_T_IR_final);}
+    } else {dE1 = MAX_REAL_NUMBER;}
+    if(Tdust_fixedpoint_2 > 0 && Tdust_fixedpoint_2 < MAX_DUST_TEMP) {
+        if(Tdust_fixedpoint_2 == Tdust_eval0) {dE2 = dE; last_T_IR_final = T_IR_final_0;}
+        else {dE2 = dust_dE_cooling_with_context(i, T, Tdust_fixedpoint_2, nullptr, nullptr, pp, cell, cool_ctx, &last_T_IR_final);}
+    } else {dE2 = MAX_REAL_NUMBER;}
 
     double fixedpoint_error = DMIN(fabs(Tdust-Tdust_fixedpoint_2), fabs(Tdust-Tdust_fixedpoint_1))/Tdust; 
     if(fabs(dE1) < fabs(dE)){Tdust = Tdust_fixedpoint_1; dE=dE_guess=dE1;}

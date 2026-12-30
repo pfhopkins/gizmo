@@ -153,6 +153,39 @@ struct SplitPrepCache {
 };
 SplitPrepCache g_split_prep_cache;
 
+struct SrmPreflightLeaf {
+    int node;
+    float widen_allowed, growth_allowed;
+    unsigned char stale;
+};
+
+struct SrmPreflightDeviceCache {
+    SrmPreflightLeaf *d_leaves = nullptr;
+    int cap = 0;
+    int *d_failed = nullptr;
+    int *h_failed = nullptr;
+    uint64_t build_gen = 0;
+    uint64_t stale_epoch = 0;
+    long tree_gen = -1;
+    int node_base = -1;
+    int n_topleaves = 0;
+    bool valid = false;
+
+    void release() {
+        valid = false;
+        build_gen = 0;
+        stale_epoch = 0;
+        tree_gen = -1;
+        node_base = -1;
+        n_topleaves = 0;
+        if(d_leaves) {gizmo_gpu_free_device(d_leaves); d_leaves = nullptr;}
+        cap = 0;
+        if(d_failed) {gizmo_gpu_free_device(d_failed); d_failed = nullptr;}
+        if(h_failed) {gizmo_gpu_free_pinned_host(h_failed); h_failed = nullptr;}
+    }
+};
+SrmPreflightDeviceCache g_srm_preflight_cache;
+
 /* Room the lists leave for a member's radius to rise other than by drift (the density update sets a new one at the time of the
  * build): a member is listed as if its radius were this factor larger, so a rise within it keeps the map valid.  Larger lists
  * cost envelopes; a rise beyond it turns the member's leaf to the node bound until the next build.  The value is a measured
@@ -3803,6 +3836,7 @@ void build_now(int usable, bool try_contributions = false, bool allow_seed = fal
 void source_reach_map_invalidate(void)
 {
     g_srm_contributions.release();
+    g_srm_preflight_cache.release();
     gx_sender_invalidate_srm_recv();
     g_valid = 0;
     g_build_gen++;
@@ -4272,51 +4306,92 @@ static bool srm_preflight_decayed(unsigned char stale, double widen, double grow
     return stale != 2 && (stale == 1 || widen > widen_allowed || growth > growth_allowed);
 }
 
-struct SrmPreflightLeaf {
-    int node;
-    float widen_allowed, growth_allowed;
-    unsigned char stale;
-};
-
 static int srm_count_decayed_leaves(double drift)
 {
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
     const bool aos_stale = gpu_gravity_tree_host_aos_stale();
     if(aos_stale) {
         ForcePublishedGpuTree tree{};
-        const size_t bytes = (size_t) NTopleaves * sizeof(SrmPreflightLeaf);
-        if(force_tree_published_gpu_view(tree) && tree.nodes && tree.local_nodes >= NTopnodes &&
-           gizmo_gpu_let_hbm_fits(bytes)) {
+        if(force_tree_published_gpu_view(tree) && tree.nodes && tree.local_nodes >= NTopnodes && NTopleaves > 0) {
             try {
-                std::vector<SrmPreflightLeaf> leaves(NTopleaves);
-                for(int t = 0; t < NTopleaves; ++t) {
-                    const int node = DomainNodeIndex[t] - tree.node_base;
-                    if(node < 0 || node >= NTopnodes) {return -1;}
-                    leaves[t] = {node, g_widen_allowed[t], g_growth_allowed[t], g_stale[t]};
-                }
                 using Exec = Kokkos::DefaultExecutionSpace;
-                Kokkos::View<SrmPreflightLeaf *, GIZMO_KOKKOS_DEVICE_SPACE> input(
-                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "srm_preflight_leaves"), NTopleaves);
-                Kokkos::deep_copy(input, SrmHostView<const SrmPreflightLeaf>(leaves.data(), NTopleaves));
+                Exec exec;
+                const uint64_t se = __atomic_load_n(&g_stale_epoch, __ATOMIC_ACQUIRE);
+                const long tg = force_treebuild_generation();
+                auto &c = g_srm_preflight_cache;
+                const bool cache_hit = c.valid && c.d_leaves != nullptr && c.d_failed != nullptr
+                    && c.build_gen == g_build_gen && c.stale_epoch == se
+                    && c.tree_gen == tg && c.node_base == tree.node_base && c.n_topleaves == NTopleaves;
+                if(!cache_hit) {
+                    const size_t need_bytes = (size_t) NTopleaves * sizeof(SrmPreflightLeaf);
+                    const size_t grow_bytes = (c.d_leaves && c.cap >= NTopleaves ? 0 : need_bytes)
+                        + (c.d_failed ? 0 : sizeof(int));
+                    if(grow_bytes > 0 && !gizmo_gpu_let_hbm_fits(grow_bytes)) {
+                        c.release();
+                        goto host_fallback;
+                    }
+                    std::vector<SrmPreflightLeaf> leaves((size_t) NTopleaves);
+                    for(int t = 0; t < NTopleaves; ++t) {
+                        const int node = DomainNodeIndex[t] - tree.node_base;
+                        if(node < 0 || node >= NTopnodes) {return -1;}
+                        leaves[(size_t) t] = {node, g_widen_allowed[(size_t) t], g_growth_allowed[(size_t) t], g_stale[(size_t) t]};
+                    }
+                    if(!c.d_leaves || c.cap < NTopleaves) {
+                        if(c.d_leaves) {gizmo_gpu_free_device(c.d_leaves); c.d_leaves = nullptr; c.cap = 0;}
+                        c.d_leaves = static_cast<SrmPreflightLeaf *>(gizmo_gpu_alloc_device(need_bytes, "srm_preflight_leaves"));
+                        if(!c.d_leaves) {c.release(); goto host_fallback;}
+                        c.cap = NTopleaves;
+                    }
+                    if(!c.d_failed) {
+                        c.d_failed = static_cast<int *>(gizmo_gpu_alloc_device(sizeof(int), "srm_preflight_failed"));
+                        if(!c.d_failed) {c.release(); goto host_fallback;}
+                    }
+                    if(!c.h_failed) {
+                        c.h_failed = static_cast<int *>(gizmo_gpu_alloc_pinned_host(sizeof(int), "srm_preflight_failed_pin"));
+                    }
+                    Kokkos::deep_copy(exec, SrmDeviceView<SrmPreflightLeaf>(c.d_leaves, NTopleaves),
+                                      SrmHostView<const SrmPreflightLeaf>(leaves.data(), NTopleaves));
+                    exec.fence("srm_preflight_upload");
+                    c.build_gen = g_build_gen;
+                    c.stale_epoch = se;
+                    c.tree_gen = tg;
+                    c.node_base = tree.node_base;
+                    c.n_topleaves = NTopleaves;
+                    c.valid = true;
+                }
+                const SrmPreflightLeaf *d_in = c.d_leaves;
                 const auto vmax = tree.nodes->vmax, divvmax = tree.nodes->divVmax;
-                int failed = 0;
-                Kokkos::parallel_reduce("srm_preflight_decay", Kokkos::RangePolicy<Exec>(0, NTopleaves),
+                Kokkos::View<int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_res(c.d_failed);
+                Kokkos::parallel_reduce("srm_preflight_decay", Kokkos::RangePolicy<Exec>(exec, 0, NTopleaves),
                     KOKKOS_LAMBDA(int t, int &sum) {
-                        const auto leaf = input(t);
+                        const auto leaf = d_in[t];
                         sum += srm_preflight_decayed(leaf.stale, TREE_NODE_WIDENING_DELTA(vmax[leaf.node], drift),
                                                    (double)divvmax[leaf.node] * drift,
                                                    leaf.widen_allowed, leaf.growth_allowed);
-                    }, failed);
+                    }, d_res);
+                if(c.h_failed) {
+                    Kokkos::View<int, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_res(c.h_failed);
+                    Kokkos::deep_copy(exec, h_res, d_res);
+                    exec.fence("srm_preflight_decay");
+                    if(gizmo_gpu_check_last_error("srm_preflight_decay", NTopleaves) != 0) {c.release(); return -1;}
+                    return *c.h_failed;
+                }
+                exec.fence("srm_preflight_decay");
+                if(gizmo_gpu_check_last_error("srm_preflight_decay", NTopleaves) != 0) {c.release(); return -1;}
+                int failed = 0;
+                if(!gizmo_gpu_copy_from_device_staged(&failed, c.d_failed, sizeof(int))) {c.release(); return -1;}
                 return failed;
             } catch(...) {
                 try {Kokkos::fence("srm_preflight_recover");} catch(...) {
                     gizmo_fatal_fast_exit(90009201, "SRM preflight recovery fence failed");
                 }
                 (void) gizmo_gpu_check_last_error("srm_preflight_recover", NTopleaves, -1, false);
+                g_srm_preflight_cache.release();
                 return -1;
             }
         }
     }
+host_fallback:
     if(!hv && (aos_stale || !Extnodes)) {return -1;}
     int failed = 0;
     for(int t = 0; t < NTopleaves; ++t) {

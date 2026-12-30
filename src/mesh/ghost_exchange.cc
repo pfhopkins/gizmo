@@ -2736,7 +2736,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
              * When stage_recv_pin is true (!hybrid_recv_pin), MPI_Irecv writes into pin_recv_buf (already synced
              * by unpack_done_event), and the subsequent H2D deep_copy into d_rbuf is default-stream ordered. */
             if(piggyback_home && use_dev_recv && !stage_recv_pin && !win_fenced) {
-                Kokkos::fence("gx_import_window_recv_ready");
+                Kokkos::DefaultExecutionSpace{}.fence("gx_import_window_recv_ready");
                 win_fenced = true;
             }
 
@@ -3532,7 +3532,12 @@ static void gx_walk_export_discover(
     const bool vol_probe_armed = allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY && source_reach_map_can_build_now();
     const bool srm_gpu_ready = walk_alloc_ok && (search_mode == NGB_SEARCH_SYMMETRIC)
         && source_reach_map_is_valid_for_gpu_sender(supply_mask, walker_j_reach_scale);
-    const bool srm_work_ok = walk_alloc_ok && gx_sender_admit_discrete_hbm_sym(n_local_queries, supply_mask, walker_j_reach_scale);
+    const bool srm_discrete_sym_ok = discrete_hbm_sender && symmetric_gpu_receiver && n_local_queries > 0
+        && NTopleaves > 0 && NTopleaves <= 262144
+        && (gpu_tree_node_arrays_on_device() || gpu_gravity_tree_host_aos_stale())
+        && srm_gpu_ready;
+    const bool srm_work_ok = walk_alloc_ok && (gx_sender_admit_discrete_hbm_sym(n_local_queries, supply_mask, walker_j_reach_scale)
+                                               || srm_discrete_sym_ok);
     const bool flat_sym_ok = walk_alloc_ok && !vol_probe_armed && (search_mode == NGB_SEARCH_SYMMETRIC)
         && gx_sender_admit_flat_sym(n_local_queries);
     const bool try_gpu_sender = walk_alloc_ok && map_ptr && probe_budget <= 0.0 &&
@@ -4464,8 +4469,10 @@ static bool gx_symmetric_device_query_ready(const ghost_exchange_spec_t &spec, i
     if(!gx_discrete_query_storage() || spec.request_type_mask != GHOST_TYPE_0
        || spec.search_mode != NGB_SEARCH_SYMMETRIC) {return false;}
     const double reach = spec.j_radius_scale * spec.safety_factor;
-    return (source_reach_map_is_valid_for_gpu_sender(spec.supply_type_mask, reach)
-            && gx_sender_admit_discrete_hbm_sym(active_count, spec.supply_type_mask, reach))
+    const bool srm_valid = source_reach_map_is_valid_for_gpu_sender(spec.supply_type_mask, reach);
+    const bool srm_discrete_ok = srm_valid && active_count > 0 && NTopleaves > 0 && NTopleaves <= 262144
+        && (gpu_tree_node_arrays_on_device() || gpu_gravity_tree_host_aos_stale());
+    return (srm_valid && (gx_sender_admit_discrete_hbm_sym(active_count, spec.supply_type_mask, reach) || srm_discrete_ok))
         || (!source_reach_map_can_build_now()
             && gx_sender_admit_flat_sym(active_count));
 }

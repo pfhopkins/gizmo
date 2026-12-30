@@ -139,7 +139,7 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
                                  double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess,
                                  double *mu_guess, double *LambdaExc_return, double *LambdaIon_return, double *LambdaRec_return, double *LambdaFF_return,
                                  struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
-                                 const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0, double *ne_map_out = nullptr, int *evals_opt = nullptr, int eval_budget = INT_MAX)
+                                 const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0, double *ne_map_out = nullptr, int *evals_opt = nullptr, int eval_budget = INT_MAX, double T_lin_opt = -1.0)
 {
     int j, jp, niter;
     double Tlow, Thi, flow, fhi, t, gJH0ne, gJHe0ne, gJHepne, logT_input, rho_input, ne_input, neold, nenew;
@@ -221,7 +221,7 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     geHe0 = DMAX(geHe0, EPSILON_SMALL);
     geHep = flow * tables->cooling->GammaeHep[j] + fhi * tables->cooling->GammaeHep[jp];
     geHep = DMAX(geHep, EPSILON_SMALL);
-    const double T_lin = exp(M_LN10 * logT);
+    const double T_lin = (T_lin_opt > 0.0) ? T_lin_opt : exp(M_LN10 * logT);
     const double yHe = yhelium(target, pp);
     const double dt_cgs = dt * UNIT_TIME_IN_CGS;
     const double uvb_H0_num = (tables->cooling->J_UV != 0) ? (return_uvb_HI_rate_unshielded(local_gammamultiplier, tables) * shieldfac) : 0.0;
@@ -452,7 +452,7 @@ KOKKOS_INLINE_FUNCTION
 double convert_temp_to_u_impl(double temp, double rho, int target, double *cv, double *ne, double *nH0, double *nHp, double *nHe0, double *nHep, double *nHepp, double *mu, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
                               const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0, double *ne_map_out = nullptr, int *evals_opt = nullptr, int eval_budget = INT_MAX) {
     double dummy;
-    find_abundances_and_rates_impl(log10(temp), rho, target, -1, 0, ne, nH0, nHp, nHe0, nHep, nHepp, mu, &dummy, &dummy, &dummy,&dummy, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt, ne_map_out, evals_opt, eval_budget);
+    find_abundances_and_rates_impl(log10(temp), rho, target, -1, 0, ne, nH0, nHp, nHe0, nHep, nHepp, mu, &dummy, &dummy, &dummy,&dummy, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt, ne_map_out, evals_opt, eval_budget, temp);
     if(evals_opt && *evals_opt > eval_budget) {return 0.;}
     double X = HYDROGEN_MASSFRAC, Y = 1. - X, Z = 0, fmol = 0;
 #ifdef METALS
@@ -636,7 +636,7 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess
         prefac_fun_old = prefac_fun;
         err_old = err_new;
         if(evals_opt && ++*evals_opt > eval_budget) {return 0.;}
-        find_abundances_and_rates_impl(log10(temp), rho, target, -1, 0, ne_guess, nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu_guess, &Lambda_filler, &Lambda_filler, &Lambda_filler, &Lambda_filler, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt, nullptr, evals_opt, eval_budget);
+        find_abundances_and_rates_impl(log10(temp), rho, target, -1, 0, ne_guess, nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu_guess, &Lambda_filler, &Lambda_filler, &Lambda_filler, &Lambda_filler, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt, nullptr, evals_opt, eval_budget, temp);
         if(evals_opt && *evals_opt > eval_budget) {return 0.;}
         gamma_minus1 = (target >= 0 ? cell[target].gamma_eos_value() : GAMMA_DEFAULT) - 1.;
         prefac_fun = gamma_minus1 * (*mu_guess);

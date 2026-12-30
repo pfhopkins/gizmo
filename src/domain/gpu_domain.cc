@@ -167,9 +167,23 @@ static bool dd_for_async(const char *tag, const Policy &policy, const F &f)
     return true;
 }
 
+static char  *g_pin_small_d2h     = nullptr;
+static size_t g_pin_small_d2h_cap = 0;
+
+static char *dd_pin_small_reserve(size_t bytes)
+{
+    if(bytes == 0) {bytes = 8;}
+    if(g_pin_small_d2h && g_pin_small_d2h_cap >= bytes) {return g_pin_small_d2h;}
+    if(g_pin_small_d2h) {gizmo_gpu_free_pinned_host(g_pin_small_d2h); g_pin_small_d2h = nullptr; g_pin_small_d2h_cap = 0;}
+    const size_t cap = std::max(bytes, (size_t)4096);
+    g_pin_small_d2h = static_cast<char *>(gizmo_gpu_alloc_pinned_host(cap, "gpu_domain_small_d2h_pin"));
+    g_pin_small_d2h_cap = g_pin_small_d2h ? cap : 0;
+    return g_pin_small_d2h;
+}
+
 static bool dd_fence(const char *tag, long long n)
 {
-    try {Kokkos::fence(tag);}
+    try {DdExec{}.fence(tag);}
     catch(...) {dd_recover(); return false;}
     return gizmo_gpu_check_last_error(tag, (int) (n < INT_MAX ? n : INT_MAX)) == 0;
 }
@@ -183,7 +197,7 @@ static bool dd_for(const char *tag, const Policy &policy, const F &f, long long 
 template <class F, class R>
 static bool dd_reduce(const char *tag, int n, const F &f, const R &reducer)
 {
-    try {Kokkos::parallel_reduce(tag, Kokkos::RangePolicy<DdExec>(0, n), f, reducer); Kokkos::fence(tag);}
+    try {Kokkos::parallel_reduce(tag, Kokkos::RangePolicy<DdExec>(0, n), f, reducer);}
     catch(...) {dd_recover(); return false;}
     return gizmo_gpu_check_last_error(tag, n) == 0;
 }
@@ -673,6 +687,9 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
 #endif
 #endif
     DomainCostTotalsAcc total;
+#if (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)) || defined(DOMAIN_COOLING_WORK_BALANCED)
+    bool pin_bin_copied = false;
+#endif
     try {
         Kokkos::DefaultExecutionSpace ex;
         Kokkos::parallel_reduce("gpu_domain_cost_totals",
@@ -782,6 +799,16 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
 #endif
             });
 #endif
+#if (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)) || defined(DOMAIN_COOLING_WORK_BALANCED)
+        char *pin_bin = dd_pin_small_reserve(bin_tot_bytes);
+        if(pin_bin) {
+            using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+            Kokkos::deep_copy(ex,
+                Kokkos::View<double *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(reinterpret_cast<double *>(pin_bin), bin_tot_bytes / sizeof(double)),
+                Kokkos::View<const double *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_gas_bin, bin_tot_bytes / sizeof(double)));
+            pin_bin_copied = true;
+        }
+#endif
         ex.fence("gpu_domain_cost_totals");
     } catch(...) {
         dd_recover();
@@ -790,7 +817,9 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
     if(gizmo_gpu_check_last_error("gpu_domain_cost_totals", n) != 0) {return 0;}
 #if (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)) || defined(DOMAIN_COOLING_WORK_BALANCED)
     double h_gas_bin[3 * TIMEBINS];
-    if(!gizmo_gpu_copy_from_device_staged(h_gas_bin, d_gas_bin, bin_tot_bytes)) {return 0;}
+    if(pin_bin_copied) {
+        memcpy(h_gas_bin, g_pin_small_d2h, bin_tot_bytes);
+    } else if(!gizmo_gpu_copy_from_device_staged(h_gas_bin, d_gas_bin, bin_tot_bytes)) {return 0;}
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)
     memcpy(out->subcycle_raw_by_bin,        h_gas_bin,            (size_t) TIMEBINS * sizeof(double));
     memcpy(out->subcycle_hifreq_raw_by_bin, h_gas_bin + TIMEBINS, (size_t) TIMEBINS * sizeof(double));
@@ -1493,6 +1522,7 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
     const int    *d_count     = d_cnt;
     const int    *d_count_gas = d_cnt + n_topleaves;
 
+    bool pin_seg_copied = false;
     try {
         Kokkos::DefaultExecutionSpace ex;
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
@@ -1559,12 +1589,24 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
                 }
             });
 #endif
+        char *pin_seg = dd_pin_small_reserve(out_bytes);
+        if(pin_seg) {
+            using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+            Kokkos::deep_copy(ex,
+                Kokkos::View<double *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(reinterpret_cast<double *>(pin_seg), out_elems),
+                Kokkos::View<const double *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_seg_out, out_elems));
+            pin_seg_copied = true;
+        }
         ex.fence("gpu_domain_reduce_leaves_to_segments");
     } catch(...) {
         dd_recover();
         return 0;
     }
     if(gizmo_gpu_check_last_error("gpu_domain_reduce_leaves_to_segments", n_segments) != 0) {return 0;}
+    if(pin_seg_copied) {
+        memcpy(seg_out, g_pin_small_d2h, out_bytes);
+        return 1;
+    }
     return gizmo_gpu_copy_from_device_staged(seg_out, d_seg_out, out_bytes) ? 1 : 0;
 }
 
@@ -2572,6 +2614,7 @@ void gpu_domain_release_mpi_direct(void)
     dd_buf_free(g_topwalk);
     g_topwalk_valid = 0;
     g_topwalk_ntop  = 0;
+    if(g_pin_small_d2h) {gizmo_gpu_free_pinned_host(g_pin_small_d2h); g_pin_small_d2h = nullptr; g_pin_small_d2h_cap = 0;}
 }
 
 

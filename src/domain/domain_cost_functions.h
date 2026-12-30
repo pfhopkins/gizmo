@@ -78,14 +78,14 @@ static_assert(TIMEBINS <= 127, "domain_particle_record::timebin requires TIMEBIN
 static_assert(sizeof(struct domain_particle_record) == 32, "domain_particle_record must remain 32 bytes");
 
 /* Activity-frequency weight multiplier for gas timebin tb relative to ref_bin
- * (clamped to [0, 6] => [1x, 64x] so coarse-bin work persists without letting ultra-fine single cells
- * create indivisible top-leaf floors). Scale-invariant under normalization for 0 <= ref_bin - tb <= 6. */
+ * (clamped to [0, 8] => [1x, 256x] so fine active bins meeting GAS_BAND_MIN_FINE_CELLS_PER_RANK
+ * enter sub_cuts/cool_cuts without letting ultra-fine single cells create indivisible floors). */
 DOMAIN_COST_FUNCTION double domain_gas_freq_scale(int tb, int ref_bin)
 {
     if(ref_bin < 0) {return 1.0;}
     int diff = ref_bin - tb;
     if(diff < 0) {diff = 0;}
-    if(diff > 6) {diff = 6;}
+    if(diff > 8) {diff = 8;}
     return (double)(1 << diff);
 }
 
@@ -142,16 +142,16 @@ DOMAIN_COST_FUNCTION double domain_subcycle_base_raw_work_core(int i, struct par
     return (n_need > 1) ? (double)(n_need - 1) : 0.0;
 }
 
-/* Smooth conservative multiplier in [1.0, 3.0] from persistent CellP[i].KickStiffnessHint
+/* Calibrated multiplier in [1.0, 7.0] from persistent CellP[i].KickStiffnessHint
  * (EMA of 4x mean excess RT dust-solve evals per s>0 substep) so illuminated stiff RT clumps
- * split across ranks without over-correcting SIMT wavefront cost or perturbing hifreq classification. */
+ * split across ranks without perturbing hifreq classification. */
 DOMAIN_COST_FUNCTION double domain_subcycle_stiff_mult_core(int i, struct gas_cell_data *cp)
 {
 #ifdef RT_INFRARED
     const unsigned char kh = cp[i].KickStiffnessHint;
     if(kh != (unsigned char) 0xFF && kh > 0) {
-        const double extra = (double) kh * (1.0 / 64.0);
-        return 1.0 + ((extra < 2.0) ? extra : 2.0);
+        const double extra = (double) kh * (1.0 / 16.0);
+        return 1.0 + ((extra < 6.0) ? extra : 6.0);
     }
 #else
     (void) i; (void) cp;

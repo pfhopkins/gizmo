@@ -4312,7 +4312,7 @@ struct CoolingCRHeatCache {
     double rt_ion_n_gamma[N_RT_FREQ_BINS];
 #endif
 };
-static COOLING_NOINLINE_FUNCTION double CoolingRate_cached(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingCRHeatCache *cr_cache);
+static COOLING_NOINLINE_FUNCTION double CoolingRate_cached(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingCRHeatCache *cr_cache, double prefetched_T = -1.0);
 static COOLING_NOINLINE_FUNCTION double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingCRHeatCache *cr_cache);
 #endif
 
@@ -4608,7 +4608,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         if(!(u_e_trial > 0)) {u_e_trial = (u_e_old_cgs_2T > 0) ? 1e-30 * u_e_old_cgs_2T : 1e-30;}
         double T_e_trial = (2./3.) * rho * u_e_trial / (n_e_phys_2T * BOLTZMANN_CGS);
         if(!(T_e_trial > 0)) {T_e_trial = 1.0;}
-        return du - ratefact * CoolingRate_cached(log10(T_e_trial), rho, ne_guess, ne_eval, target, pp, cell, &cr_heat_cache) * dt;
+        return du - ratefact * CoolingRate_cached(log10(T_e_trial), rho, ne_guess, ne_eval, target, pp, cell, &cr_heat_cache, T_e_trial) * dt;
 #else
         return du - ratefact * CoolingRateFromU_cached(u_trial, rho, ne_guess, ne_eval, target, pp, cell, &cr_heat_cache) * dt;
 #endif
@@ -4983,7 +4983,7 @@ double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne
     const double lgm_u = have_cell_cache ? cr_cache->local_gammamultiplier : -1.0;
     double temp = convert_u_to_temp_impl(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell, &tables_view_u, rt_sums_u, lgm_u, -1.0, evals, eval_budget);
     if(evals && *evals > eval_budget) {return 0.;}
-    double Lambda = CoolingRate_cached(log10(temp), rho, ne_guess, ne_eval, target, pp, cell, cr_cache);
+    double Lambda = CoolingRate_cached(log10(temp), rho, ne_guess, ne_eval, target, pp, cell, cr_cache, temp);
     return Lambda;
 }
 
@@ -5013,7 +5013,7 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
 }
 
 static COOLING_NOINLINE_FUNCTION
-double CoolingRate_cached(double logT,  double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingCRHeatCache *cr_cache)
+double CoolingRate_cached(double logT,  double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingCRHeatCache *cr_cache, double prefetched_T)
 {
     const int eval_budget = cr_cache ? cr_cache->eval_budget : INT_MAX;
     int *evals = eval_budget < INT_MAX ? &cr_cache->evals : nullptr;
@@ -5034,9 +5034,9 @@ double CoolingRate_cached(double logT,  double rho, double n_elec_guess, double 
     double nHcgs = HYDROGEN_MASSFRAC * rho / PROTONMASS_CGS;	/* hydrogen number dens in cgs units */
     Lambda=0; Heat=0; LambdaMol=0; LambdaFF=0; LambdaRec=0; LambdaExc=0; LambdaIon=0; LambdaMetal=0; LambdaNeb=0; LambdaCompton=0; LambdaPElec=0; LambdaDust=0; Heat_Ion_from_UVB=0; Heat_Ion_from_RHD=0; /* make sure these are all initialized to zero */
     const struct cooling_tables_t &ct = cooling_tables_active();
-    if(logT <= ct.Tmin) {logT = ct.Tmin + 0.5 * ct.deltaT;}	/* floor at CoolTables.Tmin */
+    if(logT <= ct.Tmin) {logT = ct.Tmin + 0.5 * ct.deltaT; prefetched_T = -1.0;}	/* floor at CoolTables.Tmin */
     if(!isfinite(rho)) {return 0;}
-    T = pow(10.0, logT);
+    T = (prefetched_T > 0.0) ? prefetched_T : pow(10.0, logT);
     const int have_cell_cache = (cr_cache && cr_cache->cell_valid && target >= 0) ? 1 : 0;
     T_cmb_radeff = have_cell_cache ? cr_cache->T_cmb_radeff : get_background_radiation_temperature_for_emission_corrections(target, cell); /* CMB temperature, used below */
 
@@ -5076,7 +5076,7 @@ double CoolingRate_cached(double logT,  double rho, double n_elec_guess, double 
 #else
                 nullptr;
 #endif
-            Lambda += find_abundances_and_rates_impl(logT, rho, target, shieldfac, 1, &n_elec, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF, pp, cell, &tables_view_ab, rt_sums_opt, local_gammamultiplier, nullptr, evals, eval_budget);
+            Lambda += find_abundances_and_rates_impl(logT, rho, target, shieldfac, 1, &n_elec, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF, pp, cell, &tables_view_ab, rt_sums_opt, local_gammamultiplier, nullptr, evals, eval_budget, T);
             if(evals && *evals > eval_budget) {return 0.;}
         }
         *n_elec_eval = n_elec; /* save this value for the output cycle */
@@ -8964,8 +8964,8 @@ struct TsubKickStiffBounds {
 KOKKOS_INLINE_FUNCTION int tsub_kick_stiff_bucket(uint8_t hint)
 {
     if(hint == 255u || hint == 0u) {return 3;}
-    if(hint >= 64u) {return 0;}
-    if(hint >= 16u) {return 1;}
+    if(hint >= 128u) {return 0;}
+    if(hint >= 32u) {return 1;}
     return 2;
 }
 #endif

@@ -3139,7 +3139,7 @@ static void transport_level_assign(void)
             for(int c = 0; c < n_classes; ++c) {
                 cum += cand_counts[c];
                 const bool overlap = cum >= TSUB_OVERLAP_MIN_ROWS_PER_RANK
-                    || (n_rows < 2048 && transport_substep_resident_work(cum, All.Transport_Subcycle_N));
+                    || transport_substep_resident_work(cum, All.Transport_Subcycle_N);
                 smooth_in[5 + c] = overlap ? 1 : 0;
             }
         }
@@ -3337,7 +3337,7 @@ static void transport_level_assign(void)
             for(int c = 0; c < n_classes; c++) {
                 cum += class_counts[c];
                 const bool overlap = cum >= TSUB_OVERLAP_MIN_ROWS_PER_RANK
-                    || (n_rows_now < 2048 && transport_substep_resident_work(cum, All.Transport_Subcycle_N));
+                    || transport_substep_resident_work(cum, All.Transport_Subcycle_N);
                 min_in[2 + c] = overlap ? -1 : 0;
             }
         }
