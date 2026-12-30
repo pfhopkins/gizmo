@@ -939,7 +939,7 @@ static GIZMO_GPU_FUNCTION double guess_for_pressure(struct Input_vec_Riemann Rie
 {
     double pmin, pmax;
     /* start with the usual lowest-order guess for the contact wave pressure */
-    double pv = 0.5*(Riemann_vec.L.p+Riemann_vec.R.p) - 0.125*(v_line_R-v_line_L)*(Riemann_vec.L.p+Riemann_vec.R.p)*(cs_L+cs_R);
+    double pv = 0.5*(Riemann_vec.L.p+Riemann_vec.R.p) - 0.125*(v_line_R-v_line_L)*(Riemann_vec.L.rho+Riemann_vec.R.rho)*(cs_L+cs_R); /* primitive-variable (PVRS) estimate, Toro eq. 9.20: the velocity jump times the acoustic impedance rho*c, a pressure */
     pmin = DMIN(Riemann_vec.L.p,Riemann_vec.R.p);
     pmax = DMAX(Riemann_vec.L.p,Riemann_vec.R.p);
     
