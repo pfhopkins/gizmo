@@ -762,10 +762,9 @@ static bool ws_check_physical_step_bounds(integertime t0, integertime t1, double
 {
     if(t1 <= t0) {return false;}
     const double dt_tl = (double)(t1 - t0) * All.Timebase_interval;
-    if(All.ComovingIntegrationOn && All.TimeBegin > 0.0 && All.TimeMax > All.TimeBegin) {
-        const double table_dloga = log(All.TimeMax / All.TimeBegin) / (double)DRIFT_TABLE_LENGTH;
-        if(dt_tl > 64.0 * table_dloga) {return false;}
-    }
+    /* Keep comoving scale-factor change per macro-step bounded (da/a <= 5%) without tying
+     * admissibility to benchmark duration log(TimeMax/TimeBegin) / DRIFT_TABLE_LENGTH. */
+    if(All.ComovingIntegrationOn && dt_tl > 0.05) {return false;}
     /* dt_displacement is already the native per-type/per-region minimum
      * (MaxRMSDisplacementFac * hfac * min(dmean, Asmth[region]) / v_rms).
      * Bounding dt_tl / dt_displacement <= 16 keeps displacement within 16 * MaxRMSDisplacementFac. */
@@ -860,9 +859,21 @@ static bool ws_save_rollback_ckpt(void)
 #endif
         c.saved_sel_rnd            = SelRnd;
         c.P_buf.resize((size_t)NumPart);
-        if(NumPart > 0) {std::memcpy(c.P_buf.data(), P, (size_t)NumPart * sizeof(particle_data));}
+        if(NumPart > 0) {
+            particle_data *dst_p = c.P_buf.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for(int i = 0; i < NumPart; ++i) {dst_p[i] = P[i];}
+        }
         c.CellP_buf.resize((size_t)N_gas);
-        if(N_gas > 0) {std::memcpy(c.CellP_buf.data(), CellP, (size_t)N_gas * sizeof(gas_cell_data));}
+        if(N_gas > 0) {
+            gas_cell_data *dst_c = c.CellP_buf.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for(int i = 0; i < N_gas; ++i) {dst_c[i] = CellP[i];}
+        }
 #ifdef TURB_DRIVING
         turb_driving_save_rollback_state();
 #endif
@@ -974,8 +985,20 @@ static void ws_restore_rollback_ckpt(void)
 
     NumPart = c.saved_numpart;
     N_gas   = c.saved_ngas;
-    if(NumPart > 0) {std::memcpy(P, c.P_buf.data(), (size_t)NumPart * sizeof(particle_data));}
-    if(N_gas > 0)   {std::memcpy(CellP, c.CellP_buf.data(), (size_t)N_gas * sizeof(gas_cell_data));}
+    if(NumPart > 0) {
+        const particle_data *src_p = c.P_buf.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for(int i = 0; i < NumPart; ++i) {P[i] = src_p[i];}
+    }
+    if(N_gas > 0) {
+        const gas_cell_data *src_c = c.CellP_buf.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for(int i = 0; i < N_gas; ++i) {CellP[i] = src_c[i];}
+    }
 
     Flag_FullStep               = c.saved_flag_fullstep;
     NumForceUpdate              = c.saved_numforceupdate;
@@ -2213,8 +2236,9 @@ bool ml_whole_state_after_drift_apply_item1(void)
         const bool classical_mode = (g_ml_whole_state_mode_param == 3);
         const WsPartnerLayout &pl = g_wss.partners;
         int loop_ok = 1;
+        int outgrown_loc = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(&:loop_ok)
+#pragma omp parallel for schedule(static) reduction(&:loop_ok) reduction(|:outgrown_loc)
 #endif
         for(int i = 0; i < NumPart; ++i) {
             bool skip_item1 = classical_mode;
@@ -2230,6 +2254,9 @@ bool ml_whole_state_after_drift_apply_item1(void)
                     if(!std::isfinite(xnew)) {row_ok = false; break;}
                     P[i].Pos[d] = (MyDouble)xnew;
                     P[i].Vel[d] += (MyFloat)r.dv[d];
+                    if(DomainLen > 0.0 && (xnew < DomainCorner[d] || xnew >= DomainCorner[d] + DomainLen)) {
+                        outgrown_loc = 1;
+                    }
                 }
                 if(!row_ok) {loop_ok = 0; continue;}
                 if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
@@ -2290,6 +2317,7 @@ bool ml_whole_state_after_drift_apply_item1(void)
 #endif
             host_walk_shadow_update_particle(i);
         }
+        if(outgrown_loc) {DomainExtentOutgrownLocal = 1;}
         if(!loop_ok) {ok_loc = 0;}
     }
 

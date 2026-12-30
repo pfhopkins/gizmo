@@ -616,7 +616,8 @@ void run(void)
             if(!ml_whole_state_after_drift_apply_item1()) {
                 continue; /* Item-1 rollback to t_0; re-enter native find_timesteps() cleanly */
             }
-            DomainReconstructFlag = 1;
+            /* Rebuild the gravity tree cleanly; domain_cadence_reached already triggers
+             * lightweight repartitioning (and DomainExtentOutgrownLocal upgrades to full decomp). */
             TreeReconstructFlag = 1;
             TreeReconstructFlag_local = 1;
         }

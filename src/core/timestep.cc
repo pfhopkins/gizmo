@@ -494,7 +494,13 @@ void find_timesteps(void)
         }
     }
 #endif
-    const bool assigned_on_device = use_fused_parallel && try_device &&
+    const bool ws_macro_fast =
+#ifdef ML_NEURAL_POTENTIAL
+        ml_whole_state_is_macro_active();
+#else
+        false;
+#endif
+    const bool assigned_on_device = !ws_macro_fast && use_fused_parallel && try_device &&
         gpu_timestep_assign(step_bin_arr.data(), (int) n_steps, dt_displacement, dt_turb_drv
 #ifdef ML_SUPERSTEP
                             , s4a_h_uncov.empty() ? nullptr : s4a_h_uncov.data(),
@@ -504,6 +510,10 @@ void find_timesteps(void)
     if(use_fused_parallel)
     {
         const int *act = ActiveParticleList.data();
+#ifdef ML_NEURAL_POTENTIAL
+        const int ws_fast_bin = ws_macro_fast ? ml_whole_state_active_bin() : 0;
+        const integertime ws_fast_dt = ws_macro_fast ? ml_whole_state_active_dt_step() : 0;
+#endif
 #ifdef _OPENMP
         const int step_chunk = gizmo_omp_particle_chunk((long long) n_steps);
 #pragma omp parallel for schedule(dynamic, step_chunk) if(steps_threaded) reduction(|:any_past_timeline_end,any_ti_step_one)
@@ -513,6 +523,15 @@ void find_timesteps(void)
             const int ii = act[k];
             domain_record_step_work(ii);
             TimestepBinEntry &step = step_bin_arr[(size_t) k];
+#ifdef ML_NEURAL_POTENTIAL
+            if(ws_macro_fast && ws_fast_bin > 0 && ws_fast_bin < TIMEBINS && ws_fast_dt > 0)
+              {
+                step.bin   = ws_fast_bin;
+                step.ti    = ws_fast_dt;
+                step.flags = 0;
+                continue;
+              }
+#endif
             if(assigned_on_device && step.ti >= 0)
               {
                 any_ti_step_one |= (step.flags & 1) != 0;
@@ -566,6 +585,16 @@ void find_timesteps(void)
         if(use_fused_parallel) {
             ti_step = step_bin_arr[(size_t)k_act].ti;
             bin = step_bin_arr[(size_t)k_act].bin;
+            binold = P[i].TimeBin;
+        } else if(ws_macro_fast) {
+            if(!records_threaded) {domain_record_step_work(i);}
+#ifdef ML_NEURAL_POTENTIAL
+            bin = ml_whole_state_active_bin();
+            ti_step = ml_whole_state_active_dt_step();
+#else
+            bin = P[i].TimeBin;
+            ti_step = P[i].dt_step;
+#endif
             binold = P[i].TimeBin;
         } else {
             if(!records_threaded) {domain_record_step_work(i);}   /* this step's work, before the timebin below changes */

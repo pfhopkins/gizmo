@@ -1993,7 +1993,9 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step_impl(Policy &policy,
     double a_nongrav_mag = 0.0;
     bool grav_zeroed = false;
     const double max_ts_cap = policy.max_size_timestep();
-    double ax, ay, az, ac, csnd = 0, dt = max_ts_cap, dt_courant = 0, dt_divv = 0;
+    /* Initialize read-only dt to HUGE_VAL (not max_ts_cap) so ac==0 under TIDAL_TIMESTEP_CRITERION
+     * does not pre-multiply max_ts_cap by All.cf_hubble_a before the final cap at max_ts_cap. */
+    double ax, ay, az, ac, csnd = 0, dt = Policy::is_readonly ? HUGE_VAL : max_ts_cap, dt_courant = 0, dt_divv = 0;
     integertime ti_step; int k; k=0;
     policy.init_super_state(p, pp, cell);
 #if defined(SUPER_TIMESTEP_DIFFUSION) && defined(GIZMO_TIMESTEP_ASSIGN_DEVICE)
