@@ -84,6 +84,83 @@ bool marker(const NativeSnapshot &view, std::size_t row, Handle &out)
 }
 } // namespace
 
+Status check_affected_rows(const AffectedRows &rows, const AffectedRowScratch &scratch) noexcept
+{
+    if(rows.removal_count > rows.before) { return Status::Invalid; }
+    const auto survivors = rows.before - rows.removal_count;
+    if(rows.introduction_count > absent - survivors ||
+       survivors + rows.introduction_count != rows.after) { return Status::Invalid; }
+    if(!rows.removal_count && !rows.move_count && !rows.introduction_count) { return Status::Ready; }
+
+    const auto slots = std::max(rows.before, rows.after);
+    if(scratch.slots < slots) { return Status::Resource; }
+    ByteRange inputs[5]{}, marks{};
+    if(!byte_range(rows.removed, rows.removal_count, inputs[0]) ||
+       !byte_range(rows.moved, rows.move_count, inputs[1]) ||
+       !byte_range(rows.introduced, rows.introduction_count, inputs[2]) ||
+       !byte_range(&rows, std::size_t{1}, inputs[3]) ||
+       !byte_range(&scratch, std::size_t{1}, inputs[4]) ||
+       !byte_range(scratch.marks, slots, marks)) { return Status::Invalid; }
+    for(const auto &input : inputs) {
+        if(overlaps(marks, input)) { return Status::Invalid; }
+    }
+    // Validate every endpoint before indexing or changing scratch.
+    for(std::size_t i = 0; i < rows.removal_count; ++i) {
+        if(rows.removed[i] >= rows.before) { return Status::Invalid; }
+    }
+    for(std::size_t i = 0; i < rows.move_count; ++i) {
+        if(rows.moved[i].source >= rows.before || rows.moved[i].destination >= rows.after) {
+            return Status::Invalid;
+        }
+    }
+    for(std::size_t i = 0; i < rows.introduction_count; ++i) {
+        if(rows.introduced[i] >= rows.after) { return Status::Invalid; }
+    }
+    // Clear the full named union BEFORE marking: aliases must not erase marks.
+    for(std::size_t i = 0; i < rows.removal_count; ++i) { scratch.marks[rows.removed[i]] = 0; }
+    for(std::size_t i = 0; i < rows.move_count; ++i) {
+        scratch.marks[rows.moved[i].source] = 0;
+        scratch.marks[rows.moved[i].destination] = 0;
+    }
+    for(std::size_t i = 0; i < rows.introduction_count; ++i) { scratch.marks[rows.introduced[i]] = 0; }
+
+    constexpr unsigned char removed = 1, source = 2, destination = 4;
+    std::size_t removed_tail = 0, source_tail = 0;
+    for(std::size_t i = 0; i < rows.removal_count; ++i) {
+        const auto row = rows.removed[i];
+        if(scratch.marks[row] & removed) { return Status::Invalid; }
+        scratch.marks[row] |= removed;
+        if(row >= rows.after) { ++removed_tail; }
+    }
+    for(std::size_t i = 0; i < rows.move_count; ++i) {
+        const auto row = rows.moved[i].source;
+        if(scratch.marks[row] & (removed | source)) { return Status::Invalid; }
+        scratch.marks[row] |= source;
+        if(row >= rows.after) { ++source_tail; }
+    }
+    for(std::size_t i = 0; i < rows.move_count; ++i) {
+        const auto row = rows.moved[i].destination;
+        auto &mark = scratch.marks[row];
+        if((mark & destination) || (row < rows.before && !(mark & (removed | source)))) {
+            return Status::Invalid;
+        }
+        mark |= destination;
+    }
+    for(std::size_t i = 0; i < rows.introduction_count; ++i) {
+        const auto row = rows.introduced[i];
+        auto &mark = scratch.marks[row];
+        if((mark & destination) || (row < rows.before && !(mark & (removed | source)))) {
+            return Status::Invalid;
+        }
+        mark |= destination;
+    }
+    if(rows.after < rows.before) {
+        const auto tail = rows.before - rows.after;
+        if(removed_tail > tail || source_tail != tail - removed_tail) { return Status::Invalid; }
+    }
+    return Status::Ready;
+}
+
 Status Table::initialize(Scope scope)
 {
     if(initialized_ || scope.incarnation == 0) { return Status::Invalid; }

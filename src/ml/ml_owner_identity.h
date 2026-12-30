@@ -67,6 +67,20 @@ struct Scope {
     Handle handle_watermark = 0;
 };
 enum class Status { Ready, Resource, Invalid, Missing, Duplicate, Exhausted, Stale };
+struct RowTransfer { std::size_t source = 0, destination = 0; };
+struct AffectedRows {
+    std::size_t before = 0, after = 0;
+    const std::size_t *removed = nullptr; std::size_t removal_count = 0;
+    const RowTransfer *moved = nullptr; std::size_t move_count = 0;
+    const std::size_t *introduced = nullptr; std::size_t introduction_count = 0;
+};
+struct AffectedRowScratch { unsigned char *marks = nullptr; std::size_t slots = 0; };
+// Host-only logical row-set check on a complete composed map. Ready does not
+// authenticate native events, physical markers, owner identity or attachments.
+// Inputs must be immutable host-readable objects; scratch is exclusively owned.
+// Uses max(before,after) prepared bytes but touches only named endpoints, O(A).
+// Empty identity ignores scratch/unused spans. Failure may dirty scratch only.
+Status check_affected_rows(const AffectedRows &, const AffectedRowScratch &) noexcept;
 // Native producer advances these without wrap; equality is authority only while
 // the independent producer and its existing phase fence enforce that contract.
 struct Epoch {
