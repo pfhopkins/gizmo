@@ -30,6 +30,9 @@ struct Storage {
     particle_data *particles = nullptr;
     gas_cell_data *cells = nullptr;
     size_t owned = 0, particle_capacity = 0, cell_slots = 0;
+    // Native owner advances layout on EVERY owner-to-row change, including
+    // temporary moves that restore the old order. Same addresses/counts do not
+    // attest continuity. Storage/layout changes need their actual acceptance.
     uint64_t source_identity = 0, storage_generation = 0, layout_generation = 0;
     uint64_t phase = 0, placement_generation = 0;
     Readability readability = Readability::Unprepared;
@@ -237,6 +240,9 @@ private:
     void *impl_ = nullptr;
     Code publish(uint64_t permit);
     uint64_t generation_ = 0, lease_watermark_ = 0;
+    // Independent of queue/publication generation; survives released storage.
+    // One advance per canonical mutation/accepted binding batch, never per row.
+    uint64_t row_binding_watermark_ = 0;
     // Issuer highwaters survive failed startup and released storage. A new
     // Table is a new ownership initialization, never a growth/remap operation.
     // Supplied Scope watermarks can raise these values but cannot reset them.
@@ -304,7 +310,8 @@ public:
     // never authorizes arbitrary writes/free behind an unobserved revoke.
     Code storage_begin(std::uint64_t permit);
     Code storage_end(bool native_success);
-    // Normal phase producer: NO native updates until Ready, or Pending then
+    // Value-only phase producer; row/owner changes use their native lifecycle
+    // receipts. NO native updates until Ready, or Pending then
     // poll Ready at the existing progress/drain boundary. No spin/fence here.
     Code phase_begin(std::uint64_t permit);
     Code phase_end(std::uint64_t fresh_boundary_permit);

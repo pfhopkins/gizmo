@@ -718,7 +718,8 @@ bool same_owner_publication(ml_state::DeviceNativeView a, ml_state::DeviceNative
         x.owner_epoch == y.owner_epoch && x.layout_fingerprint == y.layout_fingerprint && x.schema == y.schema &&
         x.source_identity == y.source_identity && x.flags == y.flags &&
         x.particle_allocation == y.particle_allocation && x.cell_allocation == y.cell_allocation &&
-        ml_state::same_native_identity_source(x.identity_source, y.identity_source);
+        ml_state::same_native_identity_source(x.identity_source, y.identity_source) &&
+        ml_state::same_row_binding(x.row_binding, y.row_binding);
 }
 bool same_exchange_publication(NativeExchangeView a, NativeExchangeView b)
 {

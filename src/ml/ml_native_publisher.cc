@@ -329,6 +329,7 @@ struct Impl {
     uint64_t host_map_revoke = 0;
     NativeAuthority native_authority{};
     MarkerBinding native_markers{};
+    uint64_t row_binding_id = 0;
     uint64_t native_permit = 0, native_window = 0, native_operation = 0, native_working_generation = 0;
     size_t native_owned = 0;
     bool native_registered = false, ownership_open = false;
@@ -534,6 +535,7 @@ Code Publisher::reserve(ml_state::DeviceExecutionRef reference, Registration reg
     if(!registration.read(registration.context, native) || !valid_storage(registration, native, capacity)) {return Code::Stale;}
     if(native.owned > UINT64_MAX-scope.serial_watermark ||
        native.owned > UINT64_MAX-scope.handle_watermark) {return Code::Exhausted;}
+    if(row_binding_watermark_ == UINT64_MAX) {return Code::Exhausted;}
     Memory bytes{};
     if(!reservation_memory(capacity, native.owned, bytes)) {return Code::NeedsPreparation;}
     size_t host = bytes.host_control_bytes, device = bytes.backend_bytes;
@@ -562,6 +564,8 @@ Code Publisher::reserve(ml_state::DeviceExecutionRef reference, Registration reg
         next->status = decltype(next->status)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_status"));
         next->host_status = decltype(next->host_status)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_host_status"));
         next->host_indices = decltype(next->host_indices)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_host_indices"), capacity);
+        // One initial detached binding batch; names remain consumed on failure.
+        next->row_binding_id = ++row_binding_watermark_;
         for(size_t row = 0; row < native.owned; ++row) {
             ml_owner::Handle handle = 0; ml_owner::Record record{}; uint64_t version = 0;
             const auto minted = next->table.mint(0, handle, record);
@@ -632,9 +636,11 @@ Code Publisher::bind_native_authority(const NativeAuthority &authority, uint64_t
     if(!authority.permit_current || !authority.permit_current(authority.context, permit)) {return Code::Stale;}
     impl->native_registered = true; impl->native_permit = permit;
     if(impl->native_markers.generation) {return Code::Ready;}
+    if(row_binding_watermark_ == UINT64_MAX) {return Code::Exhausted;}
     MarkerBinding accepted{};
     const auto code = acknowledge_markers(*impl, {impl->markers.data(), impl->bytes.capacity}, accepted);
     if(code != Code::Ready) {impl->closing = true; return code;}
+    impl->row_binding_id = ++row_binding_watermark_;
     impl->native_markers = accepted;
     return Code::Ready;
 }
@@ -849,6 +855,8 @@ Code Publisher::apply_native_host_operation(uint64_t permit, uint64_t sequence)
     if(!a.permit_current(a.context, permit) || !a.read_marker_operation(a.context, permit, sequence, current) ||
        !same_native_operation(current, operation) || !impl->read(current_storage) ||
        !same_storage(current_storage, actual)) {return Code::Stale;}
+    if(row_binding_watermark_ == UINT64_MAX) {return Code::Exhausted;}
+    impl->row_binding_id = ++row_binding_watermark_;
     impl->binding_valid = false;
     if(operation.move == NativeHostMove::Memmove && first.count) {
         std::memmove(impl->markers.data()+first.destination_first, impl->markers.data()+first.source_first,
@@ -948,6 +956,13 @@ Code Publisher::publish(uint64_t permit)
     control.schema = impl->registration.layout.schema; control.source_identity = native.source_identity;
     control.particle_allocation = native.particle_allocation;
     control.cell_allocation = native.cell_allocation;
+    // Only actual native authority can attest continuity. Legacy sources keep
+    // zero provenance and retain the existing exact-publication contract.
+    if(impl->native_registered && impl->native_markers.generation && impl->row_binding_id) {
+        const auto scope = impl->table.scope();
+        control.row_binding = {scope.incarnation, scope.issuer, impl->row_binding_id,
+            native.storage_generation, native.layout_generation, impl->native_markers.generation};
+    }
     // Native phase accessibility and software exclusion grant read authority;
     // allocation kind and preferred placement do not. Actual HBM/ATS/managed
     // location remains a native cost fact rather than a permission veto.
@@ -1241,6 +1256,8 @@ Code Publisher::seal_native_host_permutation(uint64_t expected_revoke)
     if(!impl->read(current) || !same_marker_binding(current, native)) {return impl->fail_aggregate();}
     // Validation is complete. Close aggregate admission and invalidate the old
     // binding before any canonical write, making application strictly one-shot.
+    if(row_binding_watermark_ == UINT64_MAX) {return Code::Exhausted;}
+    impl->row_binding_id = ++row_binding_watermark_;
     impl->aggregate_open = false; impl->binding_valid = false;
     impl->permutation_pending = true; impl->permutation_completed = false;
     impl->host_map_applied = true; impl->host_map_revoke = expected_revoke;
@@ -1250,7 +1267,8 @@ Code Publisher::seal_native_host_permutation(uint64_t expected_revoke)
 Code Publisher::permute(Permutation map)
 {return enqueue_permutation(map, false);}
 namespace {
-Code enqueue_native_permutation(Impl *impl, Permutation map, bool staged, uint64_t &watermark)
+Code enqueue_native_permutation(Impl *impl, Permutation map, bool staged, uint64_t &watermark,
+                                uint64_t &row_watermark)
 {
     if(!impl) {return Code::NeedsPreparation;}
     if(impl->poisoned) {return Code::IntegrityFault;}
@@ -1261,7 +1279,7 @@ Code enqueue_native_permutation(Impl *impl, Permutation map, bool staged, uint64
     if((!impl->mutating && !chain_revoke) || impl->published || impl->map_failed) {return Code::Invalid;}
     if(!impl->binding_valid || impl->permutation_pending) {return Code::NeedsPreparation;}
     if(!valid_map(map, impl->native.owned)) {return Code::Invalid;}
-    if(watermark == UINT64_MAX) {return Code::Exhausted;}
+    if(watermark == UINT64_MAX || row_watermark == UINT64_MAX) {return Code::Exhausted;}
     const auto *input = static_cast<const unsigned char *>(map.indices);
     if(map.space == MapSpace::Host && !staged) {
         for(size_t i = 0; i < map.count; ++i) {
@@ -1274,6 +1292,7 @@ Code enqueue_native_permutation(Impl *impl, Permutation map, bool staged, uint64
     // only the latest final event/generation is observed by poll.
     // Retain the premap binding, but revoke its row authority before dispatch.
     // Only an explicit completed native permutation receipt may rebind it.
+    impl->row_binding_id = ++row_watermark;
     impl->binding_valid = false; impl->permutation_pending = true;
     impl->permutation_completed = false;
     ++watermark; impl->inflight = true; impl->mutating = true;
@@ -1332,7 +1351,7 @@ Code enqueue_native_permutation(Impl *impl, Permutation map, bool staged, uint64
 }
 } // namespace
 Code Publisher::enqueue_permutation(Permutation map, bool staged)
-{return enqueue_native_permutation(static_cast<Impl *>(impl_), map, staged, generation_);}
+{return enqueue_native_permutation(static_cast<Impl *>(impl_), map, staged, generation_, row_binding_watermark_);}
 
 Code Publisher::accept_permutation()
 {
@@ -1353,6 +1372,8 @@ Code Publisher::accept_permutation()
     if(!impl->read(native)) {return Code::Stale;}
     if(!same_backing(native, impl->marker_binding) ||
        native.layout_generation <= impl->marker_binding.layout_generation) {return Code::NeedsPreparation;}
+    if(row_binding_watermark_ == UINT64_MAX) {return Code::Exhausted;}
+    impl->row_binding_id = ++row_binding_watermark_;
     impl->marker_binding = native; impl->native = native;
     impl->binding_valid = true; impl->permutation_pending = false;
     impl->permutation_completed = false;
@@ -1521,9 +1542,11 @@ Code Publisher::accept_capacity_growth()
           impl->projected.layout != impl->table.projection_layout() || impl->projected.revision != impl->table.projection_revision() ||
           impl->table.projection_full_rebase_required())
        : !impl->projection_current())) {return Code::NeedsPreparation;}
+    if(row_binding_watermark_ == UINT64_MAX) {return Code::Exhausted;}
     MarkerBinding accepted{};
     const auto acknowledgement = acknowledge_markers(*impl, {r.markers.data(), r.bytes.capacity}, accepted);
     if(acknowledgement != Code::Ready) {return acknowledgement;}
+    impl->row_binding_id = ++row_binding_watermark_;
     using std::swap;
     swap(impl->markers, r.markers); swap(impl->gathered, r.gathered);
     swap(impl->indices, r.indices); swap(impl->seen, r.seen);
@@ -1584,6 +1607,8 @@ Code Publisher::accept_storage_preserving_rows()
        native.storage_generation <= bound.storage_generation) {return Code::NeedsPreparation;}
     // The native allocation owner explicitly attests preserved row order.
     // Metadata equality alone never transfers markers to different backing.
+    if(row_binding_watermark_ == UINT64_MAX) {return Code::Exhausted;}
+    impl->row_binding_id = ++row_binding_watermark_;
     impl->marker_binding = native; impl->native = native;
     return Code::Ready;
 }

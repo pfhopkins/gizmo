@@ -299,6 +299,13 @@ static_assert(sizeof(NativeIdentitySource) == 80 && offsetof(NativeIdentitySourc
     offsetof(NativeIdentitySource, slot_stride) == 48 && offsetof(NativeIdentitySource, slot_capacity) == 56 &&
     offsetof(NativeIdentitySource, slot_storage_generation) == 64 &&
     offsetof(NativeIdentitySource, store_incarnation) == 72, "native identity descriptor ABI");
+// Native-issued row-continuity evidence, separate from readable publication
+// freshness. Zero means unavailable. Issuers advance id before canonical row
+// mutations and never recycle their source/incarnation while captures remain.
+struct DeviceNativeRowBinding {
+    uint64_t incarnation = 0, issuer = 0, id = 0;
+    uint64_t storage_generation = 0, layout_generation = 0, marker_generation = 0;
+};
 struct DeviceNativeControl {
     particle_data *particles = nullptr;
     gas_cell_data *cells = nullptr;
@@ -315,6 +322,7 @@ struct DeviceNativeControl {
     NativeAllocationKind particle_allocation = NativeAllocationKind::Unknown;
     NativeAllocationKind cell_allocation = NativeAllocationKind::Unknown;
     NativeIdentitySource identity_source{};
+    DeviceNativeRowBinding row_binding{};
 };
 // Readable identifies a native backend-readable phase protected against host
 // writes and backing replacement through consumer completion. CPU host storage
@@ -366,6 +374,18 @@ template<class T> GIZMO_ML_STATE_DEVICE_INLINE T read_native_identity(const unsi
     for(size_t i = 0; i < sizeof(T); ++i) {bytes[i] = source[i];}
     return value;
 }
+GIZMO_ML_STATE_DEVICE_INLINE bool same_row_binding(const DeviceNativeRowBinding &a,
+                                                 const DeviceNativeRowBinding &b)
+{
+    return a.incarnation == b.incarnation && a.issuer == b.issuer && a.id == b.id &&
+        a.storage_generation == b.storage_generation && a.layout_generation == b.layout_generation &&
+        a.marker_generation == b.marker_generation;
+}
+GIZMO_ML_STATE_DEVICE_INLINE bool valid_row_binding(const DeviceNativeRowBinding &binding)
+{
+    return binding.incarnation && binding.id && binding.storage_generation &&
+        binding.layout_generation && binding.marker_generation;
+}
 GIZMO_ML_STATE_DEVICE_INLINE bool device_native_current(DeviceNativeView view)
 {
     if(!view.control) {return false;}
@@ -381,7 +401,7 @@ GIZMO_ML_STATE_DEVICE_INLINE bool device_native_current(DeviceNativeView view)
         a.owner_slots == b.owner_slots && a.owner_capacity == b.owner_capacity &&
         a.particle_allocation == b.particle_allocation && a.cell_allocation == b.cell_allocation &&
         native_identity_domain_valid(b.identity_source) &&
-        same_native_identity_source(a.identity_source, b.identity_source);
+        same_native_identity_source(a.identity_source, b.identity_source) && same_row_binding(a.row_binding, b.row_binding);
 }
 GIZMO_ML_STATE_DEVICE_INLINE bool device_native_claim(DeviceNativeView view, size_t row, DeviceOwnerClaim &claim)
 {
@@ -618,20 +638,23 @@ GIZMO_ML_SELECTED_INLINE uint64_t selected_token_hash(ml_owner::Token t)
 {return device_owner_hash(t.incarnation) ^ device_owner_hash(t.issuer + 1) ^ device_owner_hash(t.serial + 2);}
 // Exact source/layout compatibility, NOT historical phase/read authority.
 // Hash's inactive NativeRows addresses are intentionally never consulted.
-GIZMO_ML_SELECTED_INLINE bool selected_same_layout(const DeviceNativeControl &a, const DeviceNativeControl &b)
+GIZMO_ML_SELECTED_INLINE bool selected_same_row_backing(const DeviceNativeControl &a, const DeviceNativeControl &b)
 {
     if(!native_identity_domain_valid(a.identity_source) || !native_identity_domain_valid(b.identity_source) ||
        a.source_identity != b.source_identity || a.schema != b.schema || a.layout_fingerprint != b.layout_fingerprint ||
-       a.layout_epoch != b.layout_epoch || a.particles != b.particles || a.cells != b.cells ||
+       a.particles != b.particles || a.cells != b.cells ||
        a.particle_stride != b.particle_stride || a.cell_stride != b.cell_stride ||
        a.num_owned != b.num_owned || a.cell_slots != b.cell_slots ||
        a.identity_source.kind != b.identity_source.kind || a.identity_source.abi != b.identity_source.abi ||
-       a.identity_source.store_incarnation != b.identity_source.store_incarnation) {return false;}
+       a.identity_source.store_incarnation != b.identity_source.store_incarnation ||
+       !same_row_binding(a.row_binding, b.row_binding)) {return false;}
     return a.identity_source.kind == NativeIdentityKind::NativeRows
         ? same_native_identity_source(a.identity_source, b.identity_source)
         : (a.marker_base == b.marker_base && a.marker_stride == b.marker_stride &&
            a.owner_slots == b.owner_slots && a.owner_capacity == b.owner_capacity);
 }
+GIZMO_ML_SELECTED_INLINE bool selected_same_layout(const DeviceNativeControl &a, const DeviceNativeControl &b)
+{return a.layout_epoch == b.layout_epoch && selected_same_row_backing(a, b);}
 GIZMO_ML_SELECTED_INLINE bool selected_view_current(const DeviceSelectedView &view)
 {
     if(!view.control) {return false;}
@@ -667,12 +690,18 @@ GIZMO_ML_SELECTED_INLINE DeviceSelectedResult selected_token_overlap(const Devic
 // Caller holds an actual CURRENT native readable lease through the query.
 // Historical addresses below are equality-only; the image pin never grants it.
 // StaleProtected/RequiresSource/Invalid MUST NOT be interpreted as a row miss.
-GIZMO_ML_SELECTED_INLINE DeviceSelectedResult selected_row_fence(const DeviceSelectedView &view, const DeviceNativeView &current, size_t row)
+GIZMO_ML_SELECTED_INLINE DeviceSelectedResult selected_row_fence_impl(
+    const DeviceSelectedView &view, const DeviceNativeView &current, size_t row, bool phase_successor)
 {
     if(!selected_view_current(view)) {return {};}
     const auto &s = view.expected;
+    const bool compatible = phase_successor
+        ? (valid_row_binding(s.capture_native.row_binding) && valid_row_binding(current.expected.row_binding) &&
+           current.expected.layout_epoch >= s.capture_native.layout_epoch &&
+           selected_same_row_backing(s.capture_native, current.expected))
+        : selected_same_layout(s.capture_native, current.expected);
     if(!s.capture_native_valid || !device_native_current(current) ||
-       !selected_same_layout(s.capture_native, current.expected) || row >= current.expected.num_owned) {
+       !compatible || row >= current.expected.num_owned) {
         return {DeviceSelectedMatch::RequiresSource, size_t(-1)};
     }
     if(!s.members) {return {DeviceSelectedMatch::Nonmember, size_t(-1)};}
@@ -693,6 +722,18 @@ GIZMO_ML_SELECTED_INLINE DeviceSelectedResult selected_row_fence(const DeviceSel
     }
     return {};
 }
+GIZMO_ML_SELECTED_INLINE DeviceSelectedResult selected_row_fence(
+    const DeviceSelectedView &view, const DeviceNativeView &current, size_t row)
+{return selected_row_fence_impl(view, current, row, false);}
+// Continued physical membership ONLY: Selected does not certify that captured
+// state bytes are current, or authorize inference/restore. Native and selected
+// leases remain live through actual query completion; device metadata alone
+// cannot establish caller lease lifetime. Empty binding originates at build.
+// The two authenticated controls bind this set/capture, historical native row
+// identity and exact current publication inside this query, with no saved receipt.
+GIZMO_ML_SELECTED_INLINE DeviceSelectedResult selected_row_fence_phase_successor(
+    const DeviceSelectedView &view, const DeviceNativeView &current, size_t row)
+{return selected_row_fence_impl(view, current, row, true);}
 #undef GIZMO_ML_SELECTED_INLINE
 class DeviceSelectedSet;
 class DeviceSelectedLease {
