@@ -432,14 +432,17 @@ static inline double ml_phase_max_cap_ms(int phase_id)
 {
     /* Adaptive ceiling (always further clamped by ml_phase_p10_frac() * measured p10 idle duration
      * and halved immediately with exponential backoff on any real window overrun):
-     * - DOMAIN, TREEBUILD, COOLING, GHOST: 48.0 ms ceiling (matched to <= 64 schema steps per
-     *   dispatch; TREEBUILD closes before device node unpack in let_pack.cc, or at forcetree.cc
-     *   on early exits where leaf-chain frees defer when background GPU work is busy).
+     * - DOMAIN, TREEBUILD: 96.0 ms ceiling (matched to <= 96 schema steps per dispatch on
+     *   multi-hundred-ms host domain/tree phases; TREEBUILD closes before device node unpack in
+     *   let_pack.cc, or at forcetree.cc on early exits where leaf-chain frees defer when busy).
+     * - COOLING, GHOST: 48.0 ms ceiling.
      * - TREEWAIT, NLR_WAIT: 2.0 ms ceiling for bimodal MPI wait loops so rare long waits cannot
      *   launch multi-millisecond quanta that overrun subsequent short waits.
      * - TIMESTEP/EXPLICIT: locked at 0.10 ms because helper call sites lack paired window ends. */
-    if(phase_id == ML_IDLE_PHASE_DOMAIN || phase_id == ML_IDLE_PHASE_TREEBUILD ||
-       phase_id == ML_IDLE_PHASE_COOLING || phase_id == ML_IDLE_PHASE_GHOST) {
+    if(phase_id == ML_IDLE_PHASE_DOMAIN || phase_id == ML_IDLE_PHASE_TREEBUILD) {
+        return 96.00;
+    }
+    if(phase_id == ML_IDLE_PHASE_COOLING || phase_id == ML_IDLE_PHASE_GHOST) {
         return 48.00;
     }
     if(phase_id == ML_IDLE_PHASE_TREEWAIT || phase_id == ML_IDLE_PHASE_NLR_WAIT) {
@@ -5340,7 +5343,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
 
     /* Budget-filtered candidate selection with phase-adaptive self-regulating quantum cap:
      * starts conservatively at 0.10 ms until >= 3 measured windows prove sustained idle duration
-     * (p10), grows up to min(max_cap, 0.25 * p10), and halves immediately with exponential backoff
+     * (p10), grows up to min(max_cap, ml_phase_p10_frac() * p10), and halves immediately with exponential backoff
      * on any measured window overrun. */
     constexpr double ML_ENGINE_TARGET_QUANTUM_MS       = 0.10;
     constexpr double ML_ENGINE_MIN_HARD_CAP_MS         = 0.25;

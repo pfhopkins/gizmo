@@ -4662,7 +4662,7 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                         sl.cost_refusals = 0;
                     }
                 } else {
-                    const int max_q = sl.train_lat_measured ? 64 : 1;
+                    const int max_q = sl.train_lat_measured ? 96 : 1;
                     q_steps = std::min(rem, std::min(fit, max_q));
                     est     = per_step * static_cast<double>(q_steps);
                 }
@@ -4917,7 +4917,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
         }
         const int rem   = sl.train_steps_total - sl.train_steps_done;
         const int cap_s = (max_train_steps > 0) ? max_train_steps : 4;
-        const int chunk = std::min(rem, std::min(cap_s, 64));
+        const int chunk = std::min(rem, std::min(cap_s, 96));
         if(out_dispatched_steps) {*out_dispatched_steps = chunk;}
         if(!sl.active_warm_start && sl.train_steps_done == 0) {
             sl.keep_adam      = false;
