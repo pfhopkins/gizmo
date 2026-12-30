@@ -1935,7 +1935,12 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                     if(p >= L.parameter_offset && p < L.parameter_offset + L.parameters) {
                         const uint64_t rel = p - L.parameter_offset;
                         const uint64_t n_w = L.spec.output * L.spec.input;
-                        if(rel < n_w) {
+                        /* Zero-initialize the final linear output layer (exact residual-identity
+                         * starting point): prevents initial random spikes from saturating Huber /
+                         * grad_clip and keeps unused zero-padded outputs gradient-free. */
+                        const bool zero_out_head = (l + 1ULL == nl) &&
+                                                   (L.spec.activation == ml_schema::Activation::Linear);
+                        if(rel < n_w && !zero_out_head) {
                             uint64_t x = seed_base + (p + 1ULL) * 0xBF58476D1CE4E5B9ULL;
                             x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
                             x ^= x >> 27; x *= 0x94D049BB133111EBULL;
@@ -2173,7 +2178,13 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                 }
             });
 
-        /* 4. GPU Optimizer step (Adam / Momentum / RMSprop) — commits ONLY if finite! */
+        /* 4. GPU Optimizer step (Adam / Momentum / RMSprop) with cosine LR annealing over
+         *    train_steps_total (lr -> 0.02 * lr) — commits ONLY if finite! */
+        const int tot_s = std::max(1, sl.train_steps_total);
+        const double prog = std::min(1.0, static_cast<double>(sl.train_steps_done + step) / static_cast<double>(tot_s));
+        const double lr_step = (tot_s > 1)
+                             ? (lr * (0.02 + 0.98 * 0.5 * (1.0 + std::cos(3.14159265358979323846 * prog))))
+                             : lr;
         sl.work_adam_step++;
         const double t_d = static_cast<double>(sl.work_adam_step);
         const double bias1 = 1.0 - std::pow(0.9, t_d);
@@ -2188,7 +2199,7 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                     return;
                 }
                 ml_schema::math::OptimizerStep ostep{};
-                ostep.learning_rate  = lr;
+                ostep.learning_rate  = lr_step;
                 ostep.weight_decay   = wd;
                 ostep.gradient_scale = cf;
                 ostep.bias1          = bias1;
@@ -4754,7 +4765,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
             if(g_n_ranks > 1 && !sync_now &&
                (sl.recv_pool[0].in_use || sl.recv_pool[1].in_use ||
                 sl.stage[sl.fill_idx].reserved < op.agreed_n_global_target) &&
-               sl.freeze_wait_remote_polls < 16) {
+               sl.freeze_wait_remote_polls < 4) {
                 sl.freeze_wait_remote_polls++;
                 progress_transport_and_staging();
                 return false;

@@ -216,6 +216,7 @@ struct MlStageLatTracker {
 };
 static MlStageLatTracker g_stage_host_lat[ML_DAG_N_STAGES];
 static MlStageLatTracker g_schema_host_lat[ML_DAG_N_STAGES];
+static MlStageLatTracker g_schema_harvest_lat;
 static MlStageLatTracker g_stage_gpu_lat[ML_DAG_N_STAGES];
 static uint64_t          g_dag_next_token = 1ULL;
 
@@ -432,7 +433,8 @@ static inline double ml_phase_max_cap_ms(int phase_id)
     /* Adaptive ceiling (always further clamped by ml_phase_p10_frac() * measured p10 idle duration
      * and halved immediately with exponential backoff on any real window overrun):
      * - DOMAIN, TREEBUILD, COOLING, GHOST: 16.0 ms ceiling (matched to <= 32 schema steps per
-     *   dispatch; TREEBUILD closes at let_pack.cc before device node unpack).
+     *   dispatch; TREEBUILD closes before device node unpack in let_pack.cc, or at forcetree.cc
+     *   on early exits where leaf-chain frees defer when background GPU work is busy).
      * - TREEWAIT, NLR_WAIT: 2.0 ms ceiling for bimodal MPI wait loops so rare long waits cannot
      *   launch multi-millisecond quanta that overrun subsequent short waits.
      * - TIMESTEP/EXPLICIT: locked at 0.10 ms because helper call sites lack paired window ends. */
@@ -758,7 +760,7 @@ void ml_engine_finalize(void)
                    g_stage_gpu_lat[k].max_ms, g_stage_gpu_lat[k].overruns_200us);
         }
         printf("\n");
-        bool any_sch_h = false;
+        bool any_sch_h = (g_schema_harvest_lat.count > 0);
         for(int k = 0; k < ML_DAG_N_STAGES; k++) {
             if(g_schema_host_lat[k].count > 0) {any_sch_h = true; break;}
         }
@@ -770,7 +772,9 @@ void ml_engine_finalize(void)
                        g_schema_host_lat[k].quantile(0.50), g_schema_host_lat[k].quantile(0.95),
                        g_schema_host_lat[k].max_ms, g_schema_host_lat[k].overruns_200us);
             }
-            printf("\n");
+            printf(" HARVEST[%.3f/%.3f/%.3f/%lld]\n",
+                   g_schema_harvest_lat.quantile(0.50), g_schema_harvest_lat.quantile(0.95),
+                   g_schema_harvest_lat.max_ms, g_schema_harvest_lat.overruns_200us);
         }
         fflush(stdout);
     }
@@ -4571,8 +4575,8 @@ static void ml_dag_finish_inflight_stage(void)
         }
         const double th_harv = MPI_Wtime();
         const bool harvested = ml_schema_dag::poll_inflight(true);
-        if(harvested && stage >= 0 && stage < ML_DAG_N_STAGES) {
-            g_schema_host_lat[stage].record((MPI_Wtime() - th_harv) * 1000.0);
+        if(harvested) {
+            g_schema_harvest_lat.record((MPI_Wtime() - th_harv) * 1000.0);
         }
         if(ml_schema_dag::any_slot_quarantined()) {
             ml_bg_stream_enter_quarantine(-1, stage);
@@ -4927,6 +4931,7 @@ void ml_engine_dag_reset(void)
     g_bg_quarantine_gslot     = -1;
     g_bg_quarantine_stage     = -1;
     for(int k = 0; k < ML_DAG_N_STAGES; k++) {g_stage_host_lat[k].reset(); g_schema_host_lat[k].reset(); g_stage_gpu_lat[k].reset();}
+    g_schema_harvest_lat.reset();
     for(int p = 0; p < ML_IDLE_N_PHASES; p++) {g_phase_dispatches[p] = 0; g_phase_completions[p] = 0;}
     g_dag_stats = {0, 0, 0, 0, 0, 0, 0, 0.02, 0.03};
     g_dag_inflight_had_init = false;
@@ -5044,7 +5049,11 @@ bool ml_engine_dag_poll(void)
             ml_bg_stream_enter_quarantine(-1, ML_DAG_PUBLISH);
             return false;
         }
+        const double th_harv = MPI_Wtime();
         const bool progressed = ml_schema_dag::poll_inflight(true);
+        if(progressed) {
+            g_schema_harvest_lat.record((MPI_Wtime() - th_harv) * 1000.0);
+        }
         if(ml_schema_dag::any_slot_quarantined()) {
             ml_bg_stream_enter_quarantine(-1, ML_DAG_PUBLISH);
             return false;

@@ -5854,8 +5854,8 @@ bool ml_op_cooling_register_schema_full_output(int n_aux_all, MPI_Comm comm)
     spec.n_strata           = ML_COOL_STRATA_N;
     spec.topology_invariant = 1;
     spec.priority           = 6.0;
-    spec.learning_rate      = 0.006;
-    spec.weight_decay       = 1.0e-4;
+    spec.learning_rate      = 0.010;
+    spec.weight_decay       = 0.0;
     spec.grad_clip_norm     = 10.0;
     spec.huber_delta        = 0.50;
     /* Strict per-stratum componentwise holdout certification across ALL (3 + N_aux) outputs:

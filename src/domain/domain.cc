@@ -961,8 +961,9 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     
     TreeReconstructFlag = 1;	/* ensures that new tree will be constructed */
 #ifdef ML_NEURAL_POTENTIAL
-    /* Domain decomposition idle window (strictly AFTER GPU view invalidation/tree retire/resize
-     * and closed BEFORE gpu_domain_end_decomp() / gpu_domain_first_bad_type()). */
+    /* Domain decomposition window (strictly AFTER GPU view invalidation/tree retire/resize
+     * and closed BEFORE gpu_domain_end_decomp() / gpu_domain_first_bad_type(); domain_decompose()
+     * may still launch brief device helpers while host MPI work dominates). */
     ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_DOMAIN);
     ml_engine_idle_window_begin(ML_IDLE_PHASE_DOMAIN);
 #endif
