@@ -1523,6 +1523,7 @@ static_assert(std::is_trivially_copyable<WakeupInlineEnv>::value, "WakeupInlineE
 struct WakeupPrezeroedScratch {
     std::vector<int> host_nz_g;
     std::vector<int> host_nz_w;
+    std::vector<int> host_nz_home;
     std::vector<int> p_send_cnt;
     std::vector<int> p_recv_cnt;
     std::vector<WakeupInlineEnv> send_env;
@@ -1543,6 +1544,7 @@ struct WakeupPrezeroedScratch {
         if (in_use) return;
         std::vector<int>().swap(host_nz_g);
         std::vector<int>().swap(host_nz_w);
+        std::vector<int>().swap(host_nz_home);
         std::vector<int>().swap(p_send_cnt);
         std::vector<int>().swap(p_recv_cnt);
         std::vector<WakeupInlineEnv>().swap(send_env);
@@ -1566,7 +1568,7 @@ struct WakeupPrezeroedScratch {
                 Vec().swap(v);
             }
         };
-        shrink_if(host_nz_g); shrink_if(host_nz_w);
+        shrink_if(host_nz_g); shrink_if(host_nz_w); shrink_if(host_nz_home);
         shrink_if(p_send_cnt); shrink_if(p_recv_cnt);
         shrink_if(send_env); shrink_if(recv_env);
         shrink_if(nz_peer);
@@ -1607,9 +1609,39 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
     int n_nz = 0;
     wk.host_nz_g.clear();
     wk.host_nz_w.clear();
+    wk.host_nz_home.clear();
     if (!skip_local_scan && num_ghosts > 0) {
         const int *d_home_idx = ghost_get_home_index_device();
-        if (scan_on_host || !gpu_domain_extract_ghost_wakeups(num_local, num_ghosts, &nz_g, &nz_w, &n_nz, d_home_idx, &nz_home)) {
+        auto reserve_wk = [](void *ctx, int count, int need_home, int **g_out, int **w_out, int **home_out) -> int {
+            auto *s = static_cast<WakeupPrezeroedScratch *>(ctx);
+            try {
+                s->host_nz_g.resize((size_t) count);
+                s->host_nz_w.resize((size_t) count);
+                if (need_home) {
+                    s->host_nz_home.resize((size_t) count);
+                } else {
+                    s->host_nz_home.clear();
+                }
+            } catch (const std::bad_alloc &) {
+                s->host_nz_g.clear();
+                s->host_nz_w.clear();
+                s->host_nz_home.clear();
+                return 0;
+            }
+            *g_out = s->host_nz_g.data();
+            *w_out = s->host_nz_w.data();
+            *home_out = need_home ? s->host_nz_home.data() : nullptr;
+            return 1;
+        };
+        if (!scan_on_host && gpu_domain_extract_ghost_wakeups_into(num_local, num_ghosts, d_home_idx, 1,
+                                                                   reserve_wk, &wk, &n_nz)) {
+            nz_g = n_nz > 0 ? wk.host_nz_g.data() : nullptr;
+            nz_w = n_nz > 0 ? wk.host_nz_w.data() : nullptr;
+            nz_home = (n_nz > 0 && !wk.host_nz_home.empty()) ? wk.host_nz_home.data() : nullptr;
+        } else {
+            wk.host_nz_g.clear();
+            wk.host_nz_w.clear();
+            wk.host_nz_home.clear();
             hydro_substep_wakeup_zero_drain_if_pending();
             for (int g = 0; g < num_ghosts; g++) {
                 const int w = P[num_local + g].wakeup;
@@ -1625,9 +1657,6 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
         }
     }
     auto free_nz = [&]() {
-        if (nz_g && nz_g != wk.host_nz_g.data()) { free(nz_g); }
-        if (nz_w && nz_w != wk.host_nz_w.data()) { free(nz_w); }
-        if (nz_home) { free(nz_home); }
         nz_g = nullptr; nz_w = nullptr; nz_home = nullptr;
     };
 

@@ -10,6 +10,7 @@
 #define GRAVTREE_SOURCE_HOST_OWNER_TU  /* expose the source-helper core bodies (host-inline) for the wrappers below */
 #define MECHFB_EVENTRATES_TU           /* and the mechanical-feedback event-draw cores */
 #include "stellar_evolution_functions.h"
+#include "../sinks/sink_sne_spawn_ready.h"
 #undef MECHFB_EVENTRATES_TU
 #undef GRAVTREE_SOURCE_HOST_OWNER_TU
 
@@ -251,7 +252,7 @@ double SNe_core_collapse_max_age_Gyr()
 
 int SNe_are_type_Ia(double t_gyr)
 {
-    return t_gyr > SNe_core_collapse_max_age_Gyr();
+    return SNe_are_type_Ia_core(t_gyr, SNe_core_collapse_max_age_Gyr());
 }
 
 

@@ -1326,6 +1326,7 @@ INCL    += 	declarations/allvars.h \
 			declarations/gpu_all_mirror.h \
 			gravity/gravtree_moment_kernel.h \
 			sinks/sink.h \
+			sinks/sink_sne_spawn_ready.h \
 			structure/fof.h \
 			structure/subfind/subfind.h \
 			cooling/cooling.h \

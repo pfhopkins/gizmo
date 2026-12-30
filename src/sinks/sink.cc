@@ -12,6 +12,7 @@
 #include "../mesh/kernel.h"
 #include "../gravity/gravtree_force_kernel.h"   /* shared angleweight SSOT (grav_sink_fb_angleweight) */
 #include "../gravity/let_data.h"                 /* let_note_particle_slot_dirty_from_father */
+#include "sink_sne_spawn_ready.h"                /* fire_sn_spawn_cell_mass */
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_symlist_lifecycle.h"
 #include "../system/gpu_particles_arena.h"   /* note_module_scan */
@@ -85,6 +86,20 @@ void sink_check_mech_sne_spawn_ready_local(void)
     s_scanned_step = All.NumCurrentTiStep;
     s_scanned_ti = All.Ti_Current;
     if(!step_active_has_any_type(1u << 4)) {return;}
+    int any_ready = 0;
+    const int dev_rc = gpu_sink_check_mech_sne_spawn_ready(
+        fire_sn_spawn_cell_mass(), SNe_core_collapse_max_age_Gyr(), &any_ready);
+    if(dev_rc > 0) {
+        if(any_ready > 0) {
+            Max_Unspawned_MassUnits_fromSink = DMAX(Max_Unspawned_MassUnits_fromSink, 2.);
+        }
+        return;
+    }
+    if(dev_rc < 0) {
+        /* Fail closed: controlled stop already requested and will drain at the
+         * immediately following collective stop/spawn poll. */
+        return;
+    }
     /* step_materialize_active() drains any deferred second half-kick before host P[] reads
      * (also required on CUDA concurrentManagedAccess==0). Acquire the full fire_sn_spawn_ready()
      * read set: Mass/Type (FG_GEOM), unspawned_*_mass (FG_SINK), and StellarAge (FG_STELLAR). */

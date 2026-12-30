@@ -90,7 +90,7 @@ void mechfb_age_tracer_bin_failed(long n_stars);
 #if defined(GRAVTREE_SOURCE_HOST_OWNER_TU) || (defined(GRAVTREE_SOURCE_DEVICE_TU) && defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)) || defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
 /* stellar age in Gyr from the tracked formation time (pure device-safe helper used by
  * both gravity-tree source evaluation and GPU timestep assignment). */
-KOKKOS_INLINE_FUNCTION double evaluate_stellar_age_Gyr_core(long i, struct particle_data *pp)
+KOKKOS_INLINE_FUNCTION double evaluate_stellar_age_Gyr_core(long i, const struct particle_data *pp)
 {
     double tform_code = pp[i].StellarAge; // formation time as tracked in-code
 #if defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF)

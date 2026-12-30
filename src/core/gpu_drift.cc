@@ -56,11 +56,19 @@
 #include "../core/timestep_functions.h"
 #undef GIZMO_TIMESTEP_WAKE_DEVICE
 #include "../mesh/merge_split_functions.h"
+#if (defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF) && defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)) \
+    || (defined(SINK_WIND_SPAWN) && defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE))
 #if defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF) && defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)
 #define GIZMO_DISTRIBUTED_IMF_WITH_NATIVE_DRIFT
 #define GIZMO_DISTRIBUTED_IMF_DEVICE_TU
+#endif
 #include "../galaxy_sf/stellar_evolution_functions.h"
+#ifdef GIZMO_DISTRIBUTED_IMF_DEVICE_TU
 #undef GIZMO_DISTRIBUTED_IMF_DEVICE_TU
+#endif
+#endif
+#if defined(SINK_WIND_SPAWN) && defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
+#include "../sinks/sink_sne_spawn_ready.h"
 #endif
 #define GIZMO_TIMESTEP_CONTROL_DEVICE
 #include "timestep_control.h"
@@ -4852,3 +4860,88 @@ int gizmo_gpu_dedner_fastest_wavespeed(double *out_fastwavespeed, double *out_fa
     return 0;
 #endif
 }
+
+#if defined(SINK_WIND_SPAWN) && defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
+int gpu_sink_check_mech_sne_spawn_ready(double cell_mass, double sn_cc_max_age_gyr, int *any_ready_out)
+{
+    if(!any_ready_out) {return 0;}
+    *any_ready_out = 0;
+#if defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE) \
+    && !(defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES) && (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 3))
+    if(gizmo_gpu_is_host_backend() || gizmo_gpu_default_space_is_host()
+       || !gizmo_particle_storage_device_reads_in_place()) {
+        return 0;
+    }
+    StepActiveDeviceView active;
+    if(!step_borrow_active_device(active)) {return 0;}
+    if(active.count == 0) {return 1;}
+
+    const Kokkos::DefaultExecutionSpace exec;
+    using namespace particle_arena;
+    const FieldMask reads = fields(FG_GEOM) | fields(FG_SINK) | fields(FG_STELLAR);
+    DevicePhase phase = device_begin(reads, 0, "sink:sne_spawn");
+    const struct particle_data *kp = phase.p;
+    const int *d_ids = active.ids;
+    const size_t n_act = active.count;
+    int any_ready = 0;
+    bool ok = false;
+    bool launched = false;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        launched = true;
+        Kokkos::parallel_reduce("sink_mech_sne_spawn_ready",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<size_t>>(exec, 0, n_act),
+            KOKKOS_LAMBDA(const size_t idx, int &l_ready) {
+                if(l_ready) {return;}
+                const int i = d_ids[idx];
+                if(fire_sn_spawn_ready_impl(i, kp, cell_mass, sn_cc_max_age_gyr,
+                                            [&]() { return evaluate_stellar_age_Gyr_core(i, kp); })) {
+                    l_ready = 1;
+                }
+            }, Kokkos::LOr<int>(any_ready));
+        if(gizmo_gpu_check_last_error("sink_mech_sne_spawn_ready", (int)std::min(n_act, (size_t)INT_MAX), 0) == 0) {
+            ok = true;
+        }
+    } catch(const std::exception &) {
+        try {
+            exec.fence("sink_mech_sne_spawn_ready_err");
+        } catch(...) {
+            if(launched) {
+                gizmo_fatal_hard_exit_reviewed(90009003,
+                    "gpu_sink_check_mech_sne_spawn_ready: recovery fence failed with reads in flight",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+        ok = false;
+    } catch(...) {
+        try {
+            exec.fence("sink_mech_sne_spawn_ready_err");
+        } catch(...) {
+            if(launched) {
+                gizmo_fatal_hard_exit_reviewed(90009003,
+                    "gpu_sink_check_mech_sne_spawn_ready: recovery fence failed with reads in flight",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+        ok = false;
+    }
+    device_end(phase);
+    if(!ok) {
+        if(gizmo_controlled_stop_local_reason() == NULL) {
+            gizmo_request_controlled_stop(90009001,
+                "gpu_sink_check_mech_sne_spawn_ready: device reduction failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        return -1;
+    }
+    /* When a deferred second half-kick was queued on the default execution space,
+     * the blocking reduction above has drained it; query non-blockingly to clear bookkeeping. */
+    (void)gpu_second_halfstep_kick_try_finish_if_ready();
+    *any_ready_out = any_ready ? 1 : 0;
+    return 1;
+#else
+    (void)cell_mass; (void)sn_cc_max_age_gyr;
+    return 0;
+#endif
+}
+#endif

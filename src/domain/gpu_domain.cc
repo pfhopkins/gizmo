@@ -2932,12 +2932,29 @@ struct DdWakeupPair {
     int home_idx;
 };
 
-int gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g, int **out_w, int *out_count,
-                                     const int *d_home_idx, int **out_home)
+struct DdHomeWakeup {
+    int idx;
+    int val;
+};
+
+static constexpr int kWakeupExtractInlineCap = 256;
+static constexpr size_t kWakeupExtractHdrBytes = 16ULL;
+static constexpr size_t kWakeupExtractInlineBytes =
+    kWakeupExtractHdrBytes + (size_t) kWakeupExtractInlineCap * sizeof(struct DdWakeupPair);
+static char *g_pin_wakeup_extract = nullptr;
+static bool g_pin_wakeup_extract_failed = false;
+
+static constexpr int kHomeWakeupPinCap = 4096;
+static struct DdHomeWakeup *g_pin_home_wakeups = nullptr;
+static int g_pin_home_wakeups_cap = 0;
+static bool g_pin_home_wakeups_failed = false;
+static std::vector<struct DdHomeWakeup> g_host_home_wakeups;
+
+int gpu_domain_extract_ghost_wakeups_into(int num_local, int num_ghosts, const int *d_home_idx, int want_home,
+                                          gpu_wakeup_reserve_fn reserve_fn, void *reserve_ctx, int *out_count)
 {
-    if(!out_g || !out_w || !out_count) {return 0;}
-    *out_g = NULL; *out_w = NULL; *out_count = 0;
-    if(out_home) {*out_home = NULL;}
+    if(!reserve_fn || !out_count) {return 0;}
+    *out_count = 0;
     if(num_ghosts <= 0) {return 1;}
     if(!gizmo_particle_storage_device_reads_in_place()
        || gizmo_gpu_default_space_is_host()
@@ -2946,19 +2963,27 @@ int gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g,
         return 0;
     }
     /* Single-pass fused GPU extraction: [count (int) | DdWakeupPair[cap]].
-     * In practice <1% of ghosts carry wakeup > 0; cap at min(num_ghosts, 16384)
-     * with overflow fallback to exact-sized second pass only if n_nz > cap. */
+     * Copy the header plus an inline prefix into a small persistent pinned buffer
+     * behind a single stream fence so the common <=256-record case needs neither
+     * a second D2H transfer nor a second fence. */
     const int init_cap = (num_ghosts < 16384) ? num_ghosts : 16384;
-    const size_t hdr_bytes = 16ULL;
+    const size_t hdr_bytes = kWakeupExtractHdrBytes;
     const size_t need_bytes = hdr_bytes + (size_t) init_cap * sizeof(struct DdWakeupPair);
     char *d_buf = (char *) dd_buf_reserve(g_small, need_bytes, "gpu_domain_small");
     if(!d_buf) {return 0;}
+    if(!g_pin_wakeup_extract && !g_pin_wakeup_extract_failed) {
+        g_pin_wakeup_extract = (char *) gizmo_gpu_alloc_pinned_host(kWakeupExtractInlineBytes, "gpu_domain_wakeup_pin");
+        if(!g_pin_wakeup_extract) {g_pin_wakeup_extract_failed = true;}
+    }
+    const int inline_cap = g_pin_wakeup_extract
+        ? ((init_cap < kWakeupExtractInlineCap) ? init_cap : kWakeupExtractInlineCap)
+        : 0;
     int *d_cnt = (int *) d_buf;
     struct DdWakeupPair *d_pairs = (struct DdWakeupPair *) (d_buf + hdr_bytes);
     const struct particle_data *pp = P;
     const int nl = num_local;
     const int cap = init_cap;
-    const int *d_hi = (out_home && d_home_idx) ? d_home_idx : nullptr;
+    const int *d_hi = (want_home && d_home_idx) ? d_home_idx : nullptr;
     int h_cnt = 0;
     try {
         Kokkos::DefaultExecutionSpace ex;
@@ -2976,13 +3001,36 @@ int gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g,
                     }
                 }
             });
-        Kokkos::deep_copy(ex,
-            Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_cnt),
-            Kokkos::View<const int, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cnt));
-        ex.fence("gpu_domain_wakeup_extract");
+        if(inline_cap > 0) {
+            const size_t copy_bytes = hdr_bytes + (size_t) inline_cap * sizeof(struct DdWakeupPair);
+            Kokkos::deep_copy(ex,
+                Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_pin_wakeup_extract, copy_bytes),
+                Kokkos::View<const char *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_buf, copy_bytes));
+            ex.fence("gpu_domain_wakeup_extract");
+            memcpy(&h_cnt, g_pin_wakeup_extract, sizeof(int));
+        } else {
+            Kokkos::deep_copy(ex,
+                Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_cnt),
+                Kokkos::View<const int, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cnt));
+            ex.fence("gpu_domain_wakeup_extract");
+        }
     } catch(...) {dd_recover(); return 0;}
     if(gizmo_gpu_check_last_error("gpu_domain_wakeup_extract", num_ghosts) || h_cnt < 0 || h_cnt > num_ghosts) {return 0;}
     if(h_cnt == 0) {return 1;}
+
+    if(h_cnt <= inline_cap) {
+        int *dst_g = nullptr, *dst_w = nullptr, *dst_home = nullptr;
+        if(!reserve_fn(reserve_ctx, h_cnt, d_hi != nullptr ? 1 : 0, &dst_g, &dst_w, &dst_home)) {return 0;}
+        const struct DdWakeupPair *pin_pairs = reinterpret_cast<const struct DdWakeupPair *>(g_pin_wakeup_extract + hdr_bytes);
+        for(int k = 0; k < h_cnt; k++) {
+            dst_g[k] = pin_pairs[k].g;
+            dst_w[k] = pin_pairs[k].w;
+            if(dst_home) {dst_home[k] = pin_pairs[k].home_idx;}
+        }
+        *out_count = h_cnt;
+        return 1;
+    }
+
     if(h_cnt > cap) {
         const size_t full_bytes = hdr_bytes + (size_t) h_cnt * sizeof(struct DdWakeupPair);
         d_buf = (char *) dd_buf_reserve(g_small, full_bytes, "gpu_domain_small");
@@ -3010,24 +3058,61 @@ int gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g,
         } catch(...) {dd_recover(); return 0;}
         if(gizmo_gpu_check_last_error("gpu_domain_wakeup_extract_full", num_ghosts)) {return 0;}
     }
+
     const size_t pair_bytes = (size_t) h_cnt * sizeof(struct DdWakeupPair);
     struct DdWakeupPair *h_pairs = (struct DdWakeupPair *) malloc(pair_bytes);
-    int *h_g = h_pairs ? (int *) malloc((size_t) h_cnt * sizeof(int)) : NULL;
-    int *h_w = h_g     ? (int *) malloc((size_t) h_cnt * sizeof(int)) : NULL;
-    int *h_home = (h_w && d_hi) ? (int *) malloc((size_t) h_cnt * sizeof(int)) : NULL;
-    if(!h_w || (d_hi && !h_home)) {free(h_home); free(h_w); free(h_g); free(h_pairs); return 0;}
+    if(!h_pairs) {return 0;}
     if(!gizmo_gpu_copy_from_device_staged(h_pairs, d_pairs, pair_bytes)) {
-        free(h_home); free(h_w); free(h_g); free(h_pairs);
+        free(h_pairs);
+        return 0;
+    }
+    int *dst_g = nullptr, *dst_w = nullptr, *dst_home = nullptr;
+    if(!reserve_fn(reserve_ctx, h_cnt, d_hi != nullptr ? 1 : 0, &dst_g, &dst_w, &dst_home)) {
+        free(h_pairs);
         return 0;
     }
     for(int k = 0; k < h_cnt; k++) {
-        h_g[k] = h_pairs[k].g;
-        h_w[k] = h_pairs[k].w;
-        if(h_home) {h_home[k] = h_pairs[k].home_idx;}
+        dst_g[k] = h_pairs[k].g;
+        dst_w[k] = h_pairs[k].w;
+        if(dst_home) {dst_home[k] = h_pairs[k].home_idx;}
     }
     free(h_pairs);
-    *out_g = h_g; *out_w = h_w; *out_count = h_cnt;
-    if(out_home) {*out_home = h_home;}
+    *out_count = h_cnt;
+    return 1;
+}
+
+int gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g, int **out_w, int *out_count,
+                                     const int *d_home_idx, int **out_home)
+{
+    if(!out_g || !out_w || !out_count) {return 0;}
+    *out_g = NULL; *out_w = NULL; *out_count = 0;
+    if(out_home) {*out_home = NULL;}
+    struct MallocWakeupOut {
+        int *g = nullptr;
+        int *w = nullptr;
+        int *home = nullptr;
+    } mout;
+    auto reserve_malloc = [](void *ctx, int count, int need_home, int **g_out, int **w_out, int **home_out) -> int {
+        auto *m = static_cast<MallocWakeupOut *>(ctx);
+        m->g = (int *) malloc((size_t) count * sizeof(int));
+        m->w = m->g ? (int *) malloc((size_t) count * sizeof(int)) : nullptr;
+        m->home = (m->w && need_home) ? (int *) malloc((size_t) count * sizeof(int)) : nullptr;
+        if(!m->w || (need_home && !m->home)) {
+            free(m->home); free(m->w); free(m->g);
+            m->g = m->w = m->home = nullptr;
+            return 0;
+        }
+        *g_out = m->g; *w_out = m->w; *home_out = m->home;
+        return 1;
+    };
+    int cnt = 0;
+    if(!gpu_domain_extract_ghost_wakeups_into(num_local, num_ghosts, d_home_idx, out_home != nullptr ? 1 : 0,
+                                              reserve_malloc, &mout, &cnt)) {
+        free(mout.home); free(mout.w); free(mout.g);
+        return 0;
+    }
+    *out_g = mout.g; *out_w = mout.w; *out_count = cnt;
+    if(out_home) {*out_home = mout.home;}
     return 1;
 }
 
@@ -3041,23 +3126,70 @@ int gpu_domain_apply_home_wakeups(const int *home_idx, const int *val, int n)
        || gizmo_gpu_memory_is_host_coherent()) {
         return 0;
     }
-    const size_t bytes_each  = (size_t) n * sizeof(int);
-    const size_t v_off       = (bytes_each + 15ULL) & ~15ULL;
-    const size_t total_bytes = v_off + bytes_each;
-    char *d_buf = (char *) dd_buf_reserve(g_small, total_bytes, "gpu_domain_small");
-    if(!d_buf) {return 0;}
-    int *d_idx = (int *) d_buf;
-    int *d_val = (int *) (d_buf + v_off);
-    if(!gizmo_gpu_copy_to_device_staged(d_idx, home_idx, bytes_each)
-       || !gizmo_gpu_copy_to_device_staged(d_val, val, bytes_each)) {
-        return 0;
-    }
+    const size_t total_bytes = (size_t) n * sizeof(struct DdHomeWakeup);
+    struct DdHomeWakeup *d_hw = (struct DdHomeWakeup *) dd_buf_reserve(g_small, total_bytes, "gpu_domain_small");
+    if(!d_hw) {return 0;}
     struct particle_data *pp = P;
-    return dd_for("gpu_domain_apply_home_wakeups", Kokkos::RangePolicy<DdExec>(0, n), KOKKOS_LAMBDA(const int k) {
-        const int idx = d_idx[k];
-        const int v   = d_val[k];
-        Kokkos::atomic_max(&pp[idx].wakeup, v);
-    }, n) ? 1 : 0;
+
+    /* Common small/medium home-wakeup apply: pack into a bounded persistent pinned
+     * buffer and run one async H2D + one kernel + one default-stream fence (1 fence
+     * instead of 2 staged-copy fences + 1 global Kokkos::fence). All producers and
+     * consumers of home P[].wakeup execute on the default Kokkos stream or on the
+     * host after this fence (ghost-slot async zero is drained prior to wakeup
+     * writeback), so fencing the default stream instance is sufficient. */
+    bool staged_async = false;
+    if(n <= kHomeWakeupPinCap && !g_pin_home_wakeups_failed) {
+        if(n > g_pin_home_wakeups_cap) {
+            int new_cap = (g_pin_home_wakeups_cap > 0) ? g_pin_home_wakeups_cap : 256;
+            while(new_cap < n && new_cap < kHomeWakeupPinCap) {new_cap *= 2;}
+            if(new_cap > kHomeWakeupPinCap) {new_cap = kHomeWakeupPinCap;}
+            struct DdHomeWakeup *nb = (struct DdHomeWakeup *) gizmo_gpu_alloc_pinned_host(
+                (size_t) new_cap * sizeof(struct DdHomeWakeup), "gpu_domain_home_wakeup_pin");
+            if(nb) {
+                if(g_pin_home_wakeups) {gizmo_gpu_free_pinned_host(g_pin_home_wakeups);}
+                g_pin_home_wakeups = nb;
+                g_pin_home_wakeups_cap = new_cap;
+            } else {
+                g_pin_home_wakeups_failed = true;
+            }
+        }
+        if(g_pin_home_wakeups && n <= g_pin_home_wakeups_cap) {
+            for(int k = 0; k < n; k++) {
+                g_pin_home_wakeups[k].idx = home_idx[k];
+                g_pin_home_wakeups[k].val = val[k];
+            }
+            staged_async = true;
+        }
+    }
+    if(!staged_async) {
+        try {
+            g_host_home_wakeups.resize((size_t) n);
+        } catch(const std::bad_alloc &) {
+            return 0;
+        }
+        for(int k = 0; k < n; k++) {
+            g_host_home_wakeups[(size_t) k] = {home_idx[k], val[k]};
+        }
+        if(!gizmo_gpu_copy_to_device_staged(d_hw, g_host_home_wakeups.data(), total_bytes)) {
+            return 0;
+        }
+    }
+    try {
+        Kokkos::DefaultExecutionSpace ex;
+        if(staged_async) {
+            Kokkos::deep_copy(ex,
+                Kokkos::View<struct DdHomeWakeup *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_hw, (size_t) n),
+                Kokkos::View<const struct DdHomeWakeup *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_pin_home_wakeups, (size_t) n));
+        }
+        Kokkos::parallel_for("gpu_domain_apply_home_wakeups",
+            Kokkos::RangePolicy<DdExec>(ex, 0, n),
+            KOKKOS_LAMBDA(const int k) {
+                const struct DdHomeWakeup hw = d_hw[k];
+                Kokkos::atomic_max(&pp[hw.idx].wakeup, hw.val);
+            });
+        ex.fence("gpu_domain_apply_home_wakeups");
+    } catch(...) {dd_recover(); return 0;}
+    return gizmo_gpu_check_last_error("gpu_domain_apply_home_wakeups", n) == 0 ? 1 : 0;
 }
 
 
@@ -3312,6 +3444,11 @@ static void dd_release_pinned_host_buffers(void)
 {
     if(g_pin_send_part) {gizmo_gpu_free_pinned_host(g_pin_send_part); g_pin_send_part = nullptr; g_pin_send_part_cap = 0;}
     if(g_pin_send_gas) {gizmo_gpu_free_pinned_host(g_pin_send_gas); g_pin_send_gas = nullptr; g_pin_send_gas_cap = 0;}
+    if(g_pin_wakeup_extract) {gizmo_gpu_free_pinned_host(g_pin_wakeup_extract); g_pin_wakeup_extract = nullptr;}
+    g_pin_wakeup_extract_failed = false;
+    if(g_pin_home_wakeups) {gizmo_gpu_free_pinned_host(g_pin_home_wakeups); g_pin_home_wakeups = nullptr; g_pin_home_wakeups_cap = 0;}
+    g_pin_home_wakeups_failed = false;
+    std::vector<struct DdHomeWakeup>().swap(g_host_home_wakeups);
     dd_xdesc_pin_free();
 }
 
@@ -3369,7 +3506,8 @@ extern "C" int gpu_domain_trim_if_idle(void)
 {
     if(!g_domain_scratch_idle) {return 0;}
     const bool have_dev = g_bulk.p || g_dest.p || g_small.p || g_pack.p || g_keys.p || g_xkeys.p || g_xdesc.p || g_topwalk.p || g_hist.p;
-    const bool have_pin = g_pin_send_part || g_pin_send_gas || g_xdesc_pin;
+    const bool have_pin = g_pin_send_part || g_pin_send_gas || g_xdesc_pin
+                       || g_pin_wakeup_extract || g_pin_home_wakeups || !g_host_home_wakeups.empty();
     if(!have_dev && !have_pin) {return 0;}
     if(have_dev) {
         try {Kokkos::fence("gpu_domain_trim_if_idle");}

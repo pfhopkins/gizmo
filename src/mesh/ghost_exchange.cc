@@ -10657,6 +10657,81 @@ int ghost_refresh_stride_plan_async_stage_send_enqueue(int max_class, size_t rb)
     return gx_plan_async_stage_send_enqueue_impl(g_stride_plan, g_stride_bufs, expected_class, rb);
 }
 
+static int gx_plan_async_pack_stage_fence_impl(GhostStridePlan &plan, GhostPlanBuffers &wire,
+                                               const struct ghost_compact_record *rec,
+                                               int expected_class, size_t rb,
+                                               const int *d_send_slots, char *d_send_buf,
+                                               int tot_send, int *aborted_out)
+{
+    int pack_aborted = (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    if(!pack_aborted && rec != nullptr && rec->pack_device != nullptr) {
+        try {
+            GxPackFenceDeferScope defer_fence(true);
+            if(tot_send > 0) {
+                const int prc = rec->pack_device(d_send_slots, d_send_buf, tot_send, rb);
+                if(prc <= 0) {
+                    pack_aborted = 1;
+                    if(prc < 0 && gizmo_controlled_stop_local_reason() == NULL) {
+                        gizmo_request_controlled_stop(90009001,
+                            "ghost_exchange: async plan device pack failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                } else {
+                    (void)gx_plan_async_stage_send_enqueue_impl(plan, wire, expected_class, rb);
+                }
+            }
+            Kokkos::DefaultExecutionSpace exec;
+            exec.fence("gx_plan_async_pack");
+            if(!gx_pack_finish_deferred_after_fence()
+               || gizmo_gpu_check_last_error("gx_plan_async_pack", tot_send, 0) != 0) {
+                pack_aborted = 1;
+            }
+        } catch(...) {
+            pack_aborted = 1;
+            try { Kokkos::fence("gx_plan_async_pack_rec"); }
+            catch(...) {
+                gizmo_fatal_hard_exit_reviewed(90009003,
+                    "ghost_exchange: async plan pack recovery fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            (void)gx_pack_finish_deferred_after_fence();
+            if(gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(90009001,
+                    "ghost_exchange: async plan pack exception",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+    } else {
+        pack_aborted = 1;
+        try {
+            Kokkos::DefaultExecutionSpace exec;
+            exec.fence("gx_plan_async_pack");
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "ghost_exchange: async plan abort fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+    }
+    if(gizmo_controlled_stop_local_reason() != NULL) {pack_aborted = 1;}
+#else
+    (void)plan; (void)wire; (void)rec; (void)expected_class; (void)rb;
+    (void)d_send_slots; (void)d_send_buf; (void)tot_send;
+    pack_aborted = 1;
+#endif
+    if(aborted_out) {*aborted_out = pack_aborted;}
+    return (pack_aborted == 0) ? 1 : 0;
+}
+
+int ghost_refresh_stride_plan_async_pack_stage_fence(const struct ghost_compact_record *rec, int max_class,
+                                                     size_t rb, const int *d_send_slots, char *d_send_buf,
+                                                     int tot_send, int *aborted_out)
+{
+    const int expected_class = IMAX(0, IMIN(max_class, g_stride_plan.n_classes - 1));
+    return gx_plan_async_pack_stage_fence_impl(g_stride_plan, g_stride_bufs, rec, expected_class, rb,
+                                               d_send_slots, d_send_buf, tot_send, aborted_out);
+}
+
 int ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_aborted)
 {
     const int expected_class = IMAX(0, IMIN(max_class, g_stride_plan.n_classes - 1));
@@ -10700,6 +10775,19 @@ int ghost_corridor_plan_async_stage_send_enqueue(int range_id, size_t rb)
     int lo = 0, hi = 2;
     if(!gx_corridor_range_bounds(range_id, lo, hi)) {return 0;}
     return gx_plan_async_stage_send_enqueue_impl(g_corridor_plan, g_corridor_bufs, range_id, rb);
+}
+
+int ghost_corridor_plan_async_pack_stage_fence(const struct ghost_compact_record *rec, int range_id,
+                                               size_t rb, const int *d_send_slots, char *d_send_buf,
+                                               int tot_send, int *aborted_out)
+{
+    int lo = 0, hi = 2;
+    if(!gx_corridor_range_bounds(range_id, lo, hi)) {
+        if(aborted_out) {*aborted_out = 1;}
+        return 0;
+    }
+    return gx_plan_async_pack_stage_fence_impl(g_corridor_plan, g_corridor_bufs, rec, range_id, rb,
+                                               d_send_slots, d_send_buf, tot_send, aborted_out);
 }
 
 int ghost_corridor_plan_begin_async(int range_id, size_t rb, int local_aborted)

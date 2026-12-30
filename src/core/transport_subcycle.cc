@@ -3693,8 +3693,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) \
     && !defined(RT_SOLVER_EXPLICIT) && !(defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)) \
     && !defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_M1_SECONDORDER) \
-    && !defined(CBE_INTEGRATOR_RADIATION) && (N_CR_PARTICLE_BINS >= 4) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) \
-    && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    && !defined(CBE_INTEGRATOR_RADIATION) && (N_CR_PARTICLE_BINS >= 4) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
             if(transport_sub == 0 && !g_transport_substep_flush_failed && !g_substep_run_on_host
                && !g_substep_ghosts_compact_only && !gizmo_gpu_is_host_backend()
                && !hydro_substep_default_space_is_host()
@@ -3702,6 +3701,9 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                && gizmo_mpi_gpu_direct_enabled()
                && g_substep_geom_active && g_substep_geom != nullptr && n_rows_now > 0
                && transport_subcycle_prefix_pairs(n_rows_now) <= g_substep_geom_pairs
+               /* First-compact pack snapshots ghost gradients ahead of hydro_evaluate_gpu(),
+                * so keep that regime synchronous until the gradient refresh has unpacked. */
+               && !hydro_substep_dev_cache_can_run_first_compact(n_rows_now, transport_subcycle_prefix_pairs(n_rows_now))
                && gradient_record.pack_device(nullptr, nullptr, 0, gradient_record.bytes) != 0
                && gradient_record.unpack_device(nullptr, nullptr, 0, gradient_record.bytes, nullptr, -1) != 0) {
                 const bool use_stride = (g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch);
@@ -3720,43 +3722,14 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                                                                  &d_send_slots, &d_send_buf, &tot_send);
                     if(prep_ok) {
                         int pack_aborted = 0;
-                        try {
-                            if(tot_send > 0) {
-                                const int prc = gradient_record.pack_device(d_send_slots, d_send_buf,
-                                                                            tot_send, gradient_record.bytes);
-                                if(prc <= 0) {
-                                    pack_aborted = 1;
-                                    if(prc < 0 && gizmo_controlled_stop_local_reason() == NULL) {
-                                        gizmo_request_controlled_stop(90009001,
-                                            "transport_subcycle: async gradient device pack failed",
-                                            __FILE__, __LINE__, __FUNCTION__);
-                                    }
-                                } else {
-                                    if(use_stride) {
-                                        (void)ghost_refresh_stride_plan_async_stage_send_enqueue(plan_key, gradient_record.bytes);
-                                    } else {
-                                        (void)ghost_corridor_plan_async_stage_send_enqueue(plan_key, gradient_record.bytes);
-                                    }
-                                }
-                            }
-                            Kokkos::DefaultExecutionSpace exec;
-                            exec.fence("tsub_grad_async_pack");
-                            if(gizmo_gpu_check_last_error("tsub_grad_async_pack", tot_send, 0) != 0) {
-                                pack_aborted = 1;
-                            }
-                        } catch(...) {
-                            pack_aborted = 1;
-                            try { Kokkos::fence("tsub_grad_async_pack_rec"); }
-                            catch(...) {
-                                gizmo_fatal_hard_exit_reviewed(90009003,
-                                    "transport_subcycle: async gradient pack recovery fence failed",
-                                    __FILE__, __LINE__, __FUNCTION__);
-                            }
-                            if(gizmo_controlled_stop_local_reason() == NULL) {
-                                gizmo_request_controlled_stop(90009001,
-                                    "transport_subcycle: async gradient pack exception",
-                                    __FILE__, __LINE__, __FUNCTION__);
-                            }
+                        if(use_stride) {
+                            (void)ghost_refresh_stride_plan_async_pack_stage_fence(
+                                &gradient_record, plan_key, gradient_record.bytes,
+                                d_send_slots, d_send_buf, tot_send, &pack_aborted);
+                        } else {
+                            (void)ghost_corridor_plan_async_pack_stage_fence(
+                                &gradient_record, plan_key, gradient_record.bytes,
+                                d_send_slots, d_send_buf, tot_send, &pack_aborted);
                         }
                         if(gizmo_controlled_stop_local_reason() != NULL) {pack_aborted = 1;}
                         if(use_stride) {

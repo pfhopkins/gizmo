@@ -1238,6 +1238,7 @@ void get_random_orthonormal_basis(int i, uint64_t site_salt, uint64_t event, Vec
 void get_wind_spawn_direction(int i, int num_spawned_this_call, int mode, Vec3<double>& ny, Vec3<double>& nz, Vec3<double>& veldir, Vec3<double>& dpdir);
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
 bool fire_sn_spawn_ready(int i);
+int  gpu_sink_check_mech_sne_spawn_ready(double cell_mass, double sn_cc_max_age_gyr, int *any_ready_out);
 #endif
 #ifdef MAGNETIC
 void get_wind_spawn_magnetic_field(int j, int template_index, int mode, Vec3<double>& ny, Vec3<double>& nz, Vec3<double>& dpdir, double d_r);
@@ -1391,8 +1392,12 @@ int  gpu_domain_rearrange_scan_dead(int n, int ngas, int *first_bad_out,
 int  gpu_domain_rearrange_gather_dead(int first_bad, int n, struct GpuDeadMeta *meta_out,
                                       int max_meta, int *n_meta_out);
 int  gpu_domain_filter_active_gas(const int *cand, int n_cand, int *gas_out, int *n_gas_out, bool *all_gas_eligible);
+typedef int (*gpu_wakeup_reserve_fn)(void *ctx, int count, int need_home,
+                                     int **g_out, int **w_out, int **home_out);
 int  gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g, int **out_w, int *out_count,
                                       const int *d_home_idx = nullptr, int **out_home = nullptr);
+int  gpu_domain_extract_ghost_wakeups_into(int num_local, int num_ghosts, const int *d_home_idx, int want_home,
+                                           gpu_wakeup_reserve_fn reserve_fn, void *reserve_ctx, int *out_count);
 int  gpu_domain_apply_home_wakeups(const int *home_idx, const int *val, int n);
 int  gpu_domain_move_range(int dst_start, int src_start, int n, bool direct = false);                     /* P[dst_start+i] = P[src_start+i], ranges disjoint */
 int  gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char *keep_out);
@@ -1551,6 +1556,10 @@ int  ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
                                                   int *tot_send_out);
 /* Allocation-free async D2H staging of intra-node packed sends ahead of the producer's fence. */
 int  ghost_refresh_stride_plan_async_stage_send_enqueue(int max_class, size_t rb);
+/* Deferred-fence device pack + intra-node send staging + single stream fence + TU-local error check. */
+int  ghost_refresh_stride_plan_async_pack_stage_fence(const struct ghost_compact_record *rec, int max_class,
+                                                      size_t rb, const int *d_send_slots, char *d_send_buf,
+                                                      int tot_send, int *aborted_out);
 /* A successful producer fences the default stream before posting packed sends. */
 int  ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_aborted);
 double ghost_refresh_stride_plan_wait_cum_s(void);
@@ -1592,6 +1601,9 @@ int  ghost_corridor_plan_async_prepare_send(int range_id, size_t rb,
                                             const int **d_send_slots_out, char **d_send_buf_out,
                                             int *tot_send_out);
 int  ghost_corridor_plan_async_stage_send_enqueue(int range_id, size_t rb);
+int  ghost_corridor_plan_async_pack_stage_fence(const struct ghost_compact_record *rec, int range_id,
+                                                size_t rb, const int *d_send_slots, char *d_send_buf,
+                                                int tot_send, int *aborted_out);
 int  ghost_corridor_plan_begin_async(int range_id, size_t rb, int local_aborted);
 int  ghost_corridor_plan_finish_async(const struct ghost_compact_record *rec);
 int  ghost_pack_fence_deferred(void);
