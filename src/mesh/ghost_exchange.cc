@@ -57,6 +57,8 @@
 #include "ghost_writeback.h"     /* ghost_get_num_local (bounded fine-tree walk) */
 #include "ghost_exchange_spec.h"
 #include "../hydro/hydro_corridor.h"
+#include "../gravity/gpu_topology_finalize.h" /* gpu_tree_node_arrays_on_device */
+#include "../gravity/gpu_gravity_tree.h"      /* gpu_gravity_tree_host_aos_stale */
 #include "mode_b_local_walker.h"
 
 extern int gizmo_gpu_stream_event_record_on_exec(void *ev_ptr, const Kokkos::DefaultExecutionSpace &space);
