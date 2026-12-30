@@ -65,6 +65,9 @@
 #include <type_traits>
 #include <utility>
 #include <new>
+#include <cstring>
+#include <climits>
+#include <limits>
 
 #include "../declarations/allvars.h"   /* ThisTask, NTask */
 
@@ -477,6 +480,335 @@ private:
     std::vector<void *> recv_ptr_scratch;
     std::vector<void *> group_dst_scratch;
     std::vector<const void *> group_src_scratch;
+};
+
+/* Forward to the core's EXISTING reviewed capacity protocol-fault policy.
+ * Admission OOM is not a protocol fault and never calls this helper. */
+void bounded_peer_exchange_capacity_protocol_fault(const char *what, int peer,
+                                                   size_t have, size_t bound);
+
+/* A byte-reply companion; ModeBBoundedExchange<TQuery,TReply> stays unchanged.
+ * All ranks in this exchange use the same query schema and the existing
+ * MORE_ACTIVES/STOP flag bits. Metadata reserve is a caller admission precondition.
+ * Mandatory memory refusal stays pre-counts; caller owns its existing error path.
+ * The caller owns/holds outgoing queries until finish; this object owns wire,
+ * query-window and owner-ready bytes until their respective completion. */
+template <typename TQuery>
+class ModeBCapacityExchange {
+    static_assert(std::is_trivially_copyable<TQuery>::value, "query wire must be trivially copyable");
+    struct RawBytes {
+        unsigned char *data = nullptr;
+        size_t capacity = 0;
+        RawBytes() = default;
+        RawBytes(const RawBytes &) = delete;
+        RawBytes &operator=(const RawBytes &) = delete;
+        RawBytes(RawBytes &&other) noexcept : data(other.data), capacity(other.capacity) {
+            other.data = nullptr; other.capacity = 0;
+        }
+        RawBytes &operator=(RawBytes &&other) noexcept {
+            if(this != &other) {
+                ::operator delete(data); data = other.data; capacity = other.capacity;
+                other.data = nullptr; other.capacity = 0;
+            }
+            return *this;
+        }
+        ~RawBytes() {::operator delete(data);}
+        bool reserve(size_t bytes) noexcept {
+            if(bytes <= capacity) {return true;}
+            auto *p = static_cast<unsigned char *>(::operator new(bytes, std::nothrow));
+            if(!p) {return false;}
+            ::operator delete(data); data = p; capacity = bytes;
+            return true; // raw bytes: no full-capacity initialization
+        }
+    };
+public:
+    enum class BeginStatus {Ready, Stopped, Unreserved};
+    struct QuerySpan {
+        const unsigned char *bytes = nullptr;
+        size_t count = 0;
+        /* Copy into an ALREADY LIVE caller-owned query object. No raw-storage
+         * TQuery lifetime assumption, default construction or hidden allocation. */
+        bool copy_query(size_t i, TQuery &out) const noexcept {
+            if(i >= count) {return false;}
+            std::memcpy(&out, bytes + i * sizeof(TQuery), sizeof(TQuery));
+            return true;
+        }
+    };
+    struct ByteSpan {unsigned char *data = nullptr; size_t capacity = 0;};
+
+    ModeBCapacityExchange() = default;
+    ModeBCapacityExchange(const ModeBCapacityExchange &) = delete;
+    ModeBCapacityExchange &operator=(const ModeBCapacityExchange &) = delete;
+    ~ModeBCapacityExchange() {
+        if(active_) {fault("capacity wrapper destroyed before owner replies/finish", -1, 1, 0);}
+    }
+
+    /* Must succeed in the caller's existing common protocol admission BEFORE
+     * any rank begins this exchange. Failure here posts no MPI; it is not a
+     * rank-local permission to switch wire type or skip a peer's counts. */
+    bool reserve(int ntask) {
+        if(active_) {return false;}
+        reserved_nt_ = 0; base_reserved_nt_ = 0; max_peer_queries_ = 0;
+        no_payload_ready_ = false;
+        if(ntask <= 0 || core_.reserve(ntask) != 0) {return false;}
+        base_reserved_nt_ = ntask;
+        // Capacity/wrapper metadata may fail; BASE count-only STOP stays admitted.
+        if(core_.reserve_capacity(ntask) != 0) {return false;}
+        try {
+            const size_t nt = (size_t)ntask;
+            recv_wire_.resize(nt); counts_.resize(nt); recv_caps_.resize(nt);
+            actual_.resize(nt); send_ptrs_.resize(nt); recv_ptrs_.resize(nt);
+            group_peers_.reserve(nt); group_queries_.reserve(nt); group_dst_.resize(nt);
+            group_src_.resize(nt); group_caps_.resize(nt); group_offsets_.resize(nt);
+            tickets_.reserve(nt);
+        } catch(const std::bad_alloc &) {reserved_nt_ = 0; return false;}
+        reserved_nt_ = ntask;
+        return true;
+    }
+
+    bool base_metadata_ready() const {return base_reserved_nt_ == NTask && NTask > 0;}
+
+    /* Join the SAME counts as normal begin, with zero queries+STOP. Only BASE
+     * reserve must have succeeded: no capacity vectors or payload windows used.
+     * BASE OOM remains the caller's standard pre-call fatal/error surface. */
+    BeginStatus stop_before_payloads(int round_flags = 0, int *all_flags = nullptr,
+                                    double *dt_count_exch = nullptr) {
+        if(active_) {fault("count-only stop overlaps a live round", -1, 1, 0);}
+        if(!base_metadata_ready()) {return BeginStatus::Unreserved;}
+        core_.sent_counts.resize((size_t)NTask); // within BASE reserved capacity
+        std::fill(core_.sent_counts.begin(), core_.sent_counts.end(), 0);
+        int agreed = 0;
+        core_.exchange_counts(core_.sent_counts.data(), dt_count_exch,
+                              round_flags | MODE_D_STOP, &agreed);
+        if(all_flags) {*all_flags = agreed;}
+        have_group_ = prepared_ = no_payload_ready_ = false;
+        tickets_.clear(); group_peers_.clear(); group_queries_.clear();
+        arena_used_ = 0; groups_sent_ = 0;
+        return BeginStatus::Stopped;
+    }
+
+    /* Mandatory raw query/owner-scalar admission, BEFORE counts. The caller
+     * proves max_peer_queries from the existing sender bunch/topology bound.
+     * scalar_wire_per_query includes record+scalar+padding+ONE WHOLE packet
+     * header per query, a conservative bound for any whole-peer scalar packet.
+     * Refusal is local and pre-counts: caller uses its EXISTING stop/error path.
+     * It never changes query schema or authorizes skipping committed peers. */
+    bool reserve_payloads(size_t max_peer_queries, size_t query_window_queries,
+                          size_t scalar_wire_per_query, size_t owner_ready_bytes) {
+        if(active_) {return false;}
+        max_peer_queries_ = 0;
+        if(reserved_nt_ <= 0 || max_peer_queries == 0
+           || query_window_queries < max_peer_queries
+           || query_window_queries > (size_t)INT_MAX / sizeof(TQuery)
+           || scalar_wire_per_query == 0 || owner_ready_bytes > (size_t)INT_MAX
+           || max_peer_queries > owner_ready_bytes / scalar_wire_per_query) {return false;}
+        if(!query_window_.reserve(query_window_queries * sizeof(TQuery))
+           || !owner_ready_.reserve(owner_ready_bytes)) {return false;}
+        max_peer_queries_ = max_peer_queries;
+        query_window_bytes_ = query_window_queries * sizeof(TQuery);
+        scalar_wire_per_query_ = scalar_wire_per_query;
+        owner_limit_ = owner_ready_bytes;
+        return true;
+    }
+
+    /* Origin admission, BEFORE counts and before query.request_kind is frozen.
+     * Try optional entry wire first; on false reserve mandatory scalar minimum
+     * and request Scalar locally. This adds NO collective or type dispatch.
+     * Actual decoded/retained/device capacity is the caller's separate budget. */
+    bool reserve_reply_wire(int peer, size_t bytes) {
+        return !active_ && reserved_nt_ == NTask && peer >= 0 && peer < reserved_nt_
+            && peer != ThisTask && bytes > 0 && bytes <= (size_t)INT_MAX
+            && recv_wire_[(size_t)peer].reserve(bytes);
+    }
+
+    /* No allocation here or later. All payloads/metadata MUST be admitted above.
+     * Unreserved is PRE-counts only and is not a rank-local fallback after peers
+     * commit. Root/caller coordinates mandatory scalar/metadata OOM through its
+     * existing transport stop/error surface. Optional entry refusal never needs
+     * a global admission vote: request_kind already selected Scalar locally.
+     * Existing MORE_ACTIVES/STOP flags ride this one ordinary count exchange. */
+    BeginStatus begin(const std::vector<std::vector<TQuery>> &queries,
+                      const std::vector<size_t> &reply_capacity,
+                      int round_flags, int *all_flags = nullptr,
+                      double *dt_count_exch = nullptr)
+    {
+        if(active_) {fault("capacity begin overlaps a live round", -1, 1, 0);}
+        if(reserved_nt_ != NTask || reserved_nt_ <= 0 || max_peer_queries_ == 0
+           || queries.size() != (size_t)reserved_nt_ || reply_capacity.size() != queries.size()) {
+            return BeginStatus::Unreserved;
+        }
+        std::fill(counts_.begin(), counts_.end(), 0);
+        std::fill(recv_caps_.begin(), recv_caps_.end(), 0);
+        std::fill(actual_.begin(), actual_.end(), 0);
+        std::fill(send_ptrs_.begin(), send_ptrs_.end(), nullptr);
+        std::fill(recv_ptrs_.begin(), recv_ptrs_.end(), nullptr);
+        group_peers_.clear(); group_queries_.clear(); tickets_.clear();
+        have_group_ = prepared_ = no_payload_ready_ = false;
+        arena_used_ = 0; groups_sent_ = 0;
+        for(int p = 0; p < reserved_nt_; ++p) {
+            if(p == ThisTask) {continue;}
+            const size_t n = queries[(size_t)p].size();
+            if(n > max_peer_queries_ || n > (size_t)INT_MAX / sizeof(TQuery)
+               || (n && (reply_capacity[(size_t)p] == 0
+                          || reply_capacity[(size_t)p] > (size_t)INT_MAX
+                          || reply_capacity[(size_t)p] > recv_wire_[(size_t)p].capacity))) {
+                return BeginStatus::Unreserved; // still no collective or payload posted
+            }
+            counts_[(size_t)p] = (int)n;
+            if(n) {
+                recv_caps_[(size_t)p] = reply_capacity[(size_t)p];
+                recv_ptrs_[(size_t)p] = recv_wire_[(size_t)p].data;
+                send_ptrs_[(size_t)p] = queries[(size_t)p].data();
+            }
+        }
+        int agreed = 0;
+        core_.exchange_counts(counts_.data(), dt_count_exch, round_flags, &agreed);
+        if(all_flags) {*all_flags = agreed;}
+        if(agreed & MODE_D_STOP) {return BeginStatus::Stopped;} // no requests posted on ANY rank
+        if(!core_.has_payload()) {
+            // No MPI requests exist: legacy continue/destruction is safe.
+            // finish() is also a successful no-op for a uniform caller close.
+            no_payload_ready_ = true;
+            return BeginStatus::Ready;
+        }
+        for(int p = 0; p < reserved_nt_; ++p) {
+            if(p == ThisTask) {continue;}
+            const int incoming = core_.recv_counts[(size_t)p];
+            if(incoming < 0 || (size_t)incoming > max_peer_queries_) {
+                fault("incoming queries exceed proved admission bound", p,
+                      incoming < 0 ? 0u : (size_t)incoming, max_peer_queries_);
+            }
+        }
+        core_.post_query_sends(send_ptrs_.data(), sizeof(TQuery));
+        core_.post_reply_recvs_capacity(recv_ptrs_.data(), recv_caps_.data());
+        active_ = true;
+        return BeginStatus::Ready;
+    }
+
+    bool has_payload() const {return active_ && core_.has_payload();}
+    const std::vector<int> &sent_counts() const {return core_.sent_counts;}
+    const std::vector<int> &recv_counts() const {return core_.recv_counts;}
+    const std::vector<int> &group_peers() const {return group_peers_;}
+    const std::vector<QuerySpan> &group_queries() const {return group_queries_;}
+    bool has_more_incoming_groups() const {return core_.has_more_incoming_groups();}
+
+    /* Reuses the raw admitted window. Whole peers, ascending rank; each query
+     * remains in its source order. Query spans expire at the NEXT next_group. */
+    bool next_group(double *dt_query_recv_wait = nullptr) {
+        if(!active_ || have_group_) {fault("next group before previous owner reply", -1, 1, 0);}
+        group_queries_.clear();
+        const size_t budget = std::min(query_window_bytes_, owner_limit_);
+        if(!core_.select_group(budget, sizeof(TQuery), scalar_wire_per_query_, group_peers_)) {return false;}
+        group_queries_.resize(group_peers_.size()); // metadata capacity reserved for NTask
+        size_t off = 0;
+        for(size_t k = 0; k < group_peers_.size(); ++k) {
+            const size_t count = (size_t)core_.recv_counts[(size_t)group_peers_[k]];
+            const size_t bytes = count * sizeof(TQuery);
+            if(bytes > query_window_bytes_ - off) {fault("selected group exceeds query window", group_peers_[k], bytes, query_window_bytes_ - off);}
+            group_dst_[k] = query_window_.data + off;
+            group_queries_[k] = {query_window_.data + off, count};
+            off += bytes;
+        }
+        core_.receive_group(group_peers_, group_dst_.data(), sizeof(TQuery), dt_query_recv_wait);
+        have_group_ = true; prepared_ = false;
+        return true;
+    }
+
+    /* Call BEFORE native submission. A too-large entry plan returns false with
+     * this group's queries preserved: choose scalar fallback and retry HERE.
+     * Never replay an already-enqueued numerical group after refusal. Owner
+     * progress waits only on PREVIOUS reply sends, never on its own entry replies. */
+    bool prepare_group_replies(const size_t *capacity, size_t peers) {
+        if(!active_ || !have_group_ || prepared_) {fault("invalid ready-group preparation", -1, peers, group_peers_.size());}
+        if(!capacity || peers != group_peers_.size()) {return false;}
+        size_t total = 0;
+        for(size_t k = 0; k < peers; ++k) {
+            if(capacity[k] > (size_t)INT_MAX || capacity[k] > owner_limit_ - total) {return false;}
+            total += capacity[k];
+        }
+        if(total > owner_limit_ - arena_used_) {drain_owner_sends(); arena_used_ = 0;}
+        for(size_t k = 0; k < peers; ++k) {
+            group_offsets_[k] = arena_used_; group_caps_[k] = capacity[k];
+            group_src_[k] = owner_ready_.data + arena_used_;
+            arena_used_ += capacity[k];
+        }
+        prepared_ = true;
+        return true;
+    }
+    ByteSpan reply_buffer(size_t k) {
+        if(!prepared_ || k >= group_peers_.size()) {fault("reply buffer outside prepared group", -1, k, group_peers_.size());}
+        return {owner_ready_.data + group_offsets_[k], group_caps_[k]};
+    }
+
+    /* Exactly one packet per peer. All complete packet bytes must already be in
+     * reply_buffer(k), independent of this rank's own incoming reply payloads. */
+    int send_group_replies(const size_t *used, size_t peers) {
+        if(!active_ || !have_group_ || !prepared_ || !used || peers != group_peers_.size()) {
+            fault("sized send without prepared packet group", -1, peers, group_peers_.size());
+        }
+        for(size_t k = 0; k < peers; ++k) {
+            if(used[k] > group_caps_[k]) {fault("packet exceeds prepared span", group_peers_[k], used[k], group_caps_[k]);}
+        }
+        int ticket = core_.send_group_replies_sized(group_peers_, group_src_.data(), used,
+                                                   group_caps_.data(), owner_limit_);
+        if(ticket < 0) {
+            drain_owner_sends(); // retain and retry SAME ready packet, no numerical replay
+            ticket = core_.send_group_replies_sized(group_peers_, group_src_.data(), used,
+                                                    group_caps_.data(), owner_limit_);
+            if(ticket < 0) {fault("ready group exceeds admitted send hold", -1, peers, owner_limit_);}
+        }
+        tickets_.push_back(ticket); // <= one group per peer; NTask slots reserved
+        ++groups_sent_;
+        prepared_ = have_group_ = false;
+        return ticket;
+    }
+    void wait_group_replies(int ticket) {
+        if(!active_ || ticket < 0 || ticket >= groups_sent_) {fault("invalid sized-send ticket", -1, ticket < 0 ? 0u : (size_t)ticket, (size_t)groups_sent_);}
+        core_.wait_group_replies(ticket);
+    }
+    void progress() {if(active_) {core_.progress();}}
+
+    /* Caller has answered ALL owner groups before waiting for its own replies.
+     * Received bytes stay owned and unchanged until the next begin/destruction. */
+    bool finish(double *dt_reply_finish_wait = nullptr) {
+        if(no_payload_ready_) {no_payload_ready_ = false; return true;}
+        if(!active_) {return false;}
+        if(have_group_ || prepared_ || core_.has_more_incoming_groups()) {
+            fault("finish before all owner replies", -1, 1, 0);
+        }
+        core_.finish_capacity(actual_.data(), dt_reply_finish_wait);
+        active_ = false; tickets_.clear(); arena_used_ = 0;
+        return true;
+    }
+    const unsigned char *reply_data(int peer) const {return recv_wire_[(size_t)peer].data;}
+    const std::vector<size_t> &actual_reply_bytes() const {return actual_;}
+    size_t retained_payload_bytes() const {
+        size_t total = query_window_.capacity;
+        const auto add = [&](size_t n) {total = n > std::numeric_limits<size_t>::max() - total ? std::numeric_limits<size_t>::max() : total + n;};
+        add(owner_ready_.capacity);
+        for(const auto &b : recv_wire_) {add(b.capacity);}
+        return total; // core/vector metadata is charged separately by caller admission
+    }
+private:
+    static void fault(const char *what, int peer, size_t have, size_t bound) {
+        bounded_peer_exchange_capacity_protocol_fault(what, peer, have, bound);
+    }
+    void drain_owner_sends() {
+        for(const int ticket : tickets_) {core_.wait_group_replies(ticket);}
+        tickets_.clear();
+    }
+    BoundedPeerExchangeCore core_;
+    int reserved_nt_ = 0, base_reserved_nt_ = 0, groups_sent_ = 0;
+    bool active_ = false, have_group_ = false, prepared_ = false, no_payload_ready_ = false;
+    size_t max_peer_queries_ = 0, query_window_bytes_ = 0, scalar_wire_per_query_ = 0;
+    size_t owner_limit_ = 0, arena_used_ = 0;
+    RawBytes query_window_, owner_ready_;
+    std::vector<RawBytes> recv_wire_;
+    std::vector<int> counts_, group_peers_, tickets_;
+    std::vector<size_t> recv_caps_, actual_, group_caps_, group_offsets_;
+    std::vector<const void *> send_ptrs_, group_src_;
+    std::vector<void *> recv_ptrs_, group_dst_;
+    std::vector<QuerySpan> group_queries_;
 };
 
 #endif /* MODE_B_P2P_TRANSPORT_H */

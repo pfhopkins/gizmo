@@ -1507,6 +1507,275 @@ static void launch_modeb_foreign_owner_pack_kernel(const Kokkos::DefaultExecutio
     }
 }
 
+/* One admitted origin window. Query storage and its row map stay immutable
+ * through decode; views stay alive through the frame completion. */
+template<typename Spec, bool = ModeBForeignDensityEligible<Spec>::value>
+struct ModeBForeignDensityPlan {};
+
+template<typename Spec>
+class ModeBForeignDensityPlan<Spec, true> {
+public:
+    using Active = typename Spec::ActiveData;
+    using Accum = typename Spec::AccumData;
+    using Entry = typename Spec::ModeBCacheEntry;
+    using WireEntry = NlrModeBForeignEntry<Entry>;
+    using Query = NlrModeBEntryQueryEnvelope<Active>;
+    struct RowInput {
+        int origin_slot = -1, call_slot = -1, expected_queries = 0;
+        double current_h = 0.0, local_radius = 0.0, pos[3] = {};
+    };
+    struct PeerInput {
+        int owner_rank = -1;
+        const Query *queries = nullptr;
+        const int *query_rows = nullptr; /* null: origin_slot is the row */
+        size_t query_count = 0, capacity_bytes = 0;
+    };
+    struct ReplySpan {const void *data = nullptr; size_t bytes = 0;};
+private:
+    struct Peer {PeerInput input; size_t first = 0; NlrModeBEntryReplyHeader header{};};
+    struct QueryRef {size_t peer = 0, ordinal = 0; int row = -1;};
+    std::vector<Peer> peers_;
+    std::vector<RowInput> input_;
+    std::vector<QueryRef> refs_;
+    std::vector<NlrModeBEntryReplyRecord> decoded_;
+    std::vector<size_t> prefix_, by_row_, row_cursor_;
+    std::vector<unsigned char> any_entry_, all_entry_;
+    std::vector<int> local_epoch_, owner_indices_;
+    std::vector<Entry> entries_;
+    std::vector<Accum> scalars_;
+    std::vector<ModeBForeignDensityRun> runs_;
+    std::vector<ModeBForeignDensityRow> rows_;
+    int origin_ = -1;
+    uint64_t token_ = 0, layout_ = 0;
+    integertime ti_ = -1;
+    size_t entry_capacity_ = 0;
+    bool prepared_ = false, published_ = false;
+
+    static bool add_bytes(size_t &sum, size_t count, size_t stride) {
+        if(stride && count > (SIZE_MAX - sum) / stride) {return false;}
+        sum += count * stride; return true;
+    }
+    size_t owned_bytes() const {
+        size_t bytes = 0;
+        auto add = [&](const auto &v) {
+            using T = typename std::decay_t<decltype(v)>::value_type;
+            return add_bytes(bytes, v.capacity(), sizeof(T));
+        };
+        if(!add(peers_) || !add(input_) || !add(refs_) || !add(decoded_) || !add(prefix_) ||
+           !add(by_row_) || !add(row_cursor_) || !add(any_entry_) || !add(all_entry_) ||
+           !add(local_epoch_) || !add(owner_indices_) || !add(entries_) || !add(scalars_) ||
+           !add(runs_) || !add(rows_)) {return SIZE_MAX;}
+        return bytes;
+    }
+public:
+    ModeBForeignDensityPlan() = default;
+    ModeBForeignDensityPlan(const ModeBForeignDensityPlan&) = delete;
+    ModeBForeignDensityPlan& operator=(const ModeBForeignDensityPlan&) = delete;
+    ModeBForeignDensityPlan(ModeBForeignDensityPlan&&) = delete;
+    ModeBForeignDensityPlan& operator=(ModeBForeignDensityPlan&&) = delete;
+
+    /* Caller has completed every use of previously returned views. No wait is
+     * hidden here, and retained capacity does not preserve logical validity. */
+    void reset_after_completion() {
+        prepared_ = published_ = false;
+        entries_.clear(); owner_indices_.clear(); scalars_.clear(); runs_.clear();
+    }
+
+    /* Before posting queries. Budget charges this plan's actual host capacity;
+     * the transport's receive/send storage is charged separately by its owner. */
+    bool prepare(const RowInput *rows, size_t count, const PeerInput *peers, size_t npeer,
+                 int origin, int ranks, uint64_t token, uint64_t layout,
+                 integertime ti, size_t host_budget) {
+        if(prepared_ || published_ || count > (size_t)INT_MAX || npeer > (size_t)INT_MAX ||
+           (count && !rows) || (npeer && !peers) || ranks < 1 || origin < 0 || origin >= ranks ||
+           npeer > (size_t)(ranks - 1) || !token || !layout || ti < 0) {return false;}
+        size_t nq = 0, ne = 0;
+        int previous = -1;
+        for(size_t pp = 0; pp < npeer; ++pp) {
+            const auto &peer = peers[pp];
+            if(peer.owner_rank < 0 || peer.owner_rank >= ranks || peer.owner_rank == origin ||
+               peer.owner_rank <= previous || (peer.query_count && !peer.queries) ||
+               peer.query_count > (size_t)INT_MAX - nq ||
+               (peer.query_count && peer.capacity_bytes < sizeof(NlrModeBEntryReplyHeader))) {return false;}
+            previous = peer.owner_rank; nq += peer.query_count;
+            const size_t credit = peer.capacity_bytes / sizeof(WireEntry);
+            if(credit > (size_t)INT_MAX - ne) {return false;}
+            ne += credit;
+            size_t advertised = peer.query_count ? sizeof(NlrModeBEntryReplyHeader) : 0;
+            for(size_t qi = 0; qi < peer.query_count; ++qi) {
+                const auto &q = peer.queries[qi];
+                const int row = peer.query_rows ? peer.query_rows[qi] : q.origin_slot;
+                if(row < 0 || (size_t)row >= count || q.origin_slot != rows[row].origin_slot ||
+                   q.origin_rank != origin || q.call_token != token || q.layout_generation != layout ||
+                   q.ti_current != ti || (q.request_kind != NlrModeBReplyKind::Scalar &&
+                   q.request_kind != NlrModeBReplyKind::Entries) ||
+                   q.reply_capacity_bytes > (uint64_t)SIZE_MAX ||
+                   q.reply_capacity_bytes < sizeof(NlrModeBEntryReplyRecord) + sizeof(Accum) ||
+                   !add_bytes(advertised, (size_t)q.reply_capacity_bytes, 1)) {return false;}
+                const auto &in = rows[row];
+                if((double)q.active.h_search != in.current_h) {return false;}
+                for(int d = 0; d < 3; ++d) {
+                    if((double)q.active.pos[d] != in.pos[d]) {return false;}
+                }
+                if(q.request_kind == NlrModeBReplyKind::Entries &&
+                   (in.call_slot < 0 || !(std::isfinite)(in.local_radius) ||
+                    in.local_radius < in.current_h || !(std::isfinite)(q.coverage_radius) ||
+                    q.coverage_radius < in.current_h || q.full_n_nodes <= 0 ||
+                    q.full_n_nodes > NODELISTLENGTH)) {return false;}
+            }
+            if(advertised > peer.capacity_bytes) {return false;}
+        }
+        for(size_t row = 0; row < count; ++row) {
+            if(rows[row].origin_slot < 0 || rows[row].expected_queries < 0 ||
+               !(rows[row].current_h > 0.0) || !(std::isfinite)(rows[row].current_h)) {return false;}
+            for(int d = 0; d < 3; ++d) {if(!(std::isfinite)(rows[row].pos[d])) {return false;}}
+        }
+        size_t growth = 0;
+        auto grow = [&](const auto &v, size_t wanted) {
+            using T = typename std::decay_t<decltype(v)>::value_type;
+            return wanted <= v.capacity() || add_bytes(growth, wanted, sizeof(T));
+        };
+        const size_t held = owned_bytes();
+        if(!grow(peers_, npeer) || !grow(input_, count) || !grow(refs_, nq) || !grow(decoded_, nq) ||
+           !grow(prefix_, count + 1) || !grow(by_row_, nq) || !grow(row_cursor_, count) ||
+           !grow(any_entry_, count) || !grow(all_entry_, count) || !grow(local_epoch_, count) ||
+           !grow(owner_indices_, ne) || !grow(entries_, ne) || !grow(scalars_, nq) ||
+           !grow(runs_, nq) || !grow(rows_, count) || held > host_budget || growth > host_budget - held) {return false;}
+        try {
+            peers_.resize(npeer); input_.resize(count); refs_.resize(nq); decoded_.resize(nq);
+            prefix_.assign(count + 1, 0); by_row_.resize(nq); row_cursor_.resize(count);
+            any_entry_.assign(count, 0); all_entry_.assign(count, 1); local_epoch_.assign(count, 0);
+            rows_.assign(count, ModeBForeignDensityRow{});
+            entries_.reserve(ne); owner_indices_.reserve(ne); scalars_.reserve(nq); runs_.reserve(nq);
+            if(owned_bytes() > host_budget) {return false;}
+            for(size_t row = 0; row < count; ++row) {input_[row] = rows[row];}
+            size_t ref = 0;
+            for(size_t pp = 0; pp < npeer; ++pp) {
+                peers_[pp].input = peers[pp]; peers_[pp].first = ref;
+                for(size_t qi = 0; qi < peers[pp].query_count; ++qi) {
+                    const auto &q = peers[pp].queries[qi];
+                    const int row = peers[pp].query_rows ? peers[pp].query_rows[qi] : q.origin_slot;
+                    refs_[ref++] = QueryRef{pp, qi, row}; ++prefix_[(size_t)row + 1];
+                }
+            }
+            for(size_t row = 0; row < count; ++row) {
+                if(prefix_[row + 1] != (size_t)input_[row].expected_queries) {return false;}
+                prefix_[row + 1] += prefix_[row]; row_cursor_[row] = prefix_[row];
+            }
+            for(size_t rr = 0; rr < refs_.size(); ++rr) {by_row_[row_cursor_[(size_t)refs_[rr].row]++] = rr;}
+        } catch(...) {return false;}
+        origin_ = origin; token_ = token; layout_ = layout; ti_ = ti;
+        entry_capacity_ = ne; prepared_ = true; return true;
+    }
+
+    /* After all peer receives finish. False is a protocol fault: publish no
+     * row and do not replay numerical work. This phase allocates nothing. */
+    bool decode(const ReplySpan *replies, size_t npeer) {
+        if(!prepared_ || published_ || npeer != peers_.size() || (npeer && !replies)) {return false;}
+        prepared_ = false; /* A failed decode cannot be retried or replayed. */
+        size_t total_entries = 0, total_scalars = 0;
+        for(size_t pp = 0; pp < peers_.size(); ++pp) {
+            auto &peer = peers_[pp]; const auto &reply = replies[pp];
+            if(!peer.input.query_count && !reply.bytes) {continue;}
+            if(reply.bytes > peer.input.capacity_bytes ||
+               !nlr_mode_b_validate_entry_reply<Active, Accum, WireEntry>(reply.data, reply.bytes,
+                   peer.input.queries, peer.input.query_count, origin_, peer.input.owner_rank,
+                   peer.input.query_count ? decoded_.data() + peer.first : nullptr)) {return false;}
+            std::memcpy(&peer.header, reply.data, sizeof(peer.header));
+            if(peer.header.call_token != token_ || peer.header.layout_generation != layout_ ||
+               peer.header.ti_current != ti_ || peer.header.owner_num_local < 0 ||
+               !peer.header.owner_layout_generation) {return false;}
+            for(size_t qi = 0; qi < peer.input.query_count; ++qi) {
+                const size_t rr = peer.first + qi; const auto &record = decoded_[rr];
+                const size_t row = (size_t)refs_[rr].row;
+                if(record.kind == NlrModeBReplyKind::Entries) {
+                    any_entry_[row] = 1;
+                    if((size_t)record.element_count > entry_capacity_ - total_entries) {return false;}
+                    total_entries += record.element_count;
+                    for(uint32_t ee = 0; ee < record.element_count; ++ee) {
+                        WireEntry wire;
+                        std::memcpy(&wire, static_cast<const unsigned char*>(reply.data) +
+                            (size_t)record.payload_offset + (size_t)ee * sizeof(WireEntry), sizeof(wire));
+                        if(wire.owner_index < 0 || wire.owner_index >= peer.header.owner_num_local) {return false;}
+                    }
+                } else {all_entry_[row] = 0; ++total_scalars;}
+            }
+        }
+        if(total_scalars > scalars_.capacity() || refs_.size() > runs_.capacity() ||
+           total_entries > entries_.capacity() || total_entries > owner_indices_.capacity()) {return false;}
+        /* Validate the complete per-row envelope before constructing outputs. */
+        for(size_t row = 0; row < rows_.size(); ++row) {
+            if(!any_entry_[row]) {continue;}
+            double covered = input_[row].local_radius;
+            for(size_t ri = prefix_[row]; ri < prefix_[row + 1]; ++ri) {
+                const auto &record = decoded_[by_row_[ri]];
+                if(record.kind == NlrModeBReplyKind::Entries) {covered = std::min(covered, record.coverage_radius);}
+            }
+            if(!(std::isfinite)(covered) || covered < input_[row].current_h ||
+               input_[row].call_slot < 0) {return false;}
+        }
+        entries_.clear(); owner_indices_.clear(); scalars_.clear(); runs_.clear();
+        for(size_t row = 0; row < rows_.size(); ++row) {
+            auto &span = rows_[row]; span = ModeBForeignDensityRow{};
+            span.run_offset = (int)runs_.size();
+            if(!any_entry_[row]) {continue;}
+            span.expected_chunks = span.complete_chunks = span.run_count = (int)(prefix_[row + 1] - prefix_[row]);
+            span.call_slot = input_[row].call_slot; span.call_token = token_;
+            span.covered_radius = all_entry_[row] ? input_[row].local_radius : input_[row].current_h;
+            for(int d = 0; d < 3; ++d) {span.pos[d] = input_[row].pos[d];}
+            for(size_t ri = prefix_[row]; ri < prefix_[row + 1]; ++ri) {
+                const size_t rr = by_row_[ri]; const auto &ref = refs_[rr];
+                const auto &peer = peers_[ref.peer]; const auto &record = decoded_[rr];
+                const auto *data = static_cast<const unsigned char*>(replies[ref.peer].data);
+                ModeBForeignDensityRun run;
+                run.entry_offset = (int)entries_.size(); run.owner_rank = peer.input.owner_rank;
+                run.owner_num_local = peer.header.owner_num_local;
+                run.owner_layout_generation = peer.header.owner_layout_generation;
+                run.query_ordinal = (int)ref.ordinal;
+                if(record.kind == NlrModeBReplyKind::Scalar) {
+                    Accum scalar; std::memcpy(&scalar, data + (size_t)record.payload_offset, sizeof(scalar));
+                    run.scalar_index = (int)scalars_.size(); scalars_.push_back(scalar);
+                } else {
+                    span.covered_radius = std::min(span.covered_radius, record.coverage_radius);
+                    run.entry_count = (int)record.element_count;
+                    for(uint32_t ee = 0; ee < record.element_count; ++ee) {
+                        WireEntry wire; std::memcpy(&wire, data + (size_t)record.payload_offset +
+                            (size_t)ee * sizeof(WireEntry), sizeof(wire));
+                        entries_.push_back(wire.value); owner_indices_.push_back(wire.owner_index);
+                    }
+                }
+                runs_.push_back(run);
+            }
+            local_epoch_[row] = all_entry_[row] ? 1 : 0;
+        }
+        published_ = true; return true;
+    }
+
+    bool handles(size_t row) const {
+        return published_ && row < rows_.size() && rows_[row].expected_chunks > 0;
+    }
+    int local_epoch(size_t row) const {return handles(row) ? local_epoch_[row] : 0;}
+    double covered_radius(size_t row) const {return handles(row) ? rows_[row].covered_radius : 0.0;}
+    size_t capacity_bytes() const {return owned_bytes();}
+    ModeBForeignDensityHost<Spec> host_view() const {
+        ModeBForeignDensityHost<Spec> view;
+        if(published_) {
+            view.entries = &entries_; view.owner_indices = &owner_indices_; view.scalar_accums = &scalars_;
+            view.runs = &runs_; view.rows = &rows_; view.call_token = token_;
+            view.local_layout_generation = layout_; view.ti_current = ti_;
+        }
+        return view;
+    }
+    ModeBForeignDensityDevice<Spec> host_device_view() const {
+        ModeBForeignDensityDevice<Spec> view;
+        if(published_) {
+            view.entries = entries_.data(); view.owner_indices = owner_indices_.data();
+            view.scalar_accums = scalars_.data(); view.runs = runs_.data(); view.rows = rows_.data();
+        }
+        return view;
+    }
+};
+
 /* Shared Mode-B flat-scratch device pair-eval kernel dispatcher used by both
  * evaluate_pairs_mode_b_device (CheckHeader=false) and evaluate_pairs_mode_b_device_fused
  * (CheckHeader=true, which aborts cleanly before dereferencing d_off/d_cands if the
@@ -2594,13 +2863,13 @@ struct ModeBNativeBatchRole {
                     const double h = (double)actives[row].h_search, cached = epoch_io->cached_radius[row];
                     if(span.call_token != foreign.call_token ||
                        span.call_slot != epoch_io->call_slot[row] ||
-                       !(h > 0.0) || !std::isfinite(h) || epoch_io->radii[row] != h ||
-                       !std::isfinite(span.covered_radius) || h > span.covered_radius ||
+                       !(h > 0.0) || !(std::isfinite)(h) || epoch_io->radii[row] != h ||
+                       !(std::isfinite)(span.covered_radius) || h > span.covered_radius ||
                        (epoch_io->is_interior[row] &&
-                        (!(cached > 0.0) || !std::isfinite(cached) || h > cached ||
+                        (!(cached > 0.0) || !(std::isfinite)(cached) || h > cached ||
                          cached > span.covered_radius))) {return false;}
                     for(int d = 0; d < 3; ++d) {
-                        if(!std::isfinite(span.pos[d]) || span.pos[d] != (double)actives[row].pos[d] ||
+                        if(!(std::isfinite)(span.pos[d]) || span.pos[d] != (double)actives[row].pos[d] ||
                            span.pos[d] != epoch_io->cached_pos[row * 3u + (size_t)d]) {return false;}
                     }
                 }
@@ -4066,7 +4335,8 @@ static bool mode_b_native_prepare_peer(
     const std::vector<int> &nodelist, const std::vector<int> &nnodes,
     const std::vector<NlrModeBPeerIterCache::Key> &keys,
     unsigned int type_mask, bool populate, bool exact_match,
-    ModeBPeerNativePrepared<Spec> &prepared)
+    ModeBPeerNativePrepared<Spec> &prepared, bool complete_raw = false,
+    const double *complete_raw_radii = nullptr)
 {
     const size_t count = actives.size();
     ModeBNativeRows *owner = cache.native_owner;
@@ -4074,7 +4344,8 @@ static bool mode_b_native_prepare_peer(
        owner->ti_current != All.Ti_Current ||
        owner->layout.generation != particle_arena::layout_stamp().generation ||
        count > (size_t)INT_MAX || keys.size() != count || nnodes.size() != count ||
-       count > SIZE_MAX / NODELISTLENGTH || nodelist.size() != count * NODELISTLENGTH) {return false;}
+       count > SIZE_MAX / NODELISTLENGTH || nodelist.size() != count * NODELISTLENGTH ||
+       (complete_raw && count && !complete_raw_radii)) {return false;}
     /* Receiving-only ranks can have self N==0: they must initialize their own
      * call regions here rather than relying on the self preparation path. */
     if(!owner->prepare_regions() || cache.native_region >= owner->buffers.size()) {return false;}
@@ -4094,8 +4365,12 @@ static bool mode_b_native_prepare_peer(
         missing_nodes.reserve(count * NODELISTLENGTH);
         for(size_t k = 0; k < count; ++k) {
             const auto &active = actives[k];
-            const auto *entry = cache.find(keys[k], ModeBRowStorage::DeviceRows);
-            const double h = (double)active.h_search;
+            /* Stock cache entries certify accepted spans, never complete raw
+             * coverage. Entry owner discovery must not borrow those subsets. */
+            const auto *entry = complete_raw ? nullptr : cache.find(keys[k], ModeBRowStorage::DeviceRows);
+            /* ActiveData.h_search may be MyFloat. Geometry certification uses
+             * the caller's exact advertised double envelope, never that cast. */
+            const double h = complete_raw ? complete_raw_radii[k] : (double)active.h_search;
             if(entry && entry->cnt >= 0 && entry->off <= buffer.used &&
                (size_t)entry->cnt <= buffer.used - entry->off &&
                entry->off <= old_candidates && (size_t)entry->cnt <= old_candidates - entry->off &&
@@ -4118,8 +4393,30 @@ static bool mode_b_native_prepare_peer(
         std::vector<std::vector<int>> candidates;
         /* ORIGINAL accepted host collector, not raw leaf enumeration. */
         if(!missing.empty()) {
-            collect_candidates_for_remote_queries<Spec>(missing_actives, missing_nodes,
-                missing_counts, type_mask, DispatchPath::ModeB_HostWalker, candidates);
+            if(!complete_raw) {
+                collect_candidates_for_remote_queries<Spec>(missing_actives, missing_nodes,
+                    missing_counts, type_mask, DispatchPath::ModeB_HostWalker, candidates);
+            } else {
+                if(populate) {return false;} // raw rows never enter stock accepted cache
+                candidates.resize(missing.size());
+                /* No eager shadow build here: raw discovery does not require
+                 * accepted leaf data. Existing walk may refresh a populated
+                 * dirty shadow; see source proof before corridor integration. */
+                for(size_t mi = 0; mi < missing.size(); ++mi) {
+                    /* Empty true-h/full-node requests are explicit ZERO, not
+                     * a request to substitute a root walk. */
+                    if(missing_counts[mi] == 0) {continue;}
+                    if(missing_counts[mi] < 0 || missing_counts[mi] > NODELISTLENGTH) {return false;}
+                    const auto &active = missing_actives[mi];
+                    const double pos[3] = {(double)active.pos[0], (double)active.pos[1], (double)active.pos[2]};
+                    const double h = complete_raw_radii[(size_t)missing[mi]];
+                    mode_b_walk_from_start_nodes_raw(pos, h, type_mask,
+                        Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                        missing_nodes.data() + mi * NODELISTLENGTH, missing_counts[mi], candidates[mi],
+                        nlr_spec_symmetric_j_radius_scale<Spec>(),
+                        ModeBRawShadowPolicy::IgnoreForConservativeRaw);
+                }
+            }
         }
         size_t end = append_start, pending_count = 0;
         const int local_count = ghost_get_num_local();
@@ -4133,14 +4430,15 @@ static bool mode_b_native_prepare_peer(
             auto &row = prepared.rows[k];
             row.storage = ModeBRowStorage::HostRows;
             row.offset = (int)prepared.staged_ids.size(); row.length = (int)ids.size();
+            const double row_h = complete_raw ? complete_raw_radii[k] : (double)actives[k].h_search;
             row.filter_query = {{(double)actives[k].pos[0], (double)actives[k].pos[1],
-                                 (double)actives[k].pos[2]}, (double)actives[k].h_search};
+                                 (double)actives[k].pos[2]}, row_h};
             for(const int id : ids) {
                 if(id < 0 || id >= local_count) {return false;}
             }
             prepared.staged_ids.insert(prepared.staged_ids.end(), ids.begin(), ids.end());
             prepared.drift_ids.insert(prepared.drift_ids.end(), ids.begin(), ids.end());
-            if(populate && keys[k].valid() && (double)actives[k].h_search > 0.0) {
+            if(populate && keys[k].valid() && row_h > 0.0) {
                 if(ids.size() > (size_t)INT_MAX - end) {return false;}
                 row.cache_offset = (int)end;
                 ++pending_count;
@@ -5465,7 +5763,8 @@ static void mode_b_append_entry_queries(
     current.reserve((size_t)count);
     extra.reserve((size_t)count);
     for(int k = 0; k < count; ++k) {
-        (mode_b_oneway_node_overlaps_query(pos, (double)prototype.active.h_search, full_nodes[k])
+        (!(prototype.coverage_radius > (double)prototype.active.h_search)
+            || mode_b_oneway_node_overlaps_query(pos, (double)prototype.active.h_search, full_nodes[k])
             ? current : extra).push_back(full_nodes[k]);
     }
     const size_t first = out.size();
@@ -5501,8 +5800,316 @@ static void mode_b_append_entry_queries(
     }
 }
 
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+/* Mandatory metadata is admitted BEFORE begin/counts; optional Packed capacity
+ * can grow/refuse before native enqueue. Caller charges this actual capacity
+ * plus ws.capacity_bytes(), transport storage and frame/cache capacities. */
+template<typename Spec>
+struct ModeBEntryOwnerGroupScratch {
+    using Active = typename Spec::ActiveData;
+    using Accum = typename Spec::AccumData;
+    using Query = NlrModeBEntryQueryEnvelope<Active>;
+    using Packed = NlrModeBForeignEntry<typename Spec::ModeBCacheEntry>;
+    using Builder = NlrModeBEntryReplyBuilder<Accum, Packed>;
+    std::vector<Query> queries;
+    std::vector<Active> true_actives, discovery, fallback_actives;
+    std::vector<Accum> replies, fallback_replies;
+    std::vector<double> coverage; /* exact advertised query geometry, not MyFloat */
+    std::vector<int> nodes, nnodes, fallback_nodes, fallback_nnodes, fallback_slots;
+    std::vector<NlrModeBPeerIterCache::Key> keys;
+    std::vector<ModeBForeignOwnerPackRow> pack_rows;
+    std::vector<Packed> packed;
+    std::vector<size_t> starts, capacities, used;
+    std::vector<Builder> builders;
+    size_t limit = 0;
+    size_t capacity_bytes() const {
+        size_t bytes = 0;
+        const auto add = [&](const auto &v) {
+            using T = typename std::decay_t<decltype(v)>::value_type;
+            if(v.capacity() > (SIZE_MAX - bytes) / sizeof(T)) {return false;}
+            bytes += v.capacity() * sizeof(T); return true;
+        };
+        if(!add(queries) || !add(true_actives) || !add(discovery) || !add(fallback_actives) ||
+           !add(replies) || !add(fallback_replies) || !add(coverage) || !add(nodes) || !add(nnodes) ||
+           !add(fallback_nodes) || !add(fallback_nnodes) || !add(fallback_slots) ||
+           !add(keys) || !add(pack_rows) || !add(packed) || !add(starts) ||
+           !add(capacities) || !add(used) || !add(builders)) {return SIZE_MAX;}
+        return bytes;
+    }
+    static size_t metadata_budget(size_t count, size_t peers) {
+        const size_t per_query = sizeof(Query) + 3 * sizeof(Active) + 2 * sizeof(Accum) + sizeof(double)
+            + (2 * NODELISTLENGTH + 3) * sizeof(int)
+            + sizeof(NlrModeBPeerIterCache::Key) + sizeof(ModeBForeignOwnerPackRow);
+        const size_t per_peer = 3 * sizeof(size_t) + sizeof(Builder);
+        if(count > (SIZE_MAX - sizeof(size_t)) / per_query) {return SIZE_MAX;}
+        const size_t query_bytes = count * per_query + sizeof(size_t);
+        if(peers > (SIZE_MAX - query_bytes) / per_peer) {return SIZE_MAX;}
+        return query_bytes + peers * per_peer;
+    }
+    bool reserve(size_t count, size_t peers, size_t budget) {
+        if(count > (size_t)INT_MAX || count > SIZE_MAX / NODELISTLENGTH || peers == SIZE_MAX) {return false;}
+        try {
+            queries.reserve(count); true_actives.reserve(count); discovery.reserve(count);
+            fallback_actives.reserve(count); replies.reserve(count); fallback_replies.reserve(count);
+            coverage.reserve(count);
+            nodes.reserve(count * NODELISTLENGTH); nnodes.reserve(count);
+            fallback_nodes.reserve(count * NODELISTLENGTH); fallback_nnodes.reserve(count);
+            fallback_slots.reserve(count); keys.reserve(count); pack_rows.reserve(count);
+            starts.reserve(peers + 1); capacities.reserve(peers); used.reserve(peers); builders.reserve(peers);
+        } catch(const std::bad_alloc &) {return false;}
+        limit = budget;
+        return capacity_bytes() <= budget;
+    }
+    bool ready(size_t count, size_t peers) const {
+        return count <= queries.capacity() && count <= true_actives.capacity() &&
+            count <= discovery.capacity() && count <= fallback_actives.capacity() &&
+            count <= replies.capacity() && count <= fallback_replies.capacity() && count <= coverage.capacity() &&
+            count <= nnodes.capacity() && count <= fallback_nnodes.capacity() &&
+            count <= fallback_slots.capacity() && count <= keys.capacity() && count <= pack_rows.capacity() &&
+            count <= nodes.capacity() / NODELISTLENGTH && count <= fallback_nodes.capacity() / NODELISTLENGTH &&
+            peers < starts.capacity() && peers <= capacities.capacity() && peers <= used.capacity() &&
+            peers <= builders.capacity() && capacity_bytes() <= limit;
+    }
+};
+
+/* Answer the CURRENT received group; never joins self, finishes own receive or
+ * waits for own entries. False is solely a compile-time unsupported capability.
+ * Active groups require pre-admitted scratch; contradictions use transport's
+ * existing fault policy. All optional refusal chooses stock Scalar BEFORE
+ * native submission. No numerical replay is legal after evaluate_roles succeeds. */
+template<typename Spec>
+static bool mode_b_answer_entry_group(
+    ModeBCapacityExchange<NlrModeBEntryQueryEnvelope<typename Spec::ActiveData>> &xch,
+    ModeBEntryOwnerGroupScratch<Spec> &s, ModeBRemoteWorkspace &ws,
+    NlrModeBPeerIterCache *peer_cache, const typename Spec::DeviceContext &ctx,
+    const typename Spec::CallScalars &cs, unsigned int type_mask)
+{
+    if constexpr (!ModeBForeignDensityEligible<Spec>::value) {return false;}
+    else {
+        using Accum = typename Spec::AccumData;
+        using Packed = typename ModeBEntryOwnerGroupScratch<Spec>::Packed;
+        const auto &peers = xch.group_peers();
+        const auto &spans = xch.group_queries();
+        const auto fault = [&](const char *what) {
+            bounded_peer_exchange_capacity_protocol_fault(what, -1, peers.size(), peers.size());
+        };
+        size_t count = 0;
+        if(spans.size() != peers.size()) {fault("entry owner group span mismatch"); return false;}
+        for(const auto &span : spans) {
+            if(span.count == 0 || span.count > (size_t)INT_MAX - count) {fault("entry owner query count overflow"); return false;}
+            count += span.count;
+        }
+        if(!s.ready(count, peers.size())) {fault("entry owner mandatory metadata not admitted"); return false;}
+        s.queries.resize(count); s.true_actives.resize(count); s.discovery.resize(count);
+        s.replies.resize(count); s.coverage.resize(count);
+        s.nodes.resize(count * NODELISTLENGTH); s.nnodes.resize(count);
+        s.keys.assign(count, NlrModeBPeerIterCache::empty_key()); s.pack_rows.assign(count, {});
+        s.starts.resize(peers.size() + 1); s.capacities.resize(peers.size());
+        s.used.resize(peers.size()); s.builders.resize(peers.size());
+        size_t row = 0;
+        bool want_entries = false;
+        for(size_t pp = 0; pp < peers.size(); ++pp) {
+            s.starts[pp] = row;
+            for(size_t qi = 0; qi < spans[pp].count; ++qi, ++row) {
+                auto &q = s.queries[row]; // ALREADY LIVE object; no raw TQuery cast.
+                if(!spans[pp].copy_query(qi, q) || q.origin_rank != peers[pp] || !q.call_token ||
+                   !q.layout_generation || q.ti_current != All.Ti_Current ||
+                   q.n_nodes < 0 || q.n_nodes > NODELISTLENGTH ||
+                   q.full_n_nodes < 0 || q.full_n_nodes > NODELISTLENGTH ||
+                   (q.request_kind != NlrModeBReplyKind::Scalar && q.request_kind != NlrModeBReplyKind::Entries)) {
+                    fault("invalid entry owner query identity"); return false;
+                }
+                if(qi && (q.call_token != s.queries[s.starts[pp]].call_token ||
+                   q.layout_generation != s.queries[s.starts[pp]].layout_generation ||
+                   q.ti_current != s.queries[s.starts[pp]].ti_current)) {
+                    fault("entry owner mixed packet identity"); return false;
+                }
+                s.true_actives[row] = s.discovery[row] = q.active;
+                Spec::zero_accum(s.replies[row]);
+                const bool entry = q.request_kind == NlrModeBReplyKind::Entries && q.full_n_nodes > 0;
+                if(entry && (!(q.coverage_radius > 0.0) || !(std::isfinite)(q.coverage_radius) ||
+                   q.coverage_radius < (double)q.active.h_search || q.full_n_nodes <= 0)) {
+                    fault("invalid entry owner coverage"); return false;
+                }
+                s.pack_rows[row].output_offset = entry ? 0 : -1;
+                want_entries = want_entries || entry;
+                s.nnodes[row] = entry ? q.full_n_nodes : q.n_nodes;
+                /* Keep original physics snapshots unmodified. Only this double
+                 * array carries the advertised envelope into discovery. */
+                s.coverage[row] = entry ? q.coverage_radius : (double)q.active.h_search;
+                for(int k = 0; k < NODELISTLENGTH; ++k) {
+                    s.nodes[row * NODELISTLENGTH + (size_t)k] = entry ? q.full_nodes[k] : q.NodeList[k];
+                }
+            }
+        }
+        s.starts.back() = row;
+        ModeBPeerNativePrepared<Spec> transaction(ws.peer_native_rows,
+            ws.peer_native_staged_ids, ws.peer_native_drift_ids);
+        bool native_ready = want_entries && peer_cache && peer_cache->native_owner && ctx.P == P &&
+            nlr_spec_mode_b_device_eval_allowed<Spec>(ctx) &&
+            mode_b_native_prepare_peer<Spec>(*peer_cache, s.discovery, s.nodes, s.nnodes,
+                s.keys, type_mask, false, true, transaction, true, s.coverage.data());
+        size_t packed_count = 0;
+        if(native_ready) {
+            for(size_t k = 0; k < count; ++k) {
+                if(s.pack_rows[k].output_offset < 0) {continue;}
+                const size_t length = (size_t)transaction.rows[k].length;
+                if(length > (size_t)INT_MAX - packed_count) {native_ready = false; break;}
+                s.pack_rows[k].output_offset = (int)packed_count;
+                packed_count += length;
+            }
+            try {
+                if(native_ready && packed_count > s.packed.capacity()) {
+                    const size_t retained = s.capacity_bytes();
+                    if(retained > s.limit || packed_count > (s.limit - retained) / sizeof(Packed)) {
+                        native_ready = false;
+                    } else {
+                        /* Charge BOTH old and new capacity during growth. Never
+                         * retain an over-budget optional Packed allocation. */
+                        std::vector<Packed> grown;
+                        grown.reserve(packed_count);
+                        if(grown.capacity() > (s.limit - retained) / sizeof(Packed)) {native_ready = false;}
+                        else {grown.resize(packed_count); s.packed.swap(grown);}
+                    }
+                } else if(native_ready) {s.packed.resize(packed_count);}
+            } catch(const std::bad_alloc &) {native_ready = false;}
+        }
+        /* Exact record + actual Packed/Scalar alignment accounting, including
+         * header once/peer. Every per-query credit is checked independently. */
+        const auto plan_packets = [&](bool entries) {
+            for(size_t pp = 0; pp < peers.size(); ++pp) {
+                const size_t n = s.starts[pp + 1] - s.starts[pp];
+                if(n > (SIZE_MAX - sizeof(NlrModeBEntryReplyHeader)) / sizeof(NlrModeBEntryReplyRecord)) {return false;}
+                size_t cursor = sizeof(NlrModeBEntryReplyHeader) + n * sizeof(NlrModeBEntryReplyRecord);
+                for(size_t k = s.starts[pp]; k < s.starts[pp + 1]; ++k) {
+                    const bool entry = entries && s.pack_rows[k].output_offset >= 0;
+                    const size_t alignment = entry ? alignof(Packed) : alignof(Accum);
+                    const size_t stride = entry ? sizeof(Packed) : sizeof(Accum);
+                    const size_t elements = entry ? (size_t)transaction.rows[k].length : 1u;
+                    const size_t pad = (alignment - cursor % alignment) % alignment;
+                    if(elements > (SIZE_MAX - pad) / stride) {return false;}
+                    const size_t bytes = pad + elements * stride;
+                    const uint64_t credit = s.queries[k].reply_capacity_bytes;
+                    if(credit < sizeof(NlrModeBEntryReplyRecord) ||
+                       bytes > credit - sizeof(NlrModeBEntryReplyRecord) || bytes > SIZE_MAX - cursor) {return false;}
+                    cursor += bytes;
+                }
+                if(cursor > (size_t)INT_MAX) {return false;}
+                s.capacities[pp] = cursor;
+            }
+            return true;
+        };
+        /* Scalar is ALWAYS a possible pre-enqueue refusal path. Prove its
+         * per-query credits first and retain enough packet span for EITHER
+         * outcome, especially zero-length Entry vs nonempty Scalar payload. */
+        if(!plan_packets(false)) {fault("entry owner scalar credit was not admitted"); return false;}
+        s.used = s.capacities; // same admitted peer-size capacity, no allocation
+        if(native_ready && !plan_packets(true)) {native_ready = false;}
+        if(native_ready) {
+            for(size_t pp = 0; pp < peers.size(); ++pp) {
+                s.capacities[pp] = std::max(s.capacities[pp], s.used[pp]);
+            }
+            if(!xch.prepare_group_replies(s.capacities.data(), peers.size())) {native_ready = false;}
+        }
+        if(!native_ready) {
+            transaction.rollback(); // before stock fallback may alter this cache
+            if(!xch.prepare_group_replies(s.used.data(), peers.size())) {
+                fault("entry owner scalar packet was not admitted"); return false;
+            }
+        }
+        /* Begin packet builders BEFORE canonical enqueue. They allocate nothing. */
+        for(size_t pp = 0; pp < peers.size(); ++pp) {
+            const auto span = xch.reply_buffer(pp);
+            const auto &q = s.queries[s.starts[pp]];
+            NlrModeBEntryReplyHeader h{};
+            h.call_token = q.call_token; h.layout_generation = q.layout_generation;
+            h.ti_current = q.ti_current; h.version = 1; h.records = (uint32_t)(s.starts[pp + 1] - s.starts[pp]);
+            h.origin_rank = peers[pp]; h.owner_rank = ThisTask;
+            h.owner_layout_generation = particle_arena::layout_stamp().generation;
+            h.owner_num_local = ghost_get_num_local();
+            if(!s.builders[pp].begin(span.data, span.capacity, h)) {fault("entry owner builder preflight contradiction"); return false;}
+        }
+        bool native_done = false;
+        if(native_ready) {
+            auto role = transaction.role();
+            role.actives = s.true_actives.data(); // physics ALWAYS original true h
+            role.owner_pack.rows = &s.pack_rows; role.owner_pack.output = s.packed.data();
+            role.owner_pack.output_capacity = s.packed.size();
+            ModeBNativeBatchRole<Spec> no_self;
+            native_done = mode_b_native_evaluate_roles<Spec>(*peer_cache->native_owner,
+                role, no_self, ctx, cs, type_mask, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                nlr_spec_symmetric_j_radius_scale<Spec>(), s.replies.data(), nullptr, [&]() {xch.progress();});
+            /* false is pre-enqueue refusal by evaluator contract. Do NOT retry
+             * native or reinterpret already published results. */
+            if(!native_done) {transaction.rollback();}
+        }
+        if(!native_done) {
+            s.fallback_actives.clear(); s.fallback_nodes.clear(); s.fallback_nnodes.clear(); s.fallback_slots.clear();
+            for(size_t k = 0; k < count; ++k) {
+                const auto &q = s.queries[k];
+                if(q.n_nodes == 0) {continue;} // explicit ZERO Scalar, NEVER rootwalk
+                s.fallback_actives.push_back(q.active); s.fallback_nnodes.push_back(q.n_nodes);
+                s.fallback_slots.push_back((int)k);
+                for(int t = 0; t < NODELISTLENGTH; ++t) {s.fallback_nodes.push_back(q.NodeList[t]);}
+            }
+            s.fallback_replies.resize(s.fallback_actives.size());
+            NlrPeerAnswerHostWalk<Spec>::answer(ctx, cs, s.fallback_actives, s.fallback_nodes,
+                s.fallback_nnodes, type_mask, s.fallback_replies);
+            for(size_t k = 0; k < s.fallback_slots.size(); ++k) {s.replies[(size_t)s.fallback_slots[k]] = s.fallback_replies[k];}
+        }
+        /* No allocation from here through send. If frame admission declined,
+         * the already prepared Entry-sized spans also fit a Scalar packet only
+         * when its independently checked plan below proves every credit. */
+        if(!native_done && !plan_packets(false)) {fault("entry owner scalar fallback credit contradiction"); return false;}
+        for(size_t pp = 0; pp < peers.size(); ++pp) {
+            for(size_t k = s.starts[pp]; k < s.starts[pp + 1]; ++k) {
+                const bool entry = native_done && s.pack_rows[k].output_offset >= 0;
+                const size_t n = entry ? (size_t)transaction.rows[k].length : 1u;
+                const void *payload = entry ? static_cast<const void *>(n ? s.packed.data() + s.pack_rows[k].output_offset : nullptr)
+                                            : static_cast<const void *>(&s.replies[k]);
+                if(!s.builders[pp].append(s.queries[k], entry ? NlrModeBReplyKind::Entries : NlrModeBReplyKind::Scalar,
+                        payload, (uint32_t)n, entry ? s.queries[k].coverage_radius : 0.0)) {
+                    fault("entry owner post-evaluation packet contradiction"); return false;
+                }
+            }
+            s.used[pp] = s.builders[pp].finish();
+            if(!s.used[pp]) {fault("entry owner incomplete packet"); return false;}
+        }
+        // No raw cache commit: raw envelopes must not become stock accepted rows.
+        transaction.rollback();
+        xch.send_group_replies(s.used.data(), peers.size());
+        xch.progress();
+        return true;
+    }
+}
+#endif
+
+
 template <typename Spec>
-static void mode_b_remote_evaluate_into_buffer(
+struct ModeBEntryOwnerGroupScratch;
+
+template <typename Spec, bool ForeignWire>
+struct ModeBEntryCallState {};
+
+template <typename Spec>
+struct ModeBEntryCallState<Spec, true> {
+    static_assert(ModeBForeignDensityEligible<Spec>::value, "entry wire needs a read-only compact Spec");
+    using Plan = ModeBForeignDensityPlan<Spec>;
+    Plan plan;
+    ModeBEntryOwnerGroupScratch<Spec> owner;
+    std::vector<typename Plan::RowInput> rows;
+    std::vector<typename Plan::PeerInput> peers;
+    std::vector<typename Plan::ReplySpan> replies;
+    std::vector<size_t> reply_caps, record_offsets;
+    std::vector<NlrModeBEntryReplyRecord> scalar_records;
+    uint64_t call_token = 0;
+    bool metadata_ready = false, payload_ready = false, origin_ready = false;
+    bool first_round = true;
+    size_t max_peer_queries = 0, query_window_queries = 0, owner_wire_bytes = 0;
+};
+
+template <typename Spec, bool ForeignWire>
+static void mode_b_remote_evaluate_into_buffer_impl(
     const neighbor_loop_args& args,
     const double *radii,
     const typename Spec::CallScalars& cs,
@@ -5521,7 +6128,8 @@ static void mode_b_remote_evaluate_into_buffer(
     using ActiveData    = typename Spec::ActiveData;
     using AccumData     = typename Spec::AccumData;
     using DeviceCtx     = typename Spec::DeviceContext;
-    using Envelope      = NlrQueryEnvelope<ActiveData>;
+    using Envelope = std::conditional_t<ForeignWire, NlrModeBEntryQueryEnvelope<ActiveData>,
+                                        NlrQueryEnvelope<ActiveData>>;
     using ReplyEnvelope = NlrReplyEnvelope<AccumData>;
 
     static_assert(std::is_trivially_copyable<Envelope>::value,
@@ -5844,7 +6452,16 @@ static void mode_b_remote_evaluate_into_buffer(
     const bool defer_self_eval = nlr_spec_modeb_allow_self_overlap_v<Spec> && (nt > 1) && (N > 0);
 
     using XReply = ReplyEnvelope;
-    ModeBBoundedExchange<Envelope, XReply> xch;
+    using Exchange = std::conditional_t<ForeignWire, ModeBCapacityExchange<Envelope>,
+                                         ModeBBoundedExchange<Envelope, XReply>>;
+    Exchange xch;
+    ModeBEntryCallState<Spec, ForeignWire> entry_call;
+    if constexpr (ForeignWire) {
+        static uint64_t call_serial = 0;
+        if(++call_serial == 0) {++call_serial;}
+        entry_call.call_token = call_serial;
+        entry_call.metadata_ready = xch.reserve(nt);
+    }
 
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
     ModeBNativeBatchRole<Spec> self_native_role;
@@ -5916,7 +6533,7 @@ static void mode_b_remote_evaluate_into_buffer(
             }
             /* Whole zero-edge frames stay kernel-free and commit exact empty
              * interiors as HostRows for the existing CPU local-epoch loop. */
-            if(any_interior && any_edges) {
+            if((any_interior && any_edges) || ForeignWire) {
                 if(!local_epoch_state || !args.active_list || !args.active_call_slot ||
                    !local_epoch_state->slot_radii || !local_epoch_state->slot_scratch ||
                    local_epoch_state->num_slots < 1) {self_native_ready = false;}
@@ -5979,7 +6596,7 @@ static void mode_b_remote_evaluate_into_buffer(
     }
 #endif
 
-    auto run_self_drift_cache_eval = [&](ModeBBoundedExchange<Envelope, XReply> *progress_xch) {
+    auto run_self_drift_cache_eval = [&](Exchange *progress_xch) {
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
         if constexpr (nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> && nlr_local_epochs<Spec>::value) {
             if(self_native_ready) {
@@ -6460,11 +7077,48 @@ static void mode_b_remote_evaluate_into_buffer(
         self_eval_done = true;
     }
 
-    constexpr size_t kReplyBytes = sizeof(ReplyEnvelope);
+    constexpr size_t kScalarWirePerQuery = sizeof(NlrModeBEntryReplyHeader)
+        + sizeof(NlrModeBEntryReplyRecord) + sizeof(AccumData) + alignof(AccumData) - 1;
+    constexpr size_t kReplyBytes = ForeignWire ? kScalarWirePerQuery : sizeof(ReplyEnvelope);
     const long long kEnvPairBytes = (long long)sizeof(Envelope) + (long long)kReplyBytes;
     long long bunch = (long long) comm_chunk_bytes() /
                       (kEnvPairBytes > 0 ? kEnvPairBytes : 1);
     if(bunch < 1) bunch = 1;
+
+    if constexpr (ForeignWire) {
+        if(!xch.base_metadata_ready()) {
+            gizmo_fatal_hard_exit_reviewed(7791,
+                "Mode B entry wire could not admit base count metadata before exchange",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        const size_t top_leaves = NTopleaves > 0 ? (size_t)NTopleaves : 0;
+        entry_call.max_peer_queries = std::max((size_t)bunch + 1,
+            (top_leaves + NODELISTLENGTH - 1) / NODELISTLENGTH + 1);
+        entry_call.query_window_queries = std::max(entry_call.max_peer_queries,
+            comm_chunk_bytes() / sizeof(Envelope));
+        if(entry_call.max_peer_queries <= SIZE_MAX / kScalarWirePerQuery) {
+            entry_call.owner_wire_bytes = std::max(comm_chunk_bytes(),
+                entry_call.max_peer_queries * kScalarWirePerQuery);
+            entry_call.payload_ready = entry_call.metadata_ready && xch.reserve_payloads(
+                entry_call.max_peer_queries, entry_call.query_window_queries,
+                kScalarWirePerQuery, entry_call.owner_wire_bytes);
+        }
+        const size_t metadata_bytes = ModeBEntryOwnerGroupScratch<Spec>::metadata_budget(
+            entry_call.query_window_queries, (size_t)nt);
+        if(metadata_bytes > SIZE_MAX - entry_call.owner_wire_bytes
+           || !entry_call.payload_ready || !entry_call.owner.reserve(
+               entry_call.query_window_queries, (size_t)nt,
+               metadata_bytes + entry_call.owner_wire_bytes)) {
+            entry_call.payload_ready = false;
+        }
+        try {
+            entry_call.rows.resize((size_t)N);
+            entry_call.reply_caps.resize((size_t)nt);
+            entry_call.record_offsets.resize((size_t)nt);
+            entry_call.peers.reserve((size_t)nt);
+            entry_call.replies.reserve((size_t)nt);
+        } catch(const std::bad_alloc &) {entry_call.payload_ready = false;}
+    }
 
     long long diag_export_qr = 0, diag_node_appends = 0;
     int cursor = 0;
@@ -6473,6 +7127,32 @@ static void mode_b_remote_evaluate_into_buffer(
     do {
         any_more_rounds = 0;
         long long round_env_count = 0;
+        if constexpr (ForeignWire) {
+            if(!entry_call.payload_ready) {
+                (void)xch.stop_before_payloads(0, &any_more_rounds);
+                gizmo_request_controlled_stop(7711, "Mode B entry wire payload admission failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                return;
+            }
+            entry_call.plan.reset_after_completion();
+            entry_call.origin_ready = false;
+            entry_call.peers.clear(); entry_call.replies.clear();
+            std::fill(entry_call.reply_caps.begin(), entry_call.reply_caps.end(), 0);
+        }
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+        if constexpr (ForeignWire) {
+            for(int aa = 0; aa < N; ++aa) {
+                auto &row = entry_call.rows[(size_t)aa];
+                row.origin_slot = aa;
+                row.call_slot = args.active_call_slot ? args.active_call_slot[aa] : -1;
+                row.expected_queries = 0;
+                row.current_h = (double)actives[aa].h_search;
+                row.local_radius = self_native_ready && self_native_role.epoch_io
+                    ? native_le_cached_r[(size_t)aa] : row.current_h;
+                for(int d = 0; d < 3; ++d) {row.pos[d] = (double)actives[aa].pos[d];}
+            }
+        }
+#endif
         std::vector<std::vector<Envelope>> queries_per_peer(nt);
 
         if(N > 0 && nt > 1) {
@@ -6510,7 +7190,8 @@ static void mode_b_remote_evaluate_into_buffer(
                 }
                 long long add = 0;
                 for(int r = r0; r < r1; r++)
-                    add += (recs_base[r].n_nodes + NODELISTLENGTH - 1) / NODELISTLENGTH;
+                    add += (recs_base[r].n_nodes + NODELISTLENGTH - 1) / NODELISTLENGTH
+                        + (ForeignWire ? 1 : 0);
                 if(round_env_count > 0 && round_env_count + add > bunch) break;
                 if(round_env_count == 0 && add > bunch) {
                     nlr_warn_once_rank0("modeb_oversize_active",
@@ -6525,6 +7206,25 @@ static void mode_b_remote_evaluate_into_buffer(
                     const int p = rec.peer;
                     const int* nd = &nodes_base[rec.node_off];
                     int nn = rec.n_nodes;
+                    if constexpr (ForeignWire) {
+                        Envelope prototype{};
+                        prototype.origin_slot = aa;
+                        prototype.origin_rank = rank;
+                        prototype.active = actives[aa];
+                        prototype.call_token = entry_call.call_token;
+                        prototype.layout_generation = particle_arena::layout_stamp().generation;
+                        prototype.ti_current = All.Ti_Current;
+                        prototype.coverage_radius = export_built_h;
+                        prototype.request_kind = NlrModeBReplyKind::Scalar;
+                        const double position[3] = {(double)actives[aa].pos[0],
+                            (double)actives[aa].pos[1], (double)actives[aa].pos[2]};
+                        const size_t previous = queries_per_peer[p].size();
+                        mode_b_append_entry_queries(prototype, nd, nn, position, queries_per_peer[p]);
+                        actual_add += (long long)(queries_per_peer[p].size() - previous);
+                        ++diag_export_qr;
+                        diag_node_appends += nn;
+                        continue;
+                    }
                     if(prune_env_nodes) {
                         pruned_nodes.clear();
                         for(int k = 0; k < nn; k++) {
@@ -6757,6 +7457,28 @@ static void mode_b_remote_evaluate_into_buffer(
             }
         }
     } while(any_more_rounds);
+}
+
+template <typename Spec>
+static void mode_b_remote_evaluate_into_buffer(
+    const neighbor_loop_args& args,
+    const double *radii,
+    const typename Spec::CallScalars& cs,
+    const typename Spec::DeviceContext& ctx,         /* caller-owned */
+    unsigned int neighbor_type_mask,                  /* explicit caller param */
+    typename Spec::AccumData *accums_out,             /* size = args.num_active; caller-owned */
+    NlrModeBFixedIterCache *iter_cache = nullptr,     /* optional fixed-radius or envelope cross-iter/step cache */
+    const int *subgroup_slots = nullptr,              /* [N] maps aa -> subgroup slot in iter_cache */
+    bool populate_cache = true,                       /* false for read-only consumer hits */
+    int iter_index = 0,                               /* current iteration (envelope inflation applies at iter > 0) */
+    NlrModeBPeerIterCache *peer_cache = nullptr,      /* optional receiver-side cross-iter/step candidate cache */
+    bool peer_cache_populate = true,                 /* false for read-only peer-cache consumers */
+    ModeBNeighborCacheSnapshot *retain = nullptr,
+    ModeBFusedLocalEpochSlotState<Spec> *local_epoch_state = nullptr)
+{
+    mode_b_remote_evaluate_into_buffer_impl<Spec, false>(args, radii, cs, ctx,
+        neighbor_type_mask, accums_out, iter_cache, subgroup_slots, populate_cache,
+        iter_index, peer_cache, peer_cache_populate, retain, local_epoch_state);
 }
 
 /* ============================================================================
@@ -16360,7 +17082,7 @@ static int nlr_mode_b_advance_local_slot(NlrIterDriver<Spec>& drv,
         const auto a = Spec::load_active(drv.ctx, call_slot, i, radius, drv.cs);
         const double h = (double)a.h_search;
         const double pos[3] = {(double)a.pos[0], (double)a.pos[1], (double)a.pos[2]};
-        if(!(h > 0.0) || !std::isfinite(h) || !cache.is_hit(slot, h, pos)) {break;}
+        if(!(h > 0.0) || !(std::isfinite)(h) || !cache.is_hit(slot, h, pos)) {break;}
         const int count = cache.cand_cnt[slot];
         const int *cands = count > 0 ? cache.cand_data.data() + cache.cand_off[slot] : nullptr;
         evaluate_pairs_post_drift_with_getter<Spec>(drv.ctx, &a, 1,

@@ -1319,7 +1319,8 @@ static void mode_b_walk_impl(const double pos[3],
                              std::vector<int>* cand_out,
                              const ModeBTopleafMap* topleaf_map,
                              ModeBExportSink* export_out,
-                             bool raw_leaves_only = false)
+                             bool raw_leaves_only = false,
+                             ModeBRawShadowPolicy shadow_policy = ModeBRawShadowPolicy::RefreshExisting)
 {
     if(All.TreeNodeIndexBase <= 0 || Nodes == NULL || Nextnode == NULL) return;
     const int num_local = ghost_get_num_local();
@@ -1334,7 +1335,12 @@ static void mode_b_walk_impl(const double pos[3],
     /* A symmetric export decision consults the source-reach map, keyed by the query's own top leaf. */
     const int reach_map_leaf = (export_out && !oneway && !sparse_soa) ? source_reach_map_query_leaf(pos) : -1;
     int shadow_n = 0;
-    const auto *walk_shadow = host_walk_shadow_geometry_ptr(&shadow_n);
+    /* Raw no-refresh mode never asks for leaf fields. A null shadow takes
+     * mode_b_raw_leaf_shadow_may_pass's immediate conservative return 1,
+     * avoiding BOTH shadow refresh and any host P[] leaf-field fallback. */
+    const bool ignore_raw_shadow = raw_leaves_only &&
+        shadow_policy == ModeBRawShadowPolicy::IgnoreForConservativeRaw;
+    const auto *walk_shadow = ignore_raw_shadow ? nullptr : host_walk_shadow_geometry_ptr(&shadow_n);
     const bool tracks_shadow = gx_motion_target_tracks_shadow();
     integertime last_node_ti = ti_now;
     double last_dt_widen = 0.0;
@@ -1934,7 +1940,7 @@ void mode_b_walk_from_start_nodes_raw(const double pos[3],
                                       const int *node_list,
                                       int n_nodes,
                                       std::vector<int>& out,
-                                      double j_reach_scale)
+                                      double j_reach_scale, ModeBRawShadowPolicy shadow_policy)
 {
     if(All.TreeNodeIndexBase <= 0 || Nodes == NULL || Nextnode == NULL) return;
     const int tree_base = All.TreeNodeIndexBase;
@@ -1950,7 +1956,7 @@ void mode_b_walk_from_start_nodes_raw(const double pos[3],
         const int start = hv ? hv->nodes[nl_off].nextnode
             : sparse_soa ? gpu_gravity_tree_soa()->nextnode[nl_off] : Nodes[nl].u.d.nextnode;
         mode_b_walk_impl(pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
-                         start, true, &out, nullptr, nullptr, true);
+                         start, true, &out, nullptr, nullptr, true, shadow_policy);
     }
 }
 

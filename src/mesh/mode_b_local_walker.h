@@ -442,6 +442,12 @@ void mode_b_walk_from_start_nodes(const double pos[3],
                                   std::vector<int>& out,
                                   double j_reach_scale = 1.0);
 
+/* Per-call raw enumeration contract, not a runtime tuning knob. The ignore
+ * policy emits encountered local leaf IDs without leaf-field pruning and must
+ * be followed by canonical drift + normal GPU acceptance. Existing callers
+ * retain the original refreshing shadow pre-prune policy. */
+enum class ModeBRawShadowPolicy { RefreshExisting, IgnoreForConservativeRaw };
+
 void mode_b_walk_from_start_nodes_raw(const double pos[3],
                                       double h_q,
                                       unsigned int type_mask,
@@ -450,7 +456,8 @@ void mode_b_walk_from_start_nodes_raw(const double pos[3],
                                       const int *node_list,
                                       int n_nodes,
                                       std::vector<int>& out,
-                                      double j_reach_scale = 1.0);
+                                      double j_reach_scale = 1.0,
+                                      ModeBRawShadowPolicy shadow_policy = ModeBRawShadowPolicy::RefreshExisting);
 
 /* Minimum raw-candidate count to enter mode_b_gpu_filter_drift_filter():
  * 1024 on discrete-HBM GPUs (where host drift+filter pays cross-interconnect

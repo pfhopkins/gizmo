@@ -2702,7 +2702,7 @@ bool nlr_mode_b_validate_entry_reply(
                || query.full_n_nodes > NODELISTLENGTH
                || header.owner_num_local < 0 || header.owner_layout_generation == 0
                || record.element_count > (uint32_t)INT_MAX
-               || !(record.coverage_radius > 0.0) || !std::isfinite(record.coverage_radius)
+               || !(record.coverage_radius > 0.0) || !(std::isfinite)(record.coverage_radius)
                || record.coverage_radius != query.coverage_radius) {return false;}
             stride = sizeof(Entry); alignment = alignof(Entry);
         } else {return false;}
@@ -2762,7 +2762,7 @@ public:
             if(query.request_kind != NlrModeBReplyKind::Entries || count > (uint32_t)INT_MAX
                || query.full_n_nodes <= 0 || query.full_n_nodes > NODELISTLENGTH
                || header_.owner_num_local < 0 || header_.owner_layout_generation == 0
-               || !(coverage > 0.0) || !std::isfinite(coverage)
+               || !(coverage > 0.0) || !(std::isfinite)(coverage)
                || coverage != query.coverage_radius) {return false;}
             stride = sizeof(WireEntry); alignment = alignof(WireEntry);
         } else {return false;}

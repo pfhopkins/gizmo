@@ -55,6 +55,12 @@ static void mode_b_capacity_broken(const char *what, int peer, size_t have, size
         __FILE__, __LINE__, __FUNCTION__);
 }
 
+void bounded_peer_exchange_capacity_protocol_fault(const char *what, int peer,
+                                                   size_t have, size_t bound)
+{
+    mode_b_capacity_broken(what, peer, have, bound); // existing reviewed policy only
+}
+
 int BoundedPeerExchangeCore::reserve(int ntask)
 {
     /* Per round: at most one query send, reply receive, group receive and reply send per peer;
