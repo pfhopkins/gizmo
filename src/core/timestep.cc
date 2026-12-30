@@ -1601,7 +1601,7 @@ bool gizmo_timestep_policy_selfcheck_host(int *out_byte_exact, int *out_mono_ok,
         }
         p_zero.GravAccel = {1.0, 0.0, 0.0};
         const TimestepReadOnlyDiagResult r_cap =
-            gizmo_timestep_diag_readonly_host(0, &p_zero, &c_zero, 1.0e-30, pinf, false);
+            gizmo_timestep_diag_readonly_host(0, &p_zero, &c_zero, pinf, 1.0e-30, false);
         if(!r_cap.hit_gradual_restart && r_cap.hit_max_ts == 1) {
             cap_ctrl = 1;
         }

@@ -462,9 +462,9 @@ static void emit_census_report(const char *tag)
 
 void ml_whole_state_set_mode(int mode)
 {
-    if(mode < 0 || mode > 1) {
+    if(mode < 0 || mode > 3) {
         if(ThisTask == 0) {
-            printf("WARNING: invalid MLWholeStateMode=%d (expected 0..1); clamping to 0 (OFF).\n", mode);
+            printf("WARNING: invalid MLWholeStateMode=%d (expected 0..3); clamping to 0 (OFF).\n", mode);
             fflush(stdout);
         }
         mode = 0;
