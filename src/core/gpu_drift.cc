@@ -560,6 +560,16 @@ int gpu_drift_check_device_error(const char *tag, int n)
     return gizmo_gpu_check_last_error(tag, n, 0);
 }
 
+const int *gpu_drift_device_error_flag_ptr(void)
+{
+#if defined(GIZMO_GPU_COMPILER)
+    if(!gizmo_gpu_is_host_backend() && Kokkos::is_initialized()) {
+        return &gizmo_gpu_err_sentinel.set;
+    }
+#endif
+    return nullptr;
+}
+
 /* A null idx means the contiguous range [0, n_idx), which is what the full-drift
    site hands over: materialising an identity array there would be an extra
    allocation and an extra pass to say nothing. */

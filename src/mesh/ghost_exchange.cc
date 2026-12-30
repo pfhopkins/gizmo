@@ -7798,19 +7798,21 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
     const auto &roff = plan.recv_peer_off[flat_idx];
     const int ns = soff.back(), nr = roff.back();
     const int *sflat = plan.send_flat[flat_idx].data(), *rflat = plan.recv_flat[flat_idx].data();
-    gx_corridor_wire_require(gizmo_controlled_stop_local_reason() == nullptr
-                             && gx_plan_ensure_dev_flat(plan, flat_idx, sflat, ns, rflat, nr),
-                             "corridor could not prepare the GPU-direct slot map");
+    bool local_aborted = (gizmo_controlled_stop_local_reason() != nullptr);
+    if(!local_aborted) {
+        gx_corridor_wire_require(gx_plan_ensure_dev_flat(plan, flat_idx, sflat, ns, rflat, nr),
+                                 "corridor could not prepare the GPU-direct slot map");
+    }
 
     int slot = -1;
-    if(ns) {
+    if(ns && !local_aborted) {
         gx_corridor_wire_require(rec.pack_device && rec.pack_device(nullptr, nullptr, 0, rb) > 0
                                  && gx_plan_grow_wire(wire, wire.d_send_buf, wire.d_send_cap, (size_t)ns * rb,
                                                       "gx_corridor_direct_send"),
                                  "corridor could not reserve the GPU-direct send slab");
     }
     if(nr) {
-        gx_corridor_wire_require(rec.unpack_device && rec.unpack_device(nullptr, nullptr, 0, rb, nullptr, -1) > 0
+        gx_corridor_wire_require((local_aborted || (rec.unpack_device && rec.unpack_device(nullptr, nullptr, 0, rb, nullptr, -1) > 0))
                                  && gx_plan_recv_acquire(wire, (size_t)nr * rb, slot, "gx_corridor_direct_recv"),
                                  "corridor could not reserve the GPU-direct receive slab");
     }
@@ -7891,22 +7893,50 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
             else {g_gx_corridor_diag.refresh_device_recv += (long long)count * rb;}
         }
     }
+    const int n_recv_req = n_req;
+    if(!local_aborted && gizmo_controlled_stop_local_reason() != nullptr) {local_aborted = true;}
     if(ns) {
-        {
+        if(!local_aborted) {
+            const bool defer_pack = (stage_send_pin || hybrid_send_pin);
             int pack_rc = -1;
+            bool pack_threw = false;
             try {
-                const GxPackFenceDeferScope defer_fence(stage_send_pin || hybrid_send_pin);
+                const GxPackFenceDeferScope defer_fence(defer_pack);
                 pack_rc = rec.pack_device(plan.d_send_flat[flat_idx], wire.d_send_buf, ns, rb);
             } catch(...) {
+                pack_threw = true;
                 int fenced = 0;
                 (void)gx_stride_fence_device_safe(fenced);
+                if(!fenced) {
+                    gizmo_fatal_hard_exit_reviewed(90009003,
+                        "corridor GPU-direct pack recovery fence failed",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+                ghost_plan_device_recv_fenced();
                 (void)gx_pack_finish_deferred_after_fence();
                 pack_rc = -1;
             }
-            gx_corridor_wire_require(pack_rc > 0 && gizmo_controlled_stop_local_reason() == nullptr,
-                                     "corridor GPU-direct pack failed after receive posting");
+            if(pack_rc <= 0 || gizmo_controlled_stop_local_reason() != nullptr) {
+                if(defer_pack && !pack_threw) {
+                    int fenced = 0;
+                    (void)gx_stride_fence_device_safe(fenced);
+                    if(!fenced) {
+                        gizmo_fatal_hard_exit_reviewed(90009003,
+                            "corridor GPU-direct abort pack fence failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    ghost_plan_device_recv_fenced();
+                    (void)gx_pack_finish_deferred_after_fence();
+                }
+                if(gizmo_controlled_stop_local_reason() == nullptr) {
+                    gizmo_request_controlled_stop(90009004,
+                        "corridor GPU-direct pack failed after receive posting",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+                local_aborted = true;
+            }
         }
-        if(stage_send_pin || hybrid_send_pin) {
+        if(!local_aborted && (stage_send_pin || hybrid_send_pin)) {
             bool d2h_ok = true;
             try {
                 const GxPlanExec exec;
@@ -7920,9 +7950,15 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
                 }
                 exec.fence("gx_corridor_pin_send_ready");
                 ghost_plan_device_recv_fenced();
-                gx_corridor_wire_require(gx_pack_finish_deferred_after_fence() != 0
-                                         && gizmo_controlled_stop_local_reason() == nullptr,
-                                         "corridor GPU-direct pack reported a device error");
+                if(gx_pack_finish_deferred_after_fence() == 0
+                   || gizmo_controlled_stop_local_reason() != nullptr) {
+                    if(gizmo_controlled_stop_local_reason() == nullptr) {
+                        gizmo_request_controlled_stop(90009004,
+                            "corridor GPU-direct pack reported a device error",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    local_aborted = true;
+                }
             } catch(...) {
                 int fenced = 0;
                 (void)gx_stride_fence_device_safe(fenced);
@@ -7931,25 +7967,35 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
                         "corridor pinned send staging recovery fence failed",
                         __FILE__, __LINE__, __FUNCTION__);
                 }
-                gx_corridor_wire_require(gx_pack_finish_deferred_after_fence() != 0
-                                         && gizmo_controlled_stop_local_reason() == nullptr,
-                                         "corridor GPU-direct pack failed during pinned send recovery");
+                if(gx_pack_finish_deferred_after_fence() == 0
+                   || gizmo_controlled_stop_local_reason() != nullptr) {
+                    if(gizmo_controlled_stop_local_reason() == nullptr) {
+                        gizmo_request_controlled_stop(90009004,
+                            "corridor GPU-direct pack failed during pinned send recovery",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    local_aborted = true;
+                }
                 d2h_ok = false;
             }
             if(!d2h_ok) {stage_send_pin = false; hybrid_send_pin = false;}
         }
+        static char abort_dummy = 0;
         const char *send_mpi = stage_send_pin ? wire.pin_send_buf : wire.d_send_buf;
         for(int peer = 0; peer < peers; ++peer) {
             const int count = soff[peer + 1] - soff[peer];
             if(!count) {continue;}
-            const bool peer_pin = hybrid_send_pin && s_dir_send_pin_off[(size_t)peer] >= 0;
-            const char *src = peer_pin ? (wire.pin_xpmem_send + (size_t)s_dir_send_pin_off[(size_t)peer] * rb)
-                                       : (send_mpi + (size_t)soff[peer] * rb);
+            const bool peer_pin = !local_aborted && hybrid_send_pin && s_dir_send_pin_off[(size_t)peer] >= 0;
+            const void *src = local_aborted
+                ? (const void *)&abort_dummy
+                : (peer_pin ? (const void *)(wire.pin_xpmem_send + (size_t)s_dir_send_pin_off[(size_t)peer] * rb)
+                            : (const void *)(send_mpi + (size_t)soff[peer] * rb));
+            const int nbytes = local_aborted ? 0 : (int)((size_t)count * rb);
             gx_corridor_wire_require(
-                MPI_Isend(src, (int)((size_t)count * rb), MPI_BYTE,
+                MPI_Isend(src, nbytes, MPI_BYTE,
                           plan.peers[peer].peer, tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
                 "corridor device send could not be posted");
-            if(rec.native_hydro) {
+            if(!local_aborted && rec.native_hydro) {
                 if(stage_send_pin || peer_pin) {g_gx_corridor_diag.refresh_host_send += (long long)count * rb;}
                 else {g_gx_corridor_diag.refresh_device_send += (long long)count * rb;}
             }
@@ -7959,15 +8005,28 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
         gx_corridor_wire_require(MPI_Waitall(n_req, requests, statuses) == MPI_SUCCESS,
                                  "corridor device payload completion failed");
     }
+    bool peer_aborted = false;
     for(int peer = 0, r = 0; peer < peers; ++peer) {
         const int count = roff[peer + 1] - roff[peer];
         if(!count) {continue;}
         int bytes = 0;
-        gx_corridor_wire_require(MPI_Get_count(&statuses[r], MPI_BYTE, &bytes) == MPI_SUCCESS
+        const int expected_bytes = (int)((size_t)count * rb);
+        gx_corridor_wire_require(r < n_recv_req
+                                 && MPI_Get_count(&statuses[r], MPI_BYTE, &bytes) == MPI_SUCCESS
                                  && statuses[r].MPI_SOURCE == plan.peers[peer].peer
-                                 && statuses[r].MPI_TAG == tag && bytes == (int)((size_t)count * rb),
+                                 && statuses[r].MPI_TAG == tag
+                                 && (bytes == expected_bytes || bytes == 0),
                                  "corridor received an invalid device payload");
+        if(bytes == 0) {peer_aborted = true;}
         ++r;
+    }
+    if(local_aborted || peer_aborted) {
+        if(peer_aborted && gizmo_controlled_stop_local_reason() == nullptr) {
+            gizmo_request_controlled_stop(90009004,
+                "corridor GPU-direct: peer aborted exchange",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 1;
     }
     if(nr) {
         if(stage_recv_pin || hybrid_recv_pin) {

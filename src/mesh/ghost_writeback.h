@@ -228,11 +228,18 @@ void hydro_ghost_touch(const HydroGhostTouches &touches, int index)
 void ghost_writeback_hydro_device_begin();
 bool ghost_writeback_hydro_device_is_active(void);
 HydroGhostTouches ghost_writeback_hydro_device_view();
+/* Optional on_fenced(on_fenced_ctx) runs on the host exactly once after a real
+ * Kokkos::DefaultExecutionSpace fence on every path (including NTask<=1, n_ghost==0,
+ * and fallback) before checker/count/meta/send. It must not open a particle_arena
+ * phase or touch host P[]/CellP[]; returning false suppresses local publication and
+ * owner apply while draining matching MPI and raising controlled stop. */
 void ghost_writeback_hydro_device_end(bool extract_wakeups,
                                       void (*on_r1_posted)(void *) = nullptr,
                                       void *on_r1_ctx = nullptr,
                                       const int *d_need_wakeup = nullptr,
-                                      int *need_wakeup_out = nullptr);
+                                      int *need_wakeup_out = nullptr,
+                                      bool (*on_fenced)(void *) = nullptr,
+                                      void *on_fenced_ctx = nullptr);
 void ghost_writeback_hydro_device_release();
 
 /* Accessors from ghost_exchange.cc */

@@ -638,6 +638,174 @@ struct HydroForceSpec
     static void apply_active_writeback(const neighbor_loop_args& args,
                                         int active_slot, int i,
                                         const AccumData& accum);
+#if !defined(CHIMES_TURB_DIFF_IONS) \
+    && !defined(GALSF_ISMDUSTCHEM_MODEL) \
+    && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    /* Canonical targets may differ from pair read mirrors.  Complete all
+     * pair/scatter work before row writeback and retain field authority.
+     * Return an EOS invalid indicator for the nonzero host error check. */
+    KOKKOS_INLINE_FUNCTION
+    static int apply_active_writeback_device_row(int i, const AccumData &out,
+                                                  struct particle_data *kp,
+                                                  struct gas_cell_data *kc,
+                                                  const double cf_atime3 = 1.0)
+    {
+        (void)kp; (void)cf_atime3;
+        int invalid_face_sum = 0;
+#if defined(MAGNETIC)
+        Vec3<double> dtb_add = out.DtB;
+#if defined(MHD_BATTERY_MECHANISMS)
+        {
+            Vec3<double> dBdt_battery_total = {};
+            const double dBdt_phys_to_code = UNIT_TIME_IN_CGS / UNIT_B_IN_GAUSS;
+#if (MHD_BATTERY_MECHANISMS & 1)
+            {
+                const double n_e_cgs = kc[i].n_e();
+                const double T_e_cgs = kc[i].T_e();
+                if((n_e_cgs > 0) && (T_e_cgs > 0)) {
+                    const Vec3<double> g_Te_code = kc[i].Gradients.ElectronTemperature;
+                    const Vec3<double> g_ne_code = kc[i].Gradients.ElectronNumberDensity;
+                    const double inv_L_cgs = 1.0 / (UNIT_LENGTH_IN_CGS * All.cf_atime);
+                    const Vec3<double> g_Te_phys = g_Te_code * inv_L_cgs;
+                    const Vec3<double> g_ne_phys = g_ne_code * inv_L_cgs;
+                    const double prefac = C_LIGHT_CGS * BOLTZMANN_CGS
+                        / (ELECTRONCHARGE_CGS * DMAX(n_e_cgs, MIN_REAL_NUMBER));
+                    const Vec3<double> dBdt_Bier_phys_cgs = prefac * cross(g_Te_phys, g_ne_phys);
+                    dBdt_battery_total += dBdt_Bier_phys_cgs * dBdt_phys_to_code;
+                }
+            }
+#endif
+#if (MHD_BATTERY_MECHANISMS & (2|4|8))
+            {
+                const double inv_L_cgs = 1.0 / (UNIT_LENGTH_IN_CGS * All.cf_atime);
+                Mat3<double> gradE_phys_cgs;
+                for(int kr = 0; kr < 3; kr++) {
+                    for(int kc_i = 0; kc_i < 3; kc_i++) {
+                        gradE_phys_cgs[kr][kc_i] = ((double)kc[i].Gradients.E_battery_T2[kr][kc_i]) * inv_L_cgs;
+                    }
+                }
+                const Vec3<double> curl_E_phys_cgs = gradE_phys_cgs.curl();
+                const Vec3<double> dBdt_T2_phys_cgs = -C_LIGHT_CGS * curl_E_phys_cgs;
+                dBdt_battery_total += dBdt_T2_phys_cgs * dBdt_phys_to_code;
+            }
+#endif
+            const double dt_code   = get_particle_timestep_in_physical(i, kp);
+            const double V_code    = kp[i].Mass / DMAX(kc[i].Density, MIN_REAL_NUMBER);
+            const Vec3<double> B_phys_codeunits = kc[i].Bfield() * All.cf_a2inv;
+            const Vec3<double> dB_step          = dBdt_battery_total * dt_code;
+            const double dEmag_cell = fabs(dot(B_phys_codeunits, dB_step)) * V_code;
+            const double E_internal_cell = kp[i].Mass * kc[i].InternalEnergyPred;
+            const double P_thermal_phys  = kc[i].Pressure * All.cf_a3inv;
+            const double P_mag_phys      = 0.5 * B_phys_codeunits.norm_sq();
+            const double E_pressure_cell = (P_thermal_phys + P_mag_phys) * V_code;
+            const double eps = 0.1;
+            const double allowed = eps * DMIN(DMAX(E_internal_cell, MIN_REAL_NUMBER),
+                                              DMAX(E_pressure_cell, MIN_REAL_NUMBER));
+            if((dEmag_cell > allowed) && (dEmag_cell > 0)) {
+                const double scale = allowed / dEmag_cell;
+                dBdt_battery_total *= scale;
+            }
+            kc[i].DtB_battery_magnitude = (MyFloat) sqrt(dBdt_battery_total.norm_sq());
+            dtb_add += dBdt_battery_total * (V_code / DMAX(All.cf_a3inv, MIN_REAL_NUMBER));
+        }
+#endif
+#endif
+
+        kc[i].HydroAccel       += out.Acc;
+        kc[i].DtInternalEnergy += out.DtInternalEnergy;
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(GENERAL_RELATIVITY)
+        kc[i].DtVolume         += out.DtVolume;
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+        kc[i].dVolume          += out.dVolume;
+#endif
+#if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
+        kc[i].DtInternalEnergy_FromConduction += out.DtInternalEnergy_FromConduction;
+#endif
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+        kc[i].DtMass       += out.DtMass;
+        kc[i].dMass        += out.dMass;
+        kc[i].GravWorkTerm += out.GravWorkTerm;
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+        kc[i].dHydroMomentum += out.dHydroMomentum;
+        kc[i].dHydroEnergy   += out.dHydroEnergy;
+#endif
+#endif
+        {
+            const double max_sig = fmax((double)out.MaxSignalVel, kc[i].effective_soundspeed());
+            if(kc[i].MaxSignalVel < max_sig) { kc[i].MaxSignalVel = (MyFloat)max_sig; }
+        }
+#ifdef OUTPUT_SHOCK_MACH_NUMBER
+        if(kc[i].ShockMachNumber < out.MaxShockMachNumber) { kc[i].ShockMachNumber = out.MaxShockMachNumber; }
+#endif
+#ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
+        if(kc[i].MaxKineticEnergyNgb < out.MaxKineticEnergyNgb) { kc[i].MaxKineticEnergyNgb = out.MaxKineticEnergyNgb; }
+#endif
+#if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
+        if(out.ElasticImpedanceNeighbour) { kc[i].ElasticImpedanceNeighbour = 1; }
+#endif
+#ifdef EOS_ELASTIC
+        {
+            const double face_signal_sum = out.ElasticFaceSignalSum;
+            if(!(face_signal_sum >= 0) || !isfinite(face_signal_sum)) {
+                invalid_face_sum = 1;
+                kc[i].ElasticFiniteVolumeTimestep = 0;
+            } else {
+                kc[i].ElasticFiniteVolumeTimestep = (face_signal_sum > 0) ? (kp[i].Mass / kc[i].Density * cf_atime3 / face_signal_sum) : 0;
+            }
+        }
+#endif
+#if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
+        for(int k = 0; k < NUM_METAL_SPECIES; k++) { kc[i].Dyield[k] += out.Dyield[k]; }
+#endif
+#if defined(RT_SOLVER_EXPLICIT)
+#if defined(RT_EVOLVE_ENERGY)
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) { kc[i].Dt_Rad_E_gamma[k] += out.Dt_Rad_E_gamma[k]; }
+#endif
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) { kc[i].Dt_Rad_Flux[k] += out.Dt_Rad_Flux[k]; }
+#endif
+#if defined(RT_INFRARED)
+        kc[i].Dt_Rad_E_gamma_T_weighted_IR += out.Dt_Rad_E_gamma_T_weighted_IR;
+#endif
+#if defined(RT_EVOLVE_INTENSITIES)
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+            for(int k_dir = 0; k_dir < N_RT_INTENSITY_BINS; k_dir++) {
+                kc[i].Dt_Rad_Intensity[k][k_dir] += out.Dt_Rad_Intensity[k][k_dir];
+            }
+        }
+#endif
+#endif
+#if defined(MAGNETIC)
+        kc[i].DtB       += dtb_add;
+        kc[i].Face_Area += out.Face_Area;
+        kc[i].divB      += out.divB;
+#if defined(DIVBCLEANING_DEDNER)
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+        kc[i].DtPhi += out.DtPhi;
+#endif
+        kc[i].DtB_PhiCorr += out.DtB_PhiCorr;
+#endif
+#endif
+#ifdef COSMIC_RAY_FLUID
+        kc[i].Face_DivVel_ForAdOps += out.Face_DivVel_ForAdOps;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
+        kc[i].DtCREgyNewInjectionFromShocks += out.DtCREgyNewInjectionFromShocks;
+#endif
+        for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
+            kc[i].DtCosmicRayEnergy[k] += out.DtCosmicRayEnergy[k];
+#if defined(CRFLUID_EVOLVE_SPECTRUM)
+            kc[i].DtCosmicRay_Number_in_Bin[k] += out.DtCosmicRay_Number_in_Bin[k];
+#endif
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+            for(int kAlf = 0; kAlf < 2; kAlf++) { kc[i].DtCosmicRayAlfvenEnergy[k][kAlf] += out.DtCosmicRayAlfvenEnergy[k][kAlf]; }
+#endif
+        }
+#endif
+        return invalid_face_sum;
+    }
+#endif
+
     static bool device_writeback_enabled(const neighbor_loop_args& args, int num_active);
     static void apply_active_writeback_device(const neighbor_loop_args& args,
                                               const int *d_active_chunk,

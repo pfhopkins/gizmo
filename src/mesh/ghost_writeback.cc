@@ -147,6 +147,7 @@ struct HydroReverseCallState {
     double t_post = 0.0;
     const int *ranks = nullptr;
     const std::vector<int> *fast_cb_start = nullptr;
+    bool suppress_apply = false;
 };
 
 struct HydroReverseBuffers {
@@ -687,7 +688,7 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
 #endif
     };
 
-    if(nr == 0) {wire.stage_recv = {}; finish_diag(); return;}
+    if(nr == 0 || st.suppress_apply) {wire.stage_recv = {}; finish_diag(); return;}
 
     const bool all_recv_on_host = !sliced && (nr_rem == 0 || r2_recv_host);
     bool small_host_commit = all_recv_on_host && can_pin_small && nr <= hydro_reverse_small_max;
@@ -951,13 +952,27 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups,
                                       void (*on_r1_posted)(void *),
                                       void *on_r1_ctx,
                                       const int *d_need_wakeup,
-                                      int *need_wakeup_out) try
+                                      int *need_wakeup_out,
+                                      bool (*on_fenced)(void *),
+                                      void *on_fenced_ctx) try
 {
     auto &wire = hydro_reverse;
     hydro_reverse_require(wire.active, "hydro reverse exchange was not opened");
     wire.active = false;
     ghost_write_detector_register_writeback();
     if(NTask <= 1) {
+        if(on_fenced) {
+            HydroReverseExec().fence("hydro reverse on_fenced");
+            if(!on_fenced(on_fenced_ctx)) {
+                if(!gizmo_controlled_stop_local_reason()) {
+                    gizmo_request_controlled_stop(90009004,
+                        "hydro reverse on_fenced callback reported failure",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+                if(need_wakeup_out) {*need_wakeup_out = 0;}
+                return;
+            }
+        }
         if(d_need_wakeup && need_wakeup_out) {
             int nw_val = 1;
             if(!gizmo_gpu_copy_from_device_staged(&nw_val, d_need_wakeup, sizeof(int))) {nw_val = 1;}
@@ -992,10 +1007,31 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups,
     bool ns_fast_packed = false;
     bool used_small_extract = false;
     bool need_wakeup_read = false;
+    bool on_fenced_invoked = false;
+    bool on_fenced_ok = true;
     auto close_phase = [&]() {
         if(phase_open) {
             particle_arena::device_end(phase);
             phase_open = false;
+        }
+    };
+    auto invoke_on_fenced_once = [&]() {
+        if(!on_fenced || on_fenced_invoked) {return;}
+        on_fenced_invoked = true;
+        on_fenced_ok = on_fenced(on_fenced_ctx);
+        if(!on_fenced_ok) {
+            if(!gizmo_controlled_stop_local_reason()) {
+                gizmo_request_controlled_stop(90009004,
+                    "hydro reverse on_fenced callback reported failure",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            close_phase();
+            n_seen = 0;
+            for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {n_compact[cb] = 0;}
+            ns_fast_packed = true;
+            used_small_extract = true;
+            need_wakeup_read = true;
+            if(need_wakeup_out) {*need_wakeup_out = 0;}
         }
     };
 
@@ -1183,8 +1219,17 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups,
         } catch(const std::exception &) {
             exec.fence("hydro reverse extract fallback");
             close_phase();
+            invoke_on_fenced_once();
         }
         if(small_launched) {
+            invoke_on_fenced_once();
+            if(!on_fenced_ok) {
+                /* Consume any latched extract-kernel sentinel in this TU so it does not
+                 * leak into an unrelated later check; controlled stop is already raised. */
+                (void)gizmo_gpu_check_last_error("hydro_reverse_extract_small", 1, 0);
+            }
+        }
+        if(small_launched && on_fenced_ok) {
             hydro_reverse_require(gizmo_gpu_check_last_error("hydro_reverse_extract_small", 1, 0) == 0,
                                   "hydro reverse small extract failed");
             if(d_need_wakeup) {
@@ -1213,6 +1258,11 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups,
         }
     }
 #endif
+
+    if(on_fenced && !on_fenced_invoked) {
+        exec.fence("hydro reverse on_fenced");
+        invoke_on_fenced_once();
+    }
 
     if(d_need_wakeup && !need_wakeup_read) {
         int nw_val = 1;
@@ -1456,6 +1506,7 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups,
     for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {st.n_compact[cb] = n_compact[cb];}
     st.ranks = ranks;
     st.fast_cb_start = &fast_cb_start;
+    st.suppress_apply = !on_fenced_ok;
 
     constexpr int inline_msg_bytes = (int)sizeof(HydroReverseInlineMsg);
     int n_req = 0;
@@ -1477,7 +1528,7 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups,
     /* Overlap caller-provided GPU work (e.g. hydro_force_final_gpu on strictly disjoint
      * field groups) with Round-1 MPI_Waitall once all peer Isend/Irecv calls are posted and
      * no arena phase is open in this routine. */
-    if(on_r1_posted && n_req > 0 && !phase_open) {
+    if(on_fenced_ok && on_r1_posted && n_req > 0 && !phase_open) {
         on_r1_posted(on_r1_ctx);
     }
     ghost_writeback_hydro_device_complete(st, &phase, &phase_open);

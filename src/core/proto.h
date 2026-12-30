@@ -969,6 +969,9 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
                                         const int *count_dev = NULL, bool defer_shadow_dirty = false,
                                         int launch_hint = 0, int *advanced_flag_dev = NULL);
 int gpu_drift_check_device_error(const char *tag, int n);
+/* Host-only address of gpu_drift.cc's per-TU managed error sentinel flag (nullptr on CPU/uninit);
+ * callers must fence before any host read on devices without concurrentManagedAccess. */
+const int *gpu_drift_device_error_flag_ptr(void);
 int gpu_drift_active_device(const int *active_ids_dev, int n_active, integertime time1);
 int gizmo_gpu_do_box_wrapping(void);
 int gizmo_gpu_merge_split_collect_candidates(int **out_cands, int *out_n_cands);
