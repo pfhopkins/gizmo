@@ -912,6 +912,38 @@ double transport_substep_cell_dt_phys(int j, struct transport_substep_cell_compa
 /* Cached-geometry later transport sub-step pair evaluation: replays the frozen
  * face geometry and Riemann signal speed from sub-step 0 without recomputing
  * separation vectors, kernels, finite-volume faces, or Riemann/HLL setup. */
+template <typename ParticleT, typename CellT>
+KOKKOS_INLINE_FUNCTION
+double transport_substep_cell_V_code(int j, const ParticleT *P, const CellT *CellP)
+{
+    return (double)P[j].Mass / (double)CellP[j].Density;
+}
+
+template <typename ParticleT, typename CellT>
+KOKKOS_INLINE_FUNCTION
+double transport_substep_cell_inv_V_code(int j, const ParticleT *P, const CellT *CellP)
+{
+    return (double)CellP[j].Density / (double)P[j].Mass;
+}
+
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+KOKKOS_INLINE_FUNCTION
+double transport_substep_cell_V_code(int j,
+                                     const struct transport_substep_cell_compact *,
+                                     const struct transport_substep_cell_compact *CellP)
+{
+    return CellP[j].V_code;
+}
+
+KOKKOS_INLINE_FUNCTION
+double transport_substep_cell_inv_V_code(int j,
+                                         const struct transport_substep_cell_compact *,
+                                         const struct transport_substep_cell_compact *CellP)
+{
+    return CellP[j].inv_V_code;
+}
+#endif
+
 template <typename ParticleT = struct particle_data, typename CellT = struct gas_cell_data>
 KOKKOS_INLINE_FUNCTION
 void hydro_accumulate_neighbor_substep_cached(
@@ -929,8 +961,8 @@ void hydro_accumulate_neighbor_substep_cached(
 #ifdef TRANSPORT_SUBCYCLE
     dt_hydrostep *= All.Transport_Subcycle_dt_fraction;
 #endif
-    const double V_j = (double)P[j].Mass / (double)CellP[j].Density;
-    const double inv_V_j = (double)CellP[j].Density / (double)P[j].Mass;
+    const double V_j = transport_substep_cell_V_code(j, P, CellP);
+    const double inv_V_j = transport_substep_cell_inv_V_code(j, P, CellP);
     const double L_min = DMIN(Particle_Size_i, geom.Particle_Size_j);
     const Vec3<double> Face_Area_Vec = {{geom.Face_Area_Vec[0], geom.Face_Area_Vec[1], geom.Face_Area_Vec[2]}};
 

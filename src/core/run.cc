@@ -375,6 +375,18 @@ void gizmo_stop_poll_local_drains(void)
     gizmo_drain_selfshield_async_only();
 }
 
+#if GIZMO_DEFER_SECOND_KICK_PAST_MECHFB
+static void gizmo_stop_poll_local_drains_keep_second_kick(void)
+{
+    gpu_top_bounds_drain_async();
+    gpu_finish_first_halfstep_kick(false);
+    if(gpu_second_halfstep_kick_try_finish_if_ready()) {
+        hydro_force_finish_final_async();
+    }
+    gizmo_drain_selfshield_async_only();
+}
+#endif
+
 void gizmo_exit_bad_stop_if_requested(const char *poll_site)
 {
     gizmo_stop_poll_local_drains();
@@ -1451,7 +1463,11 @@ void calculate_non_standard_physics(void)
     /* No RT nonflux physics compiled in here: preserve local async drains without an empty
      * collective barrier; transport_subcycle_prepare_topology() drains any prior local stop
      * collectively (kept-path flags vote or miss-path prepare_topology poll). */
+#if GIZMO_DEFER_SECOND_KICK_PAST_MECHFB && defined(TRANSPORT_SUBCYCLE)
+    gizmo_stop_poll_local_drains_keep_second_kick();
+#else
     gizmo_stop_poll_local_drains();
+#endif
 #endif
 #endif // RADTRANSFER block
 #ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
@@ -1460,11 +1476,14 @@ void calculate_non_standard_physics(void)
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE
-    /* Unconditional drain before transport_subcycle_prepare_topology() (covers both RT and
-     * non-RT CR builds where #ifdef RADTRANSFER above is absent): by this point a deferred
-     * second kick has overlapped sink_start() + sink:after_start MPI_Allreduce + sink_end(),
-     * so second_kick_event is normally already complete (0 fences). */
+    /* Keep a deferred second kick overlapping stream-ordered GPU kept-topology setup in
+     * transport_subcycle_prepare_topology() (host fallback paths drain explicitly; collective
+     * stop polls at prepare_topology / level-allreduce / setup_poll run full drains). */
+#if GIZMO_DEFER_SECOND_KICK_PAST_MECHFB
+    gizmo_stop_poll_local_drains_keep_second_kick();
+#else
     gizmo_stop_poll_local_drains();
+#endif
     /* Build the topology the subcycle consumes (active list + gas ghost pool +
        shared symmetric CSR) — AFTER sink accretion / wind spawning / rearrange
        and the RT block above, so nothing mutates the particle array or the

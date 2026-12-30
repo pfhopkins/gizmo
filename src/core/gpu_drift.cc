@@ -1173,13 +1173,29 @@ struct StepDriftBucketEntry {
 };
 
 struct StepDriftTypeBuckets {
-    static constexpr int kStarCap = 256;
+    static constexpr int kStarCap = 1024;
     static constexpr int kSinkCap = 64;
     int star_count;
     int sink_count;
     StepDriftBucketEntry stars[kStarCap];
     StepDriftBucketEntry sinks[kSinkCap];
 };
+
+struct ActiveTypeReceipt {
+    integertime time = -1;
+    long long step = -1;
+    int count = -1;
+    particle_arena::LayoutStamp layout{};
+    unsigned int type_mask = ~0u;
+    bool valid = false;
+    bool mutated = false;
+    bool matches(const StepActiveDeviceView &v) const
+    {
+        return valid && !mutated && time == v.time && step == v.step
+            && count == v.count && layout.generation == v.layout.generation;
+    }
+};
+ActiveTypeReceipt active_type_receipt{};
 
 KOKKOS_INLINE_FUNCTION void step_drift_record_type_bucket(StepDriftTypeBuckets *buckets,
                                                           int order, int i, int tp,
@@ -1760,6 +1776,7 @@ void step_release_lists()
     std::vector<int>().swap(step_host_candidates);
     release_bin_storage();
     drift_receipt = {};
+    active_type_receipt = {};
     active_drifted_current = false;
     active_drifted_time = -1;
     active_drifted_step = -1;
@@ -1972,6 +1989,7 @@ void step_timebin_layout_published(bool storage_only)
 {
     // Domain publishes the rebuilt layout and storage resize preserves slot identities.
     drift_receipt = {};
+    active_type_receipt = {};
     active_drifted_current = false;
     if(bin_membership_valid) {bin_layout = particle_arena::layout_stamp();}
     // The active list has already been rebuilt for a reorder, or retained
@@ -2129,12 +2147,14 @@ void step_invalidate_active()
     published_active_step = -1;
     candidate_layout = {};
     drift_receipt = {};
+    active_type_receipt = {};
     active_drifted_current = false;
 }
 
 void step_note_active_type_mutation(void)
 {
     drift_receipt.type_mask_mutated = true;
+    active_type_receipt.mutated = true;
 }
 
 bool step_active_has_any_type(unsigned int type_mask)
@@ -2673,6 +2693,13 @@ static bool step_publish_active_impl(const int *rebuild_ranks)
     active_drifted_time = active_drifted_current ? All.Ti_Current : -1;
     active_drifted_step = active_drifted_current ? All.NumCurrentTiStep : -1;
     active_drifted_layout = active_drifted_current ? active_layout : particle_arena::LayoutStamp{};
+    if(!rebuild_ranks && active_drifted_current && drift_receipt.type_mask_valid) {
+        active_type_receipt = {published_active_time, published_active_step, positive_mass,
+                               active_layout, drift_receipt.active_type_mask, true,
+                               drift_receipt.type_mask_mutated};
+    } else {
+        active_type_receipt = {};
+    }
     return true;
 }
 
@@ -2714,9 +2741,55 @@ bool step_drift_candidates(integertime time)
     BinRanges rows{};
     if(!collect_step_candidates(time, &rows)) {gpu_finish_first_halfstep_kick(false); return false;}
     const int count = next_drift.count;
+#ifdef GIZMO_DISTRIBUTED_IMF_WITH_NATIVE_DRIFT
+    StepActiveDeviceView old_active;
+    const bool native_imf = !gizmo_controlled_stop_local_reason() && !gizmo_controlled_stop_code()
+        && step_borrow_previous_active_device(old_active) && old_active.is_discrete_device();
+    const bool old_active_no_type4 = native_imf && (old_active.count == 0
+        || (active_type_receipt.matches(old_active) && (active_type_receipt.type_mask & (1u << 4)) == 0u));
+    const bool launch_imf = native_imf && !old_active_no_type4;
+#endif
     if(!count) {
+#ifdef GIZMO_DISTRIBUTED_IMF_WITH_NATIVE_DRIFT
+        if(launch_imf) {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            using namespace particle_arena;
+            FieldMask imf_reads = fields(FG_GEOM) | fields(FG_TIMEBIN);
+#ifdef FIRE_SNE_ENERGY_METAL_DEPENDENCE_EXPERIMENT
+            imf_reads |= fields(FG_THERM_COOL);
+#endif
+            auto phase = device_begin(imf_reads, fields(FG_STELLAR), "step_drift_distributed_imf");
+            auto *p = phase.p;
+            const int *old_ids = old_active.ids;
+            const Kokkos::DefaultExecutionSpace exec;
+            try {
+                gizmo_gpu_kernel_launch_async(exec, "distributed_imf", old_active.count,
+                    KOKKOS_LAMBDA(int k) {update_distributed_imf_particle_core(old_ids[k], p);}, __FILE__, __LINE__);
+            } catch(const std::exception &) {
+                gizmo_request_controlled_stop(7726, "distributed IMF device launch failed", __FILE__, __LINE__, __FUNCTION__);
+            }
+            exec.fence("step_drift_distributed_imf");
+            gpu_finish_first_halfstep_kick(/*drained=*/true);
+            gpu_top_bounds_drain_async_ex(/*already_fenced=*/true);
+            const bool imf_err = gizmo_gpu_check_last_error("distributed_imf", old_active.count) != 0;
+            if(imf_err) {
+                gizmo_request_controlled_stop(7726, "distributed IMF device execution failed", __FILE__, __LINE__, __FUNCTION__);
+            }
+            device_end(phase);
+            if(!imf_err && !gizmo_controlled_stop_local_reason()) {
+                distributed_imf_receipt = {time, All.NumCurrentTiStep, old_active.layout};
+            }
+        } else {
+            gpu_finish_first_halfstep_kick(false);
+            gpu_top_bounds_drain_async();
+            if(old_active_no_type4 && !gizmo_controlled_stop_local_reason()) {
+                distributed_imf_receipt = {time, All.NumCurrentTiStep, old_active.layout};
+            }
+        }
+#else
         gpu_finish_first_halfstep_kick(false);
         gpu_top_bounds_drain_async();
+#endif
         if(!gizmo_controlled_stop_local_reason()) {
             step_drift_buckets_reset_sorted();
             drift_receipt.time = time;
@@ -2789,10 +2862,7 @@ bool step_drift_candidates(integertime time)
     FieldMask drift_fields = fields(FG_GEOM) | fields(FG_TIMEBIN) | fields(FG_HYDRO_PRIM)
                            | fields(FG_THERM_COOL) | fields(FG_RT);
 #ifdef GIZMO_DISTRIBUTED_IMF_WITH_NATIVE_DRIFT
-    StepActiveDeviceView old_active;
-    const bool native_imf = !gizmo_controlled_stop_local_reason() && !gizmo_controlled_stop_code()
-        && step_borrow_previous_active_device(old_active) && old_active.is_discrete_device();
-    if(native_imf && old_active.count > 0) {drift_fields |= fields(FG_STELLAR);}
+    if(launch_imf) {drift_fields |= fields(FG_STELLAR);}
 #endif
     auto phase = device_begin(fields(FG_HYDRO_ACCUM), drift_fields, "step_drift");
     auto *p = phase.p;
@@ -2916,7 +2986,7 @@ bool step_drift_candidates(integertime time)
     }
     const char *completion_site = "step_drift_candidates";
 #ifdef GIZMO_DISTRIBUTED_IMF_WITH_NATIVE_DRIFT
-    if(native_imf && old_active.count > 0) {
+    if(launch_imf) {
         completion_site = "step_drift_and_distributed_imf";
         // Evaluate with the new clock and positions but in the old publication's slots.
         // The existing drift completion covers the IMF update before any host tree read.

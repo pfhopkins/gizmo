@@ -612,6 +612,19 @@ double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, doubl
     } else {
         T_lower = Tdust; dEdt_lower = dEdt_guess;
     }
+    /* Warm-started substeps typically sit close to the new equilibrium; probe a tight 0.5%
+     * step before expanding by +/-10% so converged cells bracket tightly in one evaluation. */
+    if(bracket_cooling ? (Tdust > Tdust_floor) : (Tdust < Tmax)) {
+        const double T_probe = bracket_cooling
+            ? DMAX(Tdust * 0.995, Tdust_floor)
+            : DMIN(Tdust * 1.005, Tmax);
+        if(T_probe != Tdust) {
+            Tdust = T_probe;
+            dEdt = eval_dEdt(Tdust);
+            if(dEdt == 0) {return Tdust;}
+            n_iter++;
+        }
+    }
     while((bracket_cooling ? dEdt < 0 && Tdust > Tdust_floor : dEdt > 0 && Tdust < Tmax)
           && n_iter < MAXITER) {
         if(bracket_cooling) {

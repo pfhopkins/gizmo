@@ -805,6 +805,7 @@ static int transport_subcycle_reuse_kept_topology(void)
             rejected |= 1u << TSUB_REJECT_SETUP_STOP;
         } else {
             if(pre_rc == 0 && n_pre > 0) {
+                gpu_finish_second_halfstep_kick();
                 transport_subcycle_gpu_finish_setup();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_pre))
@@ -1057,18 +1058,19 @@ static int transport_subcycle_reuse_kept_topology(void)
     if(!defer_parked_for_full_ref) {
         ghost_corridor_plan_restore_parked(use_direct_plan_restore);
     }
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    if(tdt_pre_gpu_pending) {
-        const bool restore_needs_host_drain = !all_ok || !use_direct_plan_restore
+    const bool restore_needs_host_drain = !all_ok || !use_direct_plan_restore
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
-            || (flags[need_full] && flags[has_halo])
+        || (flags[need_full] && flags[has_halo])
 #elif !defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_FULL)
-            || true
+        || true
 #endif
-            ;
-        if(restore_needs_host_drain) {
-            transport_subcycle_gpu_finish_setup();
-        }
+        ;
+    if(restore_needs_host_drain) {
+        gpu_finish_second_halfstep_kick();
+    }
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    if(tdt_pre_gpu_pending && restore_needs_host_drain) {
+        transport_subcycle_gpu_finish_setup();
     }
 #endif
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_DELTA
@@ -1143,6 +1145,7 @@ static int transport_subcycle_reuse_kept_topology(void)
                         g_tsub_reuse_diag.t2_run += timediff(t2_run_t0, my_second());
                         /* pure P2P inactive-gas restore succeeded */
                     } else {
+                        gpu_finish_second_halfstep_kick();
                         transport_subcycle_gpu_finish_setup();
                         if(ghost_refresh_values_compact_filtered(&restore_t2, transport_restore_inactive_filter, NULL) != GHOST_REFRESH_OK) {
                             g_tsub_reuse_diag.t2_run += timediff(t2_run_t0, my_second());
@@ -2746,8 +2749,9 @@ static void transport_level_assign(void)
     std::vector<double> own_step, hydro_dt;
     const bool host_rows_ready = gpu_levels || transport_require_host_rows(TransportHostRows::LevelHost);
     if(!gpu_levels && host_rows_ready) {
-        /* Drain any pending async restore unpack before host level work or receive-only
-         * host tdt unpack can read P[ghost].Type on the CPU. */
+        /* Drain any pending async restore unpack or deferred second kick before host level
+         * work or receive-only host tdt unpack can read P[]/CellP[] on the CPU. */
+        gpu_finish_second_halfstep_kick();
         transport_subcycle_gpu_finish_setup();
         own_step.resize((size_t)n_rows);
         hydro_dt.resize((size_t)n_rows);

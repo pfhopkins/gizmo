@@ -773,9 +773,11 @@ static KOKKOS_INLINE_FUNCTION void pack_substep_cell_full(struct transport_subst
         return;
     }
     const struct gas_cell_data &c = CellP_host[idx];
-    dst.Mass    = p.Mass;
-    dst.Density = c.Density;
-    dst.dt_phys = get_particle_timestep_in_physical(idx, P_host);
+    dst.Mass       = p.Mass;
+    dst.Density    = c.Density;
+    dst.V_code     = (c.Density > 0) ? ((double)p.Mass / (double)c.Density) : 0.0;
+    dst.inv_V_code = (c.Density > 0) ? ((double)c.Density / (double)p.Mass) : 0.0;
+    dst.dt_phys    = get_particle_timestep_in_physical(idx, P_host);
     dst.VelPred = c.VelPred;
 #ifdef SHEARING_BOX
     dst.Pos     = p.Pos;
@@ -4929,6 +4931,7 @@ void transport_subcycle_gpu_finish_setup(void)
         // The pending restore unpack, transport-dt, own-step, and deferred substep kernels use the default stream.
         hydro_substep_release_fence_checked("tsub_setup_publish", "transport_subcycle_gpu_finish_setup",
                                              /*default_stream_only=*/true);
+        gpu_finish_second_halfstep_kick(/*drained=*/true);
         ghost_plan_device_recv_fenced();
         if(was_async && gizmo_gpu_check_last_error("transport_subcycle_gpu_finish_setup", 0, 0) != 0) {
             gizmo_request_controlled_stop(90009001,

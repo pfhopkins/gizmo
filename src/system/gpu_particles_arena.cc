@@ -1719,6 +1719,9 @@ void wait_host_ready(FieldMask mask, const char *site)
         require(!state.device_writer, "host readiness wait with an active device writer");
     });
     if(Kokkos::is_initialized()) {wait_for_groups(expanded, false);}
+    if(expanded & (fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_THERM_COOL) | fields(FG_RT))) {
+        gpu_finish_second_halfstep_kick(false);
+    }
 }
 
 void layout_drain(const char *site)
@@ -1731,6 +1734,7 @@ void layout_drain(const char *site)
                 "particle layout change with a live authority lease");
     }
     if(Kokkos::is_initialized()) {wait_for_producers();}
+    gpu_finish_second_halfstep_kick(false);
 }
 
 void layout_changed(const char *site)

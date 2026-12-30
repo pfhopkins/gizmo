@@ -3061,6 +3061,7 @@ void cooling_parent_routine(void)
             return;
         }
 #endif
+        gpu_finish_second_halfstep_kick();
         OTH_CONTROL_SITE(CoolingNativeCpuFallback);
         try {
             native_cpu_ids.resize(active.count);
@@ -8693,6 +8694,7 @@ struct transport_substep_kick_static_tile {
     double Density[kick_tile_rows];
 #endif
     double dt_phys[kick_tile_rows];
+    double dt_nom[kick_tile_rows];
     double vol_inv_phys[kick_tile_rows];
     double rho_phys[kick_tile_rows];
     double T_gas[kick_tile_rows];
@@ -8704,10 +8706,14 @@ struct transport_substep_kick_static_tile {
 #endif
 #if TSUB_KICK_FIXED_BANDS > 0
     double a0_abs_fixed[TSUB_KICK_FIXED_BANDS][kick_tile_rows];
+    double fixed_eabs_nom[TSUB_KICK_FIXED_BANDS][kick_tile_rows];
+    double fixed_slab_nom[TSUB_KICK_FIXED_BANDS][kick_tile_rows];
 #endif
     MyFloat Rad_Je[N_RT_FREQ_BINS][kick_tile_rows];
 #if RT_FREQ_BIN_INFRARED > 0
     MyFloat Rad_Kappa_static[RT_FREQ_BIN_INFRARED][kick_tile_rows];
+    double nonir_f00_nom[RT_FREQ_BIN_INFRARED][kick_tile_rows];
+    double nonir_f11_nom[RT_FREQ_BIN_INFRARED][kick_tile_rows];
 #endif
 #ifdef RT_RAD_PRESSURE_FORCES
     MyFloat Dt_Rad_E_gamma_Work[N_RT_FREQ_BINS][kick_tile_rows];
@@ -8759,6 +8765,71 @@ struct transport_substep_kick_ir_cache_tile {
     double  cached_ir_kd_abs[kick_tile_rows];
     double  cached_ir_kg_abs[kick_tile_rows];
 };
+
+KOKKOS_INLINE_FUNCTION void tsub_kick_init_static_band_invariants(
+    struct transport_substep_kick_static_tile &ks, int lane, int aa,
+    bool has_levels, const struct transport_level_rows &levels, double sub_frac,
+    double rho_phys, double cell_mass)
+{
+    int nom_span = 1;
+    if(has_levels && levels.n_classes > 0) {
+        int c_lvl = 0;
+        while(c_lvl < levels.n_classes - 1 && aa >= levels.row_end[c_lvl]) {c_lvl++;}
+        nom_span = 1 << c_lvl;
+    }
+    const double dt_nom = ks.dt_phys[lane] * sub_frac * (double)nom_span;
+    ks.dt_nom[lane] = dt_nom;
+#if RT_FREQ_BIN_INFRARED > 0
+    for(int kf = 0; kf < RT_FREQ_BIN_INFRARED; ++kf) {
+        const double teqm_inv = (double)ks.Rad_Kappa_static[kf][lane] * rho_phys * C_LIGHT_CODE_REDUCED + MIN_REAL_NUMBER;
+#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
+        const double gfac = (cell_mass / rho_phys) * (C_LIGHT_CODE_REDUCED * C_LIGHT_CODE_REDUCED / teqm_inv) * All.cf_a3inv / All.cf_atime;
+        ks.Grad_Rad_E_ET[kf].component[0][lane] *= gfac;
+        ks.Grad_Rad_E_ET[kf].component[1][lane] *= gfac;
+        ks.Grad_Rad_E_ET[kf].component[2][lane] *= gfac;
+#else
+        (void)cell_mass;
+#endif
+        const double tau = dt_nom * teqm_inv;
+        if(tau > 0. && isfinite(tau)) {
+            double f00, f11;
+            if(tau <= 0.04) {
+                f11 = tau - 0.5 * tau * tau + tau * tau * tau / 6.;
+                f00 = 1. - f11;
+            } else {
+                f00 = rt_dust_exp(-tau);
+                f11 = 1. - f00;
+            }
+            if(!isfinite(f00) || !isfinite(f11)) {f00 = 1.; f11 = 0.;}
+            if(tau >= 20.) {f00 = DMAX(0., DMIN(1.e-11, f00)); f11 = 1. - f00;}
+            ks.nonir_f00_nom[kf][lane] = f00;
+            ks.nonir_f11_nom[kf][lane] = f11;
+        } else {
+            ks.nonir_f00_nom[kf][lane] = 1.0;
+            ks.nonir_f11_nom[kf][lane] = -1.0;
+        }
+    }
+#else
+    (void)rho_phys; (void)cell_mass;
+#endif
+#if TSUB_KICK_FIXED_BANDS > 0
+    for(int fs = 0; fs < TSUB_KICK_FIXED_BANDS; ++fs) {
+        double a0_abs = ks.a0_abs_fixed[fs][lane];
+        if(dt_nom > 0. && fabs(a0_abs) * dt_nom > 50.) {a0_abs *= 50. / (fabs(a0_abs) * dt_nom);}
+        const double abs_0 = DMAX(0., fabs(a0_abs) * dt_nom);
+        double slabfac, e_abs_0;
+        if((dt_nom <= 0.) || (a0_abs >= 0.) || (abs_0 <= 0.)) {slabfac = e_abs_0 = 1.;}
+        else if(abs_0 < 1.e-5) {slabfac = 1. - 0.5 * abs_0; e_abs_0 = 1. - abs_0;}
+        else if(abs_0 > 100.)  {slabfac = 1. / abs_0; e_abs_0 = 0.;}
+        else {
+            slabfac = slab_averaging_function(abs_0);
+            e_abs_0 = rt_dust_exp(-abs_0);
+        }
+        ks.fixed_eabs_nom[fs][lane] = e_abs_0;
+        ks.fixed_slab_nom[fs][lane] = slabfac;
+    }
+#endif
+}
 
 static_assert(sizeof(transport_substep_kick_static_tile) % 128 == 0
               && sizeof(transport_substep_kick_dyn_tile) % 128 == 0
@@ -11284,6 +11355,10 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         return 0;
     }
 
+    const bool has_levels_init = (levels_opt != nullptr && levels_opt->n_classes > 0);
+    const struct transport_level_rows levels_init = has_levels_init ? *levels_opt : transport_level_rows{};
+    const double sub_frac_init = All.Transport_Subcycle_dt_fraction;
+
     auto launch_kick_init_chunk = [&](int row_off, int cnt) -> int {
         const struct transport_substep_kick_raw_in *kraw = g_kick_dev_raw_buf;
         const struct transport_substep_cell_compact *kcells = (const struct transport_substep_cell_compact *)dev_cells;
@@ -11405,6 +11480,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
 #endif
                         kd.Last_Dt_Rad_E_gamma[kf][lane] = r.Last_Dt_Rad_E_gamma[kf];
                     }
+                    tsub_kick_init_static_band_invariants(ks, lane, row, has_levels_init, levels_init, sub_frac_init, rho_phys, r.Mass);
 #ifdef RT_COMOVING
 #if TSUB_KICK_TRACK_ET
                     for(int d = 0; d < 3; d++) {ks.GradV[d].store(lane, r.GradV[d]);}
@@ -11677,6 +11753,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
 #endif
                             kd.Last_Dt_Rad_E_gamma[kf][lane] = CellP_d[i].Dt_Rad_E_gamma[kf];
                         }
+                        tsub_kick_init_static_band_invariants(ks, lane, aa, has_levels_init, levels_init, sub_frac_init, rho_phys, cell_mass);
 #ifdef RT_COMOVING
 #if TSUB_KICK_TRACK_ET
                         for(int d = 0; d < 3; d++) {ks.GradV[d].store(lane, CellP_d[i].Gradients.Velocity[d]);}
@@ -12113,16 +12190,21 @@ static void transport_substep_kick_launch_slice(
 
             auto band_energy = [&](double a0_abs, double e0, double total_de_dt, double dt_e_gamma_band,
                                    double &ef, double &de_abs, double &de_emission_minus_absorption,
-                                   double precomp_exp = -1.0) {
-                if(fabs(a0_abs) * dt_entr > 50.) {a0_abs *= 50. / (fabs(a0_abs) * dt_entr);}
-                double abs_0 = DMAX(0., fabs(a0_abs) * dt_entr);
+                                   double precomp_exp = -1.0, double precomp_slab = -1.0) {
                 double slabfac, e_abs_0;
-                if((dt_entr <= 0.) || (a0_abs >= 0.) || (abs_0 <= 0.)) {abs_0 = 0.; slabfac = e_abs_0 = 1.;}
-                else if(abs_0 < 1.e-5) {slabfac = 1. - 0.5 * abs_0; e_abs_0 = 1. - abs_0;}
-                else if(abs_0 > 100.)  {slabfac = 1. / abs_0; e_abs_0 = 0.;}
-                else {
-                    slabfac = slab_averaging_function(abs_0);
-                    e_abs_0 = (precomp_exp >= 0.0) ? precomp_exp : rt_dust_exp(-abs_0);
+                if(precomp_exp >= 0.0 && precomp_slab >= 0.0) {
+                    e_abs_0 = precomp_exp;
+                    slabfac = precomp_slab;
+                } else {
+                    if(fabs(a0_abs) * dt_entr > 50.) {a0_abs *= 50. / (fabs(a0_abs) * dt_entr);}
+                    double abs_0 = DMAX(0., fabs(a0_abs) * dt_entr);
+                    if((dt_entr <= 0.) || (a0_abs >= 0.) || (abs_0 <= 0.)) {abs_0 = 0.; slabfac = e_abs_0 = 1.;}
+                    else if(abs_0 < 1.e-5) {slabfac = 1. - 0.5 * abs_0; e_abs_0 = 1. - abs_0;}
+                    else if(abs_0 > 100.)  {slabfac = 1. / abs_0; e_abs_0 = 0.;}
+                    else {
+                        slabfac = slab_averaging_function(abs_0);
+                        e_abs_0 = (precomp_exp >= 0.0) ? precomp_exp : rt_dust_exp(-abs_0);
+                    }
                 }
                 const double e0_postabs = e0 * e_abs_0, de_postabs = total_de_dt * dt_entr * slabfac, f_min = 0.01;
                 if(e0_postabs + de_postabs < f_min * e0_postabs) {slabfac *= fabs((1. - f_min) * e0_postabs) / (fabs(de_postabs) + MIN_REAL_NUMBER);}
@@ -12147,21 +12229,20 @@ static void transport_substep_kick_launch_slice(
             SymmetricTensor2<MyFloat> ET_iso;
             ET_iso.set_isotropic(1. / 3.);
 #endif
-            auto band_flux = [&](int kf, double kappa_band, double e0, double ef, double de_emission_minus_absorption) {
+            auto band_flux = [&](int kf, double kappa_band, double e0, double ef, double de_emission_minus_absorption,
+                                 bool prescaled_grad = false, bool have_nom_f = false,
+                                 double f00_nom = 0.0, double f11_nom = -1.0) {
                 /* Compact HBM requires explicit flux evolution. */
-                const double E_rad_forflux = 0.5 * (e0 + ef);
-                Vec3<double> v_i = kd.Vel.load(lane) * (RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS / All.cf_atime);
-                const double teqm_inv = kappa_band * ks.rho_phys[lane] * C_LIGHT_CODE_REDUCED + MIN_REAL_NUMBER;
-#if TSUB_KICK_TRACK_ET
-                Vec3<double> vdh = E_rad_forflux * (v_i + kd.ET[kf].load(lane).matvec(v_i));
-#else
-                Vec3<double> vdh = E_rad_forflux * (v_i + ET_iso.matvec(v_i));
-#endif
-                const double gfac = (ks.Mass[lane] / ks.rho_phys[lane]) * (C_LIGHT_CODE_REDUCED * C_LIGHT_CODE_REDUCED / teqm_inv) * All.cf_a3inv / All.cf_atime;
-
-                const double tau = dt_entr * teqm_inv;
-                if(tau > 0. && isfinite(tau)) {
-                    double f00, f11;
+                double f00 = 0.0, f11 = 0.0;
+                double gfac = 1.0;
+                if(have_nom_f) {
+                    if(f11_nom < 0.0) {return;}
+                    f00 = f00_nom;
+                    f11 = f11_nom;
+                } else {
+                    const double teqm_inv = kappa_band * ks.rho_phys[lane] * C_LIGHT_CODE_REDUCED + MIN_REAL_NUMBER;
+                    const double tau = dt_entr * teqm_inv;
+                    if(!(tau > 0. && isfinite(tau))) {return;}
                     if(tau <= 0.04) {
                         f11 = tau - 0.5 * tau * tau + tau * tau * tau / 6.;
                         f00 = 1. - f11;
@@ -12171,28 +12252,40 @@ static void transport_substep_kick_launch_slice(
                     }
                     if(!isfinite(f00) || !isfinite(f11)) {f00 = 1.; f11 = 0.;}
                     if(tau >= 20.) {f00 = DMAX(0., DMIN(1.e-11, f00)); f11 = 1. - f00;}
-                    double f_mag = 0.0;
-                    auto advance_component = [&](int k_dir) {
-                        double delta_flux_eff = 0.;
-                        delta_flux_eff -= gfac * ks.Grad_Rad_E_ET[kf].component[k_dir][lane];
-                        delta_flux_eff += vdh[k_dir];
-                        double flux_0 = (double)kd.Rad_Flux[kf].component[k_dir][lane] + v_i[k_dir] * de_emission_minus_absorption;
-                        double flux_f = flux_0 * f00 + delta_flux_eff * f11;
-                        kd.Rad_Flux[kf].component[k_dir][lane] = (MyFloat)flux_f;
-                        f_mag += flux_f * flux_f;
-                    };
-                    advance_component(0);
-                    advance_component(1);
-                    advance_component(2);
-                    if(f_mag > 0.) {
-                        f_mag = sqrt(f_mag);
-                        const double fmag_max = C_LIGHT_CODE_REDUCED * ef;
-                        if(f_mag > fmag_max) {
-                            const double sc = fmag_max / f_mag;
-                            kd.Rad_Flux[kf].component[0][lane] *= (MyFloat)sc;
-                            kd.Rad_Flux[kf].component[1][lane] *= (MyFloat)sc;
-                            kd.Rad_Flux[kf].component[2][lane] *= (MyFloat)sc;
-                        }
+                    if(!prescaled_grad) {
+                        gfac = (ks.Mass[lane] / ks.rho_phys[lane]) * (C_LIGHT_CODE_REDUCED * C_LIGHT_CODE_REDUCED / teqm_inv) * All.cf_a3inv / All.cf_atime;
+                    }
+                }
+                const double E_rad_forflux = 0.5 * (e0 + ef);
+                Vec3<double> v_i = kd.Vel.load(lane) * (RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS / All.cf_atime);
+#if TSUB_KICK_TRACK_ET
+                Vec3<double> vdh = E_rad_forflux * (v_i + kd.ET[kf].load(lane).matvec(v_i));
+#else
+                Vec3<double> vdh = E_rad_forflux * (v_i + ET_iso.matvec(v_i));
+#endif
+                double f_mag = 0.0;
+                auto advance_component = [&](int k_dir) {
+                    double delta_flux_eff = 0.;
+                    delta_flux_eff -= prescaled_grad
+                        ? (double)ks.Grad_Rad_E_ET[kf].component[k_dir][lane]
+                        : (gfac * ks.Grad_Rad_E_ET[kf].component[k_dir][lane]);
+                    delta_flux_eff += vdh[k_dir];
+                    double flux_0 = (double)kd.Rad_Flux[kf].component[k_dir][lane] + v_i[k_dir] * de_emission_minus_absorption;
+                    double flux_f = flux_0 * f00 + delta_flux_eff * f11;
+                    kd.Rad_Flux[kf].component[k_dir][lane] = (MyFloat)flux_f;
+                    f_mag += flux_f * flux_f;
+                };
+                advance_component(0);
+                advance_component(1);
+                advance_component(2);
+                if(f_mag > 0.) {
+                    f_mag = sqrt(f_mag);
+                    const double fmag_max = C_LIGHT_CODE_REDUCED * ef;
+                    if(f_mag > fmag_max) {
+                        const double sc = fmag_max / f_mag;
+                        kd.Rad_Flux[kf].component[0][lane] *= (MyFloat)sc;
+                        kd.Rad_Flux[kf].component[1][lane] *= (MyFloat)sc;
+                        kd.Rad_Flux[kf].component[2][lane] *= (MyFloat)sc;
                     }
                 }
             };
@@ -12274,14 +12367,24 @@ static void transport_substep_kick_launch_slice(
                     }
 #endif
 #if TSUB_KICK_FIXED_BANDS > 0
-                    if(!handled_dust_band) {a0_abs = ks.a0_abs_fixed[kick_fixed_band_slot(kf)][lane];}
+                    double precomp_eabs = -1.0, precomp_slab = -1.0;
+                    if(!handled_dust_band) {
+                        const int fixed_slot = kick_fixed_band_slot(kf);
+                        a0_abs = ks.a0_abs_fixed[fixed_slot][lane];
+                        if(dt_entr == ks.dt_nom[lane] && ks.dt_nom[lane] > 0.0) {
+                            precomp_eabs = ks.fixed_eabs_nom[fixed_slot][lane];
+                            precomp_slab = ks.fixed_slab_nom[fixed_slot][lane];
+                        }
+                    }
+#else
+                    const double precomp_eabs = -1.0, precomp_slab = -1.0;
 #endif
 
                     const double e0 = (double)kd.Rad_E_gamma[kf][lane];
                     const double dt_e_gamma_band = band_transport_rate(kf, e0);
                     const double total_de_dt = (double)ks.Rad_Je[kf][lane] + dt_e_gamma_band;
                     double ef, de_abs, de_emission_minus_absorption;
-                    if(!band_energy(a0_abs, e0, total_de_dt, dt_e_gamma_band, ef, de_abs, de_emission_minus_absorption)) {return false;}
+                    if(!band_energy(a0_abs, e0, total_de_dt, dt_e_gamma_band, ef, de_abs, de_emission_minus_absorption, precomp_eabs, precomp_slab)) {return false;}
 
                     const int donation_target_bin = rt_get_donation_target_bin(kf);
                     if(donation_target_bin == RT_FREQ_BIN_INFRARED) {
@@ -12291,7 +12394,10 @@ static void transport_substep_kick_launch_slice(
                     }
                     if(ef < 0.) {ef = 0.;}
                     kd.Rad_E_gamma[kf][lane] = (MyFloat)DMAX(ef, 0.);
-                    band_flux(kf, (double)ks.Rad_Kappa_static[kf][lane], e0, ef, de_emission_minus_absorption);
+                    const bool dt_matches_nom = (dt_entr == ks.dt_nom[lane] && ks.dt_nom[lane] > 0.0);
+                    band_flux(kf, (double)ks.Rad_Kappa_static[kf][lane], e0, ef, de_emission_minus_absorption,
+                              /*prescaled_grad=*/true, /*have_nom_f=*/dt_matches_nom,
+                              ks.nonir_f00_nom[kf][lane], ks.nonir_f11_nom[kf][lane]);
                     total_erad_emission_minus_absorption += de_emission_minus_absorption;
                 }
 #endif

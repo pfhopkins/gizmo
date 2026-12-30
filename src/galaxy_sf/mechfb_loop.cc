@@ -2256,18 +2256,16 @@ int mechfb_filter_event_candidates_device(int **selected_out, int *num_selected_
     }
     {
         const unsigned int star_mask = galsf_stellar_candidate_type_mask(All.ComovingIntegrationOn);
+        const unsigned int cand_mask = mechfb_candidate_type_mask();
         unsigned int active_mask = ~0u;
         const bool receipt_ok = step_active_receipt_type_mask(active_mask);
-        const unsigned int extra_mask =
-#if defined(SINGLE_STAR_SINK_DYNAMICS) && !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-            ~(star_mask | (1u << 5) | 1u);
-#else
-            ~(star_mask | (1u << 5) | 3u);
-#endif
+        const unsigned int extra_mask = cand_mask & ~(star_mask | (1u << 5));
         const int *bucket_ids = nullptr;
         int bucket_n = 0;
-        if (receipt_ok && (active_mask & extra_mask) == 0u
-            && step_borrow_active_stars_and_sinks(bucket_ids, bucket_n, star_mask)) {
+        const bool got_bucket = ((cand_mask & (1u << 5)) != 0u)
+            ? step_borrow_active_stars_and_sinks(bucket_ids, bucket_n, star_mask)
+            : step_borrow_active_stars(bucket_ids, bucket_n, star_mask);
+        if (receipt_ok && (active_mask & extra_mask) == 0u && got_bucket) {
             if (bucket_n == 0) {return 1;}
             int *h_sel = (int *) malloc((size_t) bucket_n * sizeof(int));
             if (h_sel) {
@@ -2368,13 +2366,20 @@ int mechfb_select_active_device_will_admit(int n_act)
     if (!step_active_has_any_type(mechfb_candidate_type_mask())) {return 1;}
 #if !(defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION))
     {
+        /* Type-2/3 cosmological DM event counters remain zero, matching mechfb_candidate_type_mask(). */
         const unsigned int star_mask = galsf_stellar_candidate_type_mask(All.ComovingIntegrationOn);
+        const unsigned int cand_mask = mechfb_candidate_type_mask();
+        const unsigned int extra_mask = cand_mask & ~(star_mask | (1u << 5) | 3u);
         unsigned int active_mask = ~0u;
         const int *bucket_ids = nullptr;
         int bucket_n = 0;
+        const bool got_bucket = ((cand_mask & (1u << 5)) != 0u)
+            ? step_borrow_active_stars_and_sinks(bucket_ids, bucket_n, star_mask)
+            : step_borrow_active_stars(bucket_ids, bucket_n, star_mask);
         if (step_active_receipt_type_mask(active_mask)
-            && (active_mask & ~(star_mask | (1u << 5) | 3u)) == 0u
-            && step_borrow_active_stars_and_sinks(bucket_ids, bucket_n, star_mask)) {
+            && (active_mask & extra_mask) == 0u
+            && got_bucket
+            && (bucket_n == 0 || !step_discrete_particle_storage() || bucket_n <= 256)) {
             return 1;
         }
     }
@@ -2405,13 +2410,20 @@ int mechfb_select_active_device(int **selected_out, int *num_selected_out,
     using namespace mechfb_eventrate_detail;
     if (!selected_out || !num_selected_out || max_modes < 2 || max_modes > 6) {return 0;}
     {
+        /* Type-2/3 cosmological DM event counters remain zero, matching mechfb_candidate_type_mask(). */
         const unsigned int star_mask = galsf_stellar_candidate_type_mask(All.ComovingIntegrationOn);
+        const unsigned int cand_mask = mechfb_candidate_type_mask();
+        const unsigned int extra_mask = cand_mask & ~(star_mask | (1u << 5) | 3u);
         unsigned int active_mask = ~0u;
         const int *bucket_ids = nullptr;
         int bucket_n = 0;
+        const bool got_bucket = ((cand_mask & (1u << 5)) != 0u)
+            ? step_borrow_active_stars_and_sinks(bucket_ids, bucket_n, star_mask)
+            : step_borrow_active_stars(bucket_ids, bucket_n, star_mask);
         if (step_active_receipt_type_mask(active_mask)
-            && (active_mask & ~(star_mask | (1u << 5) | 3u)) == 0u
-            && step_borrow_active_stars_and_sinks(bucket_ids, bucket_n, star_mask)) {
+            && (active_mask & extra_mask) == 0u
+            && got_bucket
+            && (bucket_n == 0 || !step_discrete_particle_storage() || bucket_n <= 256)) {
             if (bucket_n == 0) {return 1;}
             gpu_finish_second_halfstep_kick();
 #if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)

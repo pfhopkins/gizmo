@@ -265,6 +265,8 @@ struct transport_substep_out {
 struct transport_substep_cell_compact {
     MyDouble Mass;
     MyDouble Density;
+    double V_code;
+    double inv_V_code;
     double dt_phys;
     Vec3<MyDouble> VelPred;
 #ifdef SHEARING_BOX
