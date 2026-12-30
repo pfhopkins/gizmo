@@ -220,6 +220,108 @@ static void run_one_diff_replay_step(void)
 }
 #endif
 
+
+
+/* TEMPORARY EXP-23 SPIKE v2 (tripwire + capture, production guard, never for trunk).
+   Watches every step for an impulsive gas-energy injection: hottest resolved-mass
+   (> 0.1 MinMassForParticleMerger), non-spawned gas cell above 1e9 (km/s)^2, or box gas
+   Eth+Ekin rising > 1e58 erg in one step. Captures snapshot 9000, 400 EXP23_STAGE steps,
+   snapshot 9001, writes ./TRIPWIRE_FIRED, and aborts (exit 77) WITHOUT writing restartfiles. */
+#include <sys/stat.h>
+#define EXP23_NST 10
+#define EXP23_CAPTURE_STEPS 400
+static int exp23_capture_left = 0, exp23_disarmed = -1, exp23_test = 0, exp23_nsnap = 0;
+static long exp23_nstep = 0;
+static double exp23_S[EXP23_NST][5]; static int exp23_have[EXP23_NST];
+static const char *exp23_name[EXP23_NST] = {"tsteps", "kick1", "drift", "domain", "grav", "hydro", "kick2", "mechfb", "presink", "sink+cool"};
+static void exp23_sums(double g[5])
+{
+    double l[5] = {0, 0, 0, 0, 0};
+    for(int i = 0; i < N_gas; i++) {
+        if(P[i].Type != 0 || !(P[i].Mass > 0)) {continue;}
+        const Vec3<double> v = P[i].Vel * (1. / All.cf_atime); const double et = P[i].Mass * CellP[i].InternalEnergy, ek = 0.5 * P[i].Mass * v.norm_sq();
+        l[0] += et; l[1] += ek; l[4] += P[i].Mass; if(CellP[i].InternalEnergy > 1.e8) {l[2] += et; l[3] += ek;}
+    }
+    MPI_Allreduce(l, g, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+}
+static void exp23_snapshot(void)
+{
+    char od[DEFAULT_PATH_BUFFERSIZE_TOUSE]; snprintf(od, sizeof(od), "%s", All.OutputDir);
+    snprintf(All.OutputDir, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/exp23_tripwire/", od);
+    if(ThisTask == 0) {mkdir(All.OutputDir, 02755);}
+    MPI_Barrier(MPI_COMM_WORLD);
+    const integertime tlo = All.Ti_lastoutput;
+    gizmo_full_drift_to(All.Ti_Current); savepositions(9000 + exp23_nsnap++);
+    All.Ti_lastoutput = tlo; snprintf(All.OutputDir, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s", od);
+    if(ThisTask == 0) {printf("EXP23_TRIPWIRE wrote snapshot %d at a=%.10g\n", 9000 + exp23_nsnap - 1, All.Time); fflush(stdout);}
+}
+static void exp23_stage(int k)
+{
+    if(exp23_capture_left <= 0) {return;}
+    double g[5]; exp23_sums(g);
+    if(k == 0 && exp23_have[0] && exp23_have[EXP23_NST - 1]) {
+        const double EC = UNIT_MASS_IN_CGS * UNIT_VEL_IN_CGS * UNIT_VEL_IN_CGS;
+        if(ThisTask == 0) {
+            printf("EXP23_STAGE a=%.10g step=%ld E0=%.6e erg Mgas=%.6e | dE[erg] (dEhot):", All.Time, exp23_nstep, (exp23_S[0][0] + exp23_S[0][1]) * EC, g[4]);
+            double prev[5]; for(int q = 0; q < 5; q++) {prev[q] = exp23_S[0][q];}
+            for(int j = 1; j <= EXP23_NST; j++) {
+                const double *cur = (j < EXP23_NST) ? exp23_S[j] : g;
+                if(j < EXP23_NST && !exp23_have[j]) {continue;}
+                printf(" %s=%+.3e(%+.2e)", exp23_name[j - 1], (cur[0] + cur[1] - prev[0] - prev[1]) * EC, (cur[2] + cur[3] - prev[2] - prev[3]) * EC);
+                for(int q = 0; q < 5; q++) {prev[q] = cur[q];}
+            }
+            printf(" | Eth=%.6e Ekin=%.6e Ehot=%.6e erg\n", g[0] * EC, g[1] * EC, (g[2] + g[3]) * EC); fflush(stdout);
+        }
+    }
+    if(k == 0) {for(int j = 0; j < EXP23_NST; j++) {exp23_have[j] = 0;}}
+    for(int q = 0; q < 5; q++) {exp23_S[k][q] = g[q];} exp23_have[k] = 1;
+}
+static void exp23_tripwire(void)
+{
+    static double E_prev = -1; exp23_nstep++;
+    if(exp23_disarmed < 0) {int d[2] = {0, 0}; if(ThisTask == 0) {d[0] = (access("TRIPWIRE_DISARM", F_OK) == 0); d[1] = (access("TRIPWIRE_TEST", F_OK) == 0);}
+        MPI_Bcast(d, 2, MPI_INT, 0, MPI_COMM_WORLD); exp23_disarmed = d[0]; exp23_test = d[1];
+        if(ThisTask == 0) {printf("EXP23_TRIPWIRE v2 %s%s\n", exp23_disarmed ? "DISARMED" : "armed", exp23_test ? " (TEST: forced trigger at step 50)" : ""); fflush(stdout);}}
+    if(exp23_disarmed) {return;}
+    exp23_stage(9);
+    double loc[2] = {0, 0}; struct {double val; int rank;} mx = {0., ThisTask}, mxg; int imx = -1;
+    for(int i = 0; i < N_gas; i++) {
+        if(P[i].Type != 0 || !(P[i].Mass > 0)) {continue;}
+        const Vec3<double> v = P[i].Vel * (1. / All.cf_atime);
+        loc[0] += P[i].Mass * CellP[i].InternalEnergy; loc[1] += 0.5 * P[i].Mass * v.norm_sq();
+#ifdef SINK_WIND_SPAWN
+        if(P[i].ID == All.SpawnedWindCellID) {continue;}
+#endif
+        if(P[i].Mass > 0.1 * All.MinMassForParticleMerger && CellP[i].InternalEnergy > mx.val) {mx.val = CellP[i].InternalEnergy; imx = i;}
+    }
+    double g[2]; MPI_Allreduce(loc, g, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(&mx, &mxg, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
+    const double EC = UNIT_MASS_IN_CGS * UNIT_VEL_IN_CGS * UNIT_VEL_IN_CGS, E = g[0] + g[1];
+    const double dE = (E_prev > 0) ? (E - E_prev) * EC : 0; E_prev = E;
+    const int fire = (mxg.val > 1.e9) || (dE > 1.e58) || (exp23_test && exp23_nstep == 50);
+    if(exp23_capture_left > 0 || fire) {
+        if(ThisTask == mxg.rank && imx >= 0) {const int i = imx;
+            printf("EXP23_HOT a=%.10g step=%ld dE_step=%.4e erg hottest: ID=%llu child=%llu m=%.4e rho=%.4e u=%.4e du_dt=%.4e h=%.4e bin=%d v=%.1f %.1f %.1f pos=%.6f %.6f %.6f\n",
+                All.Time, exp23_nstep, dE, (unsigned long long)P[i].ID, (unsigned long long)P[i].ID_child_number, P[i].Mass, CellP[i].Density, CellP[i].InternalEnergy,
+                CellP[i].DtInternalEnergy, P[i].KernelRadius, (int)P[i].TimeBin, P[i].Vel[0] / All.cf_atime, P[i].Vel[1] / All.cf_atime, P[i].Vel[2] / All.cf_atime,
+                P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]); fflush(stdout);}
+        MPI_Barrier(MPI_COMM_WORLD);
+    }
+    if(exp23_capture_left > 0) {
+        if(--exp23_capture_left > 0) {return;}
+        exp23_snapshot();
+        if(ThisTask == 0) {FILE *f = fopen("TRIPWIRE_FIRED", "a"); if(f) {fprintf(f, "capture done a=%.12g step=%ld\n", All.Time, exp23_nstep); fclose(f);}
+            printf("EXP23_TRIPWIRE capture done at a=%.10g: aborting without writing restartfiles (create ./TRIPWIRE_DISARM to continue past it)\n", All.Time); fflush(stdout);}
+        MPI_Barrier(MPI_COMM_WORLD); MPI_Abort(MPI_COMM_WORLD, 77);
+    }
+    if(!fire) {return;}
+    if(ThisTask == 0) {FILE *f = fopen("TRIPWIRE_FIRED", "w"); if(f) {fprintf(f, "fired a=%.12g step=%ld u_max=%.4e dE_step=%.4e erg\n", All.Time, exp23_nstep, mxg.val, dE); fclose(f);}
+        printf("EXP23_TRIPWIRE FIRED at a=%.10g step=%ld u_max=%.4e dE_step=%.4e erg: snapshot 9000, then %d capture steps\n", All.Time, exp23_nstep, mxg.val, dE, EXP23_CAPTURE_STEPS); fflush(stdout);}
+    exp23_snapshot();
+    exp23_capture_left = EXP23_CAPTURE_STEPS;
+    for(int j = 0; j < EXP23_NST; j++) {exp23_have[j] = 0;}
+}
+
 void run(void)
 {
     cpu_charge(CPU_MISC, measure_time());
@@ -361,6 +463,7 @@ void run(void)
 #endif
 
         find_timesteps();		/* find-timesteps */
+        exp23_stage(1);
 
         /* Controlled-stop check (Wave-CBE 2026-05-28). find_timesteps()
          * just ran gizmo_collect_controlled_stop() on every rank; if any
@@ -424,6 +527,7 @@ void run(void)
         gizmo_pseudospectral_before_first_kick();	/* snapshot pre-kick velocities so mid-step snapshots do not start from a full-step half-kick */
 #endif
         do_first_halfstep_kick();	/* half-step kick at beginning of timestep for synchronous particles */
+        exp23_stage(2);
         /* The kept neighbour index follows the kicked velocities before anything drifts on them. Every
            velocity change since the last kick -- the second half-kick and the end-of-step writers (winds,
            cooling back-reaction, sink drag) -- was to these same synchronous particles. */
@@ -450,6 +554,7 @@ void run(void)
                                              * at the desired time.
                                              */
         cpu_charge(CPU_DRIFT, measure_time());
+        exp23_stage(3);
 #ifdef HYDRO_PSEUDOSPECTRAL
         gizmo_pseudospectral_advance_to_ti(All.Ti_Current);	/* advance spectral Euler state before tree/gravity so self-gravity sees rho(t_1) */
         cpu_charge(CPU_HYDCOMPUTE, measure_time());
@@ -645,7 +750,9 @@ void run(void)
            drain the request here instead of carrying a broken tree into the force computation. */
         gizmo_exit_bad_stop_if_requested("run:after_tree_update");
 
+        exp23_stage(4);
         compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
+        exp23_stage(5);
 
 #ifdef DM_DISPERSION_LOOP_ACTIVE
 /*
@@ -682,7 +789,9 @@ void run(void)
         cpu_charge(CPU_COOLINGSFR, measure_time());
 #endif
 
+        exp23_stage(6);
         do_second_halfstep_kick();	/* this does the half-step kick at the end of the timestep */
+        exp23_stage(7);
         cpu_charge(CPU_KICKS, measure_time());
 #ifdef HYDRO_DIFFERENTIABLE
         gizmo_diff_after_forward_step(diff_step_idx);
@@ -709,7 +818,9 @@ void run(void)
         LEDGER_STEP("post_mech_feedback"); /* after the finish, which empties a star that leaves nothing */
 #endif
 
+        exp23_stage(8);
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion (sinks, cooling, FoF, RT subcycle) */
+        exp23_stage(0);
         LEDGER_STEP("step_end");
 
 #ifdef HERMITE_INTEGRATION // we do a prediction step using the saved "old" pos, accel and jerk from the beginning of the timestep. Then we recompute accel and jerk and do the correction
@@ -839,6 +950,7 @@ void calculate_non_standard_physics(void)
 #endif
 
 
+    exp23_tripwire();
 #ifdef SINK_PARTICLES /***** sink accretion and feedback *****/
     cpu_charge(CPU_MISC, measure_time());
 #ifdef GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW
