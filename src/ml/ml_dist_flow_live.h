@@ -40,6 +40,9 @@ constexpr int ML_DL_OP_SLOTS      = 6;      /* Engine 1 slots (keeps total <= ML
 constexpr int ML_DL_SAMPLE_CAP    = 512;    /* max sampled members/rank for shadow audit */
 constexpr int ML_DL_AUDIT_CADENCE = 12;     /* forward native shadow audit every 12 live windows */
 constexpr int ML_DL_MIN_CERT_N    = 16;     /* minimum shadow samples per individual jump depth j */
+constexpr int ML_DL_HIST_BINS     = 64;
+constexpr double ML_DL_HIST_LOG_MIN = -13.815510557964274; /* log(1e-6) */
+constexpr double ML_DL_HIST_LOG_MAX =   2.302585092994046; /* log(10.0) */
 
 /* 18 scale-free Galilean-invariant multi-scale features -> 48 -> 48 -> 6
  * (3,558 params <= 4,096 ML_MAX_ONLINE_PARAMS; uses Engine 1's L2-backed cooperative-warp path). */
@@ -121,6 +124,34 @@ struct DlUniqueKeyEntry {
     int      src_rank, src_pos;
 };
 
+struct DlShKeyEntry {
+    uint64_t id, ch, gn;
+    int      src_rank, src_q;
+};
+
+struct DlShRoutedPod {
+    int           src_q;
+    DlGpuClosePod pod;
+};
+
+KOKKOS_INLINE_FUNCTION
+static int dl_sh_key_find(const DlShKeyEntry *keys, int n_keys, uint64_t id, uint64_t ch, uint64_t gn)
+{
+    int lo = 0, hi = n_keys;
+    while(lo < hi) {
+        const int mid = lo + ((hi - lo) >> 1);
+        const DlShKeyEntry &k = keys[mid];
+        if(k.id < id || (k.id == id && (k.ch < ch || (k.ch == ch && k.gn < gn)))) {
+            lo = mid + 1;
+        } else if(k.id == id && k.ch == ch && k.gn == gn) {
+            return mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return -1;
+}
+
 static inline void dl_alltoallv_pod(const void *sbuf, const int *scnt, const int *sdisp,
                                     void *rbuf, const int *rcnt, const int *rdisp,
                                     size_t elem_bytes, MPI_Comm comm)
@@ -129,6 +160,17 @@ static inline void dl_alltoallv_pod(const void *sbuf, const int *scnt, const int
     MPI_Type_contiguous((int)elem_bytes, MPI_BYTE, &dt);
     MPI_Type_commit(&dt);
     MPI_Alltoallv(sbuf, scnt, sdisp, dt, rbuf, rcnt, rdisp, dt, comm);
+    MPI_Type_free(&dt);
+}
+
+static inline void dl_allgatherv_pod(const void *sbuf, int scnt,
+                                     void *rbuf, const int *rcnt, const int *rdisp,
+                                     size_t elem_bytes, MPI_Comm comm)
+{
+    MPI_Datatype dt;
+    MPI_Type_contiguous((int)elem_bytes, MPI_BYTE, &dt);
+    MPI_Type_commit(&dt);
+    MPI_Allgatherv(sbuf, scnt, dt, rbuf, rcnt, rdisp, dt, comm);
     MPI_Type_free(&dt);
 }
 
@@ -170,6 +212,9 @@ struct DlJmpState {
     long long train_sub      = 0;
     int       last_had_ml    = 0;
     int       wins_since_audit = 0; /* per-jmp live windows since THIS jmp last audited */
+    int       pend_hist[4 * ML_DL_HIST_BINS] = {0};
+    int       pend_n         = 0;
+    int       pend_ml_n      = 0;
     std::vector<double> train_rows;
     int       train_n_rows   = 0;
 };
@@ -417,10 +462,6 @@ static void dl_featurize(const double v[3], const double a[3], double h_len, dou
         feat[14] = 0.0; feat[15] = 0.0; feat[16] = 0.0; feat[17] = 0.0;
     }
 }
-
-static constexpr int ML_DL_HIST_BINS = 64;
-static constexpr double ML_DL_HIST_LOG_MIN = -13.815510557964274; /* log(1e-6) */
-static constexpr double ML_DL_HIST_LOG_MAX =   2.302585092994046; /* log(10.0) */
 
 static inline void dl_hist_add(int h[ML_DL_HIST_BINS], double val)
 {
@@ -1047,42 +1088,59 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
         ti_hard_cap = (int64_t)All.PM_Ti_endstep;
     }
 #endif
-    auto bin_is_sync_legal = [&](int bc, bool req_cert, int j) -> bool {
-        if(bc <= b_min_occ || bc > b_max_occ || bc >= TIMEBINS - 1) {return false;}
-        if(!TimeBinActive[bc]) {return false;}
-        /* Active-bin synchrony invariant: EVERY occupied bin < bc MUST be active now! */
-        for(int b = 1; b < bc; b++) {
-            if(glob_tb[b] > 0 && !TimeBinActive[b]) {return false;}
+    auto pick_best_bcut_for_jmp = [&](int j, bool req_cert, bool for_shadow) -> int {
+        if(req_cert && !g_dl_ctx.jmps[j - 1].certified) {return -1;}
+        int best_bc = -1;
+        long long best_nom = 0;
+        const int bc_hi_lim = std::min(b_max_occ, TIMEBINS - 2);
+        for(int bc = b_min_occ + 1; bc <= bc_hi_lim; bc++) {
+            if(!TimeBinActive[bc]) {continue;}
+            const int b_lo_cand = std::max(1, bc - j);
+            /* Active-bin synchrony invariant: EVERY occupied bin in [b_lo_cand, bc-1] MUST be active now! */
+            bool sync_ok = true;
+            long long nom = 0;
+            for(int b = b_lo_cand; b < bc; b++) {
+                if(glob_tb[b] > 0) {
+                    if(!TimeBinActive[b]) {sync_ok = false; break;}
+                    nom += glob_tb[b];
+                }
+            }
+            if(!sync_ok || nom < 1LL) {continue;}
+            const int64_t dti = (int64_t)GET_INTEGERTIME_FROM_TIMEBIN(bc);
+            if(dti <= 0 || (ti_now % dti) != 0 || ti_now + dti > ti_hard_cap) {continue;}
+            const double dt_code = (double)dti * All.Timebase_interval;
+            if(All.MaxSizeTimestep > 0.0 && dt_code > All.MaxSizeTimestep * (1.0 + 1.0e-9)) {continue;}
+            if(dt_displacement > 0.0 && dt_code > dt_displacement * (1.0 + 1.0e-9)) {continue;}
+            if(for_shadow) {
+                /* Shadow audits prefer the SMALLEST legal bc with >= ML_DL_MIN_CERT_N samples
+                 * (fastest turnaround so certification completes in 2..4 syncs instead of 70!). */
+                if(nom >= (long long)ML_DL_MIN_CERT_N) {return bc;}
+                if(nom > best_nom) {best_nom = nom; best_bc = bc;}
+            } else {
+                /* Live windows pick the legal bc maximizing promotable particle count in [bc-j, bc-1]
+                 * (breaking ties toward higher bc for larger sync-step leverage). */
+                if(nom >= best_nom) {best_nom = nom; best_bc = bc;}
+            }
         }
-        const int64_t dti = (int64_t)GET_INTEGERTIME_FROM_TIMEBIN(bc);
-        if(dti <= 0 || (ti_now % dti) != 0 || ti_now + dti > ti_hard_cap) {return false;}
-        const double dt_code = (double)dti * All.Timebase_interval;
-        if(All.MaxSizeTimestep > 0.0 && dt_code > All.MaxSizeTimestep * (1.0 + 1.0e-9)) {return false;}
-        if(dt_displacement > 0.0 && dt_code > dt_displacement * (1.0 + 1.0e-9)) {return false;}
-        long long nom = 0;
-        for(int b = 1; b < bc; b++) {nom += glob_tb[b];}
-        if(nom < 1LL) {return false;}
-        if(req_cert && !g_dl_ctx.jmps[j - 1].certified) {return false;}
-        return true;
+        return best_bc;
     };
 
     int chosen_jmp = 0, b_cut = -1;
     const bool was_audit_or_climb = (!want_live && g_dl_ctx.cur_jmp >= 1);
     const int jmp_lo = want_live ? 1 : target_jmp;
     for(int j = target_jmp; j >= jmp_lo; j--) {
-        if(bin_is_sync_legal(b_min_occ + j, want_live, j)) {
-            chosen_jmp = j; b_cut = b_min_occ + j; break;
-        }
+        const int cand_bc = pick_best_bcut_for_jmp(j, want_live, !want_live);
+        if(cand_bc > b_min_occ) {chosen_jmp = j; b_cut = cand_bc; break;}
     }
     if(chosen_jmp <= 0 && was_audit_or_climb) {
         want_live = true;
         for(int j = g_dl_ctx.cur_jmp; j >= 1; j--) {
-            if(bin_is_sync_legal(b_min_occ + j, true, j)) {
-                chosen_jmp = j; b_cut = b_min_occ + j; break;
-            }
+            const int cand_bc = pick_best_bcut_for_jmp(j, true, false);
+            if(cand_bc > b_min_occ) {chosen_jmp = j; b_cut = cand_bc; break;}
         }
     }
     if(chosen_jmp <= 0 || b_cut <= b_min_occ) {return false;}
+    const int b_lo_band = std::max(1, b_cut - chosen_jmp);
 
     const int64_t dti_cut = (int64_t)GET_INTEGERTIME_FROM_TIMEBIN(b_cut);
     const int64_t ti_end  = ti_now + dti_cut;
@@ -1131,6 +1189,7 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
             const struct gas_cell_data *kc = CellP;
             const int n_p = NumPart, n_g = N_gas;
             const int bc_cur = b_cut;
+            const int bl_cur = b_lo_band;
             const int bt_hi  = b_targ_hi;
             Kokkos::parallel_reduce("ml_dl_s4a_elig_gpu", Kokkos::RangePolicy<>(ex, 0, n_act_eff),
                 KOKKOS_LAMBDA(const int k, long long &nel, long long &nlt, long long &nebt, long long &ntbt,
@@ -1139,7 +1198,7 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                     d_flag[k] = 0;
                     if(i < 0 || i >= n_p) {return;}
                     const int b = (int)kp[i].TimeBin;
-                    if(b <= 0 || b >= bc_cur) {return;}
+                    if(b < bl_cur || b >= bc_cur) {return;}
                     nlt++;
                     const bool in_bt = (b <= bt_hi);
                     if(in_bt) {ntbt++;}
@@ -1244,7 +1303,7 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                 const int i = ActiveParticleList[(size_t)k];
                 if(i < 0 || i >= NumPart) {continue;}
                 const int b = (int)P[i].TimeBin;
-                if(b <= 0 || b >= b_cut) {continue;}
+                if(b < b_lo_band || b >= b_cut) {continue;}
                 loc_stats[1]++;
                 const bool in_bt = (b <= b_targ_hi);
                 if(in_bt) {loc_stats[3]++;}
@@ -2093,6 +2152,34 @@ static inline void ml_dist_live_close_due_windows(int ss_mode)
     g_dl_ctx.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_clk).count();
 }
 
+/* Single shared close-pod extraction helper (used by both GPU and Host shadow audit paths). */
+KOKKOS_INLINE_FUNCTION
+static DlGpuClosePod dl_pack_close_pod_one(int i, int n_p, int n_g,
+                                           const struct particle_data *kp,
+                                           const struct gas_cell_data *kc)
+{
+    DlGpuClosePod o{};
+    if(i >= 0 && i < n_p && ((double)kp[i].Mass > 0.0)) {
+        o.id = (uint64_t)kp[i].ID;
+        o.id_child = (uint64_t)kp[i].ID_child_number;
+        o.id_gen = (uint64_t)kp[i].ID_generation;
+        o.ptype = (int)kp[i].Type;
+        o.valid = 1;
+        for(int d = 0; d < 3; d++) {
+            o.x1[d] = (double)kp[i].Pos[d];
+            o.v1[d] = (double)kp[i].Vel[d];
+            double acc = (double)kp[i].GravAccel[d];
+#ifdef PMGRID
+            acc += (double)kp[i].GravPM[d];
+#endif
+            if(kp[i].Type == 0 && i < n_g) {acc += (double)kc[i].HydroAccel[d];}
+            o.a1[d] = acc;
+        }
+        o.u1 = (kp[i].Type == 0 && i < n_g) ? (double)kc[i].InternalEnergy : 0.0;
+    }
+    return o;
+}
+
 /* Hook 4: called in ml_superstep_before_closing_kick() — closes forward native shadow audits,
  * updates accuracy-gated jmp ladder & OOD fallback, and submits Engine 1 idle-GPU retraining! */
 static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_window_active)
@@ -2137,127 +2224,347 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
     }
 
     const int nsamp = (int)sh.samples.size();
+    int loc_flags[2] = {(exact_end && nsamp > 0) ? 1 : 0, topo_chg ? 1 : 0};
+    int glob_flags[2] = {0, 0};
+    MPI_Allreduce(loc_flags, glob_flags, 2, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    const bool glob_has_s   = (glob_flags[0] != 0) && exact_end;
+    const bool topo_chg_any = (glob_flags[1] != 0);
+
     std::vector<double> loc_ex_b, loc_ev_b, loc_ex_m, loc_ev_m;
-    if(exact_end && !topo_chg && nsamp > 0 && dl_use_gpu()) {
-        std::vector<int> q_idx((size_t)nsamp);
-        for(int q = 0; q < nsamp; q++) {q_idx[(size_t)q] = sh.samples[(size_t)q].slot_hint;}
-        std::vector<DlGpuClosePod> cpods((size_t)nsamp);
-        GIZMO_GPU_ENSURE_ALL_FRESH();
-        const Kokkos::DefaultExecutionSpace ex{};
-        int *d_qi = (int *)gizmo_gpu_alloc_device((size_t)nsamp * sizeof(int), "ml_dl_qi");
-        DlGpuClosePod *d_cp = (DlGpuClosePod *)gizmo_gpu_alloc_device((size_t)nsamp * sizeof(DlGpuClosePod), "ml_dl_cp");
-        if(d_qi && d_cp) {
-            Kokkos::deep_copy(ex,
-                Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_qi, (size_t)nsamp),
-                Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(q_idx.data(), (size_t)nsamp));
-            const struct particle_data *kp = P;
-            const struct gas_cell_data *kc = CellP;
-            const int n_p = NumPart, n_g = N_gas;
-            Kokkos::parallel_for("ml_dl_sh_close_gpu", Kokkos::RangePolicy<>(ex, 0, nsamp),
-                KOKKOS_LAMBDA(const int q) {
-                    const int i = d_qi[q];
-                    DlGpuClosePod o{};
-                    if(i >= 0 && i < n_p && ((double)kp[i].Mass > 0.0)) {
-                        o.id = (uint64_t)kp[i].ID; o.id_child = (uint64_t)kp[i].ID_child_number; o.id_gen = (uint64_t)kp[i].ID_generation;
-                        o.ptype = (int)kp[i].Type; o.valid = 1;
-                        for(int d = 0; d < 3; d++) {
-                            o.x1[d] = (double)kp[i].Pos[d]; o.v1[d] = (double)kp[i].Vel[d];
-                            double acc = (double)kp[i].GravAccel[d];
-#ifdef PMGRID
-                            acc += (double)kp[i].GravPM[d];
-#endif
-                            if(kp[i].Type == 0 && i < n_g) {acc += (double)kc[i].HydroAccel[d];}
-                            o.a1[d] = acc;
+    std::vector<DlGpuClosePod> cpods;
+    if(glob_has_s) {
+        int cp_ok = 1;
+        try {cpods.assign((size_t)nsamp, DlGpuClosePod{});} catch(...) {cp_ok = 0; cpods.clear();}
+        int cp_ok_all = 0;
+        MPI_Allreduce(&cp_ok, &cp_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(cp_ok_all) {
+            if(!topo_chg_any) {
+                /* Fast O(nsamp) direct slot_hint path when no rearrange/decomp occurred. */
+                if(nsamp > 0 && dl_use_gpu()) {
+                    std::vector<int> q_idx((size_t)nsamp);
+                    for(int q = 0; q < nsamp; q++) {q_idx[(size_t)q] = sh.samples[(size_t)q].slot_hint;}
+                    const size_t need_b = (size_t)nsamp * (sizeof(int) + sizeof(DlGpuClosePod));
+                    if(gizmo_device_has_room(need_b, 0.25)) {
+                        GIZMO_GPU_ENSURE_ALL_FRESH();
+                        const Kokkos::DefaultExecutionSpace ex{};
+                        int *d_qi = (int *)gizmo_gpu_alloc_device((size_t)nsamp * sizeof(int), "ml_dl_qi");
+                        DlGpuClosePod *d_cp = (DlGpuClosePod *)gizmo_gpu_alloc_device((size_t)nsamp * sizeof(DlGpuClosePod), "ml_dl_cp");
+                        if(d_qi && d_cp) {
+                            Kokkos::deep_copy(ex,
+                                Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_qi, (size_t)nsamp),
+                                Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(q_idx.data(), (size_t)nsamp));
+                            const struct particle_data *kp = P;
+                            const struct gas_cell_data *kc = CellP;
+                            const int n_p = NumPart, n_g = N_gas;
+                            Kokkos::parallel_for("ml_dl_sh_close_gpu", Kokkos::RangePolicy<>(ex, 0, nsamp),
+                                KOKKOS_LAMBDA(const int q) {
+                                    d_cp[q] = dl_pack_close_pod_one(d_qi[q], n_p, n_g, kp, kc);
+                                });
+                            Kokkos::deep_copy(ex,
+                                Kokkos::View<DlGpuClosePod*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(cpods.data(), (size_t)nsamp),
+                                Kokkos::View<const DlGpuClosePod*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cp, (size_t)nsamp));
+                            ex.fence("ml_dl_sh_cp_d2h");
                         }
-                        o.u1 = (kp[i].Type == 0 && i < n_g) ? (double)kc[i].InternalEnergy : 0.0;
+                        if(d_qi) {gizmo_gpu_free_device(d_qi);}
+                        if(d_cp) {gizmo_gpu_free_device(d_cp);}
                     }
-                    d_cp[q] = o;
-                });
-            Kokkos::deep_copy(ex,
-                Kokkos::View<DlGpuClosePod*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(cpods.data(), (size_t)nsamp),
-                Kokkos::View<const DlGpuClosePod*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cp, (size_t)nsamp));
-            ex.fence("ml_dl_sh_cp_d2h");
-        }
-        if(d_qi) {gizmo_gpu_free_device(d_qi);}
-        if(d_cp) {gizmo_gpu_free_device(d_cp);}
+                } else if(nsamp > 0) {
+                    for(int q = 0; q < nsamp; q++) {
+                        cpods[(size_t)q] = dl_pack_close_pod_one(sh.samples[(size_t)q].slot_hint, NumPart, N_gas, P, CellP);
+                    }
+                }
+            } else {
+                /* Topology-invariant GPU/Host ID-keyed shadow close: survives rearrange, merge/split,
+                 * and MPI domain decomposition by matching unique (ID, child, gen) keys against
+                 * ActiveParticleList (<= 512 samples/rank -> ~64 KB Allgather + O(N_act log K) search). */
+                int n_ranks = 1;
+                MPI_Comm_size(MPI_COMM_WORLD, &n_ranks);
+                int ok_l = 1;
+                std::vector<DlShKeyEntry> loc_keys, all_keys, uniq_keys;
+                std::vector<int> rcnt((size_t)n_ranks, 0), rdisp((size_t)n_ranks, 0);
+                try {
+                    loc_keys.resize((size_t)nsamp);
+                    for(int q = 0; q < nsamp; q++) {
+                        const auto &k = sh.samples[(size_t)q].key;
+                        loc_keys[(size_t)q] = {k.id, k.id_child, k.id_gen, ThisTask, q};
+                    }
+                } catch(...) {ok_l = 0;}
+                int ok_a = 0;
+                MPI_Allreduce(&ok_l, &ok_a, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                if(ok_a) {
+                    MPI_Allgather(&nsamp, 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+                    int n_gkeys = 0;
+                    for(int rk = 0; rk < n_ranks; rk++) {rdisp[(size_t)rk] = n_gkeys; n_gkeys += rcnt[(size_t)rk];}
+                    try {all_keys.resize((size_t)n_gkeys);} catch(...) {ok_l = 0;}
+                    MPI_Allreduce(&ok_l, &ok_a, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                    if(ok_a && n_gkeys > 0) {
+                        dl_allgatherv_pod(loc_keys.empty() ? nullptr : loc_keys.data(), nsamp,
+                                          all_keys.data(), rcnt.data(), rdisp.data(),
+                                          sizeof(DlShKeyEntry), MPI_COMM_WORLD);
+                        auto kless = [](const DlShKeyEntry &a, const DlShKeyEntry &b) {
+                            if(a.id != b.id) {return a.id < b.id;}
+                            if(a.ch != b.ch) {return a.ch < b.ch;}
+                            return a.gn < b.gn;
+                        };
+                        auto keq = [](const DlShKeyEntry &a, const DlShKeyEntry &b) {
+                            return a.id == b.id && a.ch == b.ch && a.gn == b.gn;
+                        };
+                        std::sort(all_keys.begin(), all_keys.end(), kless);
+                        try {
+                            uniq_keys.reserve(all_keys.size());
+                            size_t s = 0;
+                            while(s < all_keys.size()) {
+                                size_t e = s + 1;
+                                while(e < all_keys.size() && keq(all_keys[s], all_keys[e])) {e++;}
+                                if(e - s == 1u) {uniq_keys.push_back(all_keys[s]);}
+                                s = e;
+                            }
+                        } catch(...) {ok_l = 0; uniq_keys.clear();}
+                        MPI_Allreduce(&ok_l, &ok_a, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                    }
+                    const int n_uk = (int)uniq_keys.size();
+                    if(ok_a && n_uk > 0) {
+                        std::vector<int> loc_mcnt, glob_mcnt, loc_mslot;
+                        try {
+                            loc_mcnt.assign((size_t)n_uk, 0);
+                            glob_mcnt.assign((size_t)n_uk, 0);
+                            loc_mslot.assign((size_t)n_uk, -1);
+                        } catch(...) {ok_l = 0;}
+                        MPI_Allreduce(&ok_l, &ok_a, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                        if(ok_a) {
+                            const int n_act_c = (int)ActiveParticleList.size();
+                            if(n_act_c > 0 && dl_use_gpu() && dl_ensure_act_bufs(n_act_c)) {
+                                const size_t need_b = (size_t)n_uk * (sizeof(DlShKeyEntry) + 2u * sizeof(int));
+                                if(gizmo_device_has_room(need_b, 0.25)) {
+                                    GIZMO_GPU_ENSURE_ALL_FRESH();
+                                    const Kokkos::DefaultExecutionSpace ex{};
+                                    DlShKeyEntry *d_uk = (DlShKeyEntry *)gizmo_gpu_alloc_device((size_t)n_uk * sizeof(DlShKeyEntry), "ml_dl_sh_uk");
+                                    int *d_mc = (int *)gizmo_gpu_alloc_device((size_t)n_uk * sizeof(int), "ml_dl_sh_mc");
+                                    int *d_ms = (int *)gizmo_gpu_alloc_device((size_t)n_uk * sizeof(int), "ml_dl_sh_ms");
+                                    if(d_uk && d_mc && d_ms) {
+                                        Kokkos::deep_copy(ex,
+                                            Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_dl_ctx.d_act_buf, (size_t)n_act_c),
+                                            Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(ActiveParticleList.data(), (size_t)n_act_c));
+                                        Kokkos::deep_copy(ex,
+                                            Kokkos::View<DlShKeyEntry*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_uk, (size_t)n_uk),
+                                            Kokkos::View<const DlShKeyEntry*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(uniq_keys.data(), (size_t)n_uk));
+                                        Kokkos::deep_copy(ex,
+                                            Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_mc, (size_t)n_uk),
+                                            Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(loc_mcnt.data(), (size_t)n_uk));
+                                        Kokkos::deep_copy(ex,
+                                            Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_ms, (size_t)n_uk),
+                                            Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(loc_mslot.data(), (size_t)n_uk));
+                                        const int *da = g_dl_ctx.d_act_buf;
+                                        const struct particle_data *kp = P;
+                                        const int n_p = NumPart;
+                                        Kokkos::parallel_for("ml_dl_sh_match_gpu", Kokkos::RangePolicy<>(ex, 0, n_act_c),
+                                            KOKKOS_LAMBDA(const int k) {
+                                                const int i = da[k];
+                                                if(i < 0 || i >= n_p || !((double)kp[i].Mass > 0.0)) {return;}
+                                                const int pos = dl_sh_key_find(d_uk, n_uk, (uint64_t)kp[i].ID,
+                                                                               (uint64_t)kp[i].ID_child_number,
+                                                                               (uint64_t)kp[i].ID_generation);
+                                                if(pos >= 0) {
+                                                    Kokkos::atomic_add(&d_mc[pos], 1);
+                                                    Kokkos::atomic_store(&d_ms[pos], i);
+                                                }
+                                            });
+                                        Kokkos::deep_copy(ex,
+                                            Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(loc_mcnt.data(), (size_t)n_uk),
+                                            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_mc, (size_t)n_uk));
+                                        Kokkos::deep_copy(ex,
+                                            Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(loc_mslot.data(), (size_t)n_uk),
+                                            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_ms, (size_t)n_uk));
+                                        ex.fence("ml_dl_sh_match_d2h");
+                                    }
+                                    if(d_uk) {gizmo_gpu_free_device(d_uk);}
+                                    if(d_mc) {gizmo_gpu_free_device(d_mc);}
+                                    if(d_ms) {gizmo_gpu_free_device(d_ms);}
+                                }
+                            } else if(n_act_c > 0) {
+                                for(int k = 0; k < n_act_c; k++) {
+                                    const int i = ActiveParticleList[(size_t)k];
+                                    if(i < 0 || i >= NumPart || !((double)P[i].Mass > 0.0)) {continue;}
+                                    const int pos = dl_sh_key_find(uniq_keys.data(), n_uk, (uint64_t)P[i].ID,
+                                                                   (uint64_t)P[i].ID_child_number,
+                                                                   (uint64_t)P[i].ID_generation);
+                                    if(pos >= 0) {loc_mcnt[(size_t)pos]++; loc_mslot[(size_t)pos] = i;}
+                                }
+                            }
+                            MPI_Allreduce(loc_mcnt.data(), glob_mcnt.data(), n_uk, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
 
-        for(int q = 0; q < nsamp; q++) {
-            const DlSampleOpen &rec = sh.samples[(size_t)q];
-            const DlGpuClosePod &cp = cpods[(size_t)q];
-            if(!cp.valid || cp.id != rec.key.id || cp.id_child != rec.key.id_child ||
-               cp.id_gen != rec.key.id_gen || cp.ptype != rec.ptype) {continue;}
-
-            /* Compare exact native pre-closing-kick (x1, v1) vs single coarse KDK step (x0 + vh_kdk*df_w, vh_kdk) */
-            double rx = cp.x1[0] - (rec.x0[0] + rec.vh_kdk[0] * sh.df_w);
-            double ry = cp.x1[1] - (rec.x0[1] + rec.vh_kdk[1] * sh.df_w);
-            double rz = cp.x1[2] - (rec.x0[2] + rec.vh_kdk[2] * sh.df_w);
-            dl_wrap_delta(rx, ry, rz);
-            /* Native v1 at before_closing_kick is missing 0.5*gk_loc*a1, while promoted step will add 0.5*gk_w*a1 */
-            const double gk_diff = 0.5 * (sh.gk_w - rec.dt_loc * ((sh.dt_phys > 0.0) ? (sh.gk_w / sh.dt_phys) : 1.0));
-            const double rvx = (cp.v1[0] - gk_diff * cp.a1[0]) - rec.vh_kdk[0];
-            const double rvy = (cp.v1[1] - gk_diff * cp.a1[1]) - rec.vh_kdk[1];
-            const double rvz = (cp.v1[2] - gk_diff * cp.a1[2]) - rec.vh_kdk[2];
-
-            const double ex_b = sqrt(rx*rx + ry*ry + rz*rz) / rec.h_len;
-            const double ev_b = sqrt(rvx*rvx + rvy*rvy + rvz*rvz) / sh.v_scale;
-            if(std::isfinite(ex_b) && std::isfinite(ev_b)) {
-                loc_ex_b.push_back(ex_b);
-                loc_ev_b.push_back(ev_b);
-            }
-            const double tgt[6] = {
-                (rx*rec.e1[0] + ry*rec.e1[1] + rz*rec.e1[2]) / rec.h_len,
-                (rx*rec.e2[0] + ry*rec.e2[1] + rz*rec.e2[2]) / rec.h_len,
-                (rx*rec.e3[0] + ry*rec.e3[1] + rz*rec.e3[2]) / rec.h_len,
-                (rvx*rec.e1[0] + rvy*rec.e1[1] + rvz*rec.e1[2]) / sh.v_scale,
-                (rvx*rec.e2[0] + rvy*rec.e2[1] + rvz*rec.e2[2]) / sh.v_scale,
-                (rvx*rec.e3[0] + rvy*rec.e3[1] + rvz*rec.e3[2]) / sh.v_scale
-            };
-            if(has_ml) {
-                double pred[ML_DL_KIN_OUT] = {0.0};
-                dl_eval_mlp(cpar.data(), rec.feat, pred);
-                const double dx0 = tgt[0] - pred[0] * ML_DL_TGT_SCALE;
-                const double dx1 = tgt[1] - pred[1] * ML_DL_TGT_SCALE;
-                const double dx2 = tgt[2] - pred[2] * ML_DL_TGT_SCALE;
-                const double dv0 = tgt[3] - pred[3] * ML_DL_TGT_SCALE;
-                const double dv1 = tgt[4] - pred[4] * ML_DL_TGT_SCALE;
-                const double dv2 = tgt[5] - pred[5] * ML_DL_TGT_SCALE;
-                const double ex_m = sqrt(dx0*dx0 + dx1*dx1 + dx2*dx2);
-                const double ev_m = sqrt(dv0*dv0 + dv1*dv1 + dv2*dv2);
-                if(std::isfinite(ex_m) && std::isfinite(ev_m)) {
-                    loc_ex_m.push_back(ex_m);
-                    loc_ev_m.push_back(ev_m);
+                            std::vector<int> hit_pos, hit_slot;
+                            std::vector<DlGpuClosePod> hit_pods;
+                            try {
+                                for(int pos = 0; pos < n_uk; pos++) {
+                                    if(loc_mcnt[(size_t)pos] == 1 && glob_mcnt[(size_t)pos] == 1 && loc_mslot[(size_t)pos] >= 0) {
+                                        hit_pos.push_back(pos);
+                                        hit_slot.push_back(loc_mslot[(size_t)pos]);
+                                    }
+                                }
+                                hit_pods.assign(hit_slot.size(), DlGpuClosePod{});
+                            } catch(...) {ok_l = 0; hit_pos.clear(); hit_slot.clear(); hit_pods.clear();}
+                            const int n_hits = (int)hit_slot.size();
+                            if(ok_l && n_hits > 0) {
+                                if(dl_use_gpu()) {
+                                    const size_t need_p = (size_t)n_hits * (sizeof(int) + sizeof(DlGpuClosePod));
+                                    if(gizmo_device_has_room(need_p, 0.25)) {
+                                        const Kokkos::DefaultExecutionSpace ex{};
+                                        int *d_hi = (int *)gizmo_gpu_alloc_device((size_t)n_hits * sizeof(int), "ml_dl_sh_hi");
+                                        DlGpuClosePod *d_hp = (DlGpuClosePod *)gizmo_gpu_alloc_device((size_t)n_hits * sizeof(DlGpuClosePod), "ml_dl_sh_hp");
+                                        if(d_hi && d_hp) {
+                                            Kokkos::deep_copy(ex,
+                                                Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_hi, (size_t)n_hits),
+                                                Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(hit_slot.data(), (size_t)n_hits));
+                                            const struct particle_data *kp = P;
+                                            const struct gas_cell_data *kc = CellP;
+                                            const int n_p = NumPart, n_g = N_gas;
+                                            Kokkos::parallel_for("ml_dl_sh_hit_pack_gpu", Kokkos::RangePolicy<>(ex, 0, n_hits),
+                                                KOKKOS_LAMBDA(const int h) {
+                                                    d_hp[h] = dl_pack_close_pod_one(d_hi[h], n_p, n_g, kp, kc);
+                                                });
+                                            Kokkos::deep_copy(ex,
+                                                Kokkos::View<DlGpuClosePod*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(hit_pods.data(), (size_t)n_hits),
+                                                Kokkos::View<const DlGpuClosePod*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_hp, (size_t)n_hits));
+                                            ex.fence("ml_dl_sh_hp_d2h");
+                                        }
+                                        if(d_hi) {gizmo_gpu_free_device(d_hi);}
+                                        if(d_hp) {gizmo_gpu_free_device(d_hp);}
+                                    }
+                                } else {
+                                    for(int h = 0; h < n_hits; h++) {
+                                        hit_pods[(size_t)h] = dl_pack_close_pod_one(hit_slot[(size_t)h], NumPart, N_gas, P, CellP);
+                                    }
+                                }
+                            }
+                            std::vector<int> s_cnt((size_t)n_ranks, 0), s_disp((size_t)n_ranks, 0);
+                            std::vector<DlShRoutedPod> s_rp;
+                            try {
+                                for(int h = 0; h < n_hits; h++) {
+                                    const int dst = uniq_keys[(size_t)hit_pos[(size_t)h]].src_rank;
+                                    if(dst >= 0 && dst < n_ranks) {s_cnt[(size_t)dst]++;}
+                                }
+                                int stot = 0;
+                                for(int rk = 0; rk < n_ranks; rk++) {s_disp[(size_t)rk] = stot; stot += s_cnt[(size_t)rk];}
+                                s_rp.resize((size_t)stot);
+                                std::vector<int> cur = s_disp;
+                                for(int h = 0; h < n_hits; h++) {
+                                    const auto &uk = uniq_keys[(size_t)hit_pos[(size_t)h]];
+                                    if(uk.src_rank >= 0 && uk.src_rank < n_ranks) {
+                                        s_rp[(size_t)cur[(size_t)uk.src_rank]++] = {uk.src_q, hit_pods[(size_t)h]};
+                                    }
+                                }
+                            } catch(...) {ok_l = 0;}
+                            MPI_Allreduce(&ok_l, &ok_a, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                            if(ok_a) {
+                                std::vector<int> r_cnt((size_t)n_ranks, 0), r_disp((size_t)n_ranks, 0);
+                                MPI_Alltoall(s_cnt.data(), 1, MPI_INT, r_cnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+                                int rtot = 0;
+                                for(int rk = 0; rk < n_ranks; rk++) {r_disp[(size_t)rk] = rtot; rtot += r_cnt[(size_t)rk];}
+                                std::vector<DlShRoutedPod> r_rp;
+                                try {r_rp.resize((size_t)rtot);} catch(...) {ok_l = 0;}
+                                MPI_Allreduce(&ok_l, &ok_a, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                                if(ok_a) {
+                                    dl_alltoallv_pod(s_rp.empty() ? nullptr : s_rp.data(), s_cnt.data(), s_disp.data(),
+                                                     r_rp.empty() ? nullptr : r_rp.data(), r_cnt.data(), r_disp.data(),
+                                                     sizeof(DlShRoutedPod), MPI_COMM_WORLD);
+                                    for(const auto &rp : r_rp) {
+                                        if(rp.src_q >= 0 && rp.src_q < nsamp) {cpods[(size_t)rp.src_q] = rp.pod;}
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            bool fin_ok = true;
-            for(int d = 0; d < 6; d++) {if(!std::isfinite(tgt[d]) || fabs(tgt[d]) > 10.0) {fin_ok = false; break;}}
-            if(fin_ok && js.train_n_rows < 1024) {
-                for(int d = 0; d < ML_DL_KIN_IN; d++) {js.train_rows.push_back(rec.feat[d]);}
-                for(int d = 0; d < ML_DL_KIN_OUT; d++) {js.train_rows.push_back(tgt[d] / ML_DL_TGT_SCALE);}
-                js.train_rows.push_back(1.0);
-                js.train_n_rows++;
+
+            for(int q = 0; q < nsamp; q++) {
+                const DlSampleOpen &rec = sh.samples[(size_t)q];
+                const DlGpuClosePod &cp = cpods[(size_t)q];
+                if(!cp.valid || cp.id != rec.key.id || cp.id_child != rec.key.id_child ||
+                   cp.id_gen != rec.key.id_gen || cp.ptype != rec.ptype) {continue;}
+
+                /* Compare exact native pre-closing-kick (x1, v1) vs single coarse KDK step (x0 + vh_kdk*df_w, vh_kdk) */
+                double rx = cp.x1[0] - (rec.x0[0] + rec.vh_kdk[0] * sh.df_w);
+                double ry = cp.x1[1] - (rec.x0[1] + rec.vh_kdk[1] * sh.df_w);
+                double rz = cp.x1[2] - (rec.x0[2] + rec.vh_kdk[2] * sh.df_w);
+                dl_wrap_delta(rx, ry, rz);
+                /* Native v1 at before_closing_kick is missing 0.5*gk_loc*a1, while promoted step will add 0.5*gk_w*a1 */
+                const double gk_diff = 0.5 * (sh.gk_w - rec.dt_loc * ((sh.dt_phys > 0.0) ? (sh.gk_w / sh.dt_phys) : 1.0));
+                const double rvx = (cp.v1[0] - gk_diff * cp.a1[0]) - rec.vh_kdk[0];
+                const double rvy = (cp.v1[1] - gk_diff * cp.a1[1]) - rec.vh_kdk[1];
+                const double rvz = (cp.v1[2] - gk_diff * cp.a1[2]) - rec.vh_kdk[2];
+
+                const double ex_b = sqrt(rx*rx + ry*ry + rz*rz) / rec.h_len;
+                const double ev_b = sqrt(rvx*rvx + rvy*rvy + rvz*rvz) / sh.v_scale;
+                if(std::isfinite(ex_b) && std::isfinite(ev_b)) {
+                    loc_ex_b.push_back(ex_b);
+                    loc_ev_b.push_back(ev_b);
+                }
+                const double tgt[6] = {
+                    (rx*rec.e1[0] + ry*rec.e1[1] + rz*rec.e1[2]) / rec.h_len,
+                    (rx*rec.e2[0] + ry*rec.e2[1] + rz*rec.e2[2]) / rec.h_len,
+                    (rx*rec.e3[0] + ry*rec.e3[1] + rz*rec.e3[2]) / rec.h_len,
+                    (rvx*rec.e1[0] + rvy*rec.e1[1] + rvz*rec.e1[2]) / sh.v_scale,
+                    (rvx*rec.e2[0] + rvy*rec.e2[1] + rvz*rec.e2[2]) / sh.v_scale,
+                    (rvx*rec.e3[0] + rvy*rec.e3[1] + rvz*rec.e3[2]) / sh.v_scale
+                };
+                if(has_ml) {
+                    double pred[ML_DL_KIN_OUT] = {0.0};
+                    dl_eval_mlp(cpar.data(), rec.feat, pred);
+                    const double dx0 = tgt[0] - pred[0] * ML_DL_TGT_SCALE;
+                    const double dx1 = tgt[1] - pred[1] * ML_DL_TGT_SCALE;
+                    const double dx2 = tgt[2] - pred[2] * ML_DL_TGT_SCALE;
+                    const double dv0 = tgt[3] - pred[3] * ML_DL_TGT_SCALE;
+                    const double dv1 = tgt[4] - pred[4] * ML_DL_TGT_SCALE;
+                    const double dv2 = tgt[5] - pred[5] * ML_DL_TGT_SCALE;
+                    const double ex_m = sqrt(dx0*dx0 + dx1*dx1 + dx2*dx2);
+                    const double ev_m = sqrt(dv0*dv0 + dv1*dv1 + dv2*dv2);
+                    if(std::isfinite(ex_m) && std::isfinite(ev_m)) {
+                        loc_ex_m.push_back(ex_m);
+                        loc_ev_m.push_back(ev_m);
+                    }
+                }
+                bool fin_ok = true;
+                for(int d = 0; d < 6; d++) {if(!std::isfinite(tgt[d]) || fabs(tgt[d]) > 10.0) {fin_ok = false; break;}}
+                if(fin_ok && js.train_n_rows < 1024) {
+                    for(int d = 0; d < ML_DL_KIN_IN; d++) {js.train_rows.push_back(rec.feat[d]);}
+                    for(int d = 0; d < ML_DL_KIN_OUT; d++) {js.train_rows.push_back(tgt[d] / ML_DL_TGT_SCALE);}
+                    js.train_rows.push_back(1.0);
+                    js.train_n_rows++;
+                }
             }
         }
     }
     sh.samples.clear();
 
-    /* Collectively merge rank-invariant global 64-bin log-spaced error histograms via MPI_SUM */
-    int loc_n_b = (int)loc_ex_b.size(), glob_n_b = 0;
-    MPI_Allreduce(&loc_n_b, &glob_n_b, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    if(glob_n_b >= ML_DL_MIN_CERT_N) {
+    /* Collectively merge rank-invariant global 64-bin log-spaced error histograms via MPI_SUM;
+     * accumulate across consecutive small-N shadow windows until js.pend_n >= ML_DL_MIN_CERT_N. */
+    int loc_n[2] = {(int)loc_ex_b.size(), (int)loc_ex_m.size()};
+    int glob_n[2] = {0, 0};
+    MPI_Allreduce(loc_n, glob_n, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    if(glob_n[0] > 0) {
         int loc_h[4 * ML_DL_HIST_BINS] = {0}, glob_h[4 * ML_DL_HIST_BINS] = {0};
         for(double v : loc_ex_b) {dl_hist_add(loc_h + 0 * ML_DL_HIST_BINS, v);}
         for(double v : loc_ev_b) {dl_hist_add(loc_h + 1 * ML_DL_HIST_BINS, v);}
         for(double v : loc_ex_m) {dl_hist_add(loc_h + 2 * ML_DL_HIST_BINS, v);}
         for(double v : loc_ev_m) {dl_hist_add(loc_h + 3 * ML_DL_HIST_BINS, v);}
         MPI_Allreduce(loc_h, glob_h, 4 * ML_DL_HIST_BINS, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        for(int b = 0; b < 4 * ML_DL_HIST_BINS; b++) {js.pend_hist[b] += glob_h[b];}
+        js.pend_n    += glob_n[0];
+        js.pend_ml_n += glob_n[1];
+    }
+    if(js.pend_n >= ML_DL_MIN_CERT_N) {
         const double glob_p95[4] = {
-            dl_hist_quantile(glob_h + 0 * ML_DL_HIST_BINS, 0.95),
-            dl_hist_quantile(glob_h + 1 * ML_DL_HIST_BINS, 0.95),
-            dl_hist_quantile(glob_h + 2 * ML_DL_HIST_BINS, 0.95),
-            dl_hist_quantile(glob_h + 3 * ML_DL_HIST_BINS, 0.95)
+            dl_hist_quantile(js.pend_hist + 0 * ML_DL_HIST_BINS, 0.95),
+            dl_hist_quantile(js.pend_hist + 1 * ML_DL_HIST_BINS, 0.95),
+            dl_hist_quantile(js.pend_hist + 2 * ML_DL_HIST_BINS, 0.95),
+            dl_hist_quantile(js.pend_hist + 3 * ML_DL_HIST_BINS, 0.95)
         };
-        int has_ml_l = (has_ml && !loc_ex_m.empty()) ? 1 : 0, has_ml_any = 0;
-        MPI_Allreduce(&has_ml_l, &has_ml_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        const bool has_ml_cert = (js.pend_ml_n >= ML_DL_MIN_CERT_N);
+        for(int b = 0; b < 4 * ML_DL_HIST_BINS; b++) {js.pend_hist[b] = 0;}
+        js.pend_n    = 0;
+        js.pend_ml_n = 0;
 
         g_dl_ctx.stat_shadow_audits++;
         js.audit_wins++;
@@ -2266,7 +2573,7 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
         /* Only enable ML residual when uncorrected base error ALSO stays within OOD fallback bounds
          * (so any mid-window woken member never carries an uncertified blowup). */
         const bool base_within_ood = (glob_p95[0] <= ML_DL_OOD_P95_X && glob_p95[1] <= ML_DL_OOD_P95_V);
-        if(has_ml_any && base_within_ood) {
+        if(has_ml_cert && base_within_ood) {
             if(!js.last_had_ml) {js.audit_fail = 0; js.last_had_ml = 1;}
             js.last_ml_p95x = glob_p95[2];
             js.last_ml_p95v = glob_p95[3];
