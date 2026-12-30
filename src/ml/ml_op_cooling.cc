@@ -10,6 +10,7 @@
 #include <Kokkos_Core.hpp>
 #include <mpi.h>
 #include "../declarations/gpu_all_mirror.h"
+#include "../declarations/gpu_dispatch_templates.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../core/gizmo_fatal.h"
@@ -385,7 +386,7 @@ struct MlCoolNormBox {
     double   ctx_half[ML_COOL_CTX_DIM];
     double   y_scale[ML_COOL_OUT_DIM]; /* empirical target RMS standardization (1.0 when unscaled) */
     double   dxi_asinh_scale;          /* > 0 => dxi encoded as asinh(dxi / scale) / y_scale[0] */
-    double   dne_asinh_scale;          /* < 0 => log-ratio log((ne1+flr)/(ne0+flr))/y_scale[1] (flr=-scale); > 0 => asinh(dne/scale)/y_scale[1]; == 0 => linear */
+    double   dne_asinh_scale;          /* < 0 => asinh(clamp(log((ne1+flr)/(ne0+flr)),-16,16)/0.01)/y_scale[1] (flr=-scale); > 0 => asinh(dne/scale)/y_scale[1]; == 0 => linear */
     double   hi_floor;                 /* fixed 1e-10 log-HI regularization floor */
     int      hi_log_mode;              /* 1 = yout[2] predicts unclipped d_log((HI + hi_floor)/(HI0 + hi_floor)) */
     double   ood_box;
@@ -428,8 +429,9 @@ static double cool_ne_cap(int i, const struct particle_data *kp)
 }
 
 /* Scale-free Ne change codec:
- *  - dne_asinh_scale < 0: log-ratio log((ne1 + flr)/(ne0 + flr)) / ys1 with flr = -dne_asinh_scale
- *    (uniform relative resolution from Ne ~ 1e-4 cold molecular clouds to Ne ~ 1.16 ionized gas!)
+ *  - dne_asinh_scale < 0: compressed log-ratio asinh(clamp(log((ne1+flr)/(ne0+flr)), -16, 16) / 0.01) / ys1
+ *    with flr = -dne_asinh_scale (uniform 1% relative scale from Ne ~ 1e-4 cold molecular clouds to
+ *    Ne ~ 1.16 ionized gas without letting large ionization jumps inflate y_scale[1]!)
  *  - dne_asinh_scale > 0: symmetric asinh((ne1 - ne0) / s) / ys1
  *  - dne_asinh_scale == 0: linear (ne1 - ne0) / ys1 */
 KOKKOS_INLINE_FUNCTION
@@ -442,7 +444,7 @@ static double cool_encode_dne(double ne0, double ne1, const MlCoolNormBox &box)
         const double n1  = (ne1 > 0.0) ? ne1 : 0.0;
         const double lr  = log((n1 + flr) / (n0 + flr));
         const double lrc = (lr > 16.0) ? 16.0 : ((lr < -16.0) ? -16.0 : lr);
-        return lrc / ys1;
+        return asinh(lrc / 0.01) / ys1;
     }
     const double dne = ne1 - ne0;
     if(box.dne_asinh_scale > 0.0) {
@@ -457,10 +459,12 @@ static double cool_decode_dne(double y1_raw, double ne0, const MlCoolNormBox &bo
     const double ys1 = (box.y_scale[1] > 0.0) ? box.y_scale[1] : 1.0;
     const double z = y1_raw * ys1;
     if(box.dne_asinh_scale < 0.0) {
-        const double flr = -box.dne_asinh_scale;
-        const double n0  = (ne0 > 0.0) ? ne0 : 0.0;
-        const double zc  = (z > 16.0) ? 16.0 : ((z < -16.0) ? -16.0 : z);
-        return (n0 + flr) * expm1(zc);
+        const double flr   = -box.dne_asinh_scale;
+        const double n0    = (ne0 > 0.0) ? ne0 : 0.0;
+        const double zc    = (z > 8.1) ? 8.1 : ((z < -8.1) ? -8.1 : z); /* asinh(16/0.01) = 8.071 */
+        const double dlog  = 0.01 * sinh(zc);
+        const double dlogc = (dlog > 16.0) ? 16.0 : ((dlog < -16.0) ? -16.0 : dlog);
+        return (n0 + flr) * expm1(dlogc);
     }
     if(box.dne_asinh_scale > 0.0) {
         const double zc = (z > 8.0) ? 8.0 : ((z < -8.0) ? -8.0 : z);
@@ -2423,7 +2427,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
         const double n0_cl  = std::max(0.0, r.ne0);
         const double n1_cl  = std::max(0.0, r.ne1);
         const double v_enc1 = (box.dne_asinh_scale < 0.0)
-                            ? std::max(-16.0, std::min(16.0, log((n1_cl - box.dne_asinh_scale) / (n0_cl - box.dne_asinh_scale))))
+                            ? asinh(std::max(-16.0, std::min(16.0, log((n1_cl - box.dne_asinh_scale) / (n0_cl - box.dne_asinh_scale)))) / 0.01)
                             : ((box.dne_asinh_scale > 0.0) ? asinh((n1_cl - n0_cl) / box.dne_asinh_scale) : (n1_cl - n0_cl));
         const double hi0_cl = std::max(0.0, std::min(1.0, r.hi0));
         const double hi1_cl = std::max(0.0, std::min(1.0, r.hi1));
@@ -4911,8 +4915,14 @@ static bool rtchem_drain_inflight_sync(const char *tag, bool fatal_on_fail)
         g_rtchem_ctx.cap_inflight_tgen      = 0ULL;
         return true;
     }
+    const bool newly_quarantined = !g_rtchem_ctx.cap_dma_quarantined;
     g_rtchem_ctx.cap_ev_recorded     = false;
     g_rtchem_ctx.cap_dma_quarantined = true;
+    if(newly_quarantined && ThisTask == 0 && !fatal_on_fail) {
+        printf("ML_OP_RTCHEM warning: capture drain failed (%s); quarantining live GPU capture until reset.\n",
+               tag ? tag : "drain");
+        fflush(stdout);
+    }
     if(fatal_on_fail) {
         gizmo_fatal_hard_exit_reviewed(
             90009003,
@@ -5763,6 +5773,10 @@ bool ml_op_rtchem_live_capture_begin_device(const int *d_indices, int n_active)
 
 void ml_op_rtchem_live_capture_end_device(void)
 {
+    /* NOTE: Caller (src/radiation/rt_chem.cc:325->339) follows this call with the fenced
+     * gizmo_gpu_free_device(indices), which orders the queued kernel's reads of global P/CellP
+     * against subsequent host writes to CellP. Do not switch that caller free to unfenced
+     * without adding an explicit fence or staging copy here. */
     const int n_take = g_rtchem_ctx.d_cap_pending_n;
     g_rtchem_ctx.d_cap_pending_n = 0;
     if(n_take <= 0 || g_rtchem_ctx.cap_inflight_n > 0 ||

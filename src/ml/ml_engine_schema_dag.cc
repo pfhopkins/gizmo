@@ -2418,14 +2418,19 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                                     yp_p = g.asinh_s * ::sinh(zp);
                                     yt_p = g.asinh_s * ::sinh(zt);
                                 } else if(g.asinh_s < 0.0 && g.level_in_col >= 0) {
-                                    /* Scale-free log-ratio decode (flr = -g.asinh_s): d = (lvl0 + flr) * expm1(z) */
-                                    const double flr  = -g.asinh_s;
-                                    const double lv0  = row[g.level_in_col] * g.level_in_half + g.level_in_mid;
-                                    const double base = ((lv0 > 0.0) ? lv0 : 0.0) + flr;
-                                    const double zp   = (yp_p > 16.0) ? 16.0 : ((yp_p < -16.0) ? -16.0 : yp_p);
-                                    const double zt   = (yt_p > 16.0) ? 16.0 : ((yt_p < -16.0) ? -16.0 : yt_p);
-                                    yp_p = base * ::expm1(zp);
-                                    yt_p = base * ::expm1(zt);
+                                    /* Scale-free compressed log-ratio decode (flr = -g.asinh_s):
+                                     * dlog = 0.01 * sinh(clamp(z, -8.1, 8.1)); d = (lvl0 + flr) * expm1(clamp(dlog, -16, 16)) */
+                                    const double flr   = -g.asinh_s;
+                                    const double lv0   = row[g.level_in_col] * g.level_in_half + g.level_in_mid;
+                                    const double base  = ((lv0 > 0.0) ? lv0 : 0.0) + flr;
+                                    const double zp    = (yp_p > 8.1) ? 8.1 : ((yp_p < -8.1) ? -8.1 : yp_p);
+                                    const double zt    = (yt_p > 8.1) ? 8.1 : ((yt_p < -8.1) ? -8.1 : yt_p);
+                                    const double dlp   = 0.01 * ::sinh(zp);
+                                    const double dlt   = 0.01 * ::sinh(zt);
+                                    const double dlpc  = (dlp > 16.0) ? 16.0 : ((dlp < -16.0) ? -16.0 : dlp);
+                                    const double dltc  = (dlt > 16.0) ? 16.0 : ((dlt < -16.0) ? -16.0 : dlt);
+                                    yp_p = base * ::expm1(dlpc);
+                                    yt_p = base * ::expm1(dltc);
                                 }
                                 const double d  = yp_p - yt_p;
                                 const double ad = ::fabs(d);
