@@ -2115,10 +2115,23 @@ template <> struct reduction_identity<mechfb_eventrate_detail::SelectSummary> {
 };
 }
 
+static inline unsigned int mechfb_candidate_type_mask(void)
+{
+#if defined(SINGLE_STAR_SINK_DYNAMICS)
+#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+    return galsf_stellar_candidate_type_mask(All.ComovingIntegrationOn) | (1u << 5);
+#else
+    return ~1u;
+#endif
+#else
+    return galsf_stellar_candidate_type_mask(All.ComovingIntegrationOn);
+#endif
+}
+
 int mechfb_eventrates_device(double diag[6], long *bad_age_bins, int *any_event_out)
 {
     if (any_event_out) {*any_event_out = 1;}
-    if (!gizmo_controlled_stop_local_reason() && step_active_nongas_count_est() == 0) {
+    if (!gizmo_controlled_stop_local_reason() && !step_active_has_any_type(mechfb_candidate_type_mask())) {
         for (int q = 0; q < 6; ++q) {diag[q] = 0.0;}
         if (bad_age_bins) {*bad_age_bins = 0;}
         if (any_event_out) {*any_event_out = 0;}
@@ -2238,7 +2251,7 @@ int mechfb_filter_event_candidates_device(int **selected_out, int *num_selected_
     if (selected_out) {*selected_out = nullptr;}
     if (num_selected_out) {*num_selected_out = 0;}
     if (!selected_out || !num_selected_out) {return 0;}
-    if (!gizmo_controlled_stop_local_reason() && step_active_nongas_count_est() == 0) {
+    if (!gizmo_controlled_stop_local_reason() && !step_active_has_any_type(mechfb_candidate_type_mask())) {
         return 1;
     }
     using namespace mechfb_eventrate_detail;
@@ -2328,7 +2341,7 @@ int mechfb_filter_event_candidates_device(int **selected_out, int *num_selected_
 int mechfb_select_active_device_will_admit(int n_act)
 {
     if (gizmo_controlled_stop_local_reason()) {return 0;}
-    if (step_active_nongas_count_est() == 0) {return 1;}
+    if (!step_active_has_any_type(mechfb_candidate_type_mask())) {return 1;}
 #if !(defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION))
     if (gizmo_gpu_is_host_backend() || !gizmo_particle_storage_device_reads_in_place() || !P) {return 0;}
     if (n_act <= 0) {return 1;}
@@ -2350,7 +2363,7 @@ int mechfb_select_active_device(int **selected_out, int *num_selected_out,
     if (selected_out) {*selected_out = nullptr;}
     if (num_selected_out) {*num_selected_out = 0;}
     for (int m = 0; m < 6; ++m) {mode_loc[m] = 0;}
-    if (!gizmo_controlled_stop_local_reason() && step_active_nongas_count_est() == 0) {
+    if (!gizmo_controlled_stop_local_reason() && !step_active_has_any_type(mechfb_candidate_type_mask())) {
         return 1;
     }
 #if !(defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION))

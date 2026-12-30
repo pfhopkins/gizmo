@@ -271,6 +271,8 @@ static struct {
     int count;
     uint64_t order;
     bool sorted_on_device;
+    bool gpu_sorted;
+    bool any_reordered;
 } g_transport_rows = {};
 
 static int64_t g_level_class_pair_end[16] = {};
@@ -604,7 +606,7 @@ int transport_subcycle_keep_topology(void)
     }
     if(deferred) {
         g_transport_rows = {gizmo_hydro_corridor_take_transport_row_reserve(), active_bytes,
-                            dev.d_active, gizmo_sym_num_active, row_order, false};
+                            dev.d_active, gizmo_sym_num_active, row_order, false, false, false};
         ++g_transport_device_keeps;
     } else if(heap_copy_needed) {
         memcpy(active_heap, gizmo_sym_active_indices, active_bytes);
@@ -1335,7 +1337,7 @@ void transport_subcycle_prepare_topology(void)
             static uint64_t g_fresh_row_order = (1ULL << 62);
             g_transport_rows = {fresh_deferred, (size_t)gizmo_sym_num_active * sizeof(int),
                                 gizmo_sym_neighbor_list_device.d_active, gizmo_sym_num_active,
-                                ++g_fresh_row_order, false};
+                                ++g_fresh_row_order, false, false, false};
         }
         g_tsub_reuse_diag.fresh += timediff(fresh_t0, my_second());
         /* Rank-uniform collective drain of defer_forward_stop_poll before transport_level_assign():
@@ -2299,6 +2301,8 @@ static void transport_substep_rebuild_topology(void)
     g_tsub_tdt_precomputed_in_restore = 0;
 #endif
     g_transport_pair_starts.clear();
+    g_transport_rows.gpu_sorted = false;
+    g_transport_rows.any_reordered = true;
 #if defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
     transport_subcycle_gpu_finish_setup();
 #endif
@@ -2718,6 +2722,8 @@ static void transport_level_assign(void)
     const int tdt_precomputed = g_tsub_tdt_precomputed_in_restore;
     g_tsub_tdt_precomputed_in_restore = 0;
     transport_level_clear_strides();
+    g_transport_rows.gpu_sorted = false;
+    g_transport_rows.any_reordered = false;
     g_level_rows.n_classes = 0; g_level_round_step = 1;
     if(!gizmo_sym_any_active_global) {return;}   /* no active gas anywhere (the same on every rank) */
     const int n_rows = gizmo_sym_num_active;
@@ -3335,6 +3341,7 @@ static void transport_level_assign(void)
         g_level_class_pair_end_valid = false;
         const double sort_start = my_second();
         if((class_mask & (class_mask - 1u)) != 0u && !rows_sorted) {
+            g_transport_rows.any_reordered = true;
             const bool sort_device_only = device_schedule_only && gpu_levels && keep_gpu_csr && !gizmo_sym_active_indices;
             bool sorted_device = false;
             if(sort_device_only) {
@@ -3344,12 +3351,16 @@ static void transport_level_assign(void)
                     g_level_class_pair_end_valid = true;
                     g_transport_rows.device_rows = transport_level_gpu_sorted_active();
                     g_transport_rows.sorted_on_device = true;
+                    g_transport_rows.gpu_sorted = true;
                 }
             } else if(gpu_levels && keep_gpu_csr && !g_transport_pair_starts.empty()) {
                 sorted_device = transport_level_gpu_sort_rows(class_counts, n_classes, gizmo_sym_active_indices,
                                                               gizmo_sym_csr_offsets(), g_transport_pair_starts.data(),
                                                               g_level_class_pair_end);
-                if(sorted_device) {g_level_class_pair_end_valid = true;}
+                if(sorted_device) {
+                    g_level_class_pair_end_valid = true;
+                    g_transport_rows.gpu_sorted = true;
+                }
             }
             if(!sorted_device) {
                 bool fb_ready = materialize_host_strides_from_gpu();
@@ -4069,8 +4080,13 @@ void transport_subcycle_kick(int transport_sub)
 #if defined(RADTRANSFER) && (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE))
             if(n_act > 0 && host_walk_shadow_is_populated()) {
                 const int *d_shadow_act = nullptr;
-                if(g_transport_rows.sorted_on_device) {
+                if(g_transport_rows.sorted_on_device || g_transport_rows.gpu_sorted) {
                     d_shadow_act = transport_level_gpu_sorted_active();
+                } else if(!g_transport_rows.any_reordered
+                          && gizmo_sym_neighbor_list_device.d_active
+                          && gizmo_sym_neighbor_list_device.num_active == gizmo_sym_num_active
+                          && n_act <= gizmo_sym_num_active) {
+                    d_shadow_act = gizmo_sym_neighbor_list_device.d_active;
                 } else if(gizmo_sym_neighbor_list_device.d_active
                           && gizmo_sym_neighbor_list_device.num_active == n_act
                           && gizmo_sym_num_active == n_act) {

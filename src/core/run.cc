@@ -1346,9 +1346,11 @@ void calculate_non_standard_physics(void)
         if(!sink_stop_polled)
         {
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
-            step_materialize_active();
-            for(int i : ActiveParticleList) {
-                if(fire_sn_spawn_ready(i)) {Max_Unspawned_MassUnits_fromSink = DMAX(Max_Unspawned_MassUnits_fromSink, 2.); break;}
+            if(step_active_has_any_type(1u << 4)) {
+                step_materialize_active();
+                for(int i : ActiveParticleList) {
+                    if(fire_sn_spawn_ready(i)) {Max_Unspawned_MassUnits_fromSink = DMAX(Max_Unspawned_MassUnits_fromSink, 2.); break;}
+                }
             }
 #endif
             gizmo_stop_poll_local_drains();

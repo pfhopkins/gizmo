@@ -1132,6 +1132,9 @@ struct DriftReceipt {
     particle_arena::LayoutStamp layout{};
     int zero_mass = -1;
     bool tb_valid = false;
+    unsigned int active_type_mask = ~0u;
+    bool type_mask_valid = false;
+    bool type_mask_mutated = false;
 #ifdef TRANSPORT_SUBCYCLE
     double min_transport = MAX_REAL_NUMBER;
     double max_hydro = 0.0;
@@ -1145,6 +1148,7 @@ struct DriftReceipt {
 struct StepDriftSummary {
     int outside;
     int zero_mass;
+    unsigned int active_type_mask;
 #ifdef TRANSPORT_SUBCYCLE
     double min_transport;
     double max_hydro;
@@ -1153,6 +1157,7 @@ struct StepDriftSummary {
     {
         outside = 0;
         zero_mass = 0;
+        active_type_mask = 0u;
 #ifdef TRANSPORT_SUBCYCLE
         min_transport = MAX_REAL_NUMBER;
         max_hydro = 0.0;
@@ -1162,6 +1167,7 @@ struct StepDriftSummary {
     {
         outside += rhs.outside;
         zero_mass += rhs.zero_mass;
+        active_type_mask |= rhs.active_type_mask;
 #ifdef TRANSPORT_SUBCYCLE
         if(rhs.min_transport < min_transport) {min_transport = rhs.min_transport;}
         if(rhs.max_hydro > max_hydro) {max_hydro = rhs.max_hydro;}
@@ -2047,6 +2053,26 @@ void step_invalidate_active()
     active_drifted_current = false;
 }
 
+void step_note_active_type_mutation(void)
+{
+    drift_receipt.type_mask_mutated = true;
+}
+
+bool step_active_has_any_type(unsigned int type_mask)
+{
+    if(type_mask == 0u) {return false;}
+    if((type_mask & 1u) == 0u && step_active_nongas_count_est() == 0) {return false;}
+    const auto lay = particle_arena::layout_stamp();
+    if(active_on_device && active_drifted_current
+       && drift_receipt.type_mask_valid && !drift_receipt.type_mask_mutated
+       && drift_receipt.matches(All.Ti_Current, All.NumCurrentTiStep, lay)
+       && active_drifted_time == All.Ti_Current && active_drifted_step == All.NumCurrentTiStep
+       && active_drifted_layout.generation == lay.generation) {
+        return (drift_receipt.active_type_mask & type_mask) != 0u;
+    }
+    return true;
+}
+
 static StepActiveDeviceView step_native_active_view()
 {
     const StepActiveResidency residency = step_discrete_particle_storage()
@@ -2500,6 +2526,9 @@ bool step_drift_candidates(integertime time)
             drift_receipt.layout = particle_arena::layout_stamp();
             drift_receipt.zero_mass = 0;
             drift_receipt.tb_valid = true;
+            drift_receipt.active_type_mask = 0u;
+            drift_receipt.type_mask_valid = true;
+            drift_receipt.type_mask_mutated = false;
 #ifdef TRANSPORT_SUBCYCLE
             drift_receipt.min_transport = MAX_REAL_NUMBER;
             drift_receipt.max_hydro = 0.0;
@@ -2563,15 +2592,18 @@ bool step_drift_candidates(integertime time)
             step_drift_one(i, time, p, cell, tables, eos, targets, x, y, z, len, acc.outside);
             if(!(p[i].Mass > 0)) {
                 ++acc.zero_mass;
-            }
+            } else {
+                const int tp = p[i].Type;
+                acc.active_type_mask |= (tp >= 0 && tp < 31) ? (1u << tp) : (1u << 31);
 #ifdef TRANSPORT_SUBCYCLE
-            else if(p[i].Type == 0) {
-                const double hydro_dt = get_particle_timestep_in_physical(i, p);
-                const double transport_dt = cell[i].Transport_Dt_Subcycle;
-                if(hydro_dt > acc.max_hydro) {acc.max_hydro = hydro_dt;}
-                if(transport_dt > 0 && transport_dt < acc.min_transport) {acc.min_transport = transport_dt;}
-            }
+                if(tp == 0) {
+                    const double hydro_dt = get_particle_timestep_in_physical(i, p);
+                    const double transport_dt = cell[i].Transport_Dt_Subcycle;
+                    if(hydro_dt > acc.max_hydro) {acc.max_hydro = hydro_dt;}
+                    if(transport_dt > 0 && transport_dt < acc.min_transport) {acc.min_transport = transport_dt;}
+                }
 #endif
+            }
         }, StepDriftSummaryReducer(DriftResult(step_drift_summary_dev)));
     } else if(bin_rows) {
         // Deferred gather over rows with deleted entries: the scan compacts the candidates in bin
@@ -2590,6 +2622,12 @@ bool step_drift_candidates(integertime time)
                 if(moved_out) {Kokkos::atomic_add(&summary->outside, moved_out);}
                 if(!(p[i].Mass > 0)) {
                     Kokkos::atomic_add(&summary->zero_mass, 1);
+                } else {
+                    const int tp = p[i].Type;
+                    const unsigned int tbit = (tp >= 0 && tp < 31) ? (1u << tp) : (1u << 31);
+                    if((Kokkos::atomic_load(&summary->active_type_mask) & tbit) == 0u) {
+                        Kokkos::atomic_fetch_or(&summary->active_type_mask, tbit);
+                    }
                 }
             }
             ++sum;
@@ -2623,15 +2661,18 @@ bool step_drift_candidates(integertime time)
             step_drift_one(i, time, p, cell, tables, eos, targets, x, y, z, len, acc.outside);
             if(!(p[i].Mass > 0)) {
                 ++acc.zero_mass;
-            }
+            } else {
+                const int tp = p[i].Type;
+                acc.active_type_mask |= (tp >= 0 && tp < 31) ? (1u << tp) : (1u << 31);
 #ifdef TRANSPORT_SUBCYCLE
-            else if(p[i].Type == 0) {
-                const double hydro_dt = get_particle_timestep_in_physical(i, p);
-                const double transport_dt = cell[i].Transport_Dt_Subcycle;
-                if(hydro_dt > acc.max_hydro) {acc.max_hydro = hydro_dt;}
-                if(transport_dt > 0 && transport_dt < acc.min_transport) {acc.min_transport = transport_dt;}
-            }
+                if(tp == 0) {
+                    const double hydro_dt = get_particle_timestep_in_physical(i, p);
+                    const double transport_dt = cell[i].Transport_Dt_Subcycle;
+                    if(hydro_dt > acc.max_hydro) {acc.max_hydro = hydro_dt;}
+                    if(transport_dt > 0 && transport_dt < acc.min_transport) {acc.min_transport = transport_dt;}
+                }
 #endif
+            }
         }, StepDriftSummaryReducer(DriftResult(step_drift_summary_dev)));
     }
     const char *completion_site = "step_drift_candidates";
@@ -2680,6 +2721,9 @@ bool step_drift_candidates(integertime time)
         drift_receipt.step = All.NumCurrentTiStep;
         drift_receipt.layout = particle_arena::layout_stamp();
         drift_receipt.zero_mass = step_drift_summary_pin->zero_mass;
+        drift_receipt.active_type_mask = step_drift_summary_pin->active_type_mask;
+        drift_receipt.type_mask_valid = true;
+        drift_receipt.type_mask_mutated = false;
         const bool direct_reduce = (bin_rows == count || bin_rows == 0);
         drift_receipt.tb_valid = direct_reduce || compacted_tb_reduced;
 #ifdef TRANSPORT_SUBCYCLE

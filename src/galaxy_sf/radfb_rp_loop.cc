@@ -69,7 +69,9 @@ void release_hii_candidate_scratch()
 
 bool borrow_device_star_candidates_impl(const int *&selected, size_t &count, bool include_sinks)
 {
-    if(!gizmo_controlled_stop_local_reason() && step_active_nongas_count_est() == 0) {
+    const unsigned int want_mask = galsf_stellar_candidate_type_mask(All.ComovingIntegrationOn)
+                                 | (include_sinks ? (1u << 5) : 0u);
+    if(!gizmo_controlled_stop_local_reason() && !step_active_has_any_type(want_mask)) {
         selected = nullptr;
         count = 0;
         return true;

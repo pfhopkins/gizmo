@@ -3084,7 +3084,8 @@ KOKKOS_INLINE_FUNCTION int rt_source_cand_eligible(int i, const particle_data *p
 bool gpu_rt_source_candidates(std::vector<int> &candidates)
 {
     candidates.clear();
-    if(!gizmo_controlled_stop_local_reason() && step_active_nongas_count_est() == 0) {
+    if(!gizmo_controlled_stop_local_reason()
+       && !step_active_has_any_type(((unsigned int)(RT_SOURCES)) & ~1u)) {
         return true;
     }
     if(gizmo_gpu_is_host_backend() || !gizmo_particle_storage_device_reads_in_place() || !P) {return false;}

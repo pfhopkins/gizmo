@@ -209,6 +209,8 @@ bool step_apply_excision_nuclear_zoom_device(void);
 #endif
 void step_materialize_active();
 void step_invalidate_active();
+bool step_active_has_any_type(unsigned int type_mask);
+void step_note_active_type_mutation(void);
 int step_active_iteration_count();
 bool step_discrete_particle_storage();
 bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity, bool &drained);
@@ -435,13 +437,19 @@ GIZMO_GPU_FUNCTION static inline MyIDType gizmo_claim_token(int owner_task, int 
     return (MyIDType)1 + (((MyIDType)(unsigned int)owner_task << 32) | (MyIDType)(unsigned int)owner_slot);
 }
 
+GIZMO_GPU_FUNCTION static inline unsigned int galsf_stellar_candidate_type_mask(int comoving_on)
+{
+    unsigned int mask = (1u << 4);
+#if !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) && !defined(GRAIN_FLUID)
+    if(comoving_on == 0) {mask |= (1u << 2) | (1u << 3);}
+#endif
+    return mask;
+}
+
 GIZMO_GPU_FUNCTION static inline int is_galsf_stellar_candidate_type(int type, int comoving_on)
 {
-    if(type == 4) {return 1;}
-#if !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) && !defined(GRAIN_FLUID)
-    if(comoving_on == 0 && (type == 2 || type == 3)) {return 1;}
-#endif
-    return 0;
+    return (type >= 0 && type < 32
+            && ((galsf_stellar_candidate_type_mask(comoving_on) >> (unsigned int)type) & 1u) != 0u) ? 1 : 0;
 }
 /* velocity_gradient_norm is now a member function of gas_cell_data — use cell[i].velocity_gradient_norm() */
 

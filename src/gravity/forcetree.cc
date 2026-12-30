@@ -2849,6 +2849,7 @@ void force_flag_localnodes(void)
 
 void force_tree_note_type_presence(int particle)
 {
+    step_note_active_type_mutation();
     host_walk_shadow_update_particle(particle);
     /* A type change moves the particle into or out of a kept neighbour index's pool.  Becoming gas (a grain
      * promoted) is a member the gas index does not hold, so it is rebuilt on next use; leaving gas (a star

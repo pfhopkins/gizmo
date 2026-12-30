@@ -111,10 +111,12 @@ void determine_where_SNe_occur(void)
             (!gizmo_controlled_stop_local_reason()
              && mechfb_filter_event_candidates_device(&gpu_ev_cands, &gpu_n_ev_cands) != 0);
         if(used_gpu_ev_filter) {
-            gpu_finish_second_halfstep_kick();
+            if(gpu_n_ev_cands > 0) {
+                gpu_finish_second_halfstep_kick();
 #if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
-            selfshield_finish_async();
+                selfshield_finish_async();
 #endif
+            }
         } else {
             step_materialize_active();
         }
