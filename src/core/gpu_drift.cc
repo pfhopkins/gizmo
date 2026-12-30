@@ -2493,6 +2493,7 @@ bool step_drift_candidates(integertime time)
     if(!collect_step_candidates(time, &rows)) {return false;}
     const int count = next_drift.count;
     if(!count) {
+        gpu_top_bounds_drain_async();
         if(!gizmo_controlled_stop_local_reason()) {
             drift_receipt.time = time;
             drift_receipt.step = All.NumCurrentTiStep;
@@ -2661,6 +2662,7 @@ bool step_drift_candidates(integertime time)
     const bool shadow_enqueued = host_walk_shadow_enqueue_device_indices(ids, count);
     OTH_CONTROL_SITE(StepDriftFence);
     drift_exec.fence("step_drift_candidates");
+    gpu_top_bounds_drain_async_ex(/*already_fenced=*/true);
     const bool drift_err = gizmo_gpu_check_last_error(completion_site, count) != 0;
     if(drift_err) {
         gizmo_request_controlled_stop(7726, "resident drift or shadow publication failed",
@@ -2753,7 +2755,7 @@ struct KickTimeBinActiveCopy {
 
 namespace {
 
-StepIndices wake_blocks, woken_ids, wake_candidates, wake_pending;
+StepIndices wake_blocks, woken_ids, wake_candidates, wake_pending, wake_block_counts;
 std::vector<int> woken_host_ids;
 int wake_count = 0;
 
@@ -2955,6 +2957,7 @@ void step_release_wakeups()
     woken_ids.release();
     wake_candidates.release();
     wake_pending.release();
+    wake_block_counts.release();
     std::vector<int>().swap(woken_host_ids);
     if(wake_summary) {gizmo_gpu_free_shared(wake_summary); wake_summary = nullptr;}
 }
@@ -3023,6 +3026,7 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
     const int max_moved = std::min(NumPart, lanes);
     if(!wake_blocks.reserve(blocks_count, "step_wake_blocks") ||
        !wake_pending.reserve(blocks_count, "step_wake_pending") ||
+       !wake_block_counts.reserve(blocks_count, "step_wake_block_counts") ||
        !wake_candidates.reserve(lanes, "step_wake_candidates") ||
        !woken_ids.reserve(max_moved, "step_woken_ids") ||
        (!host_bins && !reserve_bin_partition(max_moved))) {return false;}
@@ -3044,6 +3048,7 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
     const int nlocal = NumPart;
     auto *blocks = wake_blocks.ids;
     auto *pending = wake_pending.ids;
+    auto *block_counts = wake_block_counts.ids;
 
     GIZMO_GPU_ENSURE_ALL_FRESH();
     DriftKickTableView tables;
@@ -3051,27 +3056,30 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
     const EosTableView eos = eos_tables_view();
     using DevBlocks = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     const Kokkos::DefaultExecutionSpace wake_exec;
-    const bool small_wake_sort = (blocks_count <= 32 && !gizmo_gpu_default_space_is_host());
+    const bool small_wake_fused = (blocks_count <= 32 && !gizmo_gpu_default_space_is_host());
     try {
-        if(small_wake_sort) {
-            /* Stream-ordered 1-launch snapshot + insertion sort + pending zero (eliminates Kokkos::sort
-             * internal fence and separate clear_pending launch for <=32 dirty blocks). */
-            Kokkos::parallel_for("step_snapshot_sort_wake_blocks", Kokkos::RangePolicy<>(wake_exec, 0, 1),
-                KOKKOS_LAMBDA(int) {
-                    for(int k = 0; k < blocks_count; ++k) {
-                        blocks[k] = dirty.queue[k + 2];
-                        pending[k] = 0;
-                    }
-                    for(int i = 1; i < blocks_count; ++i) {
-                        const int key = blocks[i];
-                        int j = i - 1;
-                        while(j >= 0 && blocks[j] > key) {
-                            blocks[j + 1] = blocks[j];
-                            --j;
+        if(small_wake_fused) {
+            if(blocks_count > 1) {
+                /* Stream-ordered 1-launch snapshot + insertion sort + pending zero (eliminates Kokkos::sort
+                 * internal fence and separate clear_pending launch for 2..32 dirty blocks; blocks_count==1
+                 * snapshots inline inside step_wake_commit_small). */
+                Kokkos::parallel_for("step_snapshot_sort_wake_blocks", Kokkos::RangePolicy<>(wake_exec, 0, 1),
+                    KOKKOS_LAMBDA(int) {
+                        for(int k = 0; k < blocks_count; ++k) {
+                            blocks[k] = dirty.queue[k + 2];
+                            pending[k] = 0;
                         }
-                        blocks[j + 1] = key;
-                    }
-                });
+                        for(int i = 1; i < blocks_count; ++i) {
+                            const int key = blocks[i];
+                            int j = i - 1;
+                            while(j >= 0 && blocks[j] > key) {
+                                blocks[j + 1] = blocks[j];
+                                --j;
+                            }
+                            blocks[j + 1] = key;
+                        }
+                    });
+            }
         } else {
             Kokkos::parallel_for("step_snapshot_wake_blocks", Kokkos::RangePolicy<>(wake_exec, 0, blocks_count), KOKKOS_LAMBDA(int k) {
                 blocks[k] = dirty.queue[k + 2];
@@ -3097,50 +3105,193 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
     auto *cell = phase.cell;
     bool shadow_enqueued = false;
     try {
+        if(small_wake_fused) {
+            /* 2-launch grid-wide TeamPolicy small-block wakeup path (<=32 dirty blocks):
+             *   1) step_wake_commit_small: 1 workgroup per dirty block processes all 4096 lanes in
+             *      parallel chunks of team_size (<=64, dynamically queried via team_size_max),
+             *      compacting moved lanes in deterministic ascending lane order into
+             *      moved[k*4096 .. k*4096+cnt-1] without touching non-moved global slots.
+             *   2) step_wake_finalize_small: 1 workgroup requeues pending blocks (honoring
+             *      capacity_blocks & duplicate skip), prefix-sums block_counts[], copies moved
+             *      slices in parallel into output[], sets summary->moved_count, and runs
+             *      append_woken_bins() when admitted. Eliminates 2 parallel_scans + wake_append. */
 #ifdef KOKKOS_ENABLE_HIP
-        using WakePolicy = Kokkos::RangePolicy<Kokkos::LaunchBounds<64, 1>>;
+            using WakeTeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>;
 #else
-        using WakePolicy = Kokkos::RangePolicy<>;
+            using WakeTeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
 #endif
-        if(!small_wake_sort) {
+            using WakeTeamMember = WakeTeamPolicy::member_type;
+            using WakeScratch = Kokkos::View<int *, WakeTeamMember::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            constexpr int kMaxWakeTeam = 64;
+            constexpr int kCommitScratchInts = kMaxWakeTeam + 3; /* [0..63]=s_moved, 64=s_pending, 65=s_any, 66=s_out_count */
+            auto commit_fn = KOKKOS_LAMBDA(const WakeTeamMember &team) {
+                WakeScratch scr(team.team_scratch(0), kCommitScratchInts);
+                const int k = team.league_rank();
+                const int tid = team.team_rank();
+                const int tsz = team.team_size();
+                if(blocks_count == 1 && tid == 0) {
+                    blocks[0] = dirty.queue[2];
+                    pending[0] = 0;
+                }
+                if(tid == 0) {
+                    scr(64) = 0;
+                    scr(65) = 0;
+                    scr(66) = 0;
+                }
+                team.team_barrier();
+                const int block = blocks[k];
+                const bool active_blk = !((k && block == blocks[k - 1]) || block < 0 || block >= local_blocks || !dirty.blk[block]);
+                if(!active_blk) {
+                    if(tid == 0) {block_counts[k] = 0;}
+                    return;
+                }
+                const int blk_base = k << WAKEUP_DIRTY_BLOCK_SHIFT;
+                for(int base_lane = 0; base_lane < WAKEUP_DIRTY_BLOCK_SIZE; base_lane += tsz) {
+                    const int chunk_tag = base_lane + 1;
+                    scr(tid) = -1;
+                    const int off = base_lane + tid;
+                    if(off < WAKEUP_DIRTY_BLOCK_SIZE) {
+                        const int i = (block << WAKEUP_DIRTY_BLOCK_SHIFT) + off;
+                        if(i < nlocal && dirty.dirty[i]) {
+                            if(!p[i].wakeup) {
+                                dirty.dirty[i] = 0;
+                            } else {
+                                int mv = -1;
+                                if(step_wake_one(i, p, cell, summary, bins, max_next_bin, floor_bin, offset, now,
+                                                 active, tables, eos, targets, dirty, mv, x, y, z, len)) {
+                                    Kokkos::atomic_store(&scr(64), 1);
+                                }
+                                if(mv >= 0) {
+                                    scr(tid) = mv;
+                                    Kokkos::atomic_store(&scr(65), chunk_tag);
+                                }
+                            }
+                        }
+                    }
+                    team.team_barrier();
+                    if(scr(65) == chunk_tag) {
+                        if(tid == 0) {
+                            int out_c = scr(66);
+                            for(int t = 0; t < tsz; ++t) {
+                                if(scr(t) >= 0) {
+                                    moved[blk_base + out_c] = scr(t);
+                                    ++out_c;
+                                }
+                            }
+                            scr(66) = out_c;
+                        }
+                        team.team_barrier();
+                    }
+                }
+                if(tid == 0) {
+                    if(scr(64)) {pending[k] = 1;}
+                    block_counts[k] = scr(66);
+                }
+            };
+            const size_t commit_shmem = WakeScratch::shmem_size(kCommitScratchInts);
+            WakeTeamPolicy probe_commit(wake_exec, blocks_count, Kokkos::AUTO);
+            probe_commit.set_scratch_size(0, Kokkos::PerTeam(commit_shmem));
+            const int max_commit_ts = probe_commit.team_size_max(commit_fn, Kokkos::ParallelForTag());
+            const int commit_ts = std::max(1, std::min(kMaxWakeTeam, max_commit_ts > 0 ? max_commit_ts : 1));
+            WakeTeamPolicy commit_pol(wake_exec, blocks_count, commit_ts);
+            commit_pol.set_scratch_size(0, Kokkos::PerTeam(commit_shmem));
+            Kokkos::parallel_for("step_wake_commit_small", commit_pol, commit_fn);
+
+            constexpr int kFinScratchInts = 33; /* [0..32]=prefix offsets */
+            auto finalize_fn = KOKKOS_LAMBDA(const WakeTeamMember &team) {
+                WakeScratch s_off(team.team_scratch(0), kFinScratchInts);
+                const int tid = team.team_rank();
+                const int tsz = team.team_size();
+                if(tid == 0) {
+                    int req_sum = 0;
+                    int out_off = 0;
+                    for(int k = 0; k < blocks_count; ++k) {
+                        const int block = blocks[k];
+                        const bool unique = block >= 0 && block < capacity_blocks && !(k && block == blocks[k - 1]);
+                        if(unique) {
+                            if(pending[k]) {
+                                dirty.queue[2 + req_sum] = block;
+                                ++req_sum;
+                            } else {
+                                dirty.blk[block] = 0;
+                            }
+                        }
+                        s_off(k) = out_off;
+                        out_off += block_counts[k];
+                    }
+                    dirty.queue[0] = req_sum;
+                    s_off(blocks_count) = out_off;
+                    summary->moved_count = out_off;
+                }
+                team.team_barrier();
+                for(int k = 0; k < blocks_count; ++k) {
+                    const int dst_base = s_off(k);
+                    const int cnt = s_off(k + 1) - dst_base;
+                    if(cnt <= 0) {continue;}
+                    const int src_base = k << WAKEUP_DIRTY_BLOCK_SHIFT;
+                    for(int j = tid; j < cnt; j += tsz) {
+                        output[dst_base + j] = moved[src_base + j];
+                    }
+                }
+                Kokkos::memory_fence();
+                team.team_barrier();
+                if(admit_append && tid == 0) {
+                    summary->appended_pages = append_woken_bins(bins, free_pages, available_pages,
+                                                               *summary, output, p, nlocal);
+                }
+            };
+            const size_t fin_shmem = WakeScratch::shmem_size(kFinScratchInts);
+            WakeTeamPolicy probe_fin(wake_exec, 1, Kokkos::AUTO);
+            probe_fin.set_scratch_size(0, Kokkos::PerTeam(fin_shmem));
+            const int max_fin_ts = probe_fin.team_size_max(finalize_fn, Kokkos::ParallelForTag());
+            const int fin_ts = std::max(1, std::min(kMaxWakeTeam, max_fin_ts > 0 ? max_fin_ts : 1));
+            WakeTeamPolicy fin_pol(wake_exec, 1, fin_ts);
+            fin_pol.set_scratch_size(0, Kokkos::PerTeam(fin_shmem));
+            Kokkos::parallel_for("step_wake_finalize_small", fin_pol, finalize_fn);
+        } else {
+#ifdef KOKKOS_ENABLE_HIP
+            using WakePolicy = Kokkos::RangePolicy<Kokkos::LaunchBounds<64, 1>>;
+#else
+            using WakePolicy = Kokkos::RangePolicy<>;
+#endif
             Kokkos::parallel_for("step_wake_clear_pending", Kokkos::RangePolicy<>(wake_exec, 0, blocks_count), KOKKOS_LAMBDA(int k) {pending[k] = 0;});
-        }
-        Kokkos::parallel_for("step_wake_commit", WakePolicy(0, lanes), KOKKOS_LAMBDA(int lane) {
-            const int k = lane >> WAKEUP_DIRTY_BLOCK_SHIFT;
-            const int block = blocks[k];
-            moved[lane] = -1;
-            if((k && block == blocks[k - 1]) || block < 0 || block >= local_blocks || !dirty.blk[block]) {return;}
-            const int i = (block << WAKEUP_DIRTY_BLOCK_SHIFT) + (lane & (WAKEUP_DIRTY_BLOCK_SIZE - 1));
-            if(i >= nlocal || !dirty.dirty[i]) {return;}
-            if(!p[i].wakeup) {dirty.dirty[i] = 0; return;}
-            if(step_wake_one(i, p, cell, summary, bins, max_next_bin, floor_bin, offset, now,
-                             active, tables, eos, targets, dirty, moved[lane], x, y, z, len)) {
-                Kokkos::atomic_fetch_or(&pending[k], 1);
-            }
-        });
-        Kokkos::parallel_scan("step_wake_requeue", blocks_count, KOKKOS_LAMBDA(int k, int &sum, bool final) {
-            const int block = blocks[k];
-            const bool unique = block >= 0 && block < capacity_blocks && !(k && block == blocks[k - 1]);
-            if(unique) {
-                if(pending[k]) {
-                    if(final) {dirty.queue[2 + sum] = block;}
-                    ++sum;
-                } else if(final) {dirty.blk[block] = 0;}
-            }
-            if(final && k == blocks_count - 1) {dirty.queue[0] = sum;}
-        });
-        Kokkos::parallel_scan("step_wake_output", lanes, KOKKOS_LAMBDA(int k, int &sum, bool final) {
-            if(moved[k] >= 0) {
-                if(final) {output[sum] = moved[k];}
-                ++sum;
-            }
-            if(final && k == lanes - 1) {summary->moved_count = sum;}
-        });
-        if(admit_append) {
-            Kokkos::parallel_for("step_wake_append", 1, KOKKOS_LAMBDA(int) {
-                summary->appended_pages = append_woken_bins(bins, free_pages, available_pages,
-                                                           *summary, output, p, nlocal);
+            Kokkos::parallel_for("step_wake_commit", WakePolicy(0, lanes), KOKKOS_LAMBDA(int lane) {
+                const int k = lane >> WAKEUP_DIRTY_BLOCK_SHIFT;
+                const int block = blocks[k];
+                moved[lane] = -1;
+                if((k && block == blocks[k - 1]) || block < 0 || block >= local_blocks || !dirty.blk[block]) {return;}
+                const int i = (block << WAKEUP_DIRTY_BLOCK_SHIFT) + (lane & (WAKEUP_DIRTY_BLOCK_SIZE - 1));
+                if(i >= nlocal || !dirty.dirty[i]) {return;}
+                if(!p[i].wakeup) {dirty.dirty[i] = 0; return;}
+                if(step_wake_one(i, p, cell, summary, bins, max_next_bin, floor_bin, offset, now,
+                                 active, tables, eos, targets, dirty, moved[lane], x, y, z, len)) {
+                    Kokkos::atomic_fetch_or(&pending[k], 1);
+                }
             });
+            Kokkos::parallel_scan("step_wake_requeue", blocks_count, KOKKOS_LAMBDA(int k, int &sum, bool final) {
+                const int block = blocks[k];
+                const bool unique = block >= 0 && block < capacity_blocks && !(k && block == blocks[k - 1]);
+                if(unique) {
+                    if(pending[k]) {
+                        if(final) {dirty.queue[2 + sum] = block;}
+                        ++sum;
+                    } else if(final) {dirty.blk[block] = 0;}
+                }
+                if(final && k == blocks_count - 1) {dirty.queue[0] = sum;}
+            });
+            Kokkos::parallel_scan("step_wake_output", lanes, KOKKOS_LAMBDA(int k, int &sum, bool final) {
+                if(moved[k] >= 0) {
+                    if(final) {output[sum] = moved[k];}
+                    ++sum;
+                }
+                if(final && k == lanes - 1) {summary->moved_count = sum;}
+            });
+            if(admit_append) {
+                Kokkos::parallel_for("step_wake_append", 1, KOKKOS_LAMBDA(int) {
+                    summary->appended_pages = append_woken_bins(bins, free_pages, available_pages,
+                                                               *summary, output, p, nlocal);
+                });
+            }
         }
         shadow_enqueued = host_walk_shadow_enqueue_device_indices(output, shadow_bound, &summary->moved_count);
         OTH_CONTROL_SITE(WakeCommitFence);

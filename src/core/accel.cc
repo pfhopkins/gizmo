@@ -105,9 +105,11 @@ void compute_hydro_densities_and_forces(bool allow_defer_hf_final)
         PRINT_STATUS(" ..density & tree-update computation done...");
 
 #if defined(RADTRANSFER) && defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)
+        gpu_top_bounds_drain_async();
         rt_source_injection(); /* doing source injection here (just before interpolation and hydro gradients) is slightly more accurate for this setup, but not possible in total generality owing to dependence of some injection modules on quantities calculated below */
 #endif
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
+        gpu_top_bounds_drain_async();
         interpolate_fluxes_opacities_gasgrains(); /* this must be called here for the computation of opacities and radiative quantity gradients below to be correct */
         cpu_charge(CPU_RTNONFLUXOPS, measure_time());
 #endif
@@ -136,6 +138,7 @@ void compute_hydro_densities_and_forces(bool allow_defer_hf_final)
          * hydro_force does exactly that and costs one corridor re-import per
          * step. Consuming this CSR, the way cellcorrections and gradients do,
          * is what removes such a tear. */
+        gpu_top_bounds_drain_async();
         gizmo_hydro_corridor_begin();
         cpu_charge(CPU_DENSMISC, measure_time());
 
@@ -212,6 +215,7 @@ void compute_hydro_densities_and_forces(bool allow_defer_hf_final)
         }
         source_reach_map_build_if_due();
 #endif
+        gpu_top_bounds_drain_async();
         compute_additional_forces_for_all_particles();
     }
 }
@@ -346,6 +350,7 @@ void compute_stellar_feedback(void)
         }
     }
 #endif
+    gpu_top_bounds_drain_async();
     particle_arena::wait_host_ready(
         particle_arena::fields(particle_arena::FG_STELLAR)
         | particle_arena::fields(particle_arena::FG_GRAD)

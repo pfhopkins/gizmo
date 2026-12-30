@@ -11345,7 +11345,10 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                                            __FILE__, __LINE__, __FUNCTION__);
         }
     }
-    if(w_rtot > 0 || h_rtot > 0) {grav_host_tree_invalidate();}
+    if(w_rtot > 0 || h_rtot > 0) {
+        grav_host_tree_invalidate();
+        gpu_tree_note_foreign_mutation();
+    }
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     if(!use_gpu_install && w_rtot > 0 && Numforeignnodes >= w_rtot) {
         gpu_gravity_tree_prefetch_foreign_soa(Numforeignnodes - w_rtot, w_rtot);
@@ -11404,6 +11407,7 @@ void let_ketju_refresh_foreign_leaf(MyIDType id, MyIDType child, const double po
     rec.leaf_ags_zeta = ForeignLeafZeta[slot]; rec.leaf_force_softening = ForeignLeafSoft[slot]; rec.leaf_id = key;
     struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
     if(mirror) {gpu_mirror_publish_imported_node(mirror, no, &rec);}
+    gpu_tree_note_foreign_mutation();
     grav_host_tree_sync_node(no);
 }
 #endif

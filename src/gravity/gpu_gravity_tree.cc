@@ -289,29 +289,49 @@ static int tree_soa_suns_cap_for(int n)
  *   - Slab C (foreign_base): foreign_leaf_{tag,type,zeta,soft}[foreign_cap]
  * When out_soa != NULL, populates every field pointer from the provided slab bases.
  * Returns 1 on success, 0 on size_t overflow. */
-static int tree_soa_layout_(int n, int suns_cap, int foreign_cap,
-                            size_t *walk_bytes_out, size_t *build_bytes_out, size_t *foreign_bytes_out,
-                            struct gpu_gravity_tree_soa_t *out_soa,
-                            void *walk_base, void *build_base, void *foreign_base)
+static uint64_t g_tree_foreign_mut_gen = 0;
+
+extern "C" uint64_t gpu_tree_foreign_mutation_generation(void) {return g_tree_foreign_mut_gen;}
+extern "C" void gpu_tree_note_foreign_mutation(void) {++g_tree_foreign_mut_gen;}
+
+static int tree_soa_layout_ex_(int n, int suns_cap, int foreign_cap,
+                               size_t *walk_bytes_out, size_t *build_bytes_out, size_t *foreign_bytes_out,
+                               struct gpu_gravity_tree_soa_t *out_soa,
+                               void *walk_base, void *build_base, void *foreign_base,
+                               struct gpu_gravity_tree_walk_field_span_t *hot_spans,
+                               int *hot_nspans_out, int hot_max_spans)
 {
     if(n <= 0 || suns_cap <= 0 || foreign_cap < 0) {return 0;}
     constexpr size_t kAlign = 256ULL;
     size_t w_off = 0, b_off = 0, f_off = 0;
     int overflow = 0;
+    int n_hot = 0;
 
     auto align_up = [&](size_t v) -> size_t {
         if(v > SIZE_MAX - (kAlign - 1ULL)) {overflow = 1; return 0;}
         return (v + (kAlign - 1ULL)) & ~(kAlign - 1ULL);
     };
-    auto place = [&](size_t &off, void *base, size_t count, size_t elem_sz) -> void * {
+    auto place = [&](size_t &off, void *base, size_t count, size_t elem_sz, size_t *aligned_out = nullptr) -> void * {
         if(overflow) {return NULL;}
         const size_t aligned = align_up(off);
         if(overflow) {return NULL;}
         if(elem_sz > 0 && count > (SIZE_MAX - aligned) / elem_sz) {overflow = 1; return NULL;}
         off = aligned + count * elem_sz;
+        if(aligned_out) {*aligned_out = aligned;}
         return base ? (void *)((char *) base + aligned) : NULL;
     };
 
+#define PLACE_WALK_HOT(field, T, mult, is_drift) do { \
+    size_t aligned_ = 0; \
+    void *p_ = place(w_off, walk_base, (size_t)(n) * (size_t)(mult), sizeof(T), &aligned_); \
+    if(out_soa) {out_soa->field = (T *) p_;} \
+    if(hot_spans && n_hot < hot_max_spans) { \
+        hot_spans[n_hot].byte_offset = aligned_; \
+        hot_spans[n_hot].elem_bytes = sizeof(T) * (size_t)(mult); \
+        hot_spans[n_hot].is_drift_mutable = (is_drift); \
+    } \
+    ++n_hot; \
+} while(0)
 #define PLACE_WALK(field, T, cnt) do { \
     void *p_ = place(w_off, walk_base, (size_t)(cnt), sizeof(T)); \
     if(out_soa) {out_soa->field = (T *) p_;} \
@@ -325,66 +345,68 @@ static int tree_soa_layout_(int n, int suns_cap, int foreign_cap,
     if(out_soa) {out_soa->field = (T *) p_;} \
 } while(0)
 
-    /* Slab A: Walk-hot fields (including node_vs and vmax read by ONEWAY prediction). */
-    PLACE_WALK(center,   Vec3<MyFloat>,     n);
-    PLACE_WALK(len,      MyFloat,           n);
-    PLACE_WALK(s,        Vec3<MyGravFloat>, n);
-    PLACE_WALK(mass,     MyGravFloat,       n);
-    PLACE_WALK(sibling,  int,               n);
-    PLACE_WALK(nextnode, int,               n);
-    PLACE_WALK(bitflags, unsigned int,      n);
-    PLACE_WALK(maxsoft,  MyGravFloat,       n);
-    PLACE_WALK(N_part,   long,              n);
-    PLACE_WALK(node_vs,  Vec3<MyGravFloat>, n);
-    PLACE_WALK(vmax,     MyGravFloat,       n);
-    PLACE_WALK(node_ti,  integertime,       n);
+    /* Slab A: Walk-hot fields (single source of truth for layout AND S3 segmented copy).
+     * is_drift=1 iff gpu_foreign_node_drift_in_mirror OR gpu_node_mirror_scatter
+     * (gpu_force_drift.cc) can mutate the foreign slot between treebuilds. */
+    PLACE_WALK_HOT(center,   Vec3<MyFloat>,     1, 0);
+    PLACE_WALK_HOT(len,      MyFloat,           1, 1);
+    PLACE_WALK_HOT(s,        Vec3<MyGravFloat>, 1, 1);
+    PLACE_WALK_HOT(mass,     MyGravFloat,       1, 0);
+    PLACE_WALK_HOT(sibling,  int,               1, 0);
+    PLACE_WALK_HOT(nextnode, int,               1, 0);
+    PLACE_WALK_HOT(bitflags, unsigned int,      1, 1);
+    PLACE_WALK_HOT(maxsoft,  MyGravFloat,       1, 0);
+    PLACE_WALK_HOT(N_part,   long,              1, 0);
+    PLACE_WALK_HOT(node_vs,  Vec3<MyGravFloat>, 1, 1);
+    PLACE_WALK_HOT(vmax,     MyGravFloat,       1, 1);
+    PLACE_WALK_HOT(node_ti,  integertime,       1, 1);
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-    PLACE_WALK(gasmass, MyGravFloat, n);
+    PLACE_WALK_HOT(gasmass, MyGravFloat, 1, 0);
 #endif
 #ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
-    PLACE_WALK(dustmass, MyGravFloat, n);
+    PLACE_WALK_HOT(dustmass, MyGravFloat, 1, 0);
 #endif
 #ifdef RT_USE_GRAVTREE
-    PLACE_WALK(stellar_lum, MyGravFloat, (size_t) n * (size_t) N_RT_FREQ_BINS);
+    PLACE_WALK_HOT(stellar_lum, MyGravFloat, N_RT_FREQ_BINS, 0);
 #ifdef CHIMES_STELLAR_FLUXES
-    PLACE_WALK(chimes_stellar_lum_G0,  double, (size_t) n * (size_t) CHIMES_LOCAL_UV_NBINS);
-    PLACE_WALK(chimes_stellar_lum_ion, double, (size_t) n * (size_t) CHIMES_LOCAL_UV_NBINS);
+    PLACE_WALK_HOT(chimes_stellar_lum_G0,  double, CHIMES_LOCAL_UV_NBINS, 0);
+    PLACE_WALK_HOT(chimes_stellar_lum_ion, double, CHIMES_LOCAL_UV_NBINS, 0);
 #endif
 #endif
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-    PLACE_WALK(rt_source_lum_s,  Vec3<MyGravFloat>, n);
-    PLACE_WALK(rt_source_lum_vs, Vec3<MyGravFloat>, n);
+    PLACE_WALK_HOT(rt_source_lum_s,  Vec3<MyGravFloat>, 1, 1);
+    PLACE_WALK_HOT(rt_source_lum_vs, Vec3<MyGravFloat>, 1, 1);
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-    PLACE_WALK(sink_lum,      MyGravFloat,       n);
-    PLACE_WALK(sink_lum_grad, Vec3<MyGravFloat>, n);
+    PLACE_WALK_HOT(sink_lum,      MyGravFloat,       1, 0);
+    PLACE_WALK_HOT(sink_lum_grad, Vec3<MyGravFloat>, 1, 0);
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-    PLACE_WALK(cr_injection, MyGravFloat, n);
+    PLACE_WALK_HOT(cr_injection, MyGravFloat, 1, 0);
 #endif
 #ifdef SINK_CALC_DISTANCES
-    PLACE_WALK(sink_mass, MyGravFloat,       n);
-    PLACE_WALK(sink_pos,  Vec3<MyGravFloat>, n);
+    PLACE_WALK_HOT(sink_mass, MyGravFloat,       1, 0);
+    PLACE_WALK_HOT(sink_pos,  Vec3<MyGravFloat>, 1, 1);
 #if defined(SINK_NODE_MOTION_TRACKED)
-    PLACE_WALK(sink_vel, Vec3<MyGravFloat>, n);
+    PLACE_WALK_HOT(sink_vel, Vec3<MyGravFloat>, 1, 1);
 #endif
 #if defined(SPECIAL_POINT_MOTION)
-    PLACE_WALK(sink_acc, Vec3<MyGravFloat>, n);
+    PLACE_WALK_HOT(sink_acc, Vec3<MyGravFloat>, 1, 0);
 #endif
 #if defined(SINK_NODE_MOTION_TRACKED)
-    PLACE_WALK(N_SINK, int, n);
+    PLACE_WALK_HOT(N_SINK, int, 1, 0);
 #endif
 #if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-    PLACE_WALK(MaxFeedbackVel, MyGravFloat, n);
+    PLACE_WALK_HOT(MaxFeedbackVel, MyGravFloat, 1, 0);
 #endif
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    PLACE_WALK(tidal_tensorps, MyGravFloat, (size_t) n * 6ULL);
+    PLACE_WALK_HOT(tidal_tensorps, MyGravFloat, 6, 0);
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-    PLACE_WALK(mass_dm, MyGravFloat,       n);
-    PLACE_WALK(s_dm,    Vec3<MyGravFloat>, n);
-    PLACE_WALK(vs_dm,   Vec3<MyGravFloat>, n);
+    PLACE_WALK_HOT(mass_dm, MyGravFloat,       1, 0);
+    PLACE_WALK_HOT(s_dm,    Vec3<MyGravFloat>, 1, 1);
+    PLACE_WALK_HOT(vs_dm,   Vec3<MyGravFloat>, 1, 1);
 #endif
     /* n-sized build/drift fields: they carry foreign slots too, so they move with the walk slab on a grow. */
     PLACE_WALK(father,  int,         n);
@@ -422,6 +444,7 @@ static int tree_soa_layout_(int n, int suns_cap, int foreign_cap,
     PLACE_FOREIGN(foreign_leaf_zeta, MyFloat, foreign_cap);
     PLACE_FOREIGN(foreign_leaf_soft, MyFloat, foreign_cap);
 
+#undef PLACE_WALK_HOT
 #undef PLACE_WALK
 #undef PLACE_BUILD
 #undef PLACE_FOREIGN
@@ -430,7 +453,19 @@ static int tree_soa_layout_(int n, int suns_cap, int foreign_cap,
     if(walk_bytes_out)    {*walk_bytes_out    = w_off;}
     if(build_bytes_out)   {*build_bytes_out   = b_off;}
     if(foreign_bytes_out) {*foreign_bytes_out = f_off;}
+    if(hot_nspans_out)    {*hot_nspans_out    = n_hot;}
     return 1;
+}
+
+static int tree_soa_layout_(int n, int suns_cap, int foreign_cap,
+                            size_t *walk_bytes_out, size_t *build_bytes_out, size_t *foreign_bytes_out,
+                            struct gpu_gravity_tree_soa_t *out_soa,
+                            void *walk_base, void *build_base, void *foreign_base)
+{
+    return tree_soa_layout_ex_(n, suns_cap, foreign_cap,
+                               walk_bytes_out, build_bytes_out, foreign_bytes_out,
+                               out_soa, walk_base, build_base, foreign_base,
+                               NULL, NULL, 0);
 }
 
 /* keep_build_slab: the live slab B (with the suns_cap and byte length it was laid out for) that a
@@ -1151,6 +1186,8 @@ static void host_aos_count_site_(const char *site, double seconds)
 
 extern "C" int gpu_gravity_tree_ensure_host_aos(const char *site)
 {
+    /* Drain any pending async top-bounds raise before host AoS materialization or host reads. */
+    gpu_top_bounds_drain_async();
     /* LOCAL range only: the foreign range keeps its own lease (let_ensure_foreign_aos_materialized), taken by
      * the readers that descend imported nodes, so a local reader never pays for the foreign copy. */
     if(!host_aos_record_live_()) {return 1;}
@@ -1353,6 +1390,16 @@ extern "C" int gpu_gravity_tree_get_slab_desc(struct gpu_gravity_tree_slab_desc_
     out->suns_cap      = soa_suns_cap_;
     out->foreign_cap   = fcap;
     return 1;
+}
+
+extern "C" int gpu_gravity_tree_walk_hot_field_spans(int n, int suns_cap, int foreign_cap,
+                                                     struct gpu_gravity_tree_walk_field_span_t *out, int max_out)
+{
+    if(n <= 0 || suns_cap <= 0 || foreign_cap < 0) {return -1;}
+    int n_hot = 0;
+    if(!tree_soa_layout_ex_(n, suns_cap, foreign_cap, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                            out, &n_hot, max_out)) {return -1;}
+    return n_hot;
 }
 
 extern "C" int gpu_gravity_tree_rebind_soa(int n, int suns_cap, int foreign_cap,

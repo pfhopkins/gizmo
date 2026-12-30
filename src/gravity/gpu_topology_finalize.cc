@@ -13,6 +13,9 @@
 #include <string.h>
 #include <stdint.h>
 #include <limits.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include <Kokkos_Core.hpp>
 #if defined(KOKKOS_ENABLE_HIP)
@@ -822,7 +825,19 @@ static KOKKOS_INLINE_FUNCTION void gpu_mode_b_pack_one_node_soa(struct ModeBHost
 extern "C" void gpu_mode_b_read_node_soa(struct ModeBHostNode *out, int slot)
 {
     /* A published mirror uses shared storage. Read only the row visited by
-     * this sparse walk, after the caller has selected the current mirror. */
+     * this sparse walk, after the caller has selected the current mirror.
+     * Fail-closed guard: async top-bounds updates must be drained before any
+     * host SoA read (and never fenced from inside an OpenMP parallel region). */
+    if(__builtin_expect(gpu_top_bounds_async_is_pending(), 0)) {
+#ifdef _OPENMP
+        if(omp_in_parallel()) {
+            gizmo_fatal_hard_exit_reviewed(929714,
+                "gpu_mode_b_read_node_soa: undrained async top-bounds update inside OpenMP region",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+#endif
+        gpu_top_bounds_drain_async();
+    }
     gpu_mode_b_pack_one_node_soa(*out, *gpu_gravity_tree_soa(), slot);
 }
 

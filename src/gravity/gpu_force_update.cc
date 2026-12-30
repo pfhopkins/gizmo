@@ -178,6 +178,12 @@ static size_t g_top_bounds_pin_cap = 0;
 static int *g_top_bounds_changed_dev = nullptr;
 static size_t g_top_bounds_changed_cap = 0;
 static int *g_top_bounds_cursor_pin = nullptr;
+static void *g_top_bounds_async_event = nullptr;
+static bool g_top_bounds_async_pending = false;
+static const char *g_top_bounds_async_label = nullptr;
+static int g_top_bounds_async_count = 0;
+static bool g_top_bounds_trim_deferred = false;
+static void top_bounds_trim_oversize_unfenced(void);
 
 struct RemoteHmaxReceipt {
     GpuHmaxTinyGuard drift;
@@ -1562,6 +1568,9 @@ bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
 
 void gpu_force_update_release(void)
 {
+    gpu_top_bounds_drain_async();
+    gizmo_gpu_stream_event_destroy(g_top_bounds_async_event);
+    g_top_bounds_async_event = nullptr;
     Kokkos::fence("gpu_force_update_release_kick");
     remote_tree_input_in_flight = false;
     if(remote_tree_input_pin) {gizmo_gpu_free_pinned_host(remote_tree_input_pin); remote_tree_input_pin = nullptr; remote_tree_input_cap = 0;}
@@ -3189,6 +3198,7 @@ extern "C" int gpu_force_update_hmax_available(void)
 extern "C" void gpu_force_update_hmax_scratch_release(void)
 {
     if(g_hmax_dev_in_use) {return;}
+    gpu_top_bounds_drain_async();
     if(g_hmax_update_scratch || g_hmax_dev_scratch || g_hmax_reach_stamps_dev
        || g_top_bounds_dev || g_top_bounds_pin || g_top_bounds_changed_dev) {
         Kokkos::fence();
@@ -3258,22 +3268,9 @@ extern "C" void gpu_force_update_hmax_release(void)
         } else if(g_top_bounds_dev_cap > GIZMO_TOP_BOUNDS_RETAIN_CAP
                   || g_top_bounds_pin_cap > GIZMO_TOP_BOUNDS_RETAIN_CAP
                   || g_top_bounds_changed_cap * sizeof(int) > GIZMO_TOP_BOUNDS_RETAIN_CAP) {
+            gpu_top_bounds_drain_async();
             Kokkos::fence("top_bounds_trim");
-            if(g_top_bounds_dev && g_top_bounds_dev_cap > GIZMO_TOP_BOUNDS_RETAIN_CAP) {
-                gizmo_gpu_free_device_unfenced(g_top_bounds_dev);
-                g_top_bounds_dev = nullptr;
-                g_top_bounds_dev_cap = 0;
-            }
-            if(g_top_bounds_pin && g_top_bounds_pin_cap > GIZMO_TOP_BOUNDS_RETAIN_CAP) {
-                gizmo_gpu_free_pinned_host(g_top_bounds_pin);
-                g_top_bounds_pin = nullptr;
-                g_top_bounds_pin_cap = 0;
-            }
-            if(g_top_bounds_changed_dev && g_top_bounds_changed_cap * sizeof(int) > GIZMO_TOP_BOUNDS_RETAIN_CAP) {
-                gizmo_gpu_free_device_unfenced(g_top_bounds_changed_dev);
-                g_top_bounds_changed_dev = nullptr;
-                g_top_bounds_changed_cap = 0;
-            }
+            top_bounds_trim_oversize_unfenced();
         }
     }
 }
@@ -3292,6 +3289,8 @@ size_t motion_bound_dev_cap = 0;
 int *motion_bound_pin = nullptr;
 size_t motion_bound_pin_cap = 0;
 int *motion_bound_zero_pin = nullptr;
+static constexpr int kMotionBoundTopHeadCap = 256;
+MotionBoundInlineVal *motion_bound_packed_pin = nullptr;
 
 struct MotionBoundBatch {
     bool open = false;
@@ -3305,16 +3304,45 @@ struct MotionBoundBatch {
 MotionBoundBatch motion_bound_batch{};
 
 void finish_motion_bound_flush(bool mirror, bool dev_mode, int top_cap, int launch_count, bool *drained,
-                               bool status_in_pin_direct = false, bool modeb_synced_inline = false)
+                               bool status_in_pin_direct = false, bool modeb_synced_inline = false,
+                               bool inline_packed_ready = false)
 {
-    static constexpr int kMotionBoundTopHeadCap = 256;
     const Kokkos::DefaultExecutionSpace exec;
     using DevSp = GIZMO_KOKKOS_DEVICE_SPACE;
     using PinSp = GIZMO_KOKKOS_PINNED_HOST_SPACE;
     using Unm   = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     constexpr bool mb_pin_dev_ok =
         Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, PinSp>::accessible;
+    bool packed_vals_valid = inline_packed_ready;
     if(dev_mode && !status_in_pin_direct) {
+        if constexpr (mb_pin_dev_ok) {
+            if(mirror && motion_bound_packed_pin && top_cap > 0) {
+                const auto *soa = gpu_gravity_tree_soa();
+                if(soa && soa->vmax && NTopnodes > 0) {
+                    const auto tree = *soa;
+                    const int *d_status = motion_bound_dev;
+                    const int *top_in = motion_bound_pin + 4;
+                    MotionBoundInlineVal *vals_out = motion_bound_packed_pin;
+                    const int base = All.TreeNodeIndexBase;
+                    const int ntop_n = NTopnodes;
+                    const int max_pack = IMIN(top_cap, kMotionBoundTopHeadCap);
+                    Kokkos::parallel_for("step_pack_motion_top_vals",
+                        Kokkos::RangePolicy<>(exec, 0, max_pack),
+                        KOKKOS_LAMBDA(int kt) {
+                            const int n_top = d_status[2];
+                            if(kt >= n_top || n_top > max_pack) {return;}
+                            const int off = top_in[kt] - base;
+                            MotionBoundInlineVal v{};
+                            if(off >= 0 && off < ntop_n) {
+                                v.vmax = tree.vmax[off];
+                                v.divVmax = tree.divVmax ? tree.divVmax[off] : (MyGravFloat)0;
+                            }
+                            vals_out[kt] = v;
+                        });
+                    packed_vals_valid = true;
+                }
+            }
+        }
         const size_t copy_n = mb_pin_dev_ok ? 4u : (4u + (size_t)IMIN(top_cap, kMotionBoundTopHeadCap));
         Kokkos::deep_copy(exec,
             Kokkos::View<int *, PinSp, Unm>(motion_bound_pin, copy_n),
@@ -3361,7 +3389,11 @@ void finish_motion_bound_flush(bool mirror, bool dev_mode, int top_cap, int laun
         }
     }
     const bool top_ovf = (status_h[2] > top_cap);
-    gravity_publish_motion_leaves(top_h, IMIN(status_h[2], top_cap), status_h[0] != 0, top_ovf);
+    const int max_pack = IMIN(top_cap, kMotionBoundTopHeadCap);
+    const MotionBoundInlineVal *inline_vals =
+        (packed_vals_valid && !top_ovf && status_h[2] > 0 && status_h[2] <= max_pack)
+        ? motion_bound_packed_pin : nullptr;
+    gravity_publish_motion_leaves(top_h, IMIN(status_h[2], top_cap), status_h[0] != 0, top_ovf, inline_vals);
 }
 
 void flush_motion_bound_batch(bool *drained = nullptr)
@@ -3407,6 +3439,7 @@ void gpu_step_motion_bound_release()
     if(motion_bound_pin) {gizmo_gpu_free_pinned_host(motion_bound_pin); motion_bound_pin = nullptr;}
     motion_bound_pin_cap = 0;
     if(motion_bound_zero_pin) {gizmo_gpu_free_pinned_host(motion_bound_zero_pin); motion_bound_zero_pin = nullptr;}
+    if(motion_bound_packed_pin) {gizmo_gpu_free_pinned_host(motion_bound_packed_pin); motion_bound_packed_pin = nullptr;}
 }
 
 static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocity, bool host_input, bool *drained = nullptr)
@@ -3472,6 +3505,13 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
             motion_bound_zero_pin = static_cast<int *>(gizmo_gpu_alloc_pinned_host(4u * sizeof(int), "step_motion_bound_zero_pin"));
             if(motion_bound_zero_pin) {
                 motion_bound_zero_pin[0] = motion_bound_zero_pin[1] = motion_bound_zero_pin[2] = motion_bound_zero_pin[3] = 0;
+            }
+        }
+        if constexpr (mb_pin_dev_ok) {
+            if(!motion_bound_packed_pin) {
+                motion_bound_packed_pin = static_cast<MotionBoundInlineVal *>(
+                    gizmo_gpu_alloc_pinned_host((size_t)kMotionBoundTopHeadCap * sizeof(MotionBoundInlineVal),
+                                                "step_motion_bound_packed_pin"));
             }
         }
     } else if(want > motion_bound_capacity) {
@@ -3571,6 +3611,9 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
         using SmallMember = typename SmallPol::member_type;
         using SmallScratch = Kokkos::View<int *, SmallMember::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
         int *status_pin_out = motion_bound_pin;
+        MotionBoundInlineVal *packed_pin_out = motion_bound_packed_pin;
+        const int ntop_n = NTopnodes;
+        const int max_pack = IMIN(eff_top_cap, kMotionBoundTopHeadCap);
         int modeb_inline_num = 0;
         ModeBHostNode *const modeb_inline_nodes = (mirror && !grav_host_tree_is_active())
             ? gpu_force_modeb_inline_nodes_if_ready(tree, base, modeb_inline_num) : nullptr;
@@ -3611,6 +3654,7 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
                     }
                 }
             }
+            Kokkos::memory_fence();
             team.team_barrier();
             if(modeb_inline_nodes && s_stat(1) == 0) {
                 const int n_ch = s_stat(0);
@@ -3621,10 +3665,23 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
                     }
                 }
             }
+            if(packed_pin_out) {
+                const int n_top_d = s_stat(2);
+                if(n_top_d > 0 && n_top_d <= max_pack && tid < n_top_d) {
+                    const int off = top[tid] - base;
+                    MotionBoundInlineVal v{};
+                    if(off >= 0 && off < ntop_n) {
+                        v.vmax = tree.vmax[off];
+                        v.divVmax = tree.divVmax ? tree.divVmax[off] : (MyGravFloat)0;
+                    }
+                    packed_pin_out[tid] = v;
+                }
+            }
             if(tid < 4) {status_pin_out[tid] = s_stat(tid);}
         });
         finish_motion_bound_flush(mirror, dev_mode, eff_top_cap, launch_count, drained,
-                                  /*status_in_pin_direct=*/true, /*modeb_synced_inline=*/(modeb_inline_nodes != nullptr));
+                                  /*status_in_pin_direct=*/true, /*modeb_synced_inline=*/(modeb_inline_nodes != nullptr),
+                                  /*inline_packed_ready=*/(packed_pin_out != nullptr && NTopnodes > 0));
         return true;
     }
     Kokkos::parallel_for("step_raise_tree_motion", launch_count, KOKKOS_LAMBDA(int k) {
@@ -3820,6 +3877,7 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
     if(claim_cap > (size_t) Numnodestree) {claim_cap = (size_t) Numnodestree;}
     if(claim_cap < 1) {claim_cap = 1;}
     const auto coverage = source_reach_map_coverage();
+    gpu_top_bounds_drain_async();
 
     struct HmaxUseGuard {
         int &flag;
@@ -4561,6 +4619,9 @@ extern "C" int gpu_force_update_hmax_local(void)
 
 static void top_bounds_trim_oversize_unfenced(void)
 {
+    /* Invariant: callers MUST guarantee no GPU kernel (tracked or untracked) still reads or writes
+     * g_top_bounds_{dev,pin,changed_dev} before invoking this unfenced free. Either an explicit
+     * stream fence or a completed g_top_bounds_async_event query must precede this call. */
     if(g_top_bounds_dev && g_top_bounds_dev_cap > GIZMO_TOP_BOUNDS_RETAIN_CAP) {
         gizmo_gpu_free_device_unfenced(g_top_bounds_dev);
         g_top_bounds_dev = nullptr;
@@ -4580,8 +4641,106 @@ static void top_bounds_trim_oversize_unfenced(void)
     }
 }
 
+bool gpu_top_bounds_async_is_pending(void)
+{
+    return __atomic_load_n(&g_top_bounds_async_pending, __ATOMIC_ACQUIRE);
+}
+
+void gpu_top_bounds_drain_async_ex(bool already_fenced)
+{
+    if(!__atomic_load_n(&g_top_bounds_async_pending, __ATOMIC_ACQUIRE)) {
+        if(g_top_bounds_trim_deferred && !g_hmax_dev_in_use) {
+            top_bounds_trim_oversize_unfenced();
+            g_top_bounds_trim_deferred = false;
+        }
+        return;
+    }
+    bool drained = already_fenced;
+    if(!drained && g_top_bounds_async_event) {
+        const int q = gizmo_gpu_stream_event_query(g_top_bounds_async_event);
+        if(q == 1) {
+            drained = true;
+        } else if(q < 0) {
+            if(gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(929714, "gpu_top_bounds_drain_async: event query failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+    }
+    if(!drained) {
+        try {
+            Kokkos::DefaultExecutionSpace().fence("gpu_top_bounds_drain_async");
+        } catch(...) {
+            try {
+                Kokkos::DefaultExecutionSpace().fence("gpu_top_bounds_drain_async_recover");
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(929714,
+                    "gpu_top_bounds_drain_async: recovery fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            if(gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(929714,
+                    "gpu_top_bounds_drain_async: fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+    }
+    const char *lbl = g_top_bounds_async_label ? g_top_bounds_async_label : "top_bounds_async";
+    const int cnt = g_top_bounds_async_count;
+    __atomic_store_n(&g_top_bounds_async_pending, false, __ATOMIC_RELEASE);
+    g_top_bounds_async_label = nullptr;
+    g_top_bounds_async_count = 0;
+    if(gizmo_gpu_check_last_error(lbl, cnt) != 0) {
+        if(gizmo_controlled_stop_local_reason() == NULL) {
+            gizmo_request_controlled_stop(929714,
+                "gpu_top_bounds_drain_async: async top-bounds kernel reported error",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+    }
+    if(g_top_bounds_trim_deferred && !g_hmax_dev_in_use) {
+        top_bounds_trim_oversize_unfenced();
+        g_top_bounds_trim_deferred = false;
+    }
+}
+
+void gpu_top_bounds_drain_async(void)
+{
+    gpu_top_bounds_drain_async_ex(false);
+}
+
+static bool top_bounds_is_oversize(void)
+{
+    return (g_top_bounds_dev_cap > GIZMO_TOP_BOUNDS_RETAIN_CAP)
+        || (g_top_bounds_pin_cap > GIZMO_TOP_BOUNDS_RETAIN_CAP)
+        || (g_top_bounds_changed_cap * sizeof(int) > GIZMO_TOP_BOUNDS_RETAIN_CAP);
+}
+
+static bool top_bounds_arm_async(const Kokkos::DefaultExecutionSpace &exec, const char *label, int count, bool trim_oversize)
+{
+    if(gizmo_gpu_check_launch_error(label, count)) {
+        exec.fence("top_bounds_async_err");
+        if(trim_oversize) {top_bounds_trim_oversize_unfenced();}
+        return false;
+    }
+    if(!g_top_bounds_async_event) {g_top_bounds_async_event = gizmo_gpu_stream_event_create();}
+    if(g_top_bounds_async_event && gizmo_gpu_stream_event_record(g_top_bounds_async_event) == 0) {
+        g_top_bounds_async_label = label;
+        g_top_bounds_async_count = count;
+        __atomic_store_n(&g_top_bounds_async_pending, true, __ATOMIC_RELEASE);
+        if(top_bounds_is_oversize()) {g_top_bounds_trim_deferred = true;}
+        mode_b_host_tree_note_bound_change();
+        return true;
+    }
+    exec.fence("top_bounds_async_fallback");
+    const bool err = gizmo_gpu_check_last_error(label, count) != 0;
+    mode_b_host_tree_note_bound_change();
+    if(trim_oversize) {top_bounds_trim_oversize_unfenced();}
+    return !err;
+}
+
 static bool top_bounds_ensure_pin(size_t bytes)
 {
+    gpu_top_bounds_drain_async();
     if(bytes <= g_top_bounds_pin_cap && g_top_bounds_pin) {return true;}
     char *fresh = (char *)gizmo_gpu_alloc_pinned_host(bytes, "top_bounds_pin");
     if(!fresh) {return false;}
@@ -4615,6 +4774,7 @@ static bool top_bounds_ensure_pin(size_t bytes)
 
 static bool top_bounds_ensure_payload(size_t bytes)
 {
+    gpu_top_bounds_drain_async();
     if(bytes <= g_top_bounds_dev_cap && g_top_bounds_dev) {return true;}
     if(!gizmo_gpu_let_hbm_fits(bytes) || !gizmo_device_has_room(bytes, 0.5)) {return false;}
     char *fresh = (char *)gizmo_gpu_alloc_device(bytes, "top_bounds_dev");
@@ -4647,6 +4807,7 @@ static bool top_bounds_ensure_payload(size_t bytes)
 
 static bool top_bounds_ensure_changed(size_t ints)
 {
+    gpu_top_bounds_drain_async();
     if(!g_top_bounds_cursor_pin) {
         g_top_bounds_cursor_pin = (int *)gizmo_gpu_alloc_pinned_host(sizeof(int), "top_bounds_cursor_pin");
         if(!g_top_bounds_cursor_pin) {return false;}
@@ -4687,6 +4848,7 @@ static bool top_bounds_ensure_changed(size_t ints)
 bool gpu_hmax_pack_top_bounds(DomainHmaxPacked *host, const int *nodes, int count)
 {
     if(!count) {return true;}
+    gpu_top_bounds_drain_async();
     if(g_hmax_tiny_ready && host && nodes == g_hmax_domain_list_pin && count == g_hmax_tiny_count) {
         std::copy_n(g_hmax_tiny_receipt, count, host);
         return true;
@@ -4772,7 +4934,7 @@ KOKKOS_INLINE_FUNCTION static void hmax_raise_remote_record(const DomainHmaxPack
             grew |= gpu_atomic_raise_myfloat(&tree.hmax_per_type[(size_t)k * 6 + t], record.hmax_per_type[t]);
         }
         if(!grew) {break;}
-        if(Kokkos::atomic_exchange(&tree.flag[k], stamp) != stamp) {
+        if(cursor && Kokkos::atomic_exchange(&tree.flag[k], stamp) != stamp) {
             const int slot = Kokkos::atomic_fetch_add(cursor, 1);
             if(slot < cap) {changed[slot] = base + k;}
             else if(overflow) {Kokkos::atomic_store(overflow, 1);}
@@ -5033,33 +5195,65 @@ static RemoteHmaxApply hmax_try_remote_receipt(const DomainHmaxPacked *host, int
 
 bool gpu_hmax_apply_top_bounds(const DomainHmaxPacked *host, int count)
 {
+    if(count == 0) {return true;}
+    gpu_top_bounds_drain_async();
     struct HmaxUseGuard {
         int &flag;
         explicit HmaxUseGuard(int &f) : flag(f) { flag = 1; }
         ~HmaxUseGuard() { flag = 0; }
     } use_guard(g_hmax_dev_in_use);
-    if(count == 0) {return true;}
     const auto *soa = gpu_gravity_tree_soa();
     if(count < 0 || !host || !soa || remote_tree_input_in_flight) {return false;}
     const auto tree = *soa;
     const int base = All.TreeNodeIndexBase, ntop = NTopnodes;
     const integertime ti = All.Ti_Current;
+    const bool no_host_tree = (mode_b_host_tree_view_if_ready() == nullptr)
+                           && (grav_host_tree_view_if_ready() == nullptr);
+    const size_t bytes = (size_t)count * sizeof(DomainHmaxPacked);
+    using DevSp = GIZMO_KOKKOS_DEVICE_SPACE;
+    using PinSp = GIZMO_KOKKOS_PINNED_HOST_SPACE;
+    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    constexpr bool top_pin_dev_ok =
+        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, PinSp>::accessible;
+    /* Certified zero-fence async fast path: when all nodes are already current at ti and neither
+     * host tree view is materialized, stage records into persistent pinned/device scratch, launch
+     * hmax_raise_top_async with no changed-list readback or fence, and bump host bound epoch. */
+    if(gpu_gravity_tree_mirror_canonical() && gpu_gravity_tree_nodes_current_at(ti)
+       && !gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent()
+       && no_host_tree && ntop > 0 && ntop <= Numnodestree && Numnodestree <= gpu_gravity_tree_capacity()
+       && tree.father && tree.bitflags && tree.hmax && tree.divVmax && tree.hmax_per_type
+       && tree.hmax_per_type_cap >= ntop && top_pin_dev_ok && top_bounds_ensure_pin(bytes)) {
+        const Kokkos::DefaultExecutionSpace exec;
+        try {
+            memcpy(g_top_bounds_pin, host, bytes);
+            const DomainHmaxPacked *records = reinterpret_cast<const DomainHmaxPacked *>(g_top_bounds_pin);
+            if(bytes > 65536u && top_bounds_ensure_payload(bytes)) {
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<char *, DevSp, Unm>(g_top_bounds_dev, bytes),
+                    Kokkos::View<const char *, PinSp, Unm>(g_top_bounds_pin, bytes));
+                records = reinterpret_cast<const DomainHmaxPacked *>(g_top_bounds_dev);
+            }
+            Kokkos::parallel_for("hmax_raise_top_async", Kokkos::RangePolicy<>(exec, 0, count), KOKKOS_LAMBDA(int i) {
+                hmax_raise_remote_record(records[i], tree, base, ntop, 0, nullptr, nullptr, 0, nullptr);
+            });
+            return top_bounds_arm_async(exec, "hmax_raise_top_async", count, true);
+        } catch(...) {
+            try {exec.fence("hmax_raise_top_async_recover"); top_bounds_trim_oversize_unfenced();} catch(...) {}
+            return false;
+        }
+    }
     const auto receipt = hmax_try_remote_receipt(host, count, tree, base, ntop, ti);
     if(receipt == RemoteHmaxApply::Applied) {return true;}
     if(receipt == RemoteHmaxApply::Failed) {
         mode_b_host_tree_invalidate();
         return false;
     }
-    const size_t bytes = (size_t)count * sizeof(DomainHmaxPacked);
     if(!top_bounds_ensure_payload(bytes) || !top_bounds_ensure_changed((size_t)ntop + 1u)) {return false;}
     auto *records = reinterpret_cast<const DomainHmaxPacked *>(g_top_bounds_dev);
     int *cursor = g_top_bounds_changed_dev;
     int *changed = cursor + 1;
     if(!gizmo_gpu_copy_to_device_staged(g_top_bounds_dev, host, bytes)) {return false;}
     const Kokkos::DefaultExecutionSpace exec;
-    using DevSp = GIZMO_KOKKOS_DEVICE_SPACE;
-    using PinSp = GIZMO_KOKKOS_PINNED_HOST_SPACE;
-    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     try {
         if(!gpu_gravity_tree_nodes_current_at(ti)) {
             Kokkos::deep_copy(exec, Kokkos::View<int, DevSp, Unm>(cursor), 0);
@@ -5085,6 +5279,12 @@ bool gpu_hmax_apply_top_bounds(const DomainHmaxPacked *host, int count)
                 mode_b_host_tree_sync_nodes_from_device(changed, drifted, nullptr);
             }
         }
+        if(no_host_tree && !gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent()) {
+            Kokkos::parallel_for("hmax_raise_top_async", Kokkos::RangePolicy<>(exec, 0, count), KOKKOS_LAMBDA(int i) {
+                hmax_raise_remote_record(records[i], tree, base, ntop, 0, nullptr, nullptr, 0, nullptr);
+            });
+            return top_bounds_arm_async(exec, "hmax_raise_top_async", count, false);
+        }
         Kokkos::deep_copy(exec, Kokkos::View<int, DevSp, Unm>(cursor), 0);
         const int stamp = ++GlobFlag;
         Kokkos::parallel_for("hmax_raise_top", Kokkos::RangePolicy<>(exec, 0, count), KOKKOS_LAMBDA(int i) {
@@ -5107,6 +5307,7 @@ bool gpu_motion_pack_top_bounds(NodeMotionBound *host, int count)
 {
     g_hmax_dev_packed_ready = false;
     if(count <= 0) {return true;}
+    gpu_top_bounds_drain_async();
     struct HmaxUseGuard {
         int &flag;
         explicit HmaxUseGuard(int &f) : flag(f) { flag = 1; }
@@ -5162,6 +5363,7 @@ bool gpu_motion_apply_top_bounds(const NodeMotionBound *host, int count)
 {
     g_hmax_dev_packed_ready = false;
     if(count <= 0) {return true;}
+    gpu_top_bounds_drain_async();
     struct HmaxUseGuard {
         int &flag;
         explicit HmaxUseGuard(int &f) : flag(f) { flag = 1; }
@@ -5170,9 +5372,51 @@ bool gpu_motion_apply_top_bounds(const NodeMotionBound *host, int count)
     const auto tree = *gpu_gravity_tree_soa();
     const int base = All.TreeNodeIndexBase, ntop = NTopnodes;
     const size_t bytes = (size_t)count * sizeof(NodeMotionBound);
-    if(!top_bounds_ensure_changed((size_t)ntop + 1u)) {return false;}
+    using DevSp = GIZMO_KOKKOS_DEVICE_SPACE;
+    using PinSp = GIZMO_KOKKOS_PINNED_HOST_SPACE;
+    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     constexpr bool top_pin_dev_ok =
-        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, PinSp>::accessible;
+    const bool no_host_tree = (mode_b_host_tree_view_if_ready() == nullptr)
+                           && (grav_host_tree_view_if_ready() == nullptr);
+    const Kokkos::DefaultExecutionSpace exec;
+    if(no_host_tree && !gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent()
+       && top_pin_dev_ok && top_bounds_ensure_pin(bytes)) {
+        try {
+            memcpy(g_top_bounds_pin, host, bytes);
+            const NodeMotionBound *records = reinterpret_cast<const NodeMotionBound *>(g_top_bounds_pin);
+            if(bytes > 65536u && top_bounds_ensure_payload(bytes)) {
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<char *, DevSp, Unm>(g_top_bounds_dev, bytes),
+                    Kokkos::View<const char *, PinSp, Unm>(g_top_bounds_pin, bytes));
+                records = reinterpret_cast<const NodeMotionBound *>(g_top_bounds_dev);
+            }
+            Kokkos::parallel_for("motion_raise_top_async", Kokkos::RangePolicy<>(exec, 0, count), KOKKOS_LAMBDA(int i) {
+                const NodeMotionBound r = records[i];
+                int k = r.node - base;
+                if(k < 0 || k >= ntop) {return;}
+                (void)gpu_atomic_raise_myfloat(&tree.len[k], r.cover);
+                for(; k >= 0 && k < ntop; k = tree.father[k] - base) {
+                    int grew = gpu_atomic_raise_mygravfloat(&tree.vmax[k], r.vmax);
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+                    grew |= gpu_atomic_raise_mygravfloat(&tree.divVmax[k], r.divVmax);
+#endif
+                    if(r.placed) {
+                        grew |= gpu_atomic_raise_mygravfloat(&tree.hmax[k], r.hmax);
+                        for(int t = 0; t < 6; ++t) {
+                            grew |= gpu_atomic_raise_myfloat(&tree.hmax_per_type[(size_t)k * 6 + t], r.hmax_per_type[t]);
+                        }
+                    }
+                    if(!grew) {break;}
+                }
+            });
+            return top_bounds_arm_async(exec, "motion_raise_top_async", count, true);
+        } catch(...) {
+            try {exec.fence("motion_apply_top_async_recover"); top_bounds_trim_oversize_unfenced();} catch(...) {}
+            return false;
+        }
+    }
+    if(!top_bounds_ensure_changed((size_t)ntop + 1u)) {return false;}
     const bool use_direct_pin = top_pin_dev_ok && !gizmo_gpu_memory_is_host_coherent()
         && top_bounds_ensure_pin(bytes);
     const NodeMotionBound *records = nullptr;
@@ -5186,10 +5430,6 @@ bool gpu_motion_apply_top_bounds(const NodeMotionBound *host, int count)
     }
     int *cursor = g_top_bounds_changed_dev;
     int *changed = cursor + 1;
-    const Kokkos::DefaultExecutionSpace exec;
-    using DevSp = GIZMO_KOKKOS_DEVICE_SPACE;
-    using PinSp = GIZMO_KOKKOS_PINNED_HOST_SPACE;
-    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     const int stamp = ++GlobFlag;
     try {
         Kokkos::deep_copy(exec, Kokkos::View<int, DevSp, Unm>(cursor), 0);

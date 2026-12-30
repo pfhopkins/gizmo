@@ -2090,6 +2090,7 @@ struct TreeRearrangeBatch {
         }
 
         if(!active.empty()) {
+            gpu_top_bounds_drain_async();
             if(let_ensure_foreign_aos_materialized() != 0 || !gpu_gravity_tree_ensure_host_aos("merge_split_rearrange")) {
                 failed = true;
                 mode_b_host_tree_invalidate();

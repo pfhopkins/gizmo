@@ -751,6 +751,9 @@ static int  *g_pending_topnode_list  = NULL;   /* [NTopnodes] */
 static int  *g_pending_topnode_stamp = NULL;   /* [NTopnodes]: == g_pending_stamp when listed */
 static MyFloat *g_pending_topnode_cover = NULL; /* [NTopnodes]: side length a listed node must reach to hold a placed particle, 0 if none */
 static unsigned char *g_pending_topnode_placed = NULL; /* [NTopnodes]: 1 if a particle was placed in this top leaf (source-reach map) */
+static MotionBoundInlineVal *g_pending_topnode_vals = NULL; /* [NTopnodes]: inline GPU-packed vmax/divVmax */
+static unsigned char *g_pending_topnode_has_val = NULL;     /* [NTopnodes]: 1 iff vals[t] is valid for current stamp */
+static bool  g_pending_inline_clean  = true;   /* provenance cert: true iff ALL listed pending topnodes have fresh inline_vals and !placed */
 static int   g_pending_topnode_n     = 0;
 static int   g_pending_topnode_cap   = 0;
 static int   g_pending_stamp         = 1;
@@ -800,35 +803,45 @@ static void pending_topnodes_ensure(void)
 {
     if(g_pending_topnode_cap == NTopnodes &&
        g_pending_topnode_list && g_pending_topnode_stamp &&
-       g_pending_topnode_cover && g_pending_topnode_placed) {return;}
+       g_pending_topnode_cover && g_pending_topnode_placed &&
+       g_pending_topnode_vals && g_pending_topnode_has_val) {return;}
     free(g_pending_topnode_list); free(g_pending_topnode_stamp); free(g_pending_topnode_cover); free(g_pending_topnode_placed);
-    g_pending_topnode_list   = NULL;
-    g_pending_topnode_stamp  = NULL;
-    g_pending_topnode_cover  = NULL;
-    g_pending_topnode_placed = NULL;
-    g_pending_topnode_cap    = 0;
-    g_pending_topnode_n      = 0;
-    g_pending_stamp          = 1;
+    free(g_pending_topnode_vals); free(g_pending_topnode_has_val);
+    g_pending_topnode_list    = NULL;
+    g_pending_topnode_stamp   = NULL;
+    g_pending_topnode_cover   = NULL;
+    g_pending_topnode_placed  = NULL;
+    g_pending_topnode_vals    = NULL;
+    g_pending_topnode_has_val = NULL;
+    g_pending_topnode_cap     = 0;
+    g_pending_topnode_n       = 0;
+    g_pending_stamp           = 1;
+    g_pending_inline_clean    = true;
     const size_t n_alloc = (size_t)(NTopnodes > 0 ? NTopnodes : 1);
     int *n_list = (int *) calloc(n_alloc, sizeof(int));
     int *n_stamp = (int *) calloc(n_alloc, sizeof(int));
     MyFloat *n_cover = (MyFloat *) calloc(n_alloc, sizeof(MyFloat));
     unsigned char *n_placed = (unsigned char *) calloc(n_alloc, sizeof(unsigned char));
-    if(!n_list || !n_stamp || !n_cover || !n_placed) {
-        free(n_list); free(n_stamp); free(n_cover); free(n_placed);
+    MotionBoundInlineVal *n_vals = (MotionBoundInlineVal *) calloc(n_alloc, sizeof(MotionBoundInlineVal));
+    unsigned char *n_has_val = (unsigned char *) calloc(n_alloc, sizeof(unsigned char));
+    if(!n_list || !n_stamp || !n_cover || !n_placed || !n_vals || !n_has_val) {
+        free(n_list); free(n_stamp); free(n_cover); free(n_placed); free(n_vals); free(n_has_val);
         gizmo_request_controlled_stop(7717, "pending_topnodes_ensure: host allocation failed", __FILE__, __LINE__, __FUNCTION__);
         return;
     }
-    g_pending_topnode_cap    = NTopnodes;
-    g_pending_topnode_list   = n_list;
-    g_pending_topnode_stamp  = n_stamp;
-    g_pending_topnode_cover  = n_cover;
-    g_pending_topnode_placed = n_placed;
+    g_pending_topnode_cap     = NTopnodes;
+    g_pending_topnode_list    = n_list;
+    g_pending_topnode_stamp   = n_stamp;
+    g_pending_topnode_cover   = n_cover;
+    g_pending_topnode_placed  = n_placed;
+    g_pending_topnode_vals    = n_vals;
+    g_pending_topnode_has_val = n_has_val;
 }
 
 void gravity_clear_pending_motion_bounds(void)
 {
     g_pending_topnode_n = 0;
+    g_pending_inline_clean = true;
     g_pending_stamp++;
     if(g_pending_stamp == 0) {g_pending_stamp = 1; if(g_pending_topnode_stamp) {memset(g_pending_topnode_stamp, 0, (size_t)g_pending_topnode_cap * sizeof(int));}}
 }
@@ -848,7 +861,7 @@ static inline void raise_node_motion_bound(int no, MyFloat vmax)
  * because the node it joins may bound a speed its ancestors were never told of. */
 /* A top-level node is shared with every rank: listed once for the flush.  The rest of a chain is raised
  * locally as well, so this rank's own walks see it before the exchange. */
-static inline void list_pending_topnode(int no)
+static inline void list_pending_topnode_raw(int no)
 {
     if(!g_pending_topnode_list || !g_pending_topnode_stamp || !g_pending_topnode_cover || !g_pending_topnode_placed) {return;}
     const int t = no - All.TreeNodeIndexBase;
@@ -857,18 +870,49 @@ static inline void list_pending_topnode(int no)
         g_pending_topnode_stamp[t] = g_pending_stamp;
         g_pending_topnode_cover[t] = 0;
         g_pending_topnode_placed[t] = 0;
+        if(g_pending_topnode_has_val) {g_pending_topnode_has_val[t] = 0;}
         g_pending_topnode_list[g_pending_topnode_n++] = no;
     }
 }
 
-void gravity_publish_motion_leaves(const int *top, int count, bool changed, bool top_overflow)
+static inline void list_pending_topnode(int no)
+{
+    g_pending_inline_clean = false;
+    list_pending_topnode_raw(no);
+}
+
+void gravity_publish_motion_leaves(const int *top, int count, bool changed, bool top_overflow,
+                                   const MotionBoundInlineVal *inline_vals)
 {
     if(top_overflow) {
         pending_topnodes_ensure();
         for(int t = 0; t < NTopnodes; ++t) {list_pending_topnode(All.TreeNodeIndexBase + t);}
     } else if(count) {
         pending_topnodes_ensure();
-        for(int k = 0; k < count; ++k) {list_pending_topnode(top[k]);}
+        if(inline_vals && g_pending_topnode_vals && g_pending_topnode_has_val) {
+            for(int k = 0; k < count; ++k) {
+                const int no = top[k];
+                list_pending_topnode_raw(no);
+                const int t = no - All.TreeNodeIndexBase;
+                if(t >= 0 && t < g_pending_topnode_cap) {
+                    if(g_pending_topnode_has_val[t]) {
+                        if(inline_vals[k].vmax > g_pending_topnode_vals[t].vmax) {
+                            g_pending_topnode_vals[t].vmax = inline_vals[k].vmax;
+                        }
+                        if(inline_vals[k].divVmax > g_pending_topnode_vals[t].divVmax) {
+                            g_pending_topnode_vals[t].divVmax = inline_vals[k].divVmax;
+                        }
+                    } else {
+                        g_pending_topnode_vals[t] = inline_vals[k];
+                        g_pending_topnode_has_val[t] = 1;
+                    }
+                } else {
+                    g_pending_inline_clean = false;
+                }
+            }
+        } else {
+            for(int k = 0; k < count; ++k) {list_pending_topnode(top[k]);}
+        }
     }
     if(changed) {mode_b_tree_note_bound_change();}
 }
@@ -988,6 +1032,7 @@ void gravity_note_inserted_motion_bound(int i)
      * once the type is final. */
     if(P[i].Type == 0 && i >= All.MaxPartGas) {return;}
     if(gpu_gravity_tree_mirror_canonical()) {
+        gpu_top_bounds_drain_async();
         struct gpu_gravity_tree_soa_t *tree = gpu_gravity_tree_soa();
         if(tree && tree->vmax && tree->father && tree->bitflags) {
             pending_topnodes_ensure();
@@ -1056,6 +1101,7 @@ void gravity_note_retyped(int i)
     const MyFloat scalar_rad = scalar_eligible ? (MyFloat) DMIN(P[i].KernelRadius, All.MaxKernelRadius) : (MyFloat) 0;
 #endif
     if(gpu_gravity_tree_mirror_canonical()) {
+        gpu_top_bounds_drain_async();
         auto &tree = *gpu_gravity_tree_soa();
         const int base = All.TreeNodeIndexBase;
         bool top_leaf_listed = false;
@@ -1105,6 +1151,7 @@ void gravity_note_set_positions(const int *idx, int n)
 {
     if(n <= 0 || !idx || !force_tree_is_allocated() || !Father || !Nodes) {return;}
     const bool mirror = gpu_gravity_tree_mirror_canonical();
+    if(mirror) {gpu_top_bounds_drain_async();}
     if(!mirror && !gpu_gravity_tree_ensure_host_aos("gravity_note_set_positions")) {return;}
     auto *tree = mirror ? gpu_gravity_tree_soa() : nullptr;
     const int base = All.TreeNodeIndexBase;
@@ -1345,6 +1392,8 @@ void gravity_flush_pending_motion_bounds(void)
         const bool readable = mirror || gpu_gravity_tree_ensure_host_aos("gravity_flush_pending_motion_bounds_host");
         auto *loc = (NodeMotionBound *) mymalloc("mb_loc", (size_t)(n_local > 0 ? n_local : 1) * sizeof(NodeMotionBound));
         auto *all = (NodeMotionBound *) mymalloc("mb_all", (size_t)total * sizeof(NodeMotionBound));
+        bool use_inline_pack = mirror && n_local > 0 && g_pending_inline_clean
+            && g_pending_topnode_vals && g_pending_topnode_has_val;
         for(int k = 0; k < n_local; k++)
         {
             const int lno = g_pending_topnode_list[k], off = lno - All.TreeNodeIndexBase;
@@ -1352,7 +1401,21 @@ void gravity_flush_pending_motion_bounds(void)
             loc[k].node = lno;
             loc[k].placed = g_pending_topnode_placed[off];
             loc[k].cover = g_pending_topnode_cover[off];
-            if(mirror || !readable) {continue;}
+            if(mirror) {
+                if(use_inline_pack) {
+                    if(loc[k].placed || loc[k].cover != 0 || off < 0 || off >= g_pending_topnode_cap
+                       || !g_pending_topnode_has_val[off]) {
+                        use_inline_pack = false;
+                    } else {
+                        loc[k].vmax = (MyFloat) g_pending_topnode_vals[off].vmax;
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+                        loc[k].divVmax = (MyFloat) g_pending_topnode_vals[off].divVmax;
+#endif
+                    }
+                }
+                continue;
+            }
+            if(!readable) {continue;}
             loc[k].vmax = Extnodes[lno].vmax;
             loc[k].hmax = Extnodes[lno].hmax;
             for(int b = 0; b < 6; b++) {loc[k].hmax_per_type[b] = Extnodes[lno].hmax_per_type[b];}
@@ -1360,7 +1423,7 @@ void gravity_flush_pending_motion_bounds(void)
             loc[k].divVmax = Extnodes[lno].divVmax;
 #endif
         }
-        if(mirror && !gpu_motion_pack_top_bounds(loc, n_local)) {endrun(7717);}
+        if(mirror && n_local > 0 && !use_inline_pack && !gpu_motion_pack_top_bounds(loc, n_local)) {endrun(7717);}
         offsets[0] = 0;
         for(int ta = 1; ta < NTask; ta++) {offsets[ta] = offsets[ta - 1] + counts[ta - 1];}
         gizmo_mpi_allgatherv_typed(loc, n_local, all, counts, offsets, sizeof(NodeMotionBound), MPI_COMM_WORLD);

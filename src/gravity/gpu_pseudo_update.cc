@@ -2309,6 +2309,7 @@ extern "C" int gpu_tree_remap_walk_pointers(const int *keys, const int *vals, in
     }
     const int error = gizmo_gpu_check_last_error("tree_remap_walk_pointers", nslots);
     gizmo_gpu_free_device_unfenced(lists);
+    if(!error && n_foreign > 0 && npairs > 0) {gpu_tree_note_foreign_mutation();}
     return error ? -1 : 1;
 }
 
@@ -2320,6 +2321,7 @@ extern "C" int gpu_set_soa_nextnode(int abs_idx, int new_nextnode)
     const int k = gpu_gravity_tree_mirror_slot(abs_idx);
     if(k < 0) {return 1;}
     soa->nextnode[k] = new_nextnode;
+    if(k >= MaxNodes) {gpu_tree_note_foreign_mutation();}
     return 0;
 }
 
@@ -2335,6 +2337,7 @@ extern "C" int gpu_set_soa_sibling(int abs_idx, int new_sibling)
     const int k = gpu_gravity_tree_mirror_slot(abs_idx);
     if(k < 0) {return 1;}
     soa->sibling[k] = new_sibling;
+    if(k >= MaxNodes) {gpu_tree_note_foreign_mutation();}
     return 0;
 }
 
@@ -2348,6 +2351,7 @@ extern "C" int gpu_set_soa_bitflags(int abs_idx, unsigned int new_bitflags)
     const int k = gpu_gravity_tree_mirror_slot(abs_idx);
     if(k < 0) {return 1;}
     soa->bitflags[k] = new_bitflags;
+    if(k >= MaxNodes) {gpu_tree_note_foreign_mutation();}
     return 0;
 }
 
@@ -2359,6 +2363,7 @@ extern "C" int gpu_set_soa_foreign_leaf_tag(int abs_idx, int new_tag)
     const int fs = abs_idx - (All.TreeNodeIndexBase + MaxNodes);
     if(fs < 0 || fs >= soa->foreign_leaf_cap) {return 1;}
     soa->foreign_leaf_tag[fs] = new_tag;
+    gpu_tree_note_foreign_mutation();
     return 0;
 }
 
@@ -3370,7 +3375,9 @@ extern "C" int gpu_let_patch_install_soa(const int *wire_abs_idx, const struct L
             });
         }
         ex.fence("let_patch_install_soa");
-        return gizmo_gpu_check_last_error("let_patch_install_soa", n_wires + n_parents) != 0;
+        const int fail = gizmo_gpu_check_last_error("let_patch_install_soa", n_wires + n_parents) != 0;
+        if(!fail && (n_wires > 0 || n_parents > 0)) {gpu_tree_note_foreign_mutation();}
+        return fail;
     } catch(...) {
         try {Kokkos::fence("let_patch_install_soa_recover");} catch(...) {}
         return 1;

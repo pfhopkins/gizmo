@@ -2131,6 +2131,9 @@ int         gizmo_collect_controlled_stop_and_max(int value);   /* the same coll
 #endif
 int         gizmo_poll_controlled_stop(void);   /* collect + return global code; for top-level poll points */
 void        gizmo_stop_poll_local_drains(void);  /* drain async GPU completions that may flag a local controlled stop */
+void        gpu_top_bounds_drain_async(void);    /* drain any in-flight async top-bounds GPU apply before host/buffer access */
+void        gpu_top_bounds_drain_async_ex(bool already_fenced);  /* drain or acknowledge post-fence completion of async top-bounds apply */
+bool        gpu_top_bounds_async_is_pending(void);               /* lock-free acquire check for pending async top-bounds apply */
 void        gizmo_drain_selfshield_async_only(void);  /* drain async self-shielding without prematurely fencing a deferred second kick */
 bool        sync_point_global_active_gas_count(long long *out);  /* global active gas count (incl. Mass==0) from this step's sync-point bin vote */
 bool        sync_point_global_active_nongas_count(long long *out); /* global active non-gas count from this step's sync-point bin vote */

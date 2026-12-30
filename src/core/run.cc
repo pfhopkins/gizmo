@@ -368,6 +368,7 @@ void gizmo_drain_selfshield_async_only(void)
 
 void gizmo_stop_poll_local_drains(void)
 {
+    gpu_top_bounds_drain_async();
     gpu_finish_second_halfstep_kick();
     hydro_force_finish_final_async();
     gizmo_drain_selfshield_async_only();
@@ -739,6 +740,7 @@ void run(void)
                                              * If needed, this function will also write an output file
                                              * at the desired time.
                                              */
+        gpu_top_bounds_drain_async();
         cpu_charge(CPU_DRIFT, measure_time());
         {   /* new sync point: the gas SIDX is kept across the drift (every walk
              * reads it at the time of the search); the all-types SIDX is

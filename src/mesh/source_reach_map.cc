@@ -3932,6 +3932,7 @@ void source_reach_map_build_if_due(void)
         /* Only seed the same-tick contribution cache if force_update_hmax() has not yet
          * run since source_reach_map_build() (e.g. a pre-density SYMMETRIC loop). */
         const bool allow_seed = (force_hmax_refresh_generation() == g_tree_hmax_gen);
+        gpu_top_bounds_drain_async();
         build_now(g_tree_usable, /*try_contributions=*/false, allow_seed);
         cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_srm, my_second()), child0_srm));
         return;
@@ -3959,6 +3960,7 @@ void source_reach_map_build_if_due(void)
     if(NTopleaves > 0 && (long long) stale_any * SRM_STALE_REFRESH_INV_FRAC >= (long long) NTopleaves) {
         // Use the existing world stale vote to avoid a cache attempt when
         // most leaves need fresh work. Native and host list votes are unchanged.
+        gpu_top_bounds_drain_async();
         build_now(g_tree_usable, 2LL * stale_any <= NTopleaves);
     } else {
         g_srm_contributions.release();

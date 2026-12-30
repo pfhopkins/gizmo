@@ -723,7 +723,16 @@ struct gpu_gravity_tree_slab_desc_t {
     int suns_cap;
     int foreign_cap;
 };
+struct gpu_gravity_tree_walk_field_span_t {
+    size_t byte_offset;    /* offset within walk_slab */
+    size_t elem_bytes;     /* per-node stride in bytes (sizeof(T) * multiplicity) */
+    int    is_drift_mutable; /* 1 if gpu_foreign_node_drift_in_mirror writes this field */
+};
 int  gpu_gravity_tree_get_slab_desc(struct gpu_gravity_tree_slab_desc_t *out);
+int  gpu_gravity_tree_walk_hot_field_spans(int n, int suns_cap, int foreign_cap,
+                                           struct gpu_gravity_tree_walk_field_span_t *out, int max_out);
+uint64_t gpu_tree_foreign_mutation_generation(void);
+void     gpu_tree_note_foreign_mutation(void);
 int  gpu_gravity_tree_rebind_soa(int n, int suns_cap, int foreign_cap,
                                  void *walk_base, void *build_base, void *foreign_base,
                                  int *nextnode_aux, struct gpu_gravity_tree_soa_t *out_soa);
