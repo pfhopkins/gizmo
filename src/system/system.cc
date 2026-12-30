@@ -83,6 +83,13 @@ static void cpu_report_negative_residual(const char *where, double dt)
   fflush(stdout);
 }
 
+static double g_cpu_snapshot_local_cum = 0.0;
+
+double gizmo_local_snapshot_io_sec(void)
+{
+  return g_cpu_snapshot_local_cum;
+}
+
 /* Charge a sub-interval to its own CPU_Step bucket and record that it has been
  * charged. Timed spans that enclose it (measure_time below, or an explicit
  * bracket via cpu_minus_children) subtract what is recorded here, so a second
@@ -91,6 +98,7 @@ static void cpu_report_negative_residual(const char *where, double dt)
 void cpu_charge_child(int bucket, double dt)
 {
   CPU_Step[bucket] += dt;
+  if(bucket == CPU_SNAPSHOT && dt > 0.0) {g_cpu_snapshot_local_cum += dt;}
   CPU_ChildCharged += dt;
 #ifdef OUTPUT_TIMING_BREAKDOWN
   timing_breakdown_charge(bucket, dt);
@@ -103,6 +111,7 @@ void cpu_charge_child(int bucket, double dt)
 void cpu_charge(int bucket, double dt)
 {
   CPU_Step[bucket] += dt;
+  if(bucket == CPU_SNAPSHOT && dt > 0.0) {g_cpu_snapshot_local_cum += dt;}
 #ifdef OUTPUT_TIMING_BREAKDOWN
   timing_breakdown_charge(bucket, dt);
 #endif

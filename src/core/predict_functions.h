@@ -140,7 +140,7 @@ double Get_DtB_FaceArea_Limiter_impl(int i, double dt_entr, struct particle_data
 
 #ifdef DIVBCLEANING_DEDNER
 KOKKOS_INLINE_FUNCTION
-double Get_Gas_PhiField_P(int i_particle_id, struct particle_data *pp, struct gas_cell_data *cell)
+double Get_Gas_PhiField_P(int i_particle_id, const struct particle_data *pp, const struct gas_cell_data *cell)
 {
     //return cell[i_particle_id].PhiPred * cell[i_particle_id].Density / pp[i_particle_id].Mass; // volumetric phy-flux (requires extra term compared to mass-based flux)
     return cell[i_particle_id].PhiPred / pp[i_particle_id].Mass; // mass-based phi-flux

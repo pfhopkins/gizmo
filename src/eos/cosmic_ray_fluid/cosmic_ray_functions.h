@@ -164,7 +164,7 @@ KOKKOS_INLINE_FUNCTION double return_CRbin_M1speed(int k_CRegy)
     return vmax;
 }
 
-KOKKOS_INLINE_FUNCTION double Get_Gas_CosmicRayPressure(int i, int k_CRegy, struct gas_cell_data *cell)
+KOKKOS_INLINE_FUNCTION double Get_Gas_CosmicRayPressure(int i, int k_CRegy, const struct gas_cell_data *cell)
 {
     if((cell[i].Mass > 0) && (cell[i].Density > 0) && (cell[i].CosmicRayEnergyPred[k_CRegy] > 0))
     {
@@ -2454,7 +2454,7 @@ KOKKOS_INLINE_FUNCTION double diffusion_coefficient_extrinsic_turbulence(int mod
     return 1.e32 * h0_kpc / (EPSILON_SMALL + M_A*M_A) * f_cas_ET;
 }
 
-KOKKOS_INLINE_FUNCTION double Get_CosmicRayGradientLength(int i, int k_CRegy, struct particle_data *pp, struct gas_cell_data *cell)
+KOKKOS_INLINE_FUNCTION double Get_CosmicRayGradientLength(int i, int k_CRegy, const struct particle_data *pp, const struct gas_cell_data *cell)
 {
     double CRPressureGradMag = sqrt(1.e-46 + cell[i].Gradients.CosmicRayPressure[k_CRegy].norm_sq());
 #ifdef MAGNETIC

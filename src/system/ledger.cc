@@ -213,6 +213,11 @@ void ledger_output(void) /* at every snapshot: rank 0 writes a line */
     fprintf(fd, "\n"); fflush(fd);
 }
 
+size_t ledger_restart_bytes(void)
+{
+    return sizeof(ledger_total);
+}
+
 /* modus 0 write, 1 read. Without io: a hash of the row names and the limb count, for the layout header of the restart files */
 unsigned long long ledger_restart_io(void (*io)(void *, size_t, int), int modus)
 {

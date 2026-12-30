@@ -40,6 +40,7 @@
 #include "../ml/ml_deploy_engine.h"
 #include "../ml/ml_op_cooling.h"
 #include "../ml/ml_pm_predictor.h"
+#include "../ml/ml_whole_state_census.h"
 #endif
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"
@@ -170,6 +171,7 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
     ml_superstep_finalize();
 #endif
     ml_pm_finalize();
+    ml_whole_state_census_finalize();
     ml_op_cooling_finalize();
     ml_engine_transport_retain_local();
     ml_engine_release_device_pools();
@@ -601,6 +603,9 @@ void run(void)
         ml_superstep_close_due_windows();
 #endif
         cpu_charge(CPU_DRIFT, measure_time());
+#ifdef ML_NEURAL_POTENTIAL
+        if(g_ml_whole_state_mode_param != 0) {ml_whole_state_census_after_drift();}
+#endif
 #ifdef HYDRO_PSEUDOSPECTRAL
         gizmo_pseudospectral_advance_to_ti(All.Ti_Current);	/* advance spectral Euler state before tree/gravity so self-gravity sees rho(t_1) */
         cpu_charge(CPU_HYDCOMPUTE, measure_time());

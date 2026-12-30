@@ -1009,6 +1009,17 @@ void ketju_halve_integer_times(void)
     for(auto &q : KetjuPartners) {q.Ti /= 2;}
 }
 
+size_t ketju_restart_bytes(void)
+{
+    size_t b = 2 * sizeof(long long)
+             + KetjuSaved.size() * sizeof(struct ketju_saved)
+             + KetjuPartners.size() * sizeof(struct ketju_partner);
+#ifdef KETJU_MERGER_FILE
+    b += sizeof(long long) + KetjuMergerRows.size() * sizeof(struct ketju_merger_row);
+#endif
+    return b;
+}
+
 /* the saved start states in the restart files (modus 0 write, 1 read); without io: the bytes of an entry, for the layout header */
 unsigned long long ketju_restart_io(void (*io)(void *, size_t, int), int modus)
 {

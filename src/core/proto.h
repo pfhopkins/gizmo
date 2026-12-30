@@ -121,7 +121,7 @@ GIZMO_GPU_FUNCTION static inline double matrix_invert_ndims(double T[3][3], doub
     return matrix_invert_ndims(*reinterpret_cast<Mat3<double>*>(T), *reinterpret_cast<Mat3<double>*>(Tinv));
 }
 #ifdef HERMITE_INTEGRATION
-GIZMO_GPU_FUNCTION int eligible_for_hermite(int i, struct particle_data *pp); /* definition in core/timestep_functions.h (single source of truth) */
+GIZMO_GPU_FUNCTION int eligible_for_hermite(int i, const struct particle_data *pp); /* definition in core/timestep_functions.h (single source of truth) */
 void do_hermite_prediction(void);
 void do_hermite_correction(void);
 #endif
@@ -993,10 +993,10 @@ GIZMO_GPU_FUNCTION double Get_CosmicRayIonizationRate_cgs(int i, struct particle
    declared later in this file (CR_return_mean_rigidity_in_bin_in_GV, etc.). */
 GIZMO_GPU_FUNCTION double return_CRbin_M1speed(int k_CRegy);
 GIZMO_GPU_FUNCTION double cosmicrayfluid_rsol_corrfac(int k);
-GIZMO_GPU_FUNCTION double Get_Gas_CosmicRayPressure(int i, int k_CRegy, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION double Get_Gas_CosmicRayPressure(int i, int k_CRegy, const struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double gamma_eos_of_crs_in_bin(int k_CRegy);
 GIZMO_GPU_FUNCTION void CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
-GIZMO_GPU_FUNCTION double Get_CosmicRayGradientLength(int i, int k_CRegy, struct particle_data *pp, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION double Get_CosmicRayGradientLength(int i, int k_CRegy, const struct particle_data *pp, const struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double CR_energy_spectrum_injection_fraction(int k_CRegy, int source_type, double shock_vel, int return_index_in_bin, int target, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double return_cosmic_ray_anisotropic_closure_function_threechi(int target, int k_CRegy, struct gas_cell_data *cell);
@@ -1178,6 +1178,25 @@ enum MlTsUncovLimiter : uint8_t {
     ML_TS_LIM_GLOBAL_CAP     = 9, /* MaxSizeTimestep / dt_disp / MinSize / TIMEBASE / zoom / Tier-B / fallback */
     ML_TS_LIM_COUNT          = 10
 };
+#ifdef ML_NEURAL_POTENTIAL
+struct TimestepReadOnlyDiagResult {
+    double  dt_phys;             /* physical step BEFORE All.cf_hubble_a and BEFORE integertime cast (+inf if uncapped) */
+    double  dt_timeline;         /* timeline-unit step (dt_phys * All.cf_hubble_a / dilation_fac), floating point (+inf if uncapped) */
+    double  aphys;               /* physical acceleration magnitude */
+    double  dilation_fac;        /* live dilation factor (never written back to particle_data) */
+    double  dt_uncov;            /* uncovered-limiter timeline headroom */
+    uint8_t dom_lim_id;          /* MlTsUncovLimiter ID of dominant limiter setting dt_phys */
+    uint8_t uncov_lim_id;        /* MlTsUncovLimiter ID of tightest uncovered limiter */
+    uint8_t hit_max_ts;          /* 1 if capped by policy max_size_timestep */
+    uint8_t hit_disp_cap;        /* 1 if capped by dt_displacement */
+    uint8_t hit_min_floor;       /* 1 if below MinSizeTimestep or < 2 timeline ticks */
+    uint8_t hit_gradual_restart; /* 1 if IO_GRADUAL_SNAPSHOT_RESTART early exit */
+};
+TimestepReadOnlyDiagResult gizmo_timestep_diag_readonly_host(
+    int p, const struct particle_data *pp, const struct gas_cell_data *cell,
+    double max_ts_override, double dt_disp_override, bool apply_hubble_floor = true);
+bool gizmo_timestep_policy_selfcheck_host(int *out_byte_exact, int *out_mono_ok, int *out_inf_ctrl, int *out_cap_ctrl);
+#endif
 struct TimestepBinEntry {integertime ti; int bin; int flags;};
 struct TimestepChangeEvent {int idx; int binold; int bin; int type; int host_fallback; int act_k; double sfr;};
 bool gpu_timestep_assignment_takes(long count);
@@ -1778,12 +1797,12 @@ double cosmic_ray_transport_dt(int p, int k_CRegy, double L_particle);
 double radiation_courant_dt(int p, double L_particle);
 double radiation_transport_dt(int p, double dt, double L_particle, double csnd, double dt_prefac_diffusion, double *dt_courant_io, double *dt_superstep_io);
 #endif
-double return_timestep_dilation_factor(int i, struct particle_data *pp);      /* live, host-only: particle */
+double return_timestep_dilation_factor(int i, const struct particle_data *pp);      /* live, host-only: particle */
 double return_node_timestep_dilation_factor(int no);                          /* live, host-only: tree node */
 GIZMO_GPU_FUNCTION double timestep_dilation_factor(int i, const struct particle_data *pp); /* value frozen at timestep assignment */
-GIZMO_GPU_FUNCTION double unit_integertime_in_physical(int i, struct particle_data *pp);
-GIZMO_GPU_FUNCTION double get_physical_timestep_from_timebin(int bin, int i, struct particle_data *pp);
-GIZMO_GPU_FUNCTION double get_particle_timestep_in_physical(int i, struct particle_data *pp);
+GIZMO_GPU_FUNCTION double unit_integertime_in_physical(int i, const struct particle_data *pp);
+GIZMO_GPU_FUNCTION double get_physical_timestep_from_timebin(int bin, int i, const struct particle_data *pp);
+GIZMO_GPU_FUNCTION double get_particle_timestep_in_physical(int i, const struct particle_data *pp);
 GIZMO_GPU_FUNCTION double get_particle_feedback_timestep_in_physical(int i, struct particle_data *pp);
 
 void gravity_tree(void);
@@ -1959,6 +1978,7 @@ double get_drift_factor(integertime time0, integertime time1, int i, int mode);
 double get_drift_factor_undilated(integertime time0, integertime time1);
 double measure_time(void);
 void cpu_charge(int bucket, double dt);
+double gizmo_local_snapshot_io_sec(void);
 void cpu_charge_child(int bucket, double dt);
 double cpu_minus_children(double elapsed, double child0);
 void cpu_chain_sync(double t);
@@ -2033,7 +2053,7 @@ GIZMO_GPU_FUNCTION int check_if_absorbed_photons_can_be_reemitted_into_same_band
 GIZMO_GPU_FUNCTION double rt_absorb_frac_albedo(int j, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double rt_absorption_rate(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
 #ifdef RT_SOLVER_EXPLICIT
-GIZMO_GPU_FUNCTION inline double rt_diffusion_coefficient(int i, int k_freq, struct gas_cell_data *cell) {
+GIZMO_GPU_FUNCTION inline double rt_diffusion_coefficient(int i, int k_freq, const struct gas_cell_data *cell) {
     return cell[i].flux_limiter(k_freq) * C_LIGHT_CODE_REDUCED / (1.e-45 + cell[i].Rad_Kappa[k_freq] * cell[i].Density*All.cf_a3inv);
 }
 #endif
@@ -2197,6 +2217,7 @@ void construct_gradient(Vec3<MyDouble>& grad, int i);
 void mg_gradient_correction_calc(void);
 void mg_note_gas_slots_changed(void);       /* local gas cells changed slots (moved between tasks, reordered, created, removed) */
 void mg_free_kept_amg_hierarchy(int only_if_stale); /* collective: frees the MG solver's kept AMG hierarchy (if any task noted a change) */
+size_t mg_gradient_correction_peak_bytes(void);
 #else
 static inline void mg_note_gas_slots_changed(void) {}
 static inline void mg_free_kept_amg_hierarchy(int only_if_stale) {(void) only_if_stale;}
@@ -2357,6 +2378,7 @@ void ledger_init(void);
 void ledger_add(int row, double x, MyIDType id);
 void ledger_output(void);
 unsigned long long ledger_restart_io(void (*io)(void *, size_t, int), int modus);
+size_t ledger_restart_bytes(void);
 #ifdef OUTPUT_ENERGY_STEP_TRACE
 int ledger_collect(double *val);
 void energy_step_trace(void);

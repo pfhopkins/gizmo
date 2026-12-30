@@ -16,6 +16,7 @@ void ketju_record_tree_mass(void); /* end of compute_grav_accelerations: the mas
 void ketju_set_end_velocities(void); /* start of do_second_halfstep_kick: members whose step ends take their end velocity */
 void ketju_output_states(int before); /* around the write of a snapshot: members show their state at its time (1 before, 0 after) */
 unsigned long long ketju_restart_io(void (*io)(void *, size_t, int), int modus); /* the saved start states of running regions */
+size_t ketju_restart_bytes(void);
 void ketju_halve_integer_times(void); /* the integer times of those states, when a restart with a larger TimeMax halves the timeline */
 #ifdef KETJU_TEST_MSTAR_PAIR
 void ketju_test_mstar_pair(void);

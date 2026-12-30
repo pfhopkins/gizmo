@@ -187,9 +187,11 @@ static inline bool mg_column_kept(int i, long long global_col) {return global_co
    bytes asked for in the current phase are kept for the warning when one fails. */
 static int MG_DeviceAllocFailed = 0;
 static double MG_DeviceBytesRequested = 0;
+static double MG_PeakBytesRequested = 0;
 template<class T> static T *mg_device_alloc(size_t n, const char *label)
 {
     MG_DeviceBytesRequested += (double) DMAX(n, (size_t)1) * sizeof(T);
+    if(MG_DeviceBytesRequested > MG_PeakBytesRequested) {MG_PeakBytesRequested = MG_DeviceBytesRequested;}
     T *p = (T *) gizmo_gpu_alloc_device(DMAX(n, (size_t)1) * sizeof(T), label);
     if(!p) {MG_DeviceAllocFailed = 1;}
     return p;
@@ -264,6 +266,31 @@ static int mg_xch_n_recv = 0, mg_xch_n_send = 0;
 static std::vector<long long> MG_RequestCol;    /* every other-task row this task's faces reach, ascending (so grouped by task) */
 static std::vector<double> MG_ExchangeValues;   /* received values, one per MG_RequestCol entry */
 static std::vector<int> MG_RemoteSlot;          /* each cross-task face's place in MG_ExchangeValues */
+
+size_t mg_gradient_correction_peak_bytes(void)
+{
+    double b = (double)All.MaxPartGas * (double)sizeof(struct mg_row_data);
+    b += (double)MG_TaskRowOffsets.capacity() * sizeof(long long);
+    b += (double)MG_RowSolved.capacity() * sizeof(char);
+    b += (double)MG_RhsSolved.capacity() * sizeof(double);
+    b += (double)MG_RowInSolvedPiece.capacity() * sizeof(char);
+    b += (double)MG_RemoteOff.capacity() * sizeof(long long);
+    b += (double)MG_RemoteCol.capacity() * sizeof(long long);
+    b += (double)MG_RemoteQ.capacity() * sizeof(double);
+    b += (double)MG_RequestCol.capacity() * sizeof(long long);
+    b += (double)MG_ExchangeValues.capacity() * sizeof(double);
+    b += (double)MG_RemoteSlot.capacity() * sizeof(int);
+#ifdef MG_KEEP_AMG_HIERARCHY
+    b += (double)MG_KeptAMG_Solved.capacity() * sizeof(char);
+#endif
+#if defined(MHD_MODIFIED_GRADIENT_CG_ONLY) || defined(MHD_MODIFIED_GRADIENT_USE_PARDISO)
+    b += (double)MG_HostOff.capacity() * sizeof(long long);
+    b += (double)MG_HostCol.capacity() * sizeof(long long);
+    b += (double)MG_HostQ.capacity() * sizeof(double);
+#endif
+    b += MG_PeakBytesRequested;
+    return (b > 0.0) ? (size_t)b : 0u;
+}
 
 static inline int mg_request_slot(long long global_col)
 {

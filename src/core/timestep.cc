@@ -4,6 +4,9 @@
 #include <string.h>
 #include <stdint.h>
 #include <math.h>
+#include <cmath>
+#include <cstring>
+#include <limits>
 #include <algorithm>
 #include <atomic>
 #ifdef _OPENMP
@@ -17,6 +20,9 @@
 #endif
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"
+#endif
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_whole_state_census.h"
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 #include "../gravity/fewbody_multiples.h"
@@ -705,6 +711,7 @@ void find_timesteps(void)
 
 
 #ifdef PMGRID
+    const int pm_synced_at_t0 = (All.PM_Ti_endstep == All.Ti_Current) ? 1 : 0;
     if(All.PM_Ti_endstep == All.Ti_Current)	/* need to do long-range kick */
     {
         ti_step = TIMEBASE;
@@ -720,6 +727,8 @@ void find_timesteps(void)
         All.PM_Ti_begstep = All.PM_Ti_endstep;
         All.PM_Ti_endstep = All.PM_Ti_begstep + ti_step;
     }
+#else
+    const int pm_synced_at_t0 = 1;
 #endif
 
 #ifdef ML_SUPERSTEP
@@ -746,6 +755,14 @@ void find_timesteps(void)
     ketju_find_regions(); /* does this collective, with a flag of its own in it */
 #else
     gizmo_collect_controlled_stop();
+#endif
+
+#ifdef ML_NEURAL_POTENTIAL
+    if(g_ml_whole_state_mode_param != 0) {
+        ml_whole_state_census_record_step(dt_displacement, pm_synced_at_t0);
+    }
+#else
+    (void)pm_synced_at_t0;
 #endif
 
     cpu_charge(CPU_FIND_TIMESTEPS, measure_time());
@@ -1513,6 +1530,96 @@ integertime get_timestep(int p, double *aphys, int flag,
                              out_dt_uncov, out_uncov_id);
 }
 
+#ifdef ML_NEURAL_POTENTIAL
+TimestepReadOnlyDiagResult gizmo_timestep_diag_readonly_host(
+    int p, const struct particle_data *pp, const struct gas_cell_data *cell,
+    double max_ts_override, double dt_disp_override, bool apply_hubble_floor)
+{
+    const double dt_turb_drv =
+#if defined(TURB_DRIVING) && !defined(TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE)
+        1.9 * st_return_dt_between_updates();
+#else
+        0.0;
+#endif
+    return timestep_diag_readonly(p, dt_disp_override, dt_turb_drv, pp, cell,
+                                  max_ts_override, apply_hubble_floor);
+}
+
+bool gizmo_timestep_policy_selfcheck_host(int *out_byte_exact, int *out_mono_ok, int *out_inf_ctrl, int *out_cap_ctrl)
+{
+    int byte_exact = 1;
+    int mono_ok    = 1;
+    int inf_ctrl   = 0;
+    int cap_ctrl   = 0;
+    const double pinf = std::numeric_limits<double>::infinity();
+
+    /* 1. Positive +inf control on zero-force stack particle (Type=0, Mass=0 skips gas/AGS/SIDM/sink/star blocks):
+     *    proves ReadOnlyDiagPolicy never clamps to MaxSizeTimestep, dt_displacement, ac=1e-30, or TIMEBASE. */
+    {
+        struct particle_data p_zero{};
+        struct gas_cell_data c_zero{};
+        p_zero.Type = 0;
+        p_zero.Mass = 0.0;
+        p_zero.KernelRadius = 1.0;
+        const TimestepReadOnlyDiagResult r_inf =
+            gizmo_timestep_diag_readonly_host(0, &p_zero, &c_zero, pinf, pinf, false);
+        if(!r_inf.hit_gradual_restart &&
+           std::isinf(r_inf.dt_phys) && r_inf.dt_phys > 0.0 &&
+           std::isinf(r_inf.dt_timeline) && r_inf.dt_timeline > 0.0) {
+            inf_ctrl = 1;
+        }
+        const TimestepReadOnlyDiagResult r_cap =
+            gizmo_timestep_diag_readonly_host(0, &p_zero, &c_zero, 1.0e-30, pinf, false);
+        if(!r_cap.hit_gradual_restart && r_cap.hit_max_ts == 1) {
+            cap_ctrl = 1;
+        }
+    }
+
+    /* 2. Sampled final-state byte-exact verification on All plus live P[] and CellP[] across present particle types. */
+    unsigned char all_before[sizeof(struct global_data_all_processes)];
+    std::memcpy(all_before, &All, sizeof(struct global_data_all_processes));
+    if(P != nullptr && NumPart > 0) {
+        int seen_type[6] = {0, 0, 0, 0, 0, 0};
+        int tested = 0;
+        const int step = (NumPart > 256) ? (NumPart / 256) : 1;
+        for(int idx = 0; idx < NumPart && tested < 32; idx += step) {
+            const int t = P[idx].Type;
+            if(t < 0 || t >= 6) {continue;}
+            if(seen_type[t] >= 6 && tested >= 8) {continue;}
+            if(t == 0 && (CellP == nullptr || idx >= N_gas)) {continue;}
+
+            unsigned char p_before[sizeof(struct particle_data)];
+            std::memcpy(p_before, &P[idx], sizeof(struct particle_data));
+            unsigned char c_before[sizeof(struct gas_cell_data)];
+            const bool has_cell = (t == 0 && CellP != nullptr && idx < N_gas);
+            if(has_cell) {std::memcpy(c_before, &CellP[idx], sizeof(struct gas_cell_data));}
+
+            const TimestepReadOnlyDiagResult r_u =
+                gizmo_timestep_diag_readonly_host(idx, P, CellP, pinf, pinf, true);
+            const TimestepReadOnlyDiagResult r_c =
+                gizmo_timestep_diag_readonly_host(idx, P, CellP, All.MaxSizeTimestep, dt_displacement, true);
+
+            if(std::memcmp(p_before, &P[idx], sizeof(struct particle_data)) != 0) {byte_exact = 0;}
+            if(has_cell && std::memcmp(c_before, &CellP[idx], sizeof(struct gas_cell_data)) != 0) {byte_exact = 0;}
+            if(std::memcmp(all_before, &All, sizeof(struct global_data_all_processes)) != 0) {byte_exact = 0;}
+            if(!r_u.hit_gradual_restart && !r_c.hit_gradual_restart &&
+               std::isfinite(r_c.dt_phys) && std::isfinite(r_u.dt_phys) &&
+               r_u.dt_phys + 1.0e-12 * fabs(r_c.dt_phys) < r_c.dt_phys) {
+                mono_ok = 0;
+            }
+            seen_type[t]++;
+            tested++;
+        }
+    }
+
+    if(out_byte_exact) {*out_byte_exact = byte_exact;}
+    if(out_mono_ok)    {*out_mono_ok    = mono_ok;}
+    if(out_inf_ctrl)   {*out_inf_ctrl   = inf_ctrl;}
+    if(out_cap_ctrl)   {*out_cap_ctrl   = cap_ctrl;}
+    return (byte_exact != 0 && mono_ok != 0 && inf_ctrl != 0 && cap_ctrl != 0);
+}
+#endif
+
 
 
 /* Timestep dilation for zoom-in runs with extreme dynamic range. The dilation factor f = 1/a <= 1
@@ -1527,7 +1634,7 @@ integertime get_timestep(int p, double *aphys, int flag,
 
 /* live dilation factor for particle i. Called at timestep assignment; all other consumers read the
    frozen value via timestep_dilation_factor(). */
-double return_timestep_dilation_factor(int i, struct particle_data *pp)
+double return_timestep_dilation_factor(int i, const struct particle_data *pp)
 {
     return timestep_live_dilation(i, pp);
 }
