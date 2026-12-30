@@ -1093,11 +1093,11 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
         ti_hard_cap = (int64_t)All.PM_Ti_endstep;
     }
 #endif
-    auto pick_best_bcut_for_jmp = [&](int j, bool req_cert, bool for_shadow) -> int {
-        if(req_cert && !g_dl_ctx.jmps[j - 1].certified) {return -1;}
-        int best_bc = -1;
+    struct DlPickCand { int bc = -1; bool is_p1 = false; double score = -1.0; };
+    auto pick_best_bcut_for_jmp = [&](int j, bool req_cert, bool for_shadow) -> DlPickCand {
+        DlPickCand out{};
+        if(req_cert && !g_dl_ctx.jmps[j - 1].certified) {return out;}
         long long best_deep_nom = 0;
-        double best_work_rate = -1.0;
         const int bc_hi_lim = std::min(b_max_occ, TIMEBINS - 2);
         for(int bc = b_min_occ + 1; bc <= bc_hi_lim; bc++) {
             if(!TimeBinActive[bc]) {continue;}
@@ -1126,38 +1126,49 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                 /* Shadow audits prefer the SMALLEST legal bc whose exact depth-j bin has
                  * >= ML_DL_MIN_CERT_N samples (fast turnaround + true depth-j certification). */
                 const long long deep_n = glob_tb[b_lo_cand];
-                if(deep_n >= (long long)ML_DL_MIN_CERT_N) {return bc;}
-                if(deep_n > best_deep_nom) {best_deep_nom = deep_n; best_bc = bc;}
+                if(deep_n >= (long long)ML_DL_MIN_CERT_N) {out.bc = bc; out.is_p1 = true; out.score = (double)deep_n; return out;}
+                if(deep_n > best_deep_nom) {best_deep_nom = deep_n; out.bc = bc; out.score = (double)deep_n;}
             } else {
                 /* Skip a recently-vetoed empty bc (e.g. single ineligible sink at b_min_occ) for 4*dti. */
                 if(bc == g_dl_ctx.last_empty_bc && ti_now >= g_dl_ctx.last_empty_ti &&
                    (ti_now - g_dl_ctx.last_empty_ti) < 4LL * dti) {continue;}
-                /* Priority 1: Directly collapse b_min_occ upward by the full certified j bins
-                 * (eliminates 2^j - 1 global sync points with minimum window duration!). */
-                if(b_lo_cand == b_min_occ) {return bc;}
+                /* Priority 1: Directly promote b_min_occ upward by the full certified j bins
+                 * (removes the finest sync points when every band member is eligible, with minimum window duration). */
+                if(b_lo_cand == b_min_occ) {out.bc = bc; out.is_p1 = true; out.score = work_saved; return out;}
                 /* Priority 2: Maximize skipped particle-steps per fine sync point locked
                  * (prevents long coarse-bin windows from locking out fine syncs!). */
                 const int lock_shift = std::min(30, std::max(0, bc - b_min_occ));
                 const double work_rate = work_saved / (double)(1LL << lock_shift);
-                if(work_rate > best_work_rate) {best_work_rate = work_rate; best_bc = bc;}
+                if(work_rate > out.score) {out.bc = bc; out.is_p1 = false; out.score = work_rate;}
             }
         }
-        return best_bc;
+        return out;
+    };
+
+    auto pick_best_live_across_jmps = [&](int max_j, int &out_j, int &out_bc) {
+        out_j = 0; out_bc = -1;
+        double best_p2_score = -1.0;
+        int best_p2_j = 0, best_p2_bc = -1;
+        for(int j = max_j; j >= 1; j--) {
+            const DlPickCand c = pick_best_bcut_for_jmp(j, true, false);
+            if(c.bc <= b_min_occ) {continue;}
+            if(c.is_p1) {out_j = j; out_bc = c.bc; return;}
+            if(c.score > best_p2_score) {best_p2_score = c.score; best_p2_j = j; best_p2_bc = c.bc;}
+        }
+        if(best_p2_j > 0) {out_j = best_p2_j; out_bc = best_p2_bc;}
     };
 
     int chosen_jmp = 0, b_cut = -1;
     const bool was_audit_or_climb = (!want_live && g_dl_ctx.cur_jmp >= 1);
-    const int jmp_lo = want_live ? 1 : target_jmp;
-    for(int j = target_jmp; j >= jmp_lo; j--) {
-        const int cand_bc = pick_best_bcut_for_jmp(j, want_live, !want_live);
-        if(cand_bc > b_min_occ) {chosen_jmp = j; b_cut = cand_bc; break;}
+    if(want_live) {
+        pick_best_live_across_jmps(target_jmp, chosen_jmp, b_cut);
+    } else {
+        const DlPickCand c = pick_best_bcut_for_jmp(target_jmp, false, true);
+        if(c.bc > b_min_occ) {chosen_jmp = target_jmp; b_cut = c.bc;}
     }
     if(chosen_jmp <= 0 && was_audit_or_climb) {
         want_live = true;
-        for(int j = g_dl_ctx.cur_jmp; j >= 1; j--) {
-            const int cand_bc = pick_best_bcut_for_jmp(j, true, false);
-            if(cand_bc > b_min_occ) {chosen_jmp = j; b_cut = cand_bc; break;}
-        }
+        pick_best_live_across_jmps(g_dl_ctx.cur_jmp, chosen_jmp, b_cut);
     }
     if(chosen_jmp <= 0 || b_cut <= b_min_occ) {return false;}
     const int b_lo_band = std::max(1, b_cut - chosen_jmp);
@@ -1225,7 +1236,7 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                     const double dt_bc = get_physical_timestep_from_timebin(bc_cur, i, const_cast<struct particle_data *>(kp));
                     if(!(dt_bc > 0.0) || !isfinite(du[k]) || !(dt_bc <= du[k])) {return;}
                     if(dl_particle_has_tierb_event_dev(i, n_p, n_g, dt_bc, sfr_to_code, kp, kc)) {return;}
-                    d_flag[k] = 1;
+                    d_flag[k] = (b == bl_cur) ? 2 : 1;
                     nel++;
                     if(in_bt) {nebt++;}
                     const double vx = (double)kp[i].Vel[0], vy = (double)kp[i].Vel[1], vz = (double)kp[i].Vel[2];
@@ -1252,7 +1263,7 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                             int n_comp = 0;
                             Kokkos::parallel_scan("ml_dl_s4a_pack_gpu", Kokkos::RangePolicy<>(ex, 0, n_act_eff),
                                 KOKKOS_LAMBDA(const int k, int &upd, const bool final_pass) {
-                                    const int fl = d_flag[k];
+                                    const int fl = (d_flag[k] != 0) ? 1 : 0;
                                     if(final_pass && fl != 0) {
                                         const int i = da[k];
                                         DlSpliceRow r{};
@@ -1285,24 +1296,53 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                         }
                     }
                 } else {
-                    /* Shadow audit: compact up to ML_DL_SAMPLE_CAP eligible indices (O(512) D2H!) */
-                    const int stride = std::max(1, (n_el + ML_DL_SAMPLE_CAP - 1) / ML_DL_SAMPLE_CAP);
-                    const int rand_off = (stride > 1) ? (int)((uint64_t)(ti_now ^ ((int64_t)ThisTask * 2654435761LL)) % (uint64_t)stride) : 0;
+                    /* Shadow audit: sample exact depth-j bin (d_flag==2) FIRST up to ML_DL_SAMPLE_CAP
+                     * so sparse deep bins always certify promptly, then fill remaining slots from shallower bins. */
+                    int n_deep = 0, n_shal = 0;
+                    Kokkos::parallel_reduce("ml_dl_s4a_sh_cnt", Kokkos::RangePolicy<>(ex, 0, n_act_eff),
+                        KOKKOS_LAMBDA(const int k, int &nd, int &ns) {
+                            const int fl = d_flag[k];
+                            if(fl == 2) {nd++;}
+                            else if(fl == 1) {ns++;}
+                        }, Kokkos::Sum<int>(n_deep), Kokkos::Sum<int>(n_shal));
                     const size_t sp_bytes = (size_t)ML_DL_SAMPLE_CAP * sizeof(int);
                     int *d_sp = gizmo_device_has_room(sp_bytes, 0.25)
                               ? (int *)gizmo_gpu_alloc_device(sp_bytes, "ml_dl_s4a_sp") : nullptr;
                     if(d_sp) {
-                        int n_sel = 0;
-                        Kokkos::parallel_scan("ml_dl_s4a_sh_scan", Kokkos::RangePolicy<>(ex, 0, n_act_eff),
-                            KOKKOS_LAMBDA(const int k, int &upd, const bool final_pass) {
-                                const int fl = d_flag[k];
-                                if(final_pass && fl != 0 && ((upd % stride) == rand_off)) {
-                                    const int pos = upd / stride;
-                                    if(pos < ML_DL_SAMPLE_CAP) {d_sp[pos] = da[k];}
-                                }
-                                upd += fl;
-                            }, n_sel);
-                        const int n_got = std::min(ML_DL_SAMPLE_CAP, (n_sel > rand_off) ? (1 + (n_sel - 1 - rand_off) / stride) : 0);
+                        int n_got_d = 0;
+                        if(n_deep > 0) {
+                            const int st_d = std::max(1, (n_deep + ML_DL_SAMPLE_CAP - 1) / ML_DL_SAMPLE_CAP);
+                            const int ro_d = (st_d > 1) ? (int)((uint64_t)(ti_now ^ ((int64_t)ThisTask * 2654435761LL)) % (uint64_t)st_d) : 0;
+                            int n_sd = 0;
+                            Kokkos::parallel_scan("ml_dl_s4a_sh_scan_deep", Kokkos::RangePolicy<>(ex, 0, n_act_eff),
+                                KOKKOS_LAMBDA(const int k, int &upd, const bool final_pass) {
+                                    const int fl = (d_flag[k] == 2) ? 1 : 0;
+                                    if(final_pass && fl != 0 && ((upd % st_d) == ro_d)) {
+                                        const int pos = upd / st_d;
+                                        if(pos < ML_DL_SAMPLE_CAP) {d_sp[pos] = da[k];}
+                                    }
+                                    upd += fl;
+                                }, n_sd);
+                            n_got_d = std::min(ML_DL_SAMPLE_CAP, (n_sd > ro_d) ? (1 + (n_sd - 1 - ro_d) / st_d) : 0);
+                        }
+                        int n_got_s = 0;
+                        const int rem_cap = ML_DL_SAMPLE_CAP - n_got_d;
+                        if(n_shal > 0 && rem_cap > 0) {
+                            const int st_s = std::max(1, (n_shal + rem_cap - 1) / rem_cap);
+                            const int ro_s = (st_s > 1) ? (int)((uint64_t)(ti_now ^ ((int64_t)ThisTask * 2654435761LL)) % (uint64_t)st_s) : 0;
+                            int n_ss = 0;
+                            Kokkos::parallel_scan("ml_dl_s4a_sh_scan_shal", Kokkos::RangePolicy<>(ex, 0, n_act_eff),
+                                KOKKOS_LAMBDA(const int k, int &upd, const bool final_pass) {
+                                    const int fl = (d_flag[k] == 1) ? 1 : 0;
+                                    if(final_pass && fl != 0 && ((upd % st_s) == ro_s)) {
+                                        const int pos = upd / st_s;
+                                        if(pos < rem_cap) {d_sp[n_got_d + pos] = da[k];}
+                                    }
+                                    upd += fl;
+                                }, n_ss);
+                            n_got_s = std::min(rem_cap, (n_ss > ro_s) ? (1 + (n_ss - 1 - ro_s) / st_s) : 0);
+                        }
+                        const int n_got = n_got_d + n_got_s;
                         if(n_got > 0) {
                             try {
                                 shadow_elig_idx.resize((size_t)n_got);
@@ -1318,6 +1358,7 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
             }
         }
     } else if(n_act_eff > 0) {
+        std::vector<int> shadow_deep_idx, shadow_shal_idx;
         try {
             for(int k = 0; k < n_act_eff; k++) {
                 const int i = ActiveParticleList[(size_t)k];
@@ -1355,17 +1396,32 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                     if(P[i].Type == 5) {r.sink_mass = (double)P[i].Sink_Mass; r.sink_mdot = (double)P[i].Sink_Mdot;}
 #endif
                     prom_rows.push_back(r);
+                } else if(b == b_lo_band) {
+                    shadow_deep_idx.push_back(i);
                 } else {
-                    shadow_elig_idx.push_back(i);
+                    shadow_shal_idx.push_back(i);
                 }
             }
-            if(!want_live && (int)shadow_elig_idx.size() > ML_DL_SAMPLE_CAP) {
-                const int n_all = (int)shadow_elig_idx.size();
-                std::vector<int> sub((size_t)ML_DL_SAMPLE_CAP);
-                for(int q = 0; q < ML_DL_SAMPLE_CAP; q++) {
-                    sub[(size_t)q] = shadow_elig_idx[(size_t)((int64_t)q * (int64_t)n_all / (int64_t)ML_DL_SAMPLE_CAP)];
+            if(!want_live) {
+                const int n_d = (int)shadow_deep_idx.size();
+                if(n_d <= ML_DL_SAMPLE_CAP) {
+                    shadow_elig_idx.insert(shadow_elig_idx.end(), shadow_deep_idx.begin(), shadow_deep_idx.end());
+                } else {
+                    for(int q = 0; q < ML_DL_SAMPLE_CAP; q++) {
+                        shadow_elig_idx.push_back(shadow_deep_idx[(size_t)((int64_t)q * (int64_t)n_d / (int64_t)ML_DL_SAMPLE_CAP)]);
+                    }
                 }
-                shadow_elig_idx.swap(sub);
+                const int rem = ML_DL_SAMPLE_CAP - (int)shadow_elig_idx.size();
+                const int n_s = (int)shadow_shal_idx.size();
+                if(rem > 0 && n_s > 0) {
+                    if(n_s <= rem) {
+                        shadow_elig_idx.insert(shadow_elig_idx.end(), shadow_shal_idx.begin(), shadow_shal_idx.end());
+                    } else {
+                        for(int q = 0; q < rem; q++) {
+                            shadow_elig_idx.push_back(shadow_shal_idx[(size_t)((int64_t)q * (int64_t)n_s / (int64_t)rem)]);
+                        }
+                    }
+                }
             }
         } catch(...) {prep_ok_loc = 0; prom_rows.clear(); shadow_elig_idx.clear();}
     }
@@ -2252,14 +2308,11 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
             (void)ml_engine_release_lease_raw(lease, nullptr);
         }
     }
-    int has_ml_l = has_ml ? 1 : 0, has_ml_all = 0;
-    MPI_Allreduce(&has_ml_l, &has_ml_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    unsigned long long lg_min_l = (unsigned long long)leased_gen, lg_max_l = (unsigned long long)leased_gen;
-    unsigned long long lg_min_a = 0ULL, lg_max_a = 0ULL;
-    MPI_Allreduce(&lg_min_l, &lg_min_a, 1, MPI_UNSIGNED_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
-    MPI_Allreduce(&lg_max_l, &lg_max_a, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-    has_ml = (has_ml_all != 0 && lg_min_a == lg_max_a && lg_min_a > 0ULL);
-    const uint64_t uniform_gen = has_ml ? (uint64_t)lg_min_a : 0ULL;
+    uint64_t ml_pack_l[3] = {has_ml ? 1ULL : 0ULL, leased_gen, UINT64_MAX - leased_gen};
+    uint64_t ml_pack_a[3] = {0ULL, 0ULL, 0ULL};
+    MPI_Allreduce(ml_pack_l, ml_pack_a, 3, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD);
+    has_ml = (ml_pack_a[0] != 0ULL && ml_pack_a[1] > 0ULL && ml_pack_a[1] == (UINT64_MAX - ml_pack_a[2]));
+    const uint64_t uniform_gen = has_ml ? ml_pack_a[1] : 0ULL;
 
     const int nsamp = (int)sh.samples.size();
     int loc_flags[2] = {(exact_end && nsamp > 0) ? 1 : 0, topo_chg ? 1 : 0};
@@ -2562,10 +2615,13 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
                     (rvx*rec.e2[0] + rvy*rec.e2[1] + rvz*rec.e2[2]) / sh.v_scale,
                     (rvx*rec.e3[0] + rvy*rec.e3[1] + rvz*rec.e3[2]) / sh.v_scale
                 };
-                /* Strict depth-j certification (Claude P1-1) & paired base/ML population (P2-1):
-                 * ONLY samples whose opening bin jumped the full depth sh.jmp enter pend_hist. */
+                /* Only samples whose opening bin is exactly b_cut - jmp enter the certification
+                 * histograms; base and ML errors are recorded as pairs (nonfinite ML outputs map
+                 * to the worst histogram bin rather than censoring finite baseline samples). */
                 const bool is_exact_depth = (rec.orig_bin == sh.b_cut - sh.jmp);
                 if(is_exact_depth && std::isfinite(ex_b) && std::isfinite(ev_b)) {
+                    loc_ex_b.push_back(ex_b);
+                    loc_ev_b.push_back(ev_b);
                     if(has_ml) {
                         double pred[ML_DL_KIN_OUT] = {0.0};
                         dl_eval_mlp(cpar.data(), rec.feat, pred);
@@ -2577,15 +2633,8 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
                         const double dv2 = tgt[5] - pred[5] * ML_DL_TGT_SCALE;
                         const double ex_m = sqrt(dx0*dx0 + dx1*dx1 + dx2*dx2);
                         const double ev_m = sqrt(dv0*dv0 + dv1*dv1 + dv2*dv2);
-                        if(std::isfinite(ex_m) && std::isfinite(ev_m)) {
-                            loc_ex_b.push_back(ex_b);
-                            loc_ev_b.push_back(ev_b);
-                            loc_ex_m.push_back(ex_m);
-                            loc_ev_m.push_back(ev_m);
-                        }
-                    } else {
-                        loc_ex_b.push_back(ex_b);
-                        loc_ev_b.push_back(ev_b);
+                        loc_ex_m.push_back(std::isfinite(ex_m) ? ex_m : 10.0);
+                        loc_ev_m.push_back(std::isfinite(ev_m) ? ev_m : 10.0);
                     }
                 }
                 bool fin_ok = true;
