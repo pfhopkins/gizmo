@@ -256,37 +256,20 @@ const Exec *execution(ml_state::DeviceExecutionRef reference)
         static_cast<const Exec *>(reference.instance) : nullptr;
 }
 KOKKOS_INLINE_FUNCTION bool rectangular(Primitive p)
-{return p==Primitive::Finite || p==Primitive::Compare || p==Primitive::Gather;}
+{return cursor_detail::rectangular(p);}
 KOKKOS_INLINE_FUNCTION bool sorting(Primitive p)
-{return p==Primitive::SortObservation || p==Primitive::SortSelection || p==Primitive::SortGroup;}
+{return cursor_detail::sorting(p);}
 KOKKOS_INLINE_FUNCTION bool prefix(Primitive p)
-{return p==Primitive::UniquePrefix || p==Primitive::SelectedPrefix || p==Primitive::ActivePrefix;}
+{return cursor_detail::prefix(p);}
 KOKKOS_INLINE_FUNCTION Count extent(const Submission &s,Primitive p)
-{
-    if(p==Primitive::CheckPools || p==Primitive::SealPools) {return s.expected.pool_count;}
-    if(p==Primitive::InitCatalog || p==Primitive::CatalogPrefix || p==Primitive::CheckCatalog) {return s.expected.strata;}
-    if(p==Primitive::CatalogWords) {return s.expected.catalog_word_count;}
-    if(p==Primitive::ClearCounts) {return s.workspace.layout.summary_entries;}
-    if(p==Primitive::Seal) {return 1;}
-    return s.expected.rows;
-}
+{return pass_extent(cursor_params(s.expected,s.workspace.layout),p);}
 KOKKOS_INLINE_FUNCTION void enter(const Submission &s,Pass pass)
 {
     if(!current(s)) {return;}
     auto &c=*s.workspace.cursor;
     if(c.accepted) {fail(s,BadTile|Incomplete); c.accepted=false; return;}
-    const Count n=extent(s,pass.primitive);
-    if(c.next!=pass.primitive || pass.rows.begin!=c.next_row || pass.rows.end<pass.rows.begin || pass.rows.end>n ||
-       (pass.rows.begin==pass.rows.end && n) || (pass.primitive==Primitive::ActivePrefix && pass.scope!=c.scope) ||
-       (pass.primitive==Primitive::CountGroups && pass.scope!=c.scope)) {fail(s,BadTile|Incomplete); return;}
-    if(rectangular(pass.primitive)) {
-        if(pass.columns.begin!=c.next_column || pass.columns.end<pass.columns.begin || pass.columns.end>s.expected.columns ||
-           (pass.columns.begin==pass.columns.end && s.expected.columns) ||
-           (c.next_column && c.tile_end!=pass.rows.end)) {fail(s,BadTile|Incomplete); return;}
-        if(!c.next_column) {c.tile_end=pass.rows.end;}
-    } else if(pass.columns.begin || pass.columns.end) {fail(s,BadTile); return;}
-    if(sorting(pass.primitive) && pass.width!=c.sort.width) {fail(s,BadTile|Incomplete); return;}
-    if((prefix(pass.primitive) || pass.primitive==Primitive::CatalogPrefix) && pass.width!=c.width) {fail(s,BadTile|Incomplete); return;}
+    const auto faults=admit_pass(cursor_params(s.expected,s.workspace.layout),c,pass);
+    if(faults) {fail(s,faults); return;}
     if(c.command==UINT64_MAX) {fail(s,ArithmeticOverflow); return;}
     c.row_begin=pass.rows.begin; c.row_end=pass.rows.end;
     c.column_begin=pass.columns.begin; c.column_end=pass.columns.end; c.reduction_tile=pass.scope;
@@ -478,82 +461,45 @@ KOKKOS_INLINE_FUNCTION void finish_pass(const Submission &s,Pass pass)
     if(!current(s) || !s.workspace.cursor->accepted) {return;}
     auto &c=*s.workspace.cursor; const auto &e=s.expected;
     c.accepted=false;
-    if(rectangular(pass.primitive)) {
-        c.next_column=pass.columns.end;
-        if(c.next_column<e.columns) {return;}
-        c.next_column=0; c.tile_end=0;
-    }
-    c.next_row=pass.rows.end;
-    if(sorting(pass.primitive)) {
-        if(e.rows>1) {
-            if(ml_schema::math::advance_sort(c.sort,pass.rows)) {fail(s,BadTile); return;}
-            c.next_row=c.sort.next;
-            if(!c.sort.finished) {return;}
-        } else if(c.next_row<e.rows) {return;}
-        c.next_row=0;
-        c.next=pass.primitive==Primitive::SortObservation ? Primitive::Deduplicate :
-            pass.primitive==Primitive::SortSelection ? Primitive::UniquePrefix : Primitive::ActivePrefix;
-        c.width=0; c.prefix_first=true; c.scope=0; return;
-    }
-    if(c.next_row<extent(s,pass.primitive)) {return;}
-    c.next_row=0;
-    if(pass.primitive==Primitive::CatalogPrefix || prefix(pass.primitive)) {
-        const Count n=pass.primitive==Primitive::CatalogPrefix ? e.strata : e.rows;
-        if(!pass.width) {
-            c.prefix_first=true;
-            if(n>1) {c.width=1; return;}
-        } else {
-            c.prefix_first=!c.prefix_first;
-            if(n>1 && pass.width<n-pass.width) {c.width=pass.width+pass.width; return;}
+    Cursor next=c;
+    const auto faults=advance_pass_cursor(cursor_params(e,s.workspace.layout),next,pass);
+    if(faults) {fail(s,faults); return;}
+    const bool boundary=pass.rows.end==extent(s,pass.primitive) &&
+        (!rectangular(pass.primitive) || pass.columns.end==e.columns);
+    if(boundary) {
+        // Data-dependent checks/publication stay on the actual execution side.
+        // Failed same-attempt diagnostic progress is not an adoption receipt.
+        switch(pass.primitive) {
+        case Primitive::CheckPools:
+            if(s.workspace.completion->train>s.workspace.layout.spec.retained ||
+               s.workspace.completion->holdout>s.workspace.layout.spec.candidates ||
+               (!e.pool_count && e.rows)) {fail(s,BadSpan); return;}
+            break;
+        case Primitive::CheckCatalog:
+            if((e.strata && s.workspace.summaries[next.prefix_first ? 0 : 1].data[2*(e.strata-1)].raw>e.successor_capacity) ||
+               (!e.strata && e.catalog_word_count)) {fail(s,BadCatalog); return;}
+            break;
+        case Primitive::ClearCounts:
+            s.workspace.completion->train=0; s.workspace.completion->holdout=0; break;
+        case Primitive::SelectedPrefix:
+            if(next.next==Primitive::Destinations) {
+                s.workspace.completion->selected=e.rows ? s.workspace.ranks[next.prefix_first ? 0 : 1].data[e.rows-1] : 0;
+                if(s.workspace.completion->selected>e.successor_capacity) {fail(s,Unprepared); return;}
+            }
+            break;
+        case Primitive::CountRows:
+            s.workspace.completion->train=s.workspace.summaries[2].data[2*e.strata].observations;
+            s.workspace.completion->holdout=s.workspace.summaries[2].data[2*e.strata+1].observations;
+            if(s.workspace.completion->train>s.workspace.completion->selected ||
+               s.workspace.completion->holdout!=s.workspace.completion->selected-s.workspace.completion->train) {fail(s,Incomplete); return;}
+            break;
+        default: break;
         }
-        c.width=0;
-        if(pass.primitive==Primitive::CatalogPrefix) {c.next=Primitive::CheckCatalog;}
-        else if(pass.primitive==Primitive::UniquePrefix) {c.next=Primitive::Select;}
-        else if(pass.primitive==Primitive::SelectedPrefix) {
-            c.next=Primitive::Destinations;
-            s.workspace.completion->selected=n ? prefix_source(s)[n-1] : 0;
-            if(s.workspace.completion->selected>e.successor_capacity) {fail(s,Unprepared);}
-        } else {c.next=Primitive::CountGroups;}
-        return;
     }
-    switch(pass.primitive) {
-    case Primitive::ClearRows: c.next=Primitive::CheckPools; break;
-    case Primitive::CheckPools:
-        if(s.workspace.completion->train>s.workspace.layout.spec.retained ||
-           s.workspace.completion->holdout>s.workspace.layout.spec.candidates ||
-           (!e.pool_count && e.rows)) {fail(s,BadSpan); return;}
-        c.next=Primitive::InitCatalog; break;
-    case Primitive::InitCatalog: c.next=Primitive::CatalogWords; break;
-    case Primitive::CatalogWords: c.next=Primitive::CatalogPrefix; c.width=1; c.prefix_first=true; break;
-    case Primitive::CheckCatalog:
-        if((e.strata && s.workspace.summaries[c.prefix_first ? 0 : 1].data[2*(e.strata-1)].raw>e.successor_capacity) ||
-           (!e.strata && e.catalog_word_count)) {fail(s,BadCatalog); return;}
-        c.next=Primitive::ClearCounts; break;
-    case Primitive::ClearCounts:
-        s.workspace.completion->train=0; s.workspace.completion->holdout=0;
-        c.next=Primitive::Ingest; break;
-    case Primitive::Ingest: c.next=Primitive::Finite; break;
-    case Primitive::Finite: c.next=Primitive::SortObservation; c.sort=ml_schema::math::begin_sort(e.rows); break;
-    case Primitive::Deduplicate: c.next=Primitive::Compare; break;
-    case Primitive::Compare: c.next=Primitive::SortSelection; c.sort=ml_schema::math::begin_sort(e.rows); break;
-    case Primitive::Select: c.next=Primitive::SelectedPrefix; c.width=0; c.prefix_first=true; break;
-    case Primitive::Destinations: c.next=Primitive::SortGroup; c.sort=ml_schema::math::begin_sort(e.rows); break;
-    case Primitive::CountGroups:
-        if(c.scope<2) {++c.scope; c.next=Primitive::ActivePrefix; c.width=0; c.prefix_first=true;}
-        else {c.next=Primitive::CountRows;}
-        break;
-    case Primitive::CountRows:
-        s.workspace.completion->train=s.workspace.summaries[2].data[2*e.strata].observations;
-        s.workspace.completion->holdout=s.workspace.summaries[2].data[2*e.strata+1].observations;
-        if(s.workspace.completion->train>s.workspace.completion->selected ||
-           s.workspace.completion->holdout!=s.workspace.completion->selected-s.workspace.completion->train) {fail(s,Incomplete); return;}
-        c.next=Primitive::Gather; break;
-    case Primitive::Gather: c.next=Primitive::SealPools; break;
-    case Primitive::SealPools: c.next=Primitive::Seal; break;
-    case Primitive::Seal:
-        c.next=Primitive::Finished; c.phase=Phase::Finished;
-        s.workspace.completion->sealed=true; s.workspace.completion->complete=1; break;
-    default: fail(s,BadTile|Incomplete); break;
+    cursor_detail::copy_progress(c,next);
+    if(boundary && pass.primitive==Primitive::Seal) {
+        c.phase=Phase::Finished;
+        s.workspace.completion->sealed=true; s.workspace.completion->complete=1;
     }
 }
 

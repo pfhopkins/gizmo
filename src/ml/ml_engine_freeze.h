@@ -354,6 +354,147 @@ struct Pass {
     Count scope=0; // ActivePrefix/CountGroups: NEW=0, UNION=1, RETAINED=2
 };
 constexpr std::uint32_t pool_ready=1, pool_new=2, attempt_ready=1;
+
+// Scalar planning metadata, never source/device execution authority. Actual
+// rows/pools can be smaller than their prepared capacities; catalog and column
+// counts must match the existing prepared Control/layout contract.
+struct CursorParams {
+    Count rows=0, columns=0, pools=0, strata=0, catalog_words=0, summary_entries=0;
+};
+GIZMO_ML_FREEZE_INLINE CursorParams cursor_params(const Control &control,const AuxLayout &layout) noexcept
+{return {control.rows,control.columns,control.pool_count,control.strata,control.catalog_word_count,layout.summary_entries};}
+
+namespace cursor_detail {
+GIZMO_ML_FREEZE_INLINE bool rectangular(Primitive p) noexcept
+{return p==Primitive::Finite || p==Primitive::Compare || p==Primitive::Gather;}
+GIZMO_ML_FREEZE_INLINE bool sorting(Primitive p) noexcept
+{return p==Primitive::SortObservation || p==Primitive::SortSelection || p==Primitive::SortGroup;}
+GIZMO_ML_FREEZE_INLINE bool prefix(Primitive p) noexcept
+{return p==Primitive::UniquePrefix || p==Primitive::SelectedPrefix || p==Primitive::ActivePrefix;}
+// Field copies only: no second transition table and no authority/diagnostic
+// overwrite. In particular, cancellation and a newer identity are not copied.
+GIZMO_ML_FREEZE_INLINE void copy_progress(Cursor &to,const Cursor &from) noexcept
+{
+    to.next=from.next; to.next_row=from.next_row; to.next_column=from.next_column;
+    to.tile_end=from.tile_end; to.sort=from.sort; to.width=from.width;
+    to.scope=from.scope; to.prefix_first=from.prefix_first;
+}
+}
+
+GIZMO_ML_FREEZE_INLINE Count pass_extent(const CursorParams &p,Primitive primitive) noexcept
+{
+    if(primitive==Primitive::CheckPools || primitive==Primitive::SealPools) {return p.pools;}
+    if(primitive==Primitive::InitCatalog || primitive==Primitive::CatalogPrefix || primitive==Primitive::CheckCatalog) {return p.strata;}
+    if(primitive==Primitive::CatalogWords) {return p.catalog_words;}
+    if(primitive==Primitive::ClearCounts) {return p.summary_entries;}
+    if(primitive==Primitive::Seal) {return 1;}
+    if(primitive==Primitive::Finished) {return 0;} // not submit-able; rejected before dispatch
+    return p.rows;
+}
+
+// Same structural admission before payload work and before planner progress.
+// This reads scalar metadata only and never grants source/device authority.
+GIZMO_ML_FREEZE_INLINE Faults admit_pass(const CursorParams &p,const Cursor &cursor,Pass pass) noexcept
+{
+    if(p.strata>(UINT64_MAX-2)/2) {return ArithmeticOverflow;}
+    if(p.summary_entries!=2*p.strata+2) {return BadSpan;}
+    if(static_cast<std::uint32_t>(pass.primitive)>static_cast<std::uint32_t>(Primitive::Seal)) {return BadTile|Incomplete;}
+    const Count extent=pass_extent(p,pass.primitive);
+    if(cursor.next!=pass.primitive || pass.rows.begin!=cursor.next_row ||
+       pass.rows.end<pass.rows.begin || pass.rows.end>extent ||
+       (pass.rows.begin==pass.rows.end && extent) ||
+       ((pass.primitive==Primitive::ActivePrefix || pass.primitive==Primitive::CountGroups) &&
+        (pass.scope!=cursor.scope || cursor.scope>2))) {return BadTile|Incomplete;}
+    if(cursor_detail::rectangular(pass.primitive)) {
+        if(pass.columns.begin!=cursor.next_column || pass.columns.end<pass.columns.begin ||
+           pass.columns.end>p.columns || (pass.columns.begin==pass.columns.end && p.columns) ||
+           (cursor.next_column && cursor.tile_end!=pass.rows.end)) {return BadTile|Incomplete;}
+        const Count rows=pass.rows.end-pass.rows.begin,columns=pass.columns.end-pass.columns.begin;
+        if(columns && rows>UINT64_MAX/columns) {return ArithmeticOverflow;}
+    } else if(pass.columns.begin || pass.columns.end) {return BadTile;}
+    if(cursor_detail::sorting(pass.primitive) &&
+       (pass.width!=cursor.sort.width || cursor.sort.count!=p.rows || cursor.sort.next!=cursor.next_row)) {return BadTile|Incomplete;}
+    if(cursor_detail::prefix(pass.primitive) || pass.primitive==Primitive::CatalogPrefix) {
+        const Count n=pass.primitive==Primitive::CatalogPrefix ? p.strata : p.rows;
+        if(pass.width!=cursor.width || (pass.primitive==Primitive::CatalogPrefix && !pass.width) ||
+           (pass.width && n>1 && pass.width>=n) ||
+           (cursor_detail::prefix(pass.primitive) && n<=1 && pass.width)) {return BadTile|Incomplete;}
+    }
+    return 0;
+}
+
+// ONE deterministic transition for host planning and device completion. Zero
+// means structural progress only, never permission to seal/adopt a dataset.
+// On failure the supplied Cursor is unchanged. No pointee reads or launches.
+GIZMO_ML_FREEZE_INLINE Faults advance_pass_cursor(const CursorParams &p,Cursor &cursor,Pass pass) noexcept
+{
+    const Faults faults=admit_pass(p,cursor,pass);
+    if(faults) {return faults;}
+    const Count extent=pass_extent(p,pass.primitive);
+    Cursor next=cursor;
+    if(cursor_detail::rectangular(pass.primitive)) {
+        if(!next.next_column) {next.tile_end=pass.rows.end;}
+        next.next_column=pass.columns.end;
+        if(next.next_column<p.columns) {cursor_detail::copy_progress(cursor,next); return 0;}
+        next.next_column=0; next.tile_end=0;
+    }
+    next.next_row=pass.rows.end;
+    if(cursor_detail::sorting(pass.primitive)) {
+        if(p.rows>1) {
+            if(ml_schema::math::advance_sort(next.sort,pass.rows)) {return BadTile;}
+            next.next_row=next.sort.next;
+            if(!next.sort.finished) {cursor_detail::copy_progress(cursor,next); return 0;}
+        } else if(next.next_row<p.rows) {cursor_detail::copy_progress(cursor,next); return 0;}
+        next.next_row=0;
+        next.next=pass.primitive==Primitive::SortObservation ? Primitive::Deduplicate :
+            pass.primitive==Primitive::SortSelection ? Primitive::UniquePrefix : Primitive::ActivePrefix;
+        next.width=0; next.prefix_first=true; next.scope=0;
+        cursor_detail::copy_progress(cursor,next); return 0;
+    }
+    if(next.next_row<extent) {cursor_detail::copy_progress(cursor,next); return 0;}
+    next.next_row=0;
+    if(pass.primitive==Primitive::CatalogPrefix || cursor_detail::prefix(pass.primitive)) {
+        const Count n=pass.primitive==Primitive::CatalogPrefix ? p.strata : p.rows;
+        if(!pass.width) {
+            next.prefix_first=true;
+            if(n>1) {next.width=1; cursor_detail::copy_progress(cursor,next); return 0;}
+        } else {
+            next.prefix_first=!next.prefix_first;
+            if(n>1 && pass.width<n-pass.width) {
+                next.width=pass.width+pass.width; cursor_detail::copy_progress(cursor,next); return 0;
+            }
+        }
+        next.width=0;
+        next.next=pass.primitive==Primitive::CatalogPrefix ? Primitive::CheckCatalog :
+            pass.primitive==Primitive::UniquePrefix ? Primitive::Select :
+            pass.primitive==Primitive::SelectedPrefix ? Primitive::Destinations : Primitive::CountGroups;
+        cursor_detail::copy_progress(cursor,next); return 0;
+    }
+    switch(pass.primitive) {
+    case Primitive::ClearRows: next.next=Primitive::CheckPools; break;
+    case Primitive::CheckPools: next.next=Primitive::InitCatalog; break;
+    case Primitive::InitCatalog: next.next=Primitive::CatalogWords; break;
+    case Primitive::CatalogWords: next.next=Primitive::CatalogPrefix; next.width=1; next.prefix_first=true; break;
+    case Primitive::CheckCatalog: next.next=Primitive::ClearCounts; break;
+    case Primitive::ClearCounts: next.next=Primitive::Ingest; break;
+    case Primitive::Ingest: next.next=Primitive::Finite; break;
+    case Primitive::Finite: next.next=Primitive::SortObservation; next.sort=ml_schema::math::begin_sort(p.rows); break;
+    case Primitive::Deduplicate: next.next=Primitive::Compare; break;
+    case Primitive::Compare: next.next=Primitive::SortSelection; next.sort=ml_schema::math::begin_sort(p.rows); break;
+    case Primitive::Select: next.next=Primitive::SelectedPrefix; next.width=0; next.prefix_first=true; break;
+    case Primitive::Destinations: next.next=Primitive::SortGroup; next.sort=ml_schema::math::begin_sort(p.rows); break;
+    case Primitive::CountGroups:
+        if(next.scope<2) {++next.scope; next.next=Primitive::ActivePrefix; next.width=0; next.prefix_first=true;}
+        else {next.next=Primitive::CountRows;}
+        break;
+    case Primitive::CountRows: next.next=Primitive::Gather; break;
+    case Primitive::Gather: next.next=Primitive::SealPools; break;
+    case Primitive::SealPools: next.next=Primitive::Seal; break;
+    case Primitive::Seal: next.next=Primitive::Finished; break;
+    default: return BadTile|Incomplete;
+    }
+    cursor_detail::copy_progress(cursor,next); return 0;
+}
 #ifdef ML_NEURAL_POTENTIAL
 // EXCLUSIVE startup/idle resource preparation only: no live users of this arena.
 // Initializes ONLY cursor/control/completion on the supplied execution instance.
