@@ -564,7 +564,7 @@ static GIZMO_GPU_FUNCTION void Riemann_solver_exact(struct Input_vec_Riemann Rie
     /* if we got a valid solution, this solver returns face states: need to convert these to fluxes */
     convert_face_to_flux(Riemann_out, n_unit);
 #else
-    /* MFM: the samplers above set only P_M and S_M (the contact), so the fluxes must be built from them here, in the contact frame,
+    /* MFM: the samplers above set only P_M and S_M (the contact), so the fluxes must be built from them here, for a face moving at the contact speed,
        exactly as HLLC_Riemann_solver does. Otherwise the caller keeps the fluxes of the HLLC (or KT) solve this replaces, which was
        rejected (pressure above the limiter, negative or NaN), and applies that momentum and energy flux with this P_M/S_M. */
     Riemann_out->Fluxes.rho = 0;
