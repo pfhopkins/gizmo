@@ -71,7 +71,7 @@ static constexpr int WS_OUT_DIM = 9;  /* 4 (dx) + 4 (dv) + 1 (dxi) */
 #endif
 static constexpr int WS_H_DIM = 64;
 static constexpr int WS_N_STRATA = 16;
-static constexpr uint64_t WS_GLOB_CAP = 65536ULL;
+static constexpr uint64_t WS_GLOB_CAP = 16384ULL;
 static constexpr int WS_TILE_N = 65536;
 static constexpr double WS_EPS_R = 1.0e-6;
 static constexpr double WS_TIKHONOV_LAM = 1.0e-5;
@@ -1528,14 +1528,23 @@ static void ws_open_capture_slots(double dt_disp)
     const bool pm_synced_t0   = g_wss.pm_synced_at_t0;
     const integertime ti_pm_nat = g_wss.ti_pm_nat_at_t0;
 
+    /* Synchronize per-slot pending DAG status across all ranks (only owner_rank tracks dag_active)
+     * so all ranks agree identically before skipping redundant capture windows or entering MPI_Allgather. */
+    int pending_loc[WS_NK_ALL]{}, pending_glob[WS_NK_ALL]{};
+    if(g_wss.op_id >= 0) {
+        for(int k = 0; k < WS_NK_ALL; ++k) {
+            pending_loc[k] = ml_schema_dag::slot_has_pending_work(g_wss.op_id, k) ? 1 : 0;
+        }
+    }
+    MPI_Allreduce(pending_loc, pending_glob, WS_NK_ALL, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+
     /* Check which K slots want to open at t_0 so all share ONE candidate identity-uniqueness scan!
-     * Only open slots that (a) still need training (gen==0 or audit_retired) AND (b) pass physical
-     * step bounds at t_0, avoiding wasted capture work and preventing inadmissible K from deferring
-     * smaller certified K during warmup. */
+     * Only open slots that (a) still need training (gen==0 or audit_retired), (b) are not already
+     * training a pending Engine 1 DAG, AND (c) pass physical step bounds at t_0. */
     bool want_open[WS_NK_ALL]{};
     bool any_open = false;
     for(int k = 0; k < WS_NK_ALL; ++k) {
-        if(g_wss.cap_slots[k].active) {continue;}
+        if(g_wss.cap_slots[k].active || pending_glob[k] != 0) {continue;}
         if(g_wss.op_id >= 0) {
             uint64_t pgen = 0, pcm = 0, ptok = 0;
             (void)ml_schema_dag::get_slot_published_info(g_wss.op_id, k, pgen, pcm, ptok);

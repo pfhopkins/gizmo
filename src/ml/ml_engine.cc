@@ -743,13 +743,14 @@ void ml_engine_finalize(void)
     long long ph_disp_glob[ML_IDLE_N_PHASES] = {0}, ph_comp_glob[ML_IDLE_N_PHASES] = {0};
     MPI_Reduce(g_phase_dispatches,  ph_disp_glob, ML_IDLE_N_PHASES, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(g_phase_completions, ph_comp_glob, ML_IDLE_N_PHASES, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-    if(ThisTask == 0 && glob[9] > 0) {
+    if(ThisTask == 0 && (glob[9] > 0 || glob[7] > 0)) {
         static const char *kPhaseNames[ML_IDLE_N_PHASES] = {
             "DOMAIN", "TREEBUILD", "TIMESTEP", "EXPLICIT", "TREEWAIT", "NLR_WAIT", "COOLING", "GHOST"
         };
-        printf("ML_ENGINE phases (disp/comp):");
+        printf("ML_ENGINE phases (disp/comp/cnt/p10_ms):");
         for(int p = 0; p < ML_IDLE_N_PHASES; p++) {
-            printf(" %s=%lld/%lld", kPhaseNames[p], ph_disp_glob[p], ph_comp_glob[p]);
+            printf(" %s=%lld/%lld/%d/%.3f", kPhaseNames[p], ph_disp_glob[p], ph_comp_glob[p],
+                   g_phase_dur_cnt[p], ml_phase_p10_ms(p));
         }
         printf("\n");
         static const char *kStageNames[ML_DAG_N_STAGES] = {"FREEZE", "TRAIN", "VALIDATE", "PUBLISH"};
@@ -2535,6 +2536,11 @@ bool ml_engine_init_runtime(void)
     if(n_leg_ops <= 0 && n_sch_ops <= 0) {return true;}
     int local_ok = 1;
     if(!ml_engine_init_stream_only()) {local_ok = 0;}
+    if(local_ok) {
+        /* Precreate DAG completion/timing events for BOTH schema-only and legacy operators. */
+        extern bool ml_dag_precreate_events_internal(void);
+        if(!ml_dag_precreate_events_internal()) {local_ok = 0;}
+    }
     if(local_ok && n_leg_ops > 0 && !ml_engine_alloc_generic_pools()) {local_ok = 0;}
     int all_ok = 0;
     MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
