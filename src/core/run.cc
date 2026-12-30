@@ -1568,6 +1568,7 @@ void calculate_non_standard_physics(void)
      * stop vote out of cooling. */
 #if defined(GALSF) \
     && !defined(COOL_DISK_BETA) && !defined(CBE_INTEGRATOR_COLLISIONS) && !defined(COOL_PLANET_HEATING) \
+    && !(defined(TRANSPORT_SUBCYCLE) && defined(RADTRANSFER) && defined(RT_SOURCE_INJECTION) && defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)) \
     && !(defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)) \
     && !defined(OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS)
     poll_cooling_stop_and_charge(true, /*defer_stop_poll_to_sf=*/true);
@@ -1604,6 +1605,7 @@ void calculate_non_standard_physics(void)
 #endif
 #if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING) && defined(GALSF) \
     && !defined(COOL_DISK_BETA) && !defined(CBE_INTEGRATOR_COLLISIONS) && !defined(COOL_PLANET_HEATING) \
+    && !(defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)) \
     && !(defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)) \
     && !defined(OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS)
         if(flag) {rt_source_injection(/*poll_deferred_stop=*/true);}
@@ -2294,7 +2296,7 @@ void write_cpu_log(void)
           dep_total += dep;
           host_total += host;
           fprintf(cpu_log_buffer.writer(FdCPU), "..oth_step step=%lld nactive=%lld dep_depth=%.2f host_acq=%.2f cum_dep_depth=%.2f cum_host_acq=%.2f\n",
-                  (long long)All.NumCurrentTiStep - 1, step_active, dep, host, dep_total, host_total);
+                  (long long)All.NumCurrentTiStep, step_active, dep, host, dep_total, host_total);
       }
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
       if(report) {

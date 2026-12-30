@@ -3201,6 +3201,8 @@ static void transport_level_assign(void)
     } else if(!gizmo_controlled_stop_local_reason()) {
         stride_download_ok = transport_require_host_rows(TransportHostRows::LevelHost);
         if(stride_download_ok) {g_level_host_strides_populated = 1;}
+    } else {
+        stride_download_ok = 0;
     }
     if(!device_schedule_only && !touched_rows_ready && gizmo_sym_active_indices) {
         std::copy_n(gizmo_sym_active_indices, gizmo_sym_num_active, g_level_touched_rows.data());

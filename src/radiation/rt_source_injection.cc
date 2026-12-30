@@ -12,6 +12,9 @@
 #include "../mesh/kernel.h"
 #ifdef RT_SOURCE_INJECTION
 #include "../system/gpu_particles_arena.h"
+#ifdef COOLING
+#include "../cooling/cooling.h"
+#endif
 #include "rt_source_injection_local_in.h"
 #include "rt_source_injection_loop_api.h"
 #if defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) && defined(RT_EVOLVE_FLUX)
@@ -183,6 +186,13 @@ void rt_source_injection(bool poll_deferred_stop)
             cpu_charge(CPU_RTNONFLUXOPS, measure_time());
             return;
         }
+    }
+#endif
+#ifdef COOLING
+    if (poll_deferred_stop) {
+        /* Drain any async cooling scatter before preloop/host reads or writing Rad_Je,
+         * and surface any scatter failure before the deferred-stop Allreduce below. */
+        cooling_scoped_finish_scatter();
     }
 #endif
     PRINT_STATUS(" ..injecting radiation onto grid for RHD steps");
