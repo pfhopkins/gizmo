@@ -64,6 +64,38 @@ void sink_start(void)
         return;
     }
 
+    {
+        const int *bucket_sinks = nullptr;
+        int bucket_n = 0;
+        if(step_borrow_active_sinks(bucket_sinks, bucket_n)) {
+            if(bucket_n > 0) {
+                gpu_finish_second_halfstep_kick();
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+                selfshield_finish_async();
+#endif
+                particle_arena::wait_host_ready(
+                    particle_arena::fields(particle_arena::FG_GEOM)
+                    | particle_arena::fields(particle_arena::FG_HYDRO_PRIM)
+                    | particle_arena::fields(particle_arena::FG_SINK)
+                    | particle_arena::fields(particle_arena::FG_TIMEBIN),
+                    "sink_start_bucket");
+            }
+            int sel_n = 0;
+            for(int k = 0; k < bucket_n; ++k) {
+                if(sink_isactive(bucket_sinks[k]) != 0) {++sel_n;}
+            }
+            N_active_loc_Sink = sel_n;
+            SinkTempInfo = (struct sink_temp_particle_data *) mymalloc("SinkTempInfo", (N_active_loc_Sink+1) * sizeof(struct sink_temp_particle_data));
+            memset( &SinkTempInfo[0], 0, (N_active_loc_Sink+1) * sizeof(struct sink_temp_particle_data) );
+            int out = 0;
+            for(int k = 0; k < bucket_n; ++k) {
+                if(sink_isactive(bucket_sinks[k]) != 0) {SinkTempInfo[out++].index = bucket_sinks[k];}
+            }
+            sink_build_cohort_lookup();
+            return;
+        }
+    }
+
     StepActiveDeviceView sink_active;
     const bool sink_resident = step_borrow_active_device(sink_active);
     if(!sink_resident) {step_materialize_active();}

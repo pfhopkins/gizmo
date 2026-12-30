@@ -69,11 +69,27 @@ void release_hii_candidate_scratch()
 
 bool borrow_device_star_candidates_impl(const int *&selected, size_t &count, bool include_sinks)
 {
-    const unsigned int want_mask = galsf_stellar_candidate_type_mask(All.ComovingIntegrationOn)
-                                 | (include_sinks ? (1u << 5) : 0u);
+    const unsigned int star_mask = galsf_stellar_candidate_type_mask(All.ComovingIntegrationOn);
+    const unsigned int want_mask = star_mask | (include_sinks ? (1u << 5) : 0u);
     if(!gizmo_controlled_stop_local_reason() && !step_active_has_any_type(want_mask)) {
         selected = nullptr;
         count = 0;
+        return true;
+    }
+    const int *bucket_ids = nullptr;
+    int bucket_n = 0;
+    const bool got_bucket = include_sinks
+        ? step_borrow_active_stars_and_sinks(bucket_ids, bucket_n, star_mask)
+        : step_borrow_active_stars(bucket_ids, bucket_n, star_mask);
+    if(got_bucket) {
+        if(bucket_n > 0) {
+            gpu_finish_second_halfstep_kick();
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+            selfshield_finish_async();
+#endif
+        }
+        selected = bucket_ids;
+        count = static_cast<size_t>(bucket_n);
         return true;
     }
     StepActiveDeviceView active;

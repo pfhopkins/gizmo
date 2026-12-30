@@ -161,6 +161,7 @@ static bool g_hmax_dev_mode_active = false;
 static int g_hmax_dev_in_use = 0;
 /* Published only after the bounded claim, raise and pack complete together. */
 static constexpr int hmax_tiny_active_cap = 1024;
+static constexpr int hmax_fused_claim_active_cap = 65536;
 static constexpr int hmax_tiny_record_cap = 2 * hmax_tiny_active_cap;
 static DomainHmaxPacked *g_hmax_tiny_records = nullptr;
 static DomainHmaxPacked *g_hmax_tiny_receipt = nullptr;
@@ -3911,12 +3912,22 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
         tiny = (hmax_pin_dev_ok || g_hmax_tiny_records) && g_hmax_tiny_receipt;
     }
     const int list_cap = tiny ? export_cap : ntop;
+    /* Canonical-mirror steps up to hmax_fused_claim_active_cap reuse the guarded claim+drift
+     * chain so claim, drift, raise, and export packing complete in a single fence. */
+    const bool dev_fused_claim = !tiny && allow_tiny && dev_scratch_mode && resident
+        && active.is_discrete_device() && !gpu_gravity_tree_nodes_current_at(ti_now)
+        && n_active > hmax_tiny_active_cap && n_active <= hmax_fused_claim_active_cap
+        && tree.father && tree.ti_lastkicked && tree.flag
+        && Numnodestree > 0 && Numnodestree <= gpu_gravity_tree_capacity()
+        && (!coverage.radius || (g_hmax_reach_stamps_dev && g_hmax_reach_dev_cap >= NTopnodes
+                                 && g_hmax_reach_dev_stamp < INT_MAX));
+    const bool use_tiny_guard = tiny || dev_fused_claim;
     /* Distinct claims fit in Numnodestree. Several active rows may each
      * raise the same ancestor, so bound tiny raised entries by path visits. */
     const size_t raised_cap = tiny ? (size_t)n_active * claim_depth : claim_cap;
     constexpr size_t tiny_words = sizeof(GpuHmaxTinyGuard) / sizeof(int);
     static_assert(sizeof(GpuHmaxTinyGuard) == 6 * sizeof(int), "hmax guard packing");
-    const size_t counter_words = tiny ? 5 + tiny_words : 5;
+    const size_t counter_words = use_tiny_guard ? 5 + tiny_words : 5;
     GpuHmaxTinyGuard *tiny_status = nullptr;
     const Kokkos::DefaultExecutionSpace exec;
 
@@ -4038,7 +4049,7 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
         flags_dev        = base_i;              /* [0..1] */
         domain_count_dev = base_i + 2;          /* [2] */
         raised_flags_dev = base_i + 3;          /* [3..4] */
-        if(tiny) {tiny_status = reinterpret_cast<GpuHmaxTinyGuard *>(base_i + 5);}
+        if(use_tiny_guard) {tiny_status = reinterpret_cast<GpuHmaxTinyGuard *>(base_i + 5);}
         domain_list_dev  = base_i + counter_words;
         claim_list_dev   = domain_list_dev + list_cap;
         raised_list_dev  = claim_list_dev + claim_cap;
@@ -4157,7 +4168,7 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
     int fused_claim_stamp = 0;
     if(tiny_fused) {
         fused_claim_stamp = ++GlobFlag;
-    } else if(tiny) {
+    } else if(use_tiny_guard) {
         GlobFlag++;
         try {
             if(!gpu_hmax_enqueue_tiny_claim_drift(exec, active_dev, n_active, Pp, claim_list_dev,
@@ -4466,12 +4477,20 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
                 if(dev_direct_pack) {
                     DomainHmaxPacked *const packed = reinterpret_cast<DomainHmaxPacked *>(g_top_bounds_pin);
                     int *const counters_pin = g_hmax_counters_pin;
-                    const int *const dcount_dev = domain_count_dev;
+                    const int *const counters_dev = flags_dev;
+                    const size_t n_cwords = counter_words;
+                    const bool publish_all_cwords = use_tiny_guard;
                     Kokkos::parallel_for("gpu_hmax_dev_pack", Kokkos::RangePolicy<>(exec, 0, export_cap),
                         KOKKOS_LAMBDA(const int k) {
                             if(k == 0) {
-                                for(int w = 0; w < 3; ++w) {counters_pin[2 + w] = dcount_dev[w];}
+                                if(publish_all_cwords) {
+                                    for(size_t w = 0; w < n_cwords; ++w) {counters_pin[w] = counters_dev[w];}
+                                } else {
+                                    for(int w = 0; w < 3; ++w) {counters_pin[2 + w] = counters_dev[2 + w];}
+                                }
                             }
+                            if(tiny_status && (tiny_status->invalid || tiny_status->overflow || tiny_status->drift_failed ||
+                                               tiny_status->validated != n_active || tiny_status->drifted != tiny_status->count)) {return;}
                             const int dc = *dcount;
                             if(dc <= 0 || dc > export_cap || k >= dc) {return;}
                             hmax_tiny_pack_one(k, dlist, base, top_count, tree, reach_stamps, reach_stamp, packed);
@@ -4480,6 +4499,8 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
                     if(hmax_tested_reach) {
                         Kokkos::parallel_for("gpu_hmax_gather_reach_flags", Kokkos::RangePolicy<>(exec, 0, export_cap),
                             KOKKOS_LAMBDA(const int k) {
+                                if(tiny_status && (tiny_status->invalid || tiny_status->overflow || tiny_status->drift_failed ||
+                                                   tiny_status->validated != n_active || tiny_status->drifted != tiny_status->count)) {return;}
                                 if(k >= *dcount) {return;}
                                 const int off = dlist[k] - base;
                                 reach_flags_dev[k] = (off >= 0 && off < top_count && reach_stamps[off] == reach_stamp)
@@ -4492,9 +4513,15 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
                     Kokkos::deep_copy(exec,
                         Kokkos::View<int *, PinSp, Unm>(g_hmax_domain_list_pin, size_t(export_cap)),
                         Kokkos::View<const int *, DevSp, Unm>(dlist, size_t(export_cap)));
-                    Kokkos::deep_copy(exec,
-                        Kokkos::View<int *, PinSp, Unm>(g_hmax_counters_pin + 2, 3u),
-                        Kokkos::View<const int *, DevSp, Unm>(domain_count_dev, 3u));
+                    if(use_tiny_guard) {
+                        Kokkos::deep_copy(exec,
+                            Kokkos::View<int *, PinSp, Unm>(g_hmax_counters_pin, counter_words),
+                            Kokkos::View<const int *, DevSp, Unm>(flags_dev, counter_words));
+                    } else {
+                        Kokkos::deep_copy(exec,
+                            Kokkos::View<int *, PinSp, Unm>(g_hmax_counters_pin + 2, 3u),
+                            Kokkos::View<const int *, DevSp, Unm>(domain_count_dev, 3u));
+                    }
                 }
             }
             } /* !tiny_fused */
@@ -4519,7 +4546,7 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
         domain_count_h = dev_scratch_mode ? g_hmax_counters_pin[2] : domain_count_dev[0];
         raised_count_h = dev_scratch_mode ? g_hmax_counters_pin[3] : raised_flags_dev[0];
         raised_ovf_h   = dev_scratch_mode ? g_hmax_counters_pin[4] : raised_flags_dev[1];
-        if(tiny) {
+        if(use_tiny_guard) {
             GpuHmaxTinyGuard ready;
             memcpy(&ready, g_hmax_counters_pin + 5, sizeof(ready));
             if(!ready.invalid && ready.overflow && !gizmo_controlled_stop_local_reason()) {
@@ -4527,7 +4554,13 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
                 return hmax_tiny_retry_stock;
             }
             if(ready.invalid || ready.drift_failed || ready.validated != n_active || ready.drifted != ready.count ||
-               raised_ovf_h || gizmo_controlled_stop_local_reason()) {
+               (tiny && raised_ovf_h) || gizmo_controlled_stop_local_reason()) {
+                if(dev_fused_claim && !tiny && !gizmo_controlled_stop_local_reason()) {
+                    /* Medium-N guarded claim/drift falls back cleanly to the stock claim +
+                     * full-drift recovery path (raise/pack skipped on failure, stamps scratch-only). */
+                    DomainList = nullptr;
+                    return hmax_tiny_retry_stock;
+                }
                 if(modeb_inline_nodes) {mode_b_host_tree_invalidate();}
                 if(!gizmo_controlled_stop_local_reason()) {
                     gizmo_request_controlled_stop(929714, "tiny hmax receipt validation failed",

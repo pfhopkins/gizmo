@@ -6500,6 +6500,7 @@ static void gx_plan_trim_host(GhostPlanBuffers &wire, bool shutdown)
 
 void ghost_corridor_plan_clear(void)
 {
+    ghost_corridor_plan_drain_prepared();
     int dev_fenced = 0;
     gx_plan_clear_single(g_corridor_plan, g_corridor_bufs, dev_fenced);
     gx_plan_trim_host(g_corridor_bufs, false);
@@ -6664,10 +6665,16 @@ static int g_send_slots_borrow_count = 0;
 void ghost_send_slots_borrow_begin(void) { g_send_slots_borrow_count++; }
 void ghost_send_slots_borrow_end(void) { if(g_send_slots_borrow_count > 0) {g_send_slots_borrow_count--;} }
 
+static bool gx_corridor_prepared_destroy_event(int &dev_fenced);
+
 static int gx_mpi_buffers_trim_if_idle(bool shutdown)
 {
     if(g_ghost_mpi_buffers_in_use) {return 0;}
+    ghost_corridor_plan_drain_prepared();
     int dev_fenced = 0, trimmed = 0;
+    if(shutdown && gx_corridor_prepared_destroy_event(dev_fenced)) {
+        trimmed = 1;
+    }
     if(g_ghost_home_dev && (g_ghost_home_dev_epoch == 0 || ghost_home_index_map)) {
         gx_stride_fence_device_safe(dev_fenced);
         gizmo_gpu_free_device_unfenced(g_ghost_home_dev);
@@ -8749,6 +8756,61 @@ static GxCorridorMapScratch g_corridor_map_scratch[2];
 static bool g_corridor_map_scratch_busy = false;
 static constexpr size_t GX_CORRIDOR_MAP_SCRATCH_RETAIN_BYTES = (size_t)16 << 20;
 
+struct GxCorridorPreparedMaps {
+    bool active = false;
+    bool small_fused = false;
+    unsigned long long epoch = 0;
+    integertime ti = -1;
+    particle_arena::LayoutStamp layout{};
+    int n_send = 0;
+    int n_recv = 0;
+    int n_peers = 0;
+    int stride = 0;
+    int flag_at = 0;
+    bool side_active[2] = {false, false};
+    void *ready_event = nullptr;
+};
+static GxCorridorPreparedMaps g_corridor_prepared{};
+
+static bool gx_corridor_prepared_destroy_event(int &dev_fenced)
+{
+    if(g_corridor_prepared.ready_event) {
+        gx_stride_fence_device_safe(dev_fenced);
+        gizmo_gpu_stream_event_destroy(g_corridor_prepared.ready_event);
+        g_corridor_prepared.ready_event = nullptr;
+        return true;
+    }
+    return false;
+}
+
+void ghost_corridor_plan_drain_prepared(void)
+{
+    if(!g_corridor_prepared.active) {return;}
+    bool drained = false;
+    if(g_corridor_prepared.ready_event) {
+        const int q = gizmo_gpu_stream_event_query(g_corridor_prepared.ready_event);
+        if(q == 1) {
+            drained = true;
+        } else if(q == 0) {
+            drained = (gizmo_gpu_stream_event_sync(g_corridor_prepared.ready_event) == 0);
+        } else {
+            if(gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(90009001, "ghost_corridor_plan_drain_prepared: event query failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+    }
+    if(!drained) {
+        int fenced = 0;
+        (void)gx_stride_fence_device_safe(fenced);
+    }
+    g_corridor_prepared.active = false;
+    g_corridor_prepared.small_fused = false;
+    g_corridor_prepared.side_active[0] = false;
+    g_corridor_prepared.side_active[1] = false;
+    g_corridor_map_scratch_busy = false;
+}
+
 static int gx_corridor_map_scratch_trim(bool force)
 {
     if(g_corridor_map_scratch_busy) {return 0;}
@@ -8777,6 +8839,8 @@ struct GxCorridorSideWork {
     const int *raw = nullptr;
     size_t max_bytes = 0;
 };
+static GxCorridorSideWork g_corridor_prepared_send_work{};
+static GxCorridorSideWork g_corridor_prepared_recv_work{};
 
 static bool gx_corridor_classify_device_side(GhostStridePlan &plan, GxCorridorMapScratch &scratch,
                                              bool sending, size_t max_bytes,
@@ -8977,12 +9041,16 @@ struct GxCorridorSmallSideDesc {
     int *dest[kRanges] = {};
 };
 
-static int gx_corridor_try_admit_small_fused(GhostStridePlan &plan, size_t max_bytes,
-                                             const GxPlanExec &exec, const particle_data *particles,
-                                             uint64_t active_bins)
+static int gx_corridor_enqueue_small_fused(GhostStridePlan &plan,
+                                           const GxPlanExec &exec, const particle_data *particles,
+                                           uint64_t active_bins,
+                                           GxCorridorSmallSideDesc sides[2],
+                                           int &n_send_out, int &n_recv_out,
+                                           int &n_peers_out, int &stride_out, int &flag_at_out)
 {
 #if !defined(KOKKOS_ENABLE_HIP) && !defined(KOKKOS_ENABLE_CUDA)
-    (void)plan; (void)max_bytes; (void)exec; (void)particles; (void)active_bins;
+    (void)plan; (void)exec; (void)particles; (void)active_bins; (void)sides;
+    (void)n_send_out; (void)n_recv_out; (void)n_peers_out; (void)stride_out; (void)flag_at_out;
     return -1;
 #else
     if(gizmo_gpu_is_host_backend()
@@ -8999,8 +9067,9 @@ static int gx_corridor_try_admit_small_fused(GhostStridePlan &plan, size_t max_b
     const int stride = n_peers + 1;
     const int flag_at = n_ranges * stride;
     const size_t off_n = (size_t)flag_at + 1;
-
-    GxCorridorSmallSideDesc sides[2]{};
+    n_send_out = n_send; n_recv_out = n_recv;
+    n_peers_out = n_peers; stride_out = stride; flag_at_out = flag_at;
+    sides[0] = {}; sides[1] = {};
     bool grew_flat_fenced = false;
 
     for(int s = 0; s < 2; ++s) {
@@ -9076,120 +9145,311 @@ static int gx_corridor_try_admit_small_fused(GhostStridePlan &plan, size_t max_b
     using ScratchInt = Kokkos::View<int *, GxPlanExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     const size_t shmem_bytes = ScratchInt::shmem_size(256) * 2 + ScratchInt::shmem_size(1);
     try {
-    const auto policy = Kokkos::TeamPolicy<GxPlanExec>(exec, 2, 256)
-                            .set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
-    const GxCorridorSmallSideDesc s0 = sides[0], s1 = sides[1];
-    Kokkos::parallel_for("corridor_admit_small_fused", policy,
-        KOKKOS_LAMBDA(const Kokkos::TeamPolicy<GxPlanExec>::member_type &team) {
-            const GxCorridorSmallSideDesc sd = (team.league_rank() == 0) ? s0 : s1;
-            if(!sd.active) {return;}
-            ScratchInt s_p0(team.team_scratch(0), 256);
-            ScratchInt s_p1(team.team_scratch(0), 256);
-            ScratchInt s_bad(team.team_scratch(0), 1);
-            const int tid = team.team_rank();
-            if(tid == 0) {s_bad(0) = 0;}
-            team.team_barrier();
+        const auto policy = Kokkos::TeamPolicy<GxPlanExec>(exec, 2, 256)
+                                .set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
+        const GxCorridorSmallSideDesc s0 = sides[0], s1 = sides[1];
+        Kokkos::parallel_for("corridor_admit_small_fused", policy,
+            KOKKOS_LAMBDA(const Kokkos::TeamPolicy<GxPlanExec>::member_type &team) {
+                const GxCorridorSmallSideDesc sd = (team.league_rank() == 0) ? s0 : s1;
+                if(!sd.active) {return;}
+                ScratchInt s_p0(team.team_scratch(0), 256);
+                ScratchInt s_p1(team.team_scratch(0), 256);
+                ScratchInt s_bad(team.team_scratch(0), 1);
+                const int tid = team.team_rank();
+                if(tid == 0) {s_bad(0) = 0;}
+                team.team_barrier();
 
-            int base_c0 = 0, base_c1 = 0;
-            for(int tile_lo = 0; tile_lo < sd.n; tile_lo += 256) {
-                const int tile_hi = (tile_lo + 256 < sd.n) ? (tile_lo + 256) : sd.n;
-                const int tile_n = tile_hi - tile_lo;
-                int cls = 3, slot = -1;
-                if(tid < tile_n) {
-                    const int k = tile_lo + tid;
-                    slot = sd.sending ? sd.raw[k] : (sd.first + k);
-                    if(slot >= 0 && !(sd.sending && slot >= sd.first)) {
-                        if(particles[slot].Type != 0) {cls = 2;}
-                        else {
-                            const int bin = particles[slot].TimeBin;
-                            if(bin >= 0 && bin < TIMEBINS) {cls = (active_bins & (uint64_t{1} << bin)) ? 0 : 1;}
+                int base_c0 = 0, base_c1 = 0;
+                for(int tile_lo = 0; tile_lo < sd.n; tile_lo += 256) {
+                    const int tile_hi = (tile_lo + 256 < sd.n) ? (tile_lo + 256) : sd.n;
+                    const int tile_n = tile_hi - tile_lo;
+                    int cls = 3, slot = -1;
+                    if(tid < tile_n) {
+                        const int k = tile_lo + tid;
+                        slot = sd.sending ? sd.raw[k] : (sd.first + k);
+                        if(slot >= 0 && !(sd.sending && slot >= sd.first)) {
+                            if(particles[slot].Type != 0) {cls = 2;}
+                            else {
+                                const int bin = particles[slot].TimeBin;
+                                if(bin >= 0 && bin < TIMEBINS) {cls = (active_bins & (uint64_t{1} << bin)) ? 0 : 1;}
+                            }
+                        }
+                        if(cls == 3) {Kokkos::atomic_or(&s_bad(0), 1);}
+                    }
+                    s_p0(tid) = (tid < tile_n && cls == 0) ? 1 : 0;
+                    s_p1(tid) = (tid < tile_n && cls == 1) ? 1 : 0;
+                    team.team_barrier();
+
+                    for(int step = 1; step < 256; step <<= 1) {
+                        const int idx = ((tid + 1) * (step << 1)) - 1;
+                        if(idx < 256) {
+                            s_p0(idx) += s_p0(idx - step);
+                            s_p1(idx) += s_p1(idx - step);
+                        }
+                        team.team_barrier();
+                    }
+                    const int tile_tot0 = s_p0(255), tile_tot1 = s_p1(255);
+                    team.team_barrier();
+                    if(tid == 255) {s_p0(255) = 0; s_p1(255) = 0;}
+                    team.team_barrier();
+                    for(int step = 128; step >= 1; step >>= 1) {
+                        const int idx = ((tid + 1) * (step << 1)) - 1;
+                        if(idx < 256) {
+                            const int t0 = s_p0(idx - step); s_p0(idx - step) = s_p0(idx); s_p0(idx) += t0;
+                            const int t1 = s_p1(idx - step); s_p1(idx - step) = s_p1(idx); s_p1(idx) += t1;
+                        }
+                        team.team_barrier();
+                    }
+
+                    for(int p = tid; p <= sd.n_peers; p += 256) {
+                        const int b = sd.boundary[p];
+                        if(b >= tile_lo && b < tile_hi) {
+                            const int l0 = base_c0 + s_p0(b - tile_lo);
+                            const int l1 = base_c1 + s_p1(b - tile_lo);
+                            sd.h_off[0 * sd.stride + p] = l0;
+                            sd.h_off[1 * sd.stride + p] = l0 + l1;
+                            sd.h_off[2 * sd.stride + p] = b;
+                            sd.h_off[3 * sd.stride + p] = l1;
                         }
                     }
-                    if(cls == 3) {Kokkos::atomic_or(&s_bad(0), 1);}
-                }
-                s_p0(tid) = (tid < tile_n && cls == 0) ? 1 : 0;
-                s_p1(tid) = (tid < tile_n && cls == 1) ? 1 : 0;
-                team.team_barrier();
-
-                for(int step = 1; step < 256; step <<= 1) {
-                    const int idx = ((tid + 1) * (step << 1)) - 1;
-                    if(idx < 256) {
-                        s_p0(idx) += s_p0(idx - step);
-                        s_p1(idx) += s_p1(idx - step);
+                    if(tid < tile_n) {
+                        const int k = tile_lo + tid;
+                        const int l0 = base_c0 + s_p0(tid);
+                        const int l1 = base_c1 + s_p1(tid);
+                        if(cls == 0) {sd.dest[0][l0] = slot;}
+                        if(cls <= 1) {sd.dest[1][l0 + l1] = slot;}
+                        sd.dest[2][k] = slot;
+                        if(cls == 1) {sd.dest[3][l1] = slot;}
                     }
+                    base_c0 += tile_tot0;
+                    base_c1 += tile_tot1;
                     team.team_barrier();
                 }
-                const int tile_tot0 = s_p0(255), tile_tot1 = s_p1(255);
-                team.team_barrier();
-                if(tid == 255) {s_p0(255) = 0; s_p1(255) = 0;}
-                team.team_barrier();
-                for(int step = 128; step >= 1; step >>= 1) {
-                    const int idx = ((tid + 1) * (step << 1)) - 1;
-                    if(idx < 256) {
-                        const int t0 = s_p0(idx - step); s_p0(idx - step) = s_p0(idx); s_p0(idx) += t0;
-                        const int t1 = s_p1(idx - step); s_p1(idx - step) = s_p1(idx); s_p1(idx) += t1;
-                    }
-                    team.team_barrier();
-                }
-
                 for(int p = tid; p <= sd.n_peers; p += 256) {
-                    const int b = sd.boundary[p];
-                    if(b >= tile_lo && b < tile_hi) {
-                        const int l0 = base_c0 + s_p0(b - tile_lo);
-                        const int l1 = base_c1 + s_p1(b - tile_lo);
-                        sd.h_off[0 * sd.stride + p] = l0;
-                        sd.h_off[1 * sd.stride + p] = l0 + l1;
-                        sd.h_off[2 * sd.stride + p] = b;
-                        sd.h_off[3 * sd.stride + p] = l1;
+                    if(sd.boundary[p] == sd.n) {
+                        sd.h_off[0 * sd.stride + p] = base_c0;
+                        sd.h_off[1 * sd.stride + p] = base_c0 + base_c1;
+                        sd.h_off[2 * sd.stride + p] = sd.n;
+                        sd.h_off[3 * sd.stride + p] = base_c1;
                     }
                 }
-                if(tid < tile_n) {
-                    const int k = tile_lo + tid;
-                    const int l0 = base_c0 + s_p0(tid);
-                    const int l1 = base_c1 + s_p1(tid);
-                    if(cls == 0) {sd.dest[0][l0] = slot;}
-                    if(cls <= 1) {sd.dest[1][l0 + l1] = slot;}
-                    sd.dest[2][k] = slot;
-                    if(cls == 1) {sd.dest[3][l1] = slot;}
-                }
-                base_c0 += tile_tot0;
-                base_c1 += tile_tot1;
-                team.team_barrier();
-            }
-            for(int p = tid; p <= sd.n_peers; p += 256) {
-                if(sd.boundary[p] == sd.n) {
-                    sd.h_off[0 * sd.stride + p] = base_c0;
-                    sd.h_off[1 * sd.stride + p] = base_c0 + base_c1;
-                    sd.h_off[2 * sd.stride + p] = sd.n;
-                    sd.h_off[3 * sd.stride + p] = base_c1;
-                }
-            }
-            if(tid == 0) {sd.h_off[sd.flag_at] = s_bad(0);}
-        });
-
-    OTH_CONTROL_SITE(CorridorPlanFence);
-    exec.fence("corridor wire offsets ready");
+                if(tid == 0) {sd.h_off[sd.flag_at] = s_bad(0);}
+            });
     } catch(...) {
         int fenced = 0;
         if(!gx_stride_fence_device_safe(fenced)) {return 0;}
         return -1;
     }
-    if(gizmo_gpu_check_last_error("corridor_admit_small_fused", n_send + n_recv, 0)) {return 0;}
+    return 1;
+#endif
+}
+
+static bool gx_corridor_finish_small_fused_offsets(GhostStridePlan &plan, size_t max_bytes,
+                                                   const bool side_active[2],
+                                                   int n_send, int n_recv, int n_peers,
+                                                   int stride, int flag_at)
+{
+    if(gizmo_gpu_check_last_error("corridor_admit_small_fused", n_send + n_recv, 0)) {return false;}
     for(int s = 0; s < 2; ++s) {
-        if(!sides[s].active) {continue;}
-        const int *h_off = sides[s].h_off;
-        if(h_off[flag_at]) {return 0;}
+        if(!side_active[s]) {continue;}
+        const int *h_off = g_corridor_map_scratch[s].h_offsets.data();
+        if(h_off[flag_at]) {return false;}
         auto &offsets = (s == 0) ? plan.send_peer_off : plan.recv_peer_off;
         for(int range = GHOST_CORRIDOR_ACTIVE_GAS; range <= GHOST_CORRIDOR_INACTIVE_GAS; ++range) {
             const int *src = h_off + (size_t)range * stride;
             std::copy(src, src + stride, offsets[range].begin());
             for(int p = 0; p < n_peers; ++p) {
-                if((size_t)(offsets[range][p + 1] - offsets[range][p]) > INT_MAX / max_bytes) {return 0;}
+                if((size_t)(offsets[range][p + 1] - offsets[range][p]) > INT_MAX / max_bytes) {return false;}
             }
         }
     }
-    return 1;
-#endif
+    return true;
+}
+
+static int gx_corridor_try_admit_small_fused(GhostStridePlan &plan, size_t max_bytes,
+                                             const GxPlanExec &exec, const particle_data *particles,
+                                             uint64_t active_bins)
+{
+    GxCorridorSmallSideDesc sides[2]{};
+    int n_send = 0, n_recv = 0, n_peers = 0, stride = 0, flag_at = 0;
+    const int enq_rc = gx_corridor_enqueue_small_fused(plan, exec, particles, active_bins,
+                                                       sides, n_send, n_recv, n_peers, stride, flag_at);
+    if(enq_rc <= 0) {return enq_rc;}
+    try {
+        OTH_CONTROL_SITE(CorridorPlanFence);
+        exec.fence("corridor wire offsets ready");
+    } catch(...) {
+        int fenced = 0;
+        if(!gx_stride_fence_device_safe(fenced)) {return 0;}
+        return -1;
+    }
+    const bool side_active[2] = {sides[0].active, sides[1].active};
+    return gx_corridor_finish_small_fused_offsets(plan, max_bytes, side_active, n_send, n_recv, n_peers, stride, flag_at) ? 1 : 0;
+}
+
+void ghost_corridor_plan_prepare_async(void)
+{
+    if(NTask <= 1 || !gizmo_mpi_gpu_direct_enabled() || gizmo_gpu_is_host_backend()) {return;}
+    if(gizmo_controlled_stop_local_reason() != NULL || !g_active_peers_valid) {return;}
+    if(NumPart_before_ghost < 0 || (!ghost_send_home_idx && !g_ghost_send_home_dev)
+       || !ghost_wb_send_count || !ghost_wb_send_disp
+       || !ghost_wb_recv_count || !ghost_wb_recv_disp
+       || g_ghost_pool_current_ti != All.Ti_Current
+       || NumPart != NumPart_before_ghost + NumGhostParticles) {return;}
+    if((ghost_send_home_count || NumGhostParticles) && !gizmo_particle_storage_device_reads_in_place()) {return;}
+    if(ghost_send_home_count <= 0 && NumGhostParticles <= 0) {return;}
+    if(ghost_corridor_plan_is_valid()) {return;}
+
+    ghost_corridor_plan_clear();
+    if(!g_corridor_prepared.ready_event) {
+        g_corridor_prepared.ready_event = gizmo_gpu_stream_event_create();
+        if(!g_corridor_prepared.ready_event) {return;}
+    }
+
+    const GxMpiBufferUse wire_use;
+    try {
+        g_corridor_plan.peers.reserve(g_active_peers.size());
+        for(int peer : g_active_peers) {
+            GhostStridePeer entry{};
+            entry.peer = peer;
+            g_corridor_plan.peers.push_back(entry);
+        }
+        g_corridor_bufs.reqs.resize(2 * g_corridor_plan.peers.size() + 1);
+        g_corridor_bufs.statuses.resize(g_corridor_bufs.reqs.size());
+    } catch(const std::bad_alloc &) {
+        ghost_corridor_plan_clear();
+        return;
+    }
+
+    uint64_t active_bins = 0;
+    for(int bin = 0; bin < TIMEBINS; ++bin) {
+        if(TimeBinActive[bin]) {active_bins |= uint64_t{1} << bin;}
+    }
+    const GxPlanExec exec;
+    using namespace particle_arena;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN), 0, "corridor_wire_maps_async");
+    g_corridor_map_scratch_busy = true;
+    bool launched = false;
+    bool small_fused = false;
+    GxCorridorSmallSideDesc sides[2]{};
+    int n_send = 0, n_recv = 0, n_peers = 0, stride = 0, flag_at = 0;
+    g_corridor_prepared_send_work = {};
+    g_corridor_prepared_recv_work = {};
+    try {
+        const int enq_rc = gx_corridor_enqueue_small_fused(g_corridor_plan, exec, phase.p, active_bins,
+                                                           sides, n_send, n_recv, n_peers, stride, flag_at);
+        if(enq_rc > 0) {
+            launched = true;
+            small_fused = true;
+        } else if(enq_rc < 0) {
+            const bool ok_s = gx_corridor_classify_device_side(g_corridor_plan, g_corridor_map_scratch[0], true,
+                                                               1u, exec, phase.p, active_bins, g_corridor_prepared_send_work);
+            const bool ok_r = ok_s && gx_corridor_classify_device_side(g_corridor_plan, g_corridor_map_scratch[1], false,
+                                                                       1u, exec, phase.p, active_bins, g_corridor_prepared_recv_work);
+            if(ok_r && (g_corridor_prepared_send_work.active || g_corridor_prepared_recv_work.active)) {
+                launched = true;
+                small_fused = false;
+            } else if(g_corridor_prepared_send_work.active || g_corridor_prepared_recv_work.active) {
+                int fenced = 0;
+                (void)gx_stride_fence_device_safe(fenced);
+            }
+        }
+    } catch(...) {
+        launched = false;
+        int fenced = 0;
+        (void)gx_stride_fence_device_safe(fenced);
+    }
+    if(launched && gizmo_gpu_stream_event_record(g_corridor_prepared.ready_event) == 0) {
+        g_corridor_prepared.active = true;
+        g_corridor_prepared.small_fused = small_fused;
+        g_corridor_prepared.epoch = g_ghost_provenance_epoch;
+        g_corridor_prepared.ti = All.Ti_Current;
+        g_corridor_prepared.layout = particle_arena::layout_stamp();
+        g_corridor_prepared.n_send = n_send;
+        g_corridor_prepared.n_recv = n_recv;
+        g_corridor_prepared.n_peers = n_peers;
+        g_corridor_prepared.stride = stride;
+        g_corridor_prepared.flag_at = flag_at;
+        g_corridor_prepared.side_active[0] = small_fused ? sides[0].active : g_corridor_prepared_send_work.active;
+        g_corridor_prepared.side_active[1] = small_fused ? sides[1].active : g_corridor_prepared_recv_work.active;
+        device_end(phase);
+        return;
+    }
+    if(launched) {
+        int fenced = 0;
+        (void)gx_stride_fence_device_safe(fenced);
+    }
+    g_corridor_map_scratch_busy = false;
+    device_end(phase);
+    ghost_corridor_plan_clear();
+}
+
+static bool gx_corridor_finish_prepared_maps(GhostStridePlan &plan, GhostPlanBuffers &wire, size_t max_bytes)
+{
+    const GxMpiBufferUse wire_use;
+    const GxPlanExec exec;
+    bool drained = false;
+    if(g_corridor_prepared.ready_event) {
+        const int q = gizmo_gpu_stream_event_query(g_corridor_prepared.ready_event);
+        if(q == 1) {
+            drained = true;
+        } else if(q == 0) {
+            OTH_CONTROL_SITE(CorridorPlanFence);
+            drained = (gizmo_gpu_stream_event_sync(g_corridor_prepared.ready_event) == 0);
+        } else {
+            if(gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(90009001, "gx_corridor_finish_prepared_maps: event query failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+    }
+    if(!drained) {
+        OTH_CONTROL_SITE(CorridorPlanFence);
+        try {
+            exec.fence("corridor wire offsets ready");
+        } catch(...) {
+            int fenced = 0;
+            (void)gx_stride_fence_device_safe(fenced);
+            g_corridor_prepared.active = false;
+            g_corridor_map_scratch_busy = false;
+            return false;
+        }
+    }
+    const bool small_fused = g_corridor_prepared.small_fused;
+    const int n_send = g_corridor_prepared.n_send, n_recv = g_corridor_prepared.n_recv;
+    const int n_peers = g_corridor_prepared.n_peers, stride = g_corridor_prepared.stride;
+    const int flag_at = g_corridor_prepared.flag_at;
+    const bool side_active[2] = {g_corridor_prepared.side_active[0], g_corridor_prepared.side_active[1]};
+    g_corridor_prepared.active = false;
+
+    bool ready = false;
+    try {
+        if(small_fused) {
+            ready = gx_corridor_finish_small_fused_offsets(plan, max_bytes, side_active,
+                                                           n_send, n_recv, n_peers, stride, flag_at);
+        } else {
+            g_corridor_prepared_send_work.max_bytes = max_bytes;
+            g_corridor_prepared_recv_work.max_bytes = max_bytes;
+            ready = !gizmo_gpu_check_last_error("corridor_wire_offsets", 0, 0)
+                 && gx_corridor_compact_device_side(plan, g_corridor_map_scratch[0], g_corridor_prepared_send_work, exec)
+                 && gx_corridor_compact_device_side(plan, g_corridor_map_scratch[1], g_corridor_prepared_recv_work, exec);
+        }
+    } catch(...) {
+        ready = false;
+        int fenced = 0;
+        (void)gx_stride_fence_device_safe(fenced);
+    }
+    g_corridor_map_scratch_busy = false;
+    if(!ready) {return false;}
+    for(int c = GHOST_CORRIDOR_ACTIVE_GAS; c <= GHOST_CORRIDOR_INACTIVE_GAS; ++c) {
+        plan.flat_built[c] = plan.dev_flat_built[c] = 1;
+    }
+    const size_t send_bytes = (size_t)ghost_send_home_count * max_bytes;
+    const size_t recv_bytes = (size_t)NumGhostParticles * max_bytes;
+    int slot = -1;
+    return gx_plan_grow_wire(wire, wire.d_send_buf, wire.d_send_cap, send_bytes, "gx_corridor_direct_send")
+        && (!recv_bytes || gx_plan_recv_acquire(wire, recv_bytes, slot, "gx_corridor_direct_recv"));
 }
 
 static bool gx_corridor_admit_device_maps(GhostStridePlan &plan, GhostPlanBuffers &wire, size_t max_bytes)
@@ -9264,8 +9524,16 @@ int ghost_corridor_plan_build(size_t max_rec_bytes,
     const int n_extra = (extra_min_in && extra_min_out && n_extra_min > 0 && n_extra_min <= kMaxExtraMin)
         ? n_extra_min : 0;
     if(ghost_corridor_plan_is_valid() && g_corridor_plan.max_rec_bytes >= max_rec_bytes) {return 1;}
-    ghost_corridor_plan_clear();
-    if(NTask <= 1) {return 0;}
+    const bool use_prepared = g_corridor_prepared.active
+        && gizmo_mpi_gpu_direct_enabled()
+        && g_corridor_prepared.epoch == g_ghost_provenance_epoch
+        && g_corridor_prepared.ti == All.Ti_Current
+        && g_corridor_prepared.layout.generation == particle_arena::layout_stamp().generation;
+    if(!use_prepared) {ghost_corridor_plan_clear();}
+    if(NTask <= 1) {
+        if(use_prepared) {ghost_corridor_plan_clear();}
+        return 0;
+    }
     const int local_stop = (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
     int local_ok = local_stop ? 0 : 1;
     if(local_ok && (max_rec_bytes == 0 || NumPart_before_ghost < 0 || (!ghost_send_home_idx && !g_ghost_send_home_dev)
@@ -9283,8 +9551,19 @@ int ghost_corridor_plan_build(size_t max_rec_bytes,
             if(max_rec_bytes > INT_MAX || (size_t)ghost_send_home_count > SIZE_MAX / std::max(max_rec_bytes, size_t{1})
                || (size_t)NumGhostParticles > SIZE_MAX / std::max(max_rec_bytes, size_t{1})) {local_ok = 0;}
             try {
-                if(local_ok) {local_ok = gx_corridor_admit_device_maps(g_corridor_plan, g_corridor_bufs, max_rec_bytes);}
-            } catch(const std::bad_alloc &) {local_ok = 0;}
+                if(local_ok) {
+                    local_ok = use_prepared
+                        ? gx_corridor_finish_prepared_maps(g_corridor_plan, g_corridor_bufs, max_rec_bytes)
+                        : gx_corridor_admit_device_maps(g_corridor_plan, g_corridor_bufs, max_rec_bytes);
+                } else if(use_prepared) {
+                    ghost_corridor_plan_clear();
+                }
+            } catch(const std::bad_alloc &) {
+                if(use_prepared) {ghost_corridor_plan_clear();}
+                local_ok = 0;
+            }
+        } else if(use_prepared) {
+            ghost_corridor_plan_clear();
         }
         long long vote_in[2 + kMaxExtraMin];
         long long vote_out[2 + kMaxExtraMin];

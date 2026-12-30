@@ -369,6 +369,7 @@ void gizmo_drain_selfshield_async_only(void)
 void gizmo_stop_poll_local_drains(void)
 {
     gpu_top_bounds_drain_async();
+    gpu_finish_first_halfstep_kick(false);
     gpu_finish_second_halfstep_kick();
     hydro_force_finish_final_async();
     gizmo_drain_selfshield_async_only();
@@ -726,20 +727,24 @@ void run(void)
                     bounds_batch_drained = true;
                 }
             } else {
-                bool flush_drained = false;
-                gpu_step_raise_tree_bounds_flush_batch(flush_drained);
-                gpu_finish_first_halfstep_kick(bounds_batch_drained || flush_drained);
-                bounds_batch_drained = true;
                 const int *woken = nullptr;
                 count = particles_woken_last(&woken);
-                gizmo_motion_bound_raise(woken, count);
-                gravity_note_radius_growth_rates(woken, count);
+                if(count > 0) {
+                    bool flush_drained = false;
+                    gpu_step_raise_tree_bounds_flush_batch(flush_drained);
+                    gpu_finish_first_halfstep_kick(bounds_batch_drained || flush_drained);
+                    bounds_batch_drained = true;
+                    gizmo_motion_bound_raise(woken, count);
+                    gravity_note_radius_growth_rates(woken, count);
+                }
             }
         }
         {
             bool flush_drained = false;
             gpu_step_raise_tree_bounds_flush_batch(flush_drained);
-            gpu_finish_first_halfstep_kick(bounds_batch_drained || flush_drained);
+            if(bounds_batch_drained || flush_drained) {
+                gpu_finish_first_halfstep_kick(true);
+            }
         }
         /* Every bound raised this step reaches the other ranks' copies of the top-level tree here, before
            anything drifts on it: a copy drifted past this time under its old bound would stay too narrow for
@@ -1675,6 +1680,7 @@ void find_next_sync_point_and_drift(integertime ti_next_kick_global)
 
   while(ti_next_kick_global >= All.Ti_nextoutput && All.Ti_nextoutput >= 0)
     {
+        gpu_finish_first_halfstep_kick(false);
         All.Ti_Current = All.Ti_nextoutput;
 
         if(All.ComovingIntegrationOn) {All.Time = All.TimeBegin * exp(All.Ti_Current * All.Timebase_interval);}

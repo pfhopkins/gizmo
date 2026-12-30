@@ -52,7 +52,7 @@ void do_first_halfstep_kick(bool defer_completion)
 #endif
     const double t_kick_adapt0 = my_second();
     int kick_ran_gpu = 0;
-#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(KETJU_REGULARIZATION)
     defer_completion = false;
 #endif
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)

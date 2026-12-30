@@ -1710,7 +1710,11 @@ void reduce_host_lease_sites()
 void wait_host_ready(FieldMask mask, const char *site)
 {
     (void)site;
+    gpu_finish_first_halfstep_kick(false);
     const FieldMask expanded = expand(mask);
+    if(expanded & (fields(FG_GEOM) | fields(FG_TIMEBIN))) {
+        ghost_corridor_plan_drain_prepared();
+    }
     for_groups(expanded, [](const GroupState &state) {
         require(!state.device_writer, "host readiness wait with an active device writer");
     });
@@ -1720,6 +1724,8 @@ void wait_host_ready(FieldMask mask, const char *site)
 void layout_drain(const char *site)
 {
     (void)site;
+    gpu_finish_first_halfstep_kick(false);
+    ghost_corridor_plan_drain_prepared();
     for(const auto &state : group_state) {
         require(!state.host_readers && !state.host_writer && !state.device_readers && !state.device_writer,
                 "particle layout change with a live authority lease");

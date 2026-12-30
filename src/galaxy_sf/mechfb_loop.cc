@@ -2254,6 +2254,30 @@ int mechfb_filter_event_candidates_device(int **selected_out, int *num_selected_
     if (!gizmo_controlled_stop_local_reason() && !step_active_has_any_type(mechfb_candidate_type_mask())) {
         return 1;
     }
+    {
+        const unsigned int star_mask = galsf_stellar_candidate_type_mask(All.ComovingIntegrationOn);
+        unsigned int active_mask = ~0u;
+        const bool receipt_ok = step_active_receipt_type_mask(active_mask);
+        const unsigned int extra_mask =
+#if defined(SINGLE_STAR_SINK_DYNAMICS) && !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+            ~(star_mask | (1u << 5) | 1u);
+#else
+            ~(star_mask | (1u << 5) | 3u);
+#endif
+        const int *bucket_ids = nullptr;
+        int bucket_n = 0;
+        if (receipt_ok && (active_mask & extra_mask) == 0u
+            && step_borrow_active_stars_and_sinks(bucket_ids, bucket_n, star_mask)) {
+            if (bucket_n == 0) {return 1;}
+            int *h_sel = (int *) malloc((size_t) bucket_n * sizeof(int));
+            if (h_sel) {
+                memcpy(h_sel, bucket_ids, (size_t) bucket_n * sizeof(int));
+                *selected_out = h_sel;
+                *num_selected_out = bucket_n;
+                return 1;
+            }
+        }
+    }
     using namespace mechfb_eventrate_detail;
     if (gizmo_gpu_is_host_backend() || !gizmo_particle_storage_device_reads_in_place() || !P) {return 0;}
     StepActiveDeviceView step_active;
@@ -2343,6 +2367,17 @@ int mechfb_select_active_device_will_admit(int n_act)
     if (gizmo_controlled_stop_local_reason()) {return 0;}
     if (!step_active_has_any_type(mechfb_candidate_type_mask())) {return 1;}
 #if !(defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION))
+    {
+        const unsigned int star_mask = galsf_stellar_candidate_type_mask(All.ComovingIntegrationOn);
+        unsigned int active_mask = ~0u;
+        const int *bucket_ids = nullptr;
+        int bucket_n = 0;
+        if (step_active_receipt_type_mask(active_mask)
+            && (active_mask & ~(star_mask | (1u << 5) | 3u)) == 0u
+            && step_borrow_active_stars_and_sinks(bucket_ids, bucket_n, star_mask)) {
+            return 1;
+        }
+    }
     if (gizmo_gpu_is_host_backend() || !gizmo_particle_storage_device_reads_in_place() || !P) {return 0;}
     if (n_act <= 0) {return 1;}
     /* Discrete device-resident storage stays on device for n_act >= 256 when non-gas
@@ -2369,6 +2404,47 @@ int mechfb_select_active_device(int **selected_out, int *num_selected_out,
 #if !(defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION))
     using namespace mechfb_eventrate_detail;
     if (!selected_out || !num_selected_out || max_modes < 2 || max_modes > 6) {return 0;}
+    {
+        const unsigned int star_mask = galsf_stellar_candidate_type_mask(All.ComovingIntegrationOn);
+        unsigned int active_mask = ~0u;
+        const int *bucket_ids = nullptr;
+        int bucket_n = 0;
+        if (step_active_receipt_type_mask(active_mask)
+            && (active_mask & ~(star_mask | (1u << 5) | 3u)) == 0u
+            && step_borrow_active_stars_and_sinks(bucket_ids, bucket_n, star_mask)) {
+            if (bucket_n == 0) {return 1;}
+            gpu_finish_second_halfstep_kick();
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+            selfshield_finish_async();
+#endif
+            using namespace particle_arena;
+            FieldMask reads = fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_STELLAR);
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+            reads |= fields(FG_TIMEBIN);
+#endif
+            wait_host_ready(reads, "mechfb_select_active_bucket");
+            int *h_sel = (int *) malloc((size_t) bucket_n * sizeof(int));
+            if (h_sel) {
+                int n_sel = 0;
+                for (int k = 0; k < bucket_n; ++k) {
+                    const int i = bucket_ids[k];
+                    if (mechanical_fb_star_active_check(i, -2, P)) {
+                        h_sel[n_sel++] = i;
+                        mode_loc[0] = 1;
+                        mode_loc[1] = 1;
+                        if (max_modes > 2 && !mode_loc[2] && mechanical_fb_star_active_check(i, 0, P)) {mode_loc[2] = 1;}
+                        if (max_modes > 3 && !mode_loc[3] && mechanical_fb_star_active_check(i, 1, P)) {mode_loc[3] = 1;}
+                        if (max_modes > 4 && !mode_loc[4] && mechanical_fb_star_active_check(i, 2, P)) {mode_loc[4] = 1;}
+                        if (max_modes > 5 && !mode_loc[5] && mechanical_fb_star_active_check(i, 3, P)) {mode_loc[5] = 1;}
+                    }
+                }
+                if (n_sel == 0) {free(h_sel); h_sel = nullptr;}
+                *selected_out = h_sel;
+                *num_selected_out = n_sel;
+                return 1;
+            }
+        }
+    }
     StepActiveDeviceView step_active;
     const bool native = step_borrow_active_device(step_active);
     if (!native) {return 0;}

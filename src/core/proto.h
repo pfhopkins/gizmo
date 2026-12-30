@@ -210,6 +210,12 @@ bool step_apply_excision_nuclear_zoom_device(void);
 void step_materialize_active();
 void step_invalidate_active();
 bool step_active_has_any_type(unsigned int type_mask);
+bool step_active_receipt_type_mask(unsigned int &mask_out);
+/* Returned pointers reference internal sorted host buffers valid until the next
+ * step_drift_candidates(), step_invalidate_active(), or step_release_lists(). */
+bool step_borrow_active_stars(const int *&ids_out, int &count_out, unsigned int want_star_mask);
+bool step_borrow_active_sinks(const int *&ids_out, int &count_out);
+bool step_borrow_active_stars_and_sinks(const int *&ids_out, int &count_out, unsigned int want_star_mask);
 void step_note_active_type_mutation(void);
 int step_active_iteration_count();
 bool step_discrete_particle_storage();
@@ -1611,6 +1617,8 @@ typedef int (*ghost_deferred_pack_finish_fn)(int n);
 void ghost_pack_note_deferred_launch(ghost_deferred_pack_finish_fn finish_fn, int n);
 int  transport_subcycle_note_deferred_pack_fenced(void);
 void ghost_corridor_plan_clear(void);
+void ghost_corridor_plan_prepare_async(void);
+void ghost_corridor_plan_drain_prepared(void);
 #ifdef TRANSPORT_SUBCYCLE
 size_t transport_subcycle_restore_max_bytes(void);
 #else

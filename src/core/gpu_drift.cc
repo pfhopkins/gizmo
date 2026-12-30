@@ -1143,6 +1143,10 @@ struct DriftReceipt {
     unsigned int active_type_mask = ~0u;
     bool type_mask_valid = false;
     bool type_mask_mutated = false;
+    bool buckets_valid = false;
+    unsigned int buckets_star_mask = 0u;
+    int buckets_star_count = 0;
+    int buckets_sink_count = 0;
 #ifdef TRANSPORT_SUBCYCLE
     double min_transport = MAX_REAL_NUMBER;
     double max_hydro = 0.0;
@@ -1152,6 +1156,40 @@ struct DriftReceipt {
         return time == ti && step == st && layout.generation == lay.generation;
     }
 };
+
+struct StepDriftBucketEntry {
+    int order;
+    int id;
+};
+
+struct StepDriftTypeBuckets {
+    static constexpr int kStarCap = 256;
+    static constexpr int kSinkCap = 64;
+    int star_count;
+    int sink_count;
+    StepDriftBucketEntry stars[kStarCap];
+    StepDriftBucketEntry sinks[kSinkCap];
+};
+
+KOKKOS_INLINE_FUNCTION void step_drift_record_type_bucket(StepDriftTypeBuckets *buckets,
+                                                          int order, int i, int tp,
+                                                          unsigned int star_mask)
+{
+    if(!buckets || tp < 0 || tp >= 31) {return;}
+    const unsigned int bit = (1u << tp);
+    if((bit & star_mask) != 0u) {
+        const int slot = Kokkos::atomic_fetch_add(&buckets->star_count, 1);
+        if(slot >= 0 && slot < StepDriftTypeBuckets::kStarCap) {
+            buckets->stars[slot] = {order, i};
+        }
+    }
+    if(tp == 5) {
+        const int slot = Kokkos::atomic_fetch_add(&buckets->sink_count, 1);
+        if(slot >= 0 && slot < StepDriftTypeBuckets::kSinkCap) {
+            buckets->sinks[slot] = {order, i};
+        }
+    }
+}
 
 struct StepDriftSummary {
     int outside;
@@ -1333,6 +1371,22 @@ struct BinDiagnosticSums {
 #endif
 StepDriftSummary *step_drift_summary_dev = nullptr;
 StepDriftSummary *step_drift_summary_pin = nullptr;
+StepDriftTypeBuckets *step_drift_buckets_dev = nullptr;
+StepDriftTypeBuckets *step_drift_buckets_pin = nullptr;
+int *step_drift_buckets_zero_pin = nullptr;
+std::vector<int> step_bucket_stars_sorted;
+std::vector<int> step_bucket_sinks_sorted;
+std::vector<int> step_bucket_both_sorted;
+bool step_bucket_stars_sorted_ok = false;
+bool step_bucket_sinks_sorted_ok = false;
+bool step_bucket_both_sorted_ok = false;
+
+void step_drift_buckets_reset_sorted()
+{
+    step_bucket_stars_sorted_ok = false;
+    step_bucket_sinks_sorted_ok = false;
+    step_bucket_both_sorted_ok = false;
+}
 
 bool step_device_storage_accessible()
 {
@@ -1702,6 +1756,13 @@ void step_release_lists()
     active_drifted_layout = {};
     if(step_drift_summary_dev) {gizmo_gpu_free_device(step_drift_summary_dev); step_drift_summary_dev = nullptr;}
     if(step_drift_summary_pin) {gizmo_gpu_free_pinned_host(step_drift_summary_pin); step_drift_summary_pin = nullptr;}
+    if(step_drift_buckets_dev) {gizmo_gpu_free_device(step_drift_buckets_dev); step_drift_buckets_dev = nullptr;}
+    if(step_drift_buckets_pin) {gizmo_gpu_free_pinned_host(step_drift_buckets_pin); step_drift_buckets_pin = nullptr;}
+    if(step_drift_buckets_zero_pin) {gizmo_gpu_free_pinned_host(step_drift_buckets_zero_pin); step_drift_buckets_zero_pin = nullptr;}
+    step_drift_buckets_reset_sorted();
+    std::vector<int>().swap(step_bucket_stars_sorted);
+    std::vector<int>().swap(step_bucket_sinks_sorted);
+    std::vector<int>().swap(step_bucket_both_sorted);
 #if defined(TRANSPORT_SUBCYCLE) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
     if(step_drift_tb_out_dev) {gizmo_gpu_free_device(step_drift_tb_out_dev); step_drift_tb_out_dev = nullptr;}
     if(step_drift_tb_out_pin) {gizmo_gpu_free_pinned_host(step_drift_tb_out_pin); step_drift_tb_out_pin = nullptr;}
@@ -2081,6 +2142,122 @@ bool step_active_has_any_type(unsigned int type_mask)
     return true;
 }
 
+static bool step_drift_buckets_receipt_live()
+{
+    if(gizmo_controlled_stop_local_reason()) {return false;}
+    const auto lay = particle_arena::layout_stamp();
+    return active_on_device && active_drifted_current
+        && drift_receipt.type_mask_valid && drift_receipt.buckets_valid
+        && !drift_receipt.type_mask_mutated
+        && drift_receipt.matches(All.Ti_Current, All.NumCurrentTiStep, lay)
+        && active_drifted_time == All.Ti_Current && active_drifted_step == All.NumCurrentTiStep
+        && active_drifted_layout.generation == lay.generation;
+}
+
+bool step_active_receipt_type_mask(unsigned int &mask_out)
+{
+    const auto lay = particle_arena::layout_stamp();
+    if(!gizmo_controlled_stop_local_reason()
+       && active_on_device && active_drifted_current
+       && drift_receipt.type_mask_valid && !drift_receipt.type_mask_mutated
+       && drift_receipt.matches(All.Ti_Current, All.NumCurrentTiStep, lay)
+       && active_drifted_time == All.Ti_Current && active_drifted_step == All.NumCurrentTiStep
+       && active_drifted_layout.generation == lay.generation) {
+        mask_out = drift_receipt.active_type_mask;
+        return true;
+    }
+    mask_out = ~0u;
+    return false;
+}
+
+static void step_sort_bucket_entries(StepDriftBucketEntry *entries, int count, std::vector<int> &out)
+{
+    if(count > 1) {
+        std::sort(entries, entries + count, [](const StepDriftBucketEntry &a, const StepDriftBucketEntry &b) {
+            return a.order < b.order;
+        });
+    }
+    out.resize((size_t)count);
+    for(int k = 0; k < count; ++k) {out[(size_t)k] = entries[k].id;}
+}
+
+bool step_borrow_active_stars(const int *&ids_out, int &count_out, unsigned int want_star_mask)
+{
+    ids_out = nullptr;
+    count_out = 0;
+    if(!step_drift_buckets_receipt_live()) {return false;}
+    if(want_star_mask != drift_receipt.buckets_star_mask) {return false;}
+    const int n = drift_receipt.buckets_star_count;
+    if(n < 0 || n > StepDriftTypeBuckets::kStarCap) {return false;}
+    if(n == 0) {return true;}
+    if(!step_drift_buckets_pin) {return false;}
+    if(!step_bucket_stars_sorted_ok) {
+        step_sort_bucket_entries(step_drift_buckets_pin->stars, n, step_bucket_stars_sorted);
+        step_bucket_stars_sorted_ok = true;
+    }
+    ids_out = step_bucket_stars_sorted.data();
+    count_out = n;
+    return true;
+}
+
+bool step_borrow_active_sinks(const int *&ids_out, int &count_out)
+{
+    ids_out = nullptr;
+    count_out = 0;
+    if(!step_drift_buckets_receipt_live()) {return false;}
+    const int n = drift_receipt.buckets_sink_count;
+    if(n < 0 || n > StepDriftTypeBuckets::kSinkCap) {return false;}
+    if(n == 0) {return true;}
+    if(!step_drift_buckets_pin) {return false;}
+    if(!step_bucket_sinks_sorted_ok) {
+        step_sort_bucket_entries(step_drift_buckets_pin->sinks, n, step_bucket_sinks_sorted);
+        step_bucket_sinks_sorted_ok = true;
+    }
+    ids_out = step_bucket_sinks_sorted.data();
+    count_out = n;
+    return true;
+}
+
+bool step_borrow_active_stars_and_sinks(const int *&ids_out, int &count_out, unsigned int want_star_mask)
+{
+    ids_out = nullptr;
+    count_out = 0;
+    if(!step_drift_buckets_receipt_live()) {return false;}
+    if(want_star_mask != drift_receipt.buckets_star_mask) {return false;}
+    if((want_star_mask & (1u << 5)) != 0u) {return false;}
+    const int ns = drift_receipt.buckets_star_count;
+    const int nk = drift_receipt.buckets_sink_count;
+    if(ns < 0 || ns > StepDriftTypeBuckets::kStarCap || nk < 0 || nk > StepDriftTypeBuckets::kSinkCap) {return false;}
+    if(ns == 0 && nk == 0) {return true;}
+    if(nk == 0) {return step_borrow_active_stars(ids_out, count_out, want_star_mask);}
+    if(ns == 0) {return step_borrow_active_sinks(ids_out, count_out);}
+    if(!step_drift_buckets_pin) {return false;}
+    if(!step_bucket_stars_sorted_ok) {
+        step_sort_bucket_entries(step_drift_buckets_pin->stars, ns, step_bucket_stars_sorted);
+        step_bucket_stars_sorted_ok = true;
+    }
+    if(!step_bucket_sinks_sorted_ok) {
+        step_sort_bucket_entries(step_drift_buckets_pin->sinks, nk, step_bucket_sinks_sorted);
+        step_bucket_sinks_sorted_ok = true;
+    }
+    if(!step_bucket_both_sorted_ok) {
+        step_bucket_both_sorted.resize((size_t)(ns + nk));
+        const StepDriftBucketEntry *sa = step_drift_buckets_pin->stars;
+        const StepDriftBucketEntry *ka = step_drift_buckets_pin->sinks;
+        int i = 0, j = 0, o = 0;
+        while(i < ns && j < nk) {
+            if(sa[i].order < ka[j].order) {step_bucket_both_sorted[(size_t)o++] = sa[i++].id;}
+            else {step_bucket_both_sorted[(size_t)o++] = ka[j++].id;}
+        }
+        while(i < ns) {step_bucket_both_sorted[(size_t)o++] = sa[i++].id;}
+        while(j < nk) {step_bucket_both_sorted[(size_t)o++] = ka[j++].id;}
+        step_bucket_both_sorted_ok = true;
+    }
+    ids_out = step_bucket_both_sorted.data();
+    count_out = ns + nk;
+    return true;
+}
+
 static StepActiveDeviceView step_native_active_view()
 {
     const StepActiveResidency residency = step_discrete_particle_storage()
@@ -2372,6 +2549,7 @@ bool step_apply_excision_nuclear_zoom_device(void)
 
 void step_materialize_active()
 {
+    gpu_finish_first_halfstep_kick(false);
     gpu_finish_second_halfstep_kick();
 #if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
     selfshield_finish_async();
@@ -2522,13 +2700,15 @@ bool step_drift_candidates(integertime time)
     distributed_imf_receipt = {};
 #endif
     drift_receipt = {};
-    if(!step_device_available()) {return false;}
+    if(!step_device_available()) {gpu_finish_first_halfstep_kick(false); return false;}
     BinRanges rows{};
-    if(!collect_step_candidates(time, &rows)) {return false;}
+    if(!collect_step_candidates(time, &rows)) {gpu_finish_first_halfstep_kick(false); return false;}
     const int count = next_drift.count;
     if(!count) {
+        gpu_finish_first_halfstep_kick(false);
         gpu_top_bounds_drain_async();
         if(!gizmo_controlled_stop_local_reason()) {
+            step_drift_buckets_reset_sorted();
             drift_receipt.time = time;
             drift_receipt.step = All.NumCurrentTiStep;
             drift_receipt.layout = particle_arena::layout_stamp();
@@ -2537,6 +2717,10 @@ bool step_drift_candidates(integertime time)
             drift_receipt.active_type_mask = 0u;
             drift_receipt.type_mask_valid = true;
             drift_receipt.type_mask_mutated = false;
+            drift_receipt.buckets_valid = true;
+            drift_receipt.buckets_star_mask = galsf_stellar_candidate_type_mask(All.ComovingIntegrationOn);
+            drift_receipt.buckets_star_count = 0;
+            drift_receipt.buckets_sink_count = 0;
 #ifdef TRANSPORT_SUBCYCLE
             drift_receipt.min_transport = MAX_REAL_NUMBER;
             drift_receipt.max_hydro = 0.0;
@@ -2555,13 +2739,38 @@ bool step_drift_candidates(integertime time)
         if(!step_drift_summary_dev || !step_drift_summary_pin) {
             if(step_drift_summary_dev) {gizmo_gpu_free_device(step_drift_summary_dev); step_drift_summary_dev = nullptr;}
             if(step_drift_summary_pin) {gizmo_gpu_free_pinned_host(step_drift_summary_pin); step_drift_summary_pin = nullptr;}
+            gpu_finish_first_halfstep_kick(false);
             gather_bin_members(rows, count, ids);  // a deferred collection is still owed to next_drift
             return false;
+        }
+    }
+    if(!step_drift_buckets_dev || !step_drift_buckets_pin || !step_drift_buckets_zero_pin) {
+        if(!step_drift_buckets_dev) {
+            step_drift_buckets_dev = static_cast<StepDriftTypeBuckets *>(
+                gizmo_gpu_alloc_device(sizeof(StepDriftTypeBuckets), "step_drift_buckets_dev"));
+        }
+        if(step_drift_buckets_dev && !step_drift_buckets_pin) {
+            step_drift_buckets_pin = static_cast<StepDriftTypeBuckets *>(
+                gizmo_gpu_alloc_pinned_host(sizeof(StepDriftTypeBuckets), "step_drift_buckets_pin"));
+        }
+        if(step_drift_buckets_dev && step_drift_buckets_pin && !step_drift_buckets_zero_pin) {
+            step_drift_buckets_zero_pin = static_cast<int *>(
+                gizmo_gpu_alloc_pinned_host(2u * sizeof(int), "step_drift_buckets_zero_pin"));
+            if(step_drift_buckets_zero_pin) {
+                step_drift_buckets_zero_pin[0] = 0;
+                step_drift_buckets_zero_pin[1] = 0;
+            }
+        }
+        if(!step_drift_buckets_dev || !step_drift_buckets_pin || !step_drift_buckets_zero_pin) {
+            if(step_drift_buckets_dev) {gizmo_gpu_free_device(step_drift_buckets_dev); step_drift_buckets_dev = nullptr;}
+            if(step_drift_buckets_pin) {gizmo_gpu_free_pinned_host(step_drift_buckets_pin); step_drift_buckets_pin = nullptr;}
+            if(step_drift_buckets_zero_pin) {gizmo_gpu_free_pinned_host(step_drift_buckets_zero_pin); step_drift_buckets_zero_pin = nullptr;}
         }
     }
     GIZMO_GPU_ENSURE_ALL_FRESH();
     DriftKickTableView tables;
     if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables) != 0) {
+        gpu_finish_first_halfstep_kick(false);
         gather_bin_members(rows, count, ids);  // a deferred collection is still owed to next_drift
         return false;
     }
@@ -2591,6 +2800,15 @@ bool step_drift_candidates(integertime time)
     const int bin_rows = rows.offset[TIMEBINS];
     const auto bins = membership;
     bool compacted_tb_reduced = false;
+    const unsigned int star_mask = galsf_stellar_candidate_type_mask(All.ComovingIntegrationOn);
+    StepDriftTypeBuckets *const buckets_dev =
+        (step_drift_buckets_dev && step_drift_buckets_pin && step_drift_buckets_zero_pin)
+            ? step_drift_buckets_dev : nullptr;
+    if(buckets_dev) {
+        Kokkos::deep_copy(drift_exec,
+            Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>(&buckets_dev->star_count, 2u),
+            Kokkos::View<const int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryUnmanaged>(step_drift_buckets_zero_pin, 2u));
+    }
     if(bin_rows == count) {
         // Deferred gather, no deleted entries: each row is a candidate, gathered where it is drifted.
         Kokkos::parallel_reduce("step_drift_gathered", DriftPolicy(0, count), KOKKOS_LAMBDA(int k, StepDriftSummary &acc) {
@@ -2603,6 +2821,7 @@ bool step_drift_candidates(integertime time)
             } else {
                 const int tp = p[i].Type;
                 acc.active_type_mask |= (tp >= 0 && tp < 31) ? (1u << tp) : (1u << 31);
+                step_drift_record_type_bucket(buckets_dev, k, i, tp, star_mask);
 #ifdef TRANSPORT_SUBCYCLE
                 if(tp == 0) {
                     const double hydro_dt = get_particle_timestep_in_physical(i, p);
@@ -2636,6 +2855,7 @@ bool step_drift_candidates(integertime time)
                     if((Kokkos::atomic_load(&summary->active_type_mask) & tbit) == 0u) {
                         Kokkos::atomic_fetch_or(&summary->active_type_mask, tbit);
                     }
+                    step_drift_record_type_bucket(buckets_dev, sum, i, tp, star_mask);
                 }
             }
             ++sum;
@@ -2672,6 +2892,7 @@ bool step_drift_candidates(integertime time)
             } else {
                 const int tp = p[i].Type;
                 acc.active_type_mask |= (tp >= 0 && tp < 31) ? (1u << tp) : (1u << 31);
+                step_drift_record_type_bucket(buckets_dev, k, i, tp, star_mask);
 #ifdef TRANSPORT_SUBCYCLE
                 if(tp == 0) {
                     const double hydro_dt = get_particle_timestep_in_physical(i, p);
@@ -2701,6 +2922,11 @@ bool step_drift_candidates(integertime time)
     }
 #endif
     Kokkos::deep_copy(drift_exec, DriftPinResult(step_drift_summary_pin), DriftResult(step_drift_summary_dev));
+    if(buckets_dev) {
+        Kokkos::deep_copy(drift_exec,
+            Kokkos::View<StepDriftTypeBuckets, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryUnmanaged>(step_drift_buckets_pin),
+            Kokkos::View<const StepDriftTypeBuckets, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>(buckets_dev));
+    }
 #if defined(TRANSPORT_SUBCYCLE) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
     if(compacted_tb_reduced && step_drift_tb_out_dev && step_drift_tb_out_pin) {
         using TbDev = Kokkos::View<StepTransportBounds, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>;
@@ -2711,6 +2937,7 @@ bool step_drift_candidates(integertime time)
     const bool shadow_enqueued = host_walk_shadow_enqueue_device_indices(ids, count);
     OTH_CONTROL_SITE(StepDriftFence);
     drift_exec.fence("step_drift_candidates");
+    gpu_finish_first_halfstep_kick(/*drained=*/true);
     gpu_top_bounds_drain_async_ex(/*already_fenced=*/true);
     const bool drift_err = gizmo_gpu_check_last_error(completion_site, count) != 0;
     if(drift_err) {
@@ -2725,6 +2952,7 @@ bool step_drift_candidates(integertime time)
     else if(shadow_enqueued) {host_walk_shadow_finish_enqueued(count);}
     else {host_walk_shadow_update_device_indices(ids, count);}
     if(!drift_err && !gizmo_controlled_stop_local_reason()) {
+        step_drift_buckets_reset_sorted();
         drift_receipt.time = time;
         drift_receipt.step = All.NumCurrentTiStep;
         drift_receipt.layout = particle_arena::layout_stamp();
@@ -2732,6 +2960,10 @@ bool step_drift_candidates(integertime time)
         drift_receipt.active_type_mask = step_drift_summary_pin->active_type_mask;
         drift_receipt.type_mask_valid = true;
         drift_receipt.type_mask_mutated = false;
+        drift_receipt.buckets_valid = (buckets_dev != nullptr);
+        drift_receipt.buckets_star_mask = star_mask;
+        drift_receipt.buckets_star_count = buckets_dev ? step_drift_buckets_pin->star_count : -1;
+        drift_receipt.buckets_sink_count = buckets_dev ? step_drift_buckets_pin->sink_count : -1;
         const bool direct_reduce = (bin_rows == count || bin_rows == 0);
         drift_receipt.tb_valid = direct_reduce || compacted_tb_reduced;
 #ifdef TRANSPORT_SUBCYCLE
@@ -2790,6 +3022,7 @@ static uint64_t pending_second_kick_hf_seq = 0;
 
 void gpu_kicks_release(void)
 {
+    gpu_finish_first_halfstep_kick(false);
     gpu_finish_second_halfstep_kick();
     hydro_force_finish_final_async();
     gizmo_gpu_stream_event_destroy(first_kick_event);

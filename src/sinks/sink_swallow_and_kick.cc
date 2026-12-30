@@ -481,6 +481,43 @@ void spawn_sink_wind_feedback(void)
     }
 #endif
     if(!zero_local_spawners && !use_recorded_spawners) {
+#if !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
+        {
+            const int *bucket_ids = nullptr;
+            int bucket_n = 0;
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+            const unsigned int star_mask = galsf_stellar_candidate_type_mask(All.ComovingIntegrationOn);
+            const bool got_bucket = ((star_mask & (1u << 4)) != 0u)
+                && step_borrow_active_stars_and_sinks(bucket_ids, bucket_n, star_mask);
+#else
+            const bool got_bucket = step_borrow_active_sinks(bucket_ids, bucket_n);
+#endif
+            if(got_bucket) {
+                if(bucket_n == 0) {
+                    zero_local_spawners = true;
+                } else {
+                    gpu_finish_second_halfstep_kick();
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+                    selfshield_finish_async();
+#endif
+                    particle_arena::wait_host_ready(
+                        particle_arena::fields(particle_arena::FG_GEOM)
+                        | particle_arena::fields(particle_arena::FG_HYDRO_PRIM)
+                        | particle_arena::fields(particle_arena::FG_SINK)
+                        | particle_arena::fields(particle_arena::FG_STELLAR)
+                        | particle_arena::fields(particle_arena::FG_TIMEBIN),
+                        "spawn_sink_wind_bucket");
+                    gpu_spawn_candidates = (int *) malloc((size_t) bucket_n * sizeof(int));
+                    if(gpu_spawn_candidates) {
+                        memcpy(gpu_spawn_candidates, bucket_ids, (size_t) bucket_n * sizeof(int));
+                        n_gpu_spawn_candidates = bucket_n;
+                        use_gpu_spawn_cands = true;
+                    }
+                }
+            }
+        }
+#endif
+        if(!zero_local_spawners && !use_gpu_spawn_cands) {
         StepActiveDeviceView spawn_active;
         const bool spawn_resident = step_borrow_active_device(spawn_active);
         if(spawn_resident && spawn_active.count > 0 && gizmo_particle_storage_is_device_resident()) {
@@ -497,6 +534,7 @@ void spawn_sink_wind_feedback(void)
                  gizmo_gpu_filter_spawn_candidates(ActiveParticleList.data(), (int)original_active_count,
                                                    &gpu_spawn_candidates, &n_gpu_spawn_candidates));
             if(use_gpu_spawn_cands) { walk_shadow = nullptr; }
+        }
         }
     }
     const size_t scan_count = zero_local_spawners ? 0u

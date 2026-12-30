@@ -86,6 +86,30 @@ void sink_check_mech_sne_spawn_ready_local(void)
     s_scanned_step = All.NumCurrentTiStep;
     s_scanned_ti = All.Ti_Current;
     if(!step_active_has_any_type(1u << 4)) {return;}
+    {
+        const unsigned int star_mask = galsf_stellar_candidate_type_mask(All.ComovingIntegrationOn);
+        const int *bucket_stars = nullptr;
+        int bucket_n = 0;
+        if(((star_mask & (1u << 4)) != 0u) && step_borrow_active_stars(bucket_stars, bucket_n, star_mask)) {
+            if(bucket_n == 0) {return;}
+            gpu_finish_second_halfstep_kick();
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+            selfshield_finish_async();
+#endif
+            particle_arena::wait_host_ready(
+                particle_arena::fields(particle_arena::FG_STELLAR)
+                | particle_arena::fields(particle_arena::FG_SINK)
+                | particle_arena::fields(particle_arena::FG_GEOM),
+                "sink:sne_spawn_bucket");
+            for(int k = 0; k < bucket_n; ++k) {
+                if(fire_sn_spawn_ready(bucket_stars[k])) {
+                    Max_Unspawned_MassUnits_fromSink = DMAX(Max_Unspawned_MassUnits_fromSink, 2.);
+                    break;
+                }
+            }
+            return;
+        }
+    }
     int any_ready = 0;
     const int dev_rc = gpu_sink_check_mech_sne_spawn_ready(
         fire_sn_spawn_cell_mass(), SNe_core_collapse_max_age_Gyr(), &any_ready);

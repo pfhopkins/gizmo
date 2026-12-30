@@ -421,6 +421,10 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
         if(keep_device) {gpu_ngb_list_free(keep_device);}
         return;
     }
+    if(!is_mode_b && defer_forward_stop_poll && gizmo_sym_any_active_global
+       && gizmo_controlled_stop_local_reason() == NULL) {
+        ghost_corridor_plan_prepare_async();
+    }
     if(raw_radii) {raw_radii->resize(defer_host_rows ? 0 : (size_t)gizmo_sym_num_active);}
     gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
                                       keep_for_substeps, keep_device, copy_host_neighbors,
