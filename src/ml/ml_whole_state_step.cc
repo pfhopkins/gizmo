@@ -762,14 +762,15 @@ static bool ws_check_physical_step_bounds(integertime t0, integertime t1, double
 {
     if(t1 <= t0) {return false;}
     const double dt_tl = (double)(t1 - t0) * All.Timebase_interval;
-    /* DriftTable/GravKickTable store cumulative integrals interpolated at each endpoint to
-     * O(table_dloga^2) independent of spanned bins; tying the step cap to log(TimeMax/TimeBegin)
-     * artificially throttles short-duration restarts while being looser (0.295) on z=100->0 runs.
-     * Bound comoving dloga directly by min(0.05, 8*MaxSizeTimestep) so every step stays strictly
-     * inside physical Hubble expansion accuracy on both short and full cosmological runs. */
+    /* Cap comoving macro dloga directly (decoupled from benchmark run duration log(TimeMax/TimeBegin)):
+     * allow super-steps up to kMaxComovingDlogaMult * MaxSizeTimestep (explicitly exceeding the native
+     * single-step cap up to K=8) while never exceeding kMaxComovingDlogaAbs (5% scale-factor change). */
     if(All.ComovingIntegrationOn) {
+        constexpr double kMaxComovingDlogaAbs  = 0.05;
+        constexpr double kMaxComovingDlogaMult = 8.0;
         const double max_dloga = (All.MaxSizeTimestep > 0.0)
-                               ? DMIN(0.05, 8.0 * All.MaxSizeTimestep) : 0.05;
+                               ? DMIN(kMaxComovingDlogaAbs, kMaxComovingDlogaMult * All.MaxSizeTimestep)
+                               : kMaxComovingDlogaAbs;
         if(dt_tl > max_dloga) {return false;}
     }
     /* dt_displacement is already the native per-type/per-region minimum
@@ -2261,11 +2262,12 @@ bool ml_whole_state_after_drift_apply_item1(void)
                     if(!std::isfinite(xnew)) {row_ok = false; break;}
                     P[i].Pos[d] = (MyDouble)xnew;
                     P[i].Vel[d] += (MyFloat)r.dv[d];
-                    if(DomainLen > 0.0 && (xnew < DomainCorner[d] || xnew >= DomainCorner[d] + DomainLen)) {
-                        outgrown_loc = 1;
-                    }
                 }
                 if(!row_ok) {loop_ok = 0; continue;}
+                if(position_outside_domain_extent(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2],
+                                                  DomainCorner[0], DomainCorner[1], DomainCorner[2], DomainLen)) {
+                    outgrown_loc = 1;
+                }
                 if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
                     /* Drive conserved + predicted_partner updates through ml_state::predicted_partner SSOT */
                     char *c_bytes = reinterpret_cast<char *>(&CellP[i]);

@@ -275,12 +275,46 @@ void find_timesteps(void)
     int gpu_n_events = 0;
     int gpu_flags = 0;
     bool allow_inplace = true;
+    /* Only bypass compute_raw_step() on macro-active steps when no compiled physics module
+     * relies on per-particle side-effect mutations inside TimestepProductionWritePolicy
+     * other than ADAPTIVE_TREEFORCE_UPDATE::tdyn_step_for_treeforce (which is refreshed
+     * bit-identically by ws_refresh_tdyn_step_for_treeforce() in the fast loop below). */
+    const bool ws_macro_fast =
+#if defined(ML_NEURAL_POTENTIAL) && !defined(TRANSPORT_SUBCYCLE) && \
+    !defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && !defined(SUPER_TIMESTEP_DIFFUSION) && \
+    !defined(SPECIAL_POINT_MOTION) && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && \
+    !(SINGLE_STAR_TIMESTEPPING > 0) && \
+    !(defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) && defined(SINGLE_STAR_FB_WINDS))
+        ml_whole_state_is_macro_active();
+#else
+        false;
+#endif
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+    auto ws_refresh_tdyn_step_for_treeforce = [&](int p_idx) {
+#ifdef TIDAL_TIMESTEP_CRITERION
+        const double tidal_mag_dt = P[p_idx].tidal_tensorps.frobenius_norm_sq();
+        double dt_dynamical = sqrt(All.ErrTolIntAccuracy / (All.cf_a3inv * sqrt(tidal_mag_dt / 6)));
+        if(P[p_idx].Type == 0 && CellP[p_idx].Density > 0) {
+            const double dt_selfgravity = sqrt(All.ErrTolIntAccuracy / (All.G * CellP[p_idx].Density * All.cf_a3inv));
+            dt_dynamical = DMIN(dt_selfgravity, dt_dynamical);
+        }
+        if(All.ComovingIntegrationOn) {
+            const double rho0 = (H0_CGS * H0_CGS * (3. / (8. * M_PI * GRAVITY_G_CGS)) * All.cf_a3inv / UNIT_DENSITY_IN_CGS);
+            const double dt_hubble = sqrt(All.ErrTolIntAccuracy / (All.G * rho0));
+            dt_dynamical = DMIN(dt_dynamical, dt_hubble);
+        }
+        P[p_idx].tdyn_step_for_treeforce = dt_dynamical;
+#else
+        (void)p_idx;
+#endif
+    };
+#endif
 #ifdef ML_NEURAL_POTENTIAL
     if(ml_whole_state_is_macro_active()) {allow_inplace = false;}
 #endif
 #ifdef ML_SUPERSTEP
     if(ml_ss_two_pass) {allow_inplace = false;}
-    const bool s4a_census_on = ml_superstep_s4a_census_enabled() && (n_steps > 0) && (n_steps <= (long)INT_MAX);
+    const bool s4a_census_on = !ws_macro_fast && ml_superstep_s4a_census_enabled() && (n_steps > 0) && (n_steps <= (long)INT_MAX);
     double  *s4a_d_uncov = nullptr;
     uint8_t *s4a_d_uid   = nullptr;
     std::vector<double>  s4a_h_uncov;
@@ -494,17 +528,6 @@ void find_timesteps(void)
         }
     }
 #endif
-    /* Only bypass compute_raw_step() on macro-active steps when no compiled physics module
-     * relies on per-particle side-effect mutations inside TimestepProductionWritePolicy. */
-    const bool ws_macro_fast =
-#if defined(ML_NEURAL_POTENTIAL) && !defined(TRANSPORT_SUBCYCLE) && \
-    !defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && !defined(SUPER_TIMESTEP_DIFFUSION) && \
-    !defined(SPECIAL_POINT_MOTION) && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && \
-    !(SINGLE_STAR_TIMESTEPPING > 0)
-        ml_whole_state_is_macro_active();
-#else
-        false;
-#endif
     const bool assigned_on_device = !ws_macro_fast && use_fused_parallel && try_device &&
         gpu_timestep_assign(step_bin_arr.data(), (int) n_steps, dt_displacement, dt_turb_drv
 #ifdef ML_SUPERSTEP
@@ -531,6 +554,9 @@ void find_timesteps(void)
 #ifdef ML_NEURAL_POTENTIAL
             if(ws_macro_fast && ws_fast_bin > 0 && ws_fast_bin < TIMEBINS && ws_fast_dt > 0)
               {
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+                ws_refresh_tdyn_step_for_treeforce(ii);
+#endif
                 step.bin   = ws_fast_bin;
                 step.ti    = ws_fast_dt;
                 step.flags = 0;
@@ -591,16 +617,16 @@ void find_timesteps(void)
             ti_step = step_bin_arr[(size_t)k_act].ti;
             bin = step_bin_arr[(size_t)k_act].bin;
             binold = P[i].TimeBin;
+#ifdef ML_NEURAL_POTENTIAL
         } else if(ws_macro_fast) {
             if(!records_threaded) {domain_record_step_work(i);}
-#ifdef ML_NEURAL_POTENTIAL
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+            ws_refresh_tdyn_step_for_treeforce(i);
+#endif
             bin = ml_whole_state_active_bin();
             ti_step = ml_whole_state_active_dt_step();
-#else
-            bin = P[i].TimeBin;
-            ti_step = P[i].dt_step;
-#endif
             binold = P[i].TimeBin;
+#endif
         } else {
             if(!records_threaded) {domain_record_step_work(i);}   /* this step's work, before the timebin below changes */
             ti_step = compute_raw_step(i
@@ -792,9 +818,12 @@ void find_timesteps(void)
                                        s4a_h_uid.empty()   ? nullptr : s4a_h_uid.data());
     }
     /* Single unconditional post-assign selective promotion vote
-     * (after BOTH assigned_inplace and host paths + PM_Ti_endstep update, before process_wake_ups). */
-    ml_superstep_post_assign_dist_vote((int)n_steps, assigned_inplace, dt_displacement,
-                                       s4a_d_uncov, s4a_h_uncov.empty() ? nullptr : s4a_h_uncov.data());
+     * (after BOTH assigned_inplace and host paths + PM_Ti_endstep update, before process_wake_ups).
+     * Skipped uniformly on all ranks when ws_macro_fast bypassed uncovered-dt collection. */
+    if(!ws_macro_fast) {
+        ml_superstep_post_assign_dist_vote((int)n_steps, assigned_inplace, dt_displacement,
+                                           s4a_d_uncov, s4a_h_uncov.empty() ? nullptr : s4a_h_uncov.data());
+    }
 #endif
 
     process_wake_ups();

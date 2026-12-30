@@ -1993,9 +1993,13 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step_impl(Policy &policy,
     double a_nongrav_mag = 0.0;
     bool grav_zeroed = false;
     const double max_ts_cap = policy.max_size_timestep();
-    /* Initialize read-only dt to HUGE_VAL (not max_ts_cap) so ac==0 under TIDAL_TIMESTEP_CRITERION
-     * does not pre-multiply max_ts_cap by All.cf_hubble_a before the final cap at max_ts_cap. */
-    double ax, ay, az, ac, csnd = 0, dt = Policy::is_readonly ? HUGE_VAL : max_ts_cap, dt_courant = 0, dt_divv = 0;
+    /* Initialize read-only dt to finite 2*max_ts_cap/cf_hubble_a (when finite) so ac==0 under
+     * TIDAL_TIMESTEP_CRITERION neither shrinks max_ts_cap by cf_hubble_a nor feeds inf into DM_SIDM,
+     * while still triggering the final max_ts_cap clamp cleanly without ULP under-rounding. */
+    const double ro_init_dt = (std::isfinite(max_ts_cap) && All.cf_hubble_a > 0.0)
+                            ? (2.0 * (max_ts_cap / All.cf_hubble_a))
+                            : max_ts_cap;
+    double ax, ay, az, ac, csnd = 0, dt = Policy::is_readonly ? ro_init_dt : max_ts_cap, dt_courant = 0, dt_divv = 0;
     integertime ti_step; int k; k=0;
     policy.init_super_state(p, pp, cell);
 #if defined(SUPER_TIMESTEP_DIFFUSION) && defined(GIZMO_TIMESTEP_ASSIGN_DEVICE)
@@ -2898,7 +2902,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     if((1 << pp[p].Type) & (DM_SIDM))
     {
         if(pp[p].dtime_sidm > 0) {TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, pp[p].dtime_sidm, ML_TS_LIM_AGS_SIDM_FUZZY);}
-        if(dt > 0)
+        if(dt > 0 && std::isfinite(dt))
         {
             double p_target = 0.2; // desired maximum probability per timestep
             double vsig_fac = pp[p].AGS_vsig*All.cf_atime/sqrt(3.);
