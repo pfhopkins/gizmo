@@ -126,8 +126,8 @@ MyFloat dust_planck_mean_opacity(MyFloat Trad, MyFloat Tdust) {
         0.012316428357170789, 0.0087403505090065722, 0.0080768746597627995, 0.0034131316514745161, 0.00017995574226269462
     };
 
-    const int Tdust_idx_raw = (Tdust >= 160.0) + (Tdust >= 275.0) + (Tdust >= 425.0)
-                            + (Tdust >= 680.0) + (Tdust >= 1500.0);
+    const int Tdust_idx_raw = !(Tdust < 160.0) + !(Tdust < 275.0) + !(Tdust < 425.0)
+                            + !(Tdust < 680.0) + !(Tdust < 1500.0);
     int Tdust_idx = Tdust_idx_raw;
     if (Tdust_idx >= N_TDUST_loc) { // Tdust exceeds table max
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL) || defined(RT_INFRARED) || (defined(COOL_LOW_TEMPERATURES) && !defined(SINGLE_STAR_SINK_DYNAMICS))

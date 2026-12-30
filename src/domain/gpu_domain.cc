@@ -169,13 +169,15 @@ static bool dd_for_async(const char *tag, const Policy &policy, const F &f)
 
 static char  *g_pin_small_d2h     = nullptr;
 static size_t g_pin_small_d2h_cap = 0;
+static constexpr size_t g_pin_small_d2h_max = (size_t)4 * 1024 * 1024;
 
 static char *dd_pin_small_reserve(size_t bytes)
 {
     if(bytes == 0) {bytes = 8;}
+    if(bytes > g_pin_small_d2h_max) {return nullptr;}
     if(g_pin_small_d2h && g_pin_small_d2h_cap >= bytes) {return g_pin_small_d2h;}
     if(g_pin_small_d2h) {gizmo_gpu_free_pinned_host(g_pin_small_d2h); g_pin_small_d2h = nullptr; g_pin_small_d2h_cap = 0;}
-    const size_t cap = std::max(bytes, (size_t)4096);
+    const size_t cap = std::min(g_pin_small_d2h_max, std::max(bytes, (size_t)4096));
     g_pin_small_d2h = static_cast<char *>(gizmo_gpu_alloc_pinned_host(cap, "gpu_domain_small_d2h_pin"));
     g_pin_small_d2h_cap = g_pin_small_d2h ? cap : 0;
     return g_pin_small_d2h;
@@ -688,6 +690,7 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
 #endif
     DomainCostTotalsAcc total;
 #if (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)) || defined(DOMAIN_COOLING_WORK_BALANCED)
+    char *pin_bin = dd_pin_small_reserve(bin_tot_bytes);
     bool pin_bin_copied = false;
 #endif
     try {
@@ -800,7 +803,6 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
             });
 #endif
 #if (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)) || defined(DOMAIN_COOLING_WORK_BALANCED)
-        char *pin_bin = dd_pin_small_reserve(bin_tot_bytes);
         if(pin_bin) {
             using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
             Kokkos::deep_copy(ex,
@@ -1522,6 +1524,7 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
     const int    *d_count     = d_cnt;
     const int    *d_count_gas = d_cnt + n_topleaves;
 
+    char *pin_seg = dd_pin_small_reserve(out_bytes);
     bool pin_seg_copied = false;
     try {
         Kokkos::DefaultExecutionSpace ex;
@@ -1589,7 +1592,6 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
                 }
             });
 #endif
-        char *pin_seg = dd_pin_small_reserve(out_bytes);
         if(pin_seg) {
             using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
             Kokkos::deep_copy(ex,
@@ -3491,6 +3493,7 @@ static void dd_release_pinned_host_buffers(void)
     g_pin_wakeup_extract_failed = false;
     if(g_pin_home_wakeups) {gizmo_gpu_free_pinned_host(g_pin_home_wakeups); g_pin_home_wakeups = nullptr; g_pin_home_wakeups_cap = 0;}
     g_pin_home_wakeups_failed = false;
+    if(g_pin_small_d2h) {gizmo_gpu_free_pinned_host(g_pin_small_d2h); g_pin_small_d2h = nullptr; g_pin_small_d2h_cap = 0;}
     std::vector<struct DdHomeWakeup>().swap(g_host_home_wakeups);
     dd_xdesc_pin_free();
 }

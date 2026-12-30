@@ -3151,6 +3151,7 @@ void release_all(void)
     std::vector<SourceReachEntry>().swap(g_recv);
     gx_sender_invalidate_srm_recv();
     g_device_receive.release();
+    g_srm_preflight_cache.release();
     g_recv_host_ready.store(true, std::memory_order_relaxed);
     std::vector<OwnLeaf>().swap(g_own);
     std::vector<int>().swap(g_leaf_to_own_slot);
