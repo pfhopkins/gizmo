@@ -2730,8 +2730,10 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     }
                 }
             }
-            /* A receive window may still be read by an earlier phase's kernel: drain once before posting into it. */
-            if(piggyback_home && use_dev_recv && !win_fenced) {
+            /* A receive window may still be read by an earlier phase's kernel: drain once before posting into it.
+             * When stage_recv_pin is true (!hybrid_recv_pin), MPI_Irecv writes into pin_recv_buf (already synced
+             * by unpack_done_event), and the subsequent H2D deep_copy into d_rbuf is default-stream ordered. */
+            if(piggyback_home && use_dev_recv && !stage_recv_pin && !win_fenced) {
                 Kokkos::fence("gx_import_window_recv_ready");
                 win_fenced = true;
             }
@@ -6315,25 +6317,43 @@ static int gx_plan_recv_acquire(GhostPlanBuffers &wire, size_t need, int &slot_i
     return 1;
 }
 
-static int gx_plan_recv_reader_record(GhostPlanBuffers::RecvSlot &slot)
+static int gx_plan_recv_reader_record_on_exec(const Kokkos::DefaultExecutionSpace &exec,
+                                              GhostPlanBuffers::RecvSlot &slot)
 {
     if(!slot.reader_done) {
         slot.reader_done = gizmo_gpu_stream_event_create();
     }
-    if(!slot.reader_done || gizmo_gpu_stream_event_record(slot.reader_done) != 0) {
-        int fenced = 0;
-        return gx_stride_fence_device_safe(fenced);
+    if(!slot.reader_done
+       || static_cast<GizmoGpuEvent *>(slot.reader_done)->record(exec) != 0) {
+        try {
+            exec.fence("gx_plan_recv_slot_fallback_fence");
+            slot.in_use = 0;
+            return 1;
+        } catch(...) {
+            return 0;
+        }
     }
     slot.in_use = 1;
     return 1;
 }
 
-static int gx_plan_recv_slot_record(GhostPlanBuffers &wire, int slot_idx)
+static int gx_plan_recv_reader_record(GhostPlanBuffers::RecvSlot &slot)
+{
+    return gx_plan_recv_reader_record_on_exec(Kokkos::DefaultExecutionSpace(), slot);
+}
+
+static int gx_plan_recv_slot_record_on_exec(const Kokkos::DefaultExecutionSpace &exec,
+                                            GhostPlanBuffers &wire, int slot_idx)
 {
     if(slot_idx < 0 || slot_idx >= 2) {return 0;}
-    if(!gx_plan_recv_reader_record(wire.recv[slot_idx])) {return 0;}
+    if(!gx_plan_recv_reader_record_on_exec(exec, wire.recv[slot_idx])) {return 0;}
     wire.next_slot = 1 - slot_idx;
     return 1;
+}
+
+static int gx_plan_recv_slot_record(GhostPlanBuffers &wire, int slot_idx)
+{
+    return gx_plan_recv_slot_record_on_exec(Kokkos::DefaultExecutionSpace(), wire, slot_idx);
 }
 
 static void gx_plan_recv_slots_release(GhostPlanBuffers &wire)
@@ -10935,8 +10955,9 @@ static int gx_plan_async_prepare_send_impl(GhostStridePlan &plan, GhostPlanBuffe
     return 1;
 }
 
-static int gx_plan_async_stage_send_enqueue_impl(GhostStridePlan &plan, GhostPlanBuffers &wire,
-                                                 int expected_class, size_t rb)
+static int gx_plan_async_stage_send_enqueue_on_exec_impl(const Kokkos::DefaultExecutionSpace &exec,
+                                                         GhostStridePlan &plan, GhostPlanBuffers &wire,
+                                                         int expected_class, size_t rb)
 {
     if(!plan.async_prepared || plan.async_pending
        || !plan.async_send_pin_alloc || plan.async_send_runs.empty()
@@ -10947,7 +10968,7 @@ static int gx_plan_async_stage_send_enqueue_impl(GhostStridePlan &plan, GhostPla
         return 0;
     }
     try {
-        gx_hybrid_copy_d2h(Kokkos::DefaultExecutionSpace(), wire.pin_xpmem_send,
+        gx_hybrid_copy_d2h(exec, wire.pin_xpmem_send,
                            wire.d_send_buf, plan.async_send_runs);
         plan.async_send_pin_ready = 1;
         return 1;
@@ -10955,6 +10976,12 @@ static int gx_plan_async_stage_send_enqueue_impl(GhostStridePlan &plan, GhostPla
         plan.async_send_pin_ready = 0;
         return 0;
     }
+}
+
+static int gx_plan_async_stage_send_enqueue_impl(GhostStridePlan &plan, GhostPlanBuffers &wire,
+                                                 int expected_class, size_t rb)
+{
+    return gx_plan_async_stage_send_enqueue_on_exec_impl(Kokkos::DefaultExecutionSpace(), plan, wire, expected_class, rb);
 }
 
 static int gx_plan_begin_async_impl(GhostStridePlan &plan, GhostPlanBuffers &wire,
@@ -11024,9 +11051,16 @@ static void gx_plan_progress_async_impl(GhostStridePlan &plan, GhostPlanBuffers 
     if(flag) {plan.async_testall_complete = 1;}
 }
 
-static int gx_plan_finish_async_impl(GhostStridePlan &plan, GhostPlanBuffers &wire,
-                                     const struct ghost_compact_record *rec,
-                                     bool record_tsub_diag)
+using GhostStrideUnpackOnExecFn = int (*)(const Kokkos::DefaultExecutionSpace &exec,
+                                          const int *d_slots, const char *d_buf, int n,
+                                          size_t rb, const int *h_slots, int class_idx, void *ctx);
+
+static int gx_plan_finish_async_on_exec_impl(const Kokkos::DefaultExecutionSpace &exec,
+                                             GhostStridePlan &plan, GhostPlanBuffers &wire,
+                                             const struct ghost_compact_record *rec,
+                                             bool record_tsub_diag,
+                                             GhostStrideUnpackOnExecFn unpack_fn,
+                                             void *unpack_ctx)
 {
     if(plan.async_prepared) {
         (void)gx_plan_begin_async_impl(plan, wire, plan.async_c_idx, plan.async_rb, 1, record_tsub_diag);
@@ -11082,11 +11116,11 @@ static int gx_plan_finish_async_impl(GhostStridePlan &plan, GhostPlanBuffers &wi
     if(!rec || tot_recv <= 0) {finish_unpack_diag(); return 1;}
     if(recv_hybrid && recv_pin_buf && !plan.async_recv_runs.empty()) {
         try {
-            gx_hybrid_copy_h2d(Kokkos::DefaultExecutionSpace(), recv_buf, recv_pin_buf,
+            gx_hybrid_copy_h2d(exec, recv_buf, recv_pin_buf,
                                plan.async_recv_runs);
         } catch(...) {
             int fenced = 0;
-            (void)gx_stride_fence_device_safe(fenced);
+            try { exec.fence("gx_plan_finish_async_h2d_rec"); fenced = 1; } catch(...) {}
             if(!fenced) {
                 gizmo_fatal_hard_exit_reviewed(90009003,
                     "gx_plan_finish_async: pinned receive H2D recovery fence failed",
@@ -11102,10 +11136,13 @@ static int gx_plan_finish_async_impl(GhostStridePlan &plan, GhostPlanBuffers &wi
         }
     }
     const int *rflat = plan.recv_flat[c_idx].empty() ? nullptr : plan.recv_flat[c_idx].data();
-    if(rec->unpack_device
-       && rec->unpack_device(plan.d_recv_flat[c_idx], recv_buf,
-                             tot_recv, rb, rflat, c_idx)) {
-        if(!gx_plan_recv_slot_record(wire, recv_slot_idx)) {
+    const int unpacked_dev = unpack_fn
+        ? unpack_fn(exec, plan.d_recv_flat[c_idx], recv_buf, tot_recv, rb, rflat, c_idx, unpack_ctx)
+        : (rec->unpack_device
+           ? rec->unpack_device(plan.d_recv_flat[c_idx], recv_buf, tot_recv, rb, rflat, c_idx)
+           : 0);
+    if(unpacked_dev) {
+        if(!gx_plan_recv_slot_record_on_exec(exec, wire, recv_slot_idx)) {
             if(gizmo_controlled_stop_local_reason() == NULL) {
                 gizmo_request_controlled_stop(90009004, "gx_plan_finish_async: recv slot record failed after device unpack",
                                               __FILE__, __LINE__, __FUNCTION__);
@@ -11117,7 +11154,7 @@ static int gx_plan_finish_async_impl(GhostStridePlan &plan, GhostPlanBuffers &wi
         return 1;
     }
     if(recv_hybrid && recv_slot_idx >= 0) {
-        if(!gx_plan_recv_slot_record(wire, recv_slot_idx)) {
+        if(!gx_plan_recv_slot_record_on_exec(exec, wire, recv_slot_idx)) {
             if(gizmo_controlled_stop_local_reason() == NULL) {
                 gizmo_request_controlled_stop(90009004, "gx_plan_finish_async: recv slot record failed on hybrid fallback",
                                               __FILE__, __LINE__, __FUNCTION__);
@@ -11191,6 +11228,13 @@ int ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
     return gx_plan_async_prepare_send_impl(g_stride_plan, g_stride_bufs, 0, c_idx, c_idx, 27400, rb,
                                            /*record_tsub_diag=*/true,
                                            d_send_slots_out, d_send_buf_out, tot_send_out);
+}
+
+int ghost_refresh_stride_plan_async_stage_send_enqueue_on_exec(const Kokkos::DefaultExecutionSpace &exec,
+                                                               int max_class, size_t rb)
+{
+    const int expected_class = IMAX(0, IMIN(max_class, g_stride_plan.n_classes - 1));
+    return gx_plan_async_stage_send_enqueue_on_exec_impl(exec, g_stride_plan, g_stride_bufs, expected_class, rb);
 }
 
 int ghost_refresh_stride_plan_async_stage_send_enqueue(int max_class, size_t rb)
@@ -11312,9 +11356,19 @@ int ghost_refresh_stride_plan_has_pending_async(void)
     return g_stride_plan.async_prepared || g_stride_plan.async_pending;
 }
 
+int ghost_refresh_stride_plan_finish_async_on_exec(const Kokkos::DefaultExecutionSpace &exec,
+                                                   const struct ghost_compact_record *rec,
+                                                   GhostStrideUnpackOnExecFn unpack_fn,
+                                                   void *unpack_ctx)
+{
+    return gx_plan_finish_async_on_exec_impl(exec, g_stride_plan, g_stride_bufs, rec,
+                                             /*record_tsub_diag=*/true, unpack_fn, unpack_ctx);
+}
+
 int ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *rec)
 {
-    return gx_plan_finish_async_impl(g_stride_plan, g_stride_bufs, rec, /*record_tsub_diag=*/true);
+    return gx_plan_finish_async_on_exec_impl(Kokkos::DefaultExecutionSpace(), g_stride_plan, g_stride_bufs, rec,
+                                             /*record_tsub_diag=*/true, nullptr, nullptr);
 }
 
 int ghost_corridor_plan_async_prepare_send(int range_id, size_t rb,

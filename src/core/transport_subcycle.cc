@@ -1823,6 +1823,8 @@ static void transport_substep_compute_staging(size_t &pairs_out, size_t &substep
 
 /* Rank-local half of transport_substep_cache_acquire() for All.Transport_Subcycle_N > 1.
  * Allocates/checks prefix pair caches locally without executing any MPI collective. */
+extern int hydro_substep_dev_staging_is_warm(int n_act, int64_t n_pairs);
+
 static void transport_substep_cache_try_local_multi(SubstepCacheLocalAttempt &att)
 {
     att = SubstepCacheLocalAttempt{};
@@ -1834,6 +1836,14 @@ static void transport_substep_cache_try_local_multi(SubstepCacheLocalAttempt &at
     att.n_pairs_later = transport_subcycle_prefix_pairs(att.n_rows_later);
     const size_t max_sz = std::numeric_limits<size_t>::max();
     transport_substep_compute_staging(att.pairs, att.substep_staging, att.staging_overflow);
+    const size_t staging_need = (!g_substep_run_on_host && !att.staging_overflow
+                                 && hydro_substep_dev_staging_is_warm(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs))
+        ? 0 : att.substep_staging;
+    int staging_room_memo = (staging_need == 0) ? 1 : -1;
+    auto staging_has_room = [&]() -> int {
+        if(staging_room_memo < 0) {staging_room_memo = gizmo_device_has_room(staging_need, 0.5);}
+        return staging_room_memo;
+    };
     (void)max_sz;
 
 #if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM)
@@ -1856,9 +1866,10 @@ static void transport_substep_cache_try_local_multi(SubstepCacheLocalAttempt &at
             if(full_pairs <= (int64_t)max_pairs_geom) {
                 const size_t full_bytes = (size_t)full_pairs * sizeof(struct transport_substep_pair_geom);
                 if(full_bytes <= max_sz - att.substep_staging) {
-                    const size_t need_bytes = (g_substep_geom_dev_pool && g_substep_geom_dev_cap >= full_pairs)
-                        ? att.substep_staging : (full_bytes + att.substep_staging);
-                    if(gizmo_device_has_room(need_bytes, 0.5)) {n_pairs_geom_req = full_pairs;}
+                    const bool geom_warm = (g_substep_geom_dev_pool && g_substep_geom_dev_cap >= full_pairs);
+                    if(geom_warm ? staging_has_room() : gizmo_device_has_room(full_bytes + staging_need, 0.5)) {
+                        n_pairs_geom_req = full_pairs;
+                    }
                 }
             }
         }
@@ -1878,7 +1889,7 @@ static void transport_substep_cache_try_local_multi(SubstepCacheLocalAttempt &at
                     g_substep_geom = (struct transport_substep_pair_geom *) malloc(try_bytes);
                     got = (g_substep_geom != NULL) ? 1 : 0;
                 } else if(g_substep_geom_dev_pool && g_substep_geom_dev_cap >= try_pairs) {
-                    if(gizmo_device_has_room(att.substep_staging, 0.5)) {
+                    if(staging_has_room()) {
                         g_substep_geom = g_substep_geom_dev_pool;
                         got = 1;
                     }
@@ -1888,7 +1899,7 @@ static void transport_substep_cache_try_local_multi(SubstepCacheLocalAttempt &at
                         g_substep_geom_dev_pool = NULL;
                         g_substep_geom_dev_cap = 0;
                     }
-                    if(gizmo_device_has_room(try_bytes + att.substep_staging, 0.5)) {
+                    if(gizmo_device_has_room(try_bytes + staging_need, 0.5)) {
                         g_substep_geom_dev_pool = (struct transport_substep_pair_geom *)
                             gizmo_gpu_alloc_device(try_bytes, "transport_substep_geom");
                         if(g_substep_geom_dev_pool) {
@@ -1929,9 +1940,8 @@ static void transport_substep_cache_try_local_multi(SubstepCacheLocalAttempt &at
             if(full_pairs <= (int64_t)max_pairs_w) {
                 const size_t full_bytes = (size_t)full_pairs * sizeof(struct transport_grad_pair_weight);
                 if(full_bytes <= max_sz - att.substep_staging) {
-                    const size_t need_bytes = (g_substep_grad_weights_dev_pool && g_substep_grad_weights_dev_cap >= full_pairs)
-                        ? att.substep_staging : (full_bytes + att.substep_staging);
-                    if(gizmo_device_has_room(need_bytes, 0.5)) {
+                    const bool grad_warm = (g_substep_grad_weights_dev_pool && g_substep_grad_weights_dev_cap >= full_pairs);
+                    if(grad_warm ? staging_has_room() : gizmo_device_has_room(full_bytes + staging_need, 0.5)) {
                         n_pairs_grad_req = full_pairs;
                     }
                 }
@@ -1950,7 +1960,7 @@ static void transport_substep_cache_try_local_multi(SubstepCacheLocalAttempt &at
                 if(try_bytes > max_sz - att.substep_staging) {
                     overflow = 1;
                 } else {
-                    req_bytes = try_bytes + att.substep_staging;
+                    req_bytes = try_bytes + staging_need;
                 }
             }
             if(!overflow) {
@@ -1960,7 +1970,7 @@ static void transport_substep_cache_try_local_multi(SubstepCacheLocalAttempt &at
                     g_substep_grad_weights = (struct transport_grad_pair_weight *) malloc(try_bytes);
                     got = (g_substep_grad_weights != NULL) ? 1 : 0;
                 } else if(g_substep_grad_weights_dev_pool && g_substep_grad_weights_dev_cap >= try_pairs) {
-                    if(gizmo_device_has_room(att.substep_staging, 0.5)) {
+                    if(staging_has_room()) {
                         g_substep_grad_weights = g_substep_grad_weights_dev_pool;
                         got = 1;
                     }
@@ -2191,9 +2201,11 @@ static void transport_substep_cache_acquire(void)
                 ? (full_pairs + (full_pairs >> 2)) : full_pairs;
             const size_t cap_bytes = (size_t)cap_pairs * sizeof(struct transport_substep_pair_geom);
             if(cap_bytes <= max_sz - substep_staging) {
-                const size_t req_bytes = cap_bytes + substep_staging;
+                const size_t staging_need = hydro_substep_dev_staging_is_warm(
+                    gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs) ? 0 : substep_staging;
+                const size_t req_bytes = cap_bytes + staging_need;
                 if(g_substep_geom_dev_pool && g_substep_geom_dev_cap >= full_pairs) {
-                    if(gizmo_device_has_room(substep_staging, 0.5)) {
+                    if(staging_need == 0 || gizmo_device_has_room(staging_need, 0.5)) {
                         g_substep_geom = g_substep_geom_dev_pool;
                     }
                 } else {
@@ -2245,9 +2257,11 @@ static void transport_substep_cache_acquire(void)
                 ? (full_pairs + (full_pairs >> 2)) : full_pairs;
             const size_t cap_bytes = (size_t)cap_pairs * sizeof(struct transport_grad_pair_weight);
             if(cap_bytes <= max_sz - substep_staging) {
-                const size_t req_bytes = cap_bytes + substep_staging;
+                const size_t staging_need = hydro_substep_dev_staging_is_warm(
+                    gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs) ? 0 : substep_staging;
+                const size_t req_bytes = cap_bytes + staging_need;
                 if(g_substep_grad_weights_dev_pool && g_substep_grad_weights_dev_cap >= full_pairs) {
-                    if(gizmo_device_has_room(substep_staging, 0.5)) {
+                    if(staging_need == 0 || gizmo_device_has_room(staging_need, 0.5)) {
                         g_substep_grad_weights = g_substep_grad_weights_dev_pool;
                     }
                 } else {

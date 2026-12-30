@@ -1996,6 +1996,20 @@ void hydro_substep_dev_cache_get_kick_views(int *n_csr_rows_out, int **dev_activ
 #endif
 }
 
+int hydro_substep_dev_staging_is_warm(int n_act, int64_t n_pairs)
+{
+    if(n_act <= 0) {return 1;}
+    if(!g_substep_dev_out || g_substep_dev_out_alloc_cap < n_act) {return 0;}
+    const auto &native = gizmo_sym_neighbor_list_device;
+    const bool native_ready = (native.valid && native.offsets && native.active_indices
+                               && (native.neighbors || n_pairs == 0)
+                               && native.num_active == n_act && native.total_pairs == n_pairs);
+    if(native_ready) {return 1;}
+    if(!g_substep_dev_offsets || !g_substep_dev_active || g_substep_dev_csr_rows_cap < n_act) {return 0;}
+    if(n_pairs > 0 && (!g_substep_dev_neighbors || g_substep_dev_csr_pairs_cap < n_pairs)) {return 0;}
+    return 1;
+}
+
 void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long total_later_rows,
                                      int n_rows_all, int64_t n_pairs_all,
                                      int n_rows_later,
@@ -2100,6 +2114,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     int csr_rows = n_rows_later;
     int64_t csr_pairs = n_pairs_later;
     auto has_room_or_trim_pool = [&](size_t need_b, double frac) -> bool {
+        if(need_b == 0) {return true;}
         if(gizmo_device_has_room(need_b, frac)) {return true;}
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
         bool have_pool = (g_substep_dev_cells != nullptr);

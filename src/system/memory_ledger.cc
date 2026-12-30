@@ -413,6 +413,7 @@ int gizmo_node_headroom_admits(long long bytes_this_rank)
    can allocate between this and their own use. */
 int gizmo_device_has_room(size_t bytes, double fraction)
 {
+    if(bytes == 0) {return 1;}
     size_t free_bytes = 0, total_bytes = 0;
     if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return 1;}
     free_bytes += gizmo_gpu_device_cache_bytes();   /* kept for reuse, returned on demand */
