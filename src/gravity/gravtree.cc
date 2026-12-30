@@ -818,14 +818,14 @@ gravity_walk_attempt:
         GravPrimaryCandPos = NULL;
         StepActiveDeviceView walk_active;
         const bool walk_resident = (Ewald_iter == 0) && step_borrow_active_device(walk_active);
-#if !defined(HERMITE_INTEGRATION)
         /* P1-4: gpu_gravtree_has_resident_frozen(walk_active) also catches LET patches where the
-         * receipt was ended even though grav_walk_retried is only set on full repairs. */
-        const bool defer_processed_zero = walk_resident && !grav_walk_retried
-            && gpu_gravtree_has_resident_frozen(walk_active);
-#else
-        const bool defer_processed_zero = false;
+         * receipt was ended even though grav_walk_retried is only set on full repairs.
+         * Under HERMITE_INTEGRATION, restrict to normal (!HermiteOnlyFlag) passes. */
+        const bool defer_processed_zero =
+#ifdef HERMITE_INTEGRATION
+            !HermiteOnlyFlag &&
 #endif
+            walk_resident && !grav_walk_retried && gpu_gravtree_has_resident_frozen(walk_active);
         int processed_zeroed = 0;
         if(!defer_processed_zero) {
             step_materialize_active();
@@ -1060,13 +1060,12 @@ gravity_walk_attempt:
             const double t_patch_start = my_second();
             const double child0_patch = CPU_ChildCharged;
             int n_sf_local = 0;
-            int local_can_subset =
+            int local_can_subset = (
 #ifdef HERMITE_INTEGRATION
-                0;
-#else
-                (ewald_max == 0 && !used_host_walk_this_pass && pass_gpu_walk_ok
-                 && gpu_gravtree_shortfall_replay_ready(&n_sf_local)) ? 1 : 0;
+                !HermiteOnlyFlag &&
 #endif
+                ewald_max == 0 && !used_host_walk_this_pass && pass_gpu_walk_ok
+                && gpu_gravtree_shortfall_replay_ready(&n_sf_local)) ? 1 : 0;
             int global_can_subset = 0;
             MPI_Allreduce(&local_can_subset, &global_can_subset, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
             gpu_gravtree_pin_active_receipt(global_can_subset != 0);

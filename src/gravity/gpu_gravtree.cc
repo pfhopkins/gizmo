@@ -7821,14 +7821,21 @@ static int gpu_gravtree_walk_primary_impl(int *host_candidates_left, const StepA
         int *flag;
         ~GravDevScratchInUseGuard() { if(flag) {*flag = 0;} }
     } grav_dev_scratch_guard{&tu_grav_walk_dev_scratch_in_use};
-    #if !defined(HERMITE_INTEGRATION)
     // The ordinary prewalk predicate is positive mass (and resident frozen candidacy under
     // ADAPTIVE_TREEFORCE_UPDATE). Recheck Mass > 0 after drift, since an outflow boundary may
     // have removed some of the published targets. For shortfall subset replay, all ids in `active`
     // already passed frozen candidacy in pass 0 (Claude P0-3) and bypass host routing (Claude P0-2).
+    // Under HERMITE_INTEGRATION, restrict resident selection to normal (!HermiteOnlyFlag) passes
+    // since HermiteOnlyFlag walks filter via eligible_for_hermite() on the host/general path.
+    const bool allow_resident_sel =
+#ifdef HERMITE_INTEGRATION
+        !HermiteOnlyFlag;
+#else
+        true;
+#endif
     const unsigned char *d_frz_sel = nullptr;
     #ifdef ADAPTIVE_TREEFORCE_UPDATE
-    if(active && !is_shortfall_replay) {
+    if(allow_resident_sel && active && !is_shortfall_replay) {
         const auto &sel_rcpt = g_gravity_active_receipt;
         if(sel_rcpt.valid_frozen && sel_rcpt.device_frozen && sel_rcpt.matches(*active)
            && sel_rcpt.valid_count >= num_active_total) {
@@ -7839,7 +7846,7 @@ static int gpu_gravtree_walk_primary_impl(int *host_candidates_left, const StepA
     #else
     const bool adaptive_sel_ready = true;
     #endif
-    if(active && adaptive_sel_ready && (is_shortfall_replay || !gravity_walk_route_to_host(num_active_total))) {
+    if(allow_resident_sel && active && adaptive_sel_ready && (is_shortfall_replay || !gravity_walk_route_to_host(num_active_total))) {
         const auto plan = grav_walk_scratch_plan_for(num_active_total, 1);
         char *storage = nullptr;
         if(gravtree_discrete_device_storage()) {
@@ -7982,7 +7989,6 @@ static int gpu_gravtree_walk_primary_impl(int *host_candidates_left, const StepA
             }
         }
     }
-    #endif
     if(scratch_rows == 0) {
     if(is_shortfall_replay) {
         /* Never fall into host ActiveParticleList selection during subset replay; signal

@@ -4170,10 +4170,12 @@ static long long let_install_device_window(const unsigned char *d_recv_buf, size
                             f_type[foreign_slot] = rec.leaf_type;
                             f_zeta[foreign_slot] = rec.leaf_ags_zeta;
                             f_soft[foreign_slot] = rec.leaf_force_softening;
-#ifdef LET_FOREIGN_LEAF_IDS
-                            if(f_id && foreign_slot < f_id_cap) {f_id[foreign_slot] = rec.leaf_id;}
-#endif
                         }
+#ifdef LET_FOREIGN_LEAF_IDS
+                        if(f_id && foreign_slot >= 0 && foreign_slot < n_foreign && foreign_slot < f_id_cap) {
+                            f_id[foreign_slot] = rec.leaf_id;
+                        }
+#endif
                         if(f_rid) {f_rid[b.rid_off + (size_t) q] = rec.remote_id;}
                     }
                 }

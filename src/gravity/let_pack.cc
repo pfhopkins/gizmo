@@ -2183,16 +2183,31 @@ MyFloat *ForeignLeafSoft = NULL;
  * untouched: reserved before every install to cover the foreign storage, and never shrunk. */
 MyIDType *ForeignLeafID = NULL;
 static int ForeignLeafIDCap = 0;
-static int let_foreign_leaf_id_reserve(int n)
+static int let_foreign_leaf_id_ensure_cap(int n, bool *fresh_alloc_out = nullptr)
 {
+    if(fresh_alloc_out) {*fresh_alloc_out = false;}
     if(n > ForeignLeafIDCap)
     {
         MyIDType *p = (MyIDType *) gpu_tree_alloc_host_built_bytes((size_t) n * sizeof(MyIDType), "tree_foreign_id");
         if(!p) {return 1;}
+        if(ForeignLeafID && ForeignLeafIDCap > 0) {
+            memcpy(p, ForeignLeafID, (size_t) ForeignLeafIDCap * sizeof(MyIDType));
+        }
+        const int prev_cap = (ForeignLeafID && ForeignLeafIDCap > 0) ? ForeignLeafIDCap : 0;
+        if(n > prev_cap) {
+            memset(p + prev_cap, 0, (size_t) (n - prev_cap) * sizeof(MyIDType));
+        }
         if(ForeignLeafID) {gpu_tree_free_bytes(ForeignLeafID);}
         ForeignLeafID = p; ForeignLeafIDCap = n;
+        if(fresh_alloc_out) {*fresh_alloc_out = true;}
     }
-    if(n > 0) {memset(ForeignLeafID, 0, (size_t) n * sizeof(MyIDType));}
+    return 0;
+}
+static int let_foreign_leaf_id_reserve(int n)
+{
+    bool fresh_alloc = false;
+    if(let_foreign_leaf_id_ensure_cap(n, &fresh_alloc) != 0) {return 1;}
+    if(n > 0 && !fresh_alloc) {memset(ForeignLeafID, 0, (size_t) n * sizeof(MyIDType));}
     return 0;
 }
 /* At shutdown, before Kokkos is finalized. */
@@ -6037,7 +6052,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     auto install = [&](int w, GpuLetInstallPipeline **pipeline = nullptr, bool *pending = nullptr) {
         const auto &win = lane[w];
         int id_cap = 0;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
         id_cap = ForeignLeafIDCap;
 #endif
         const long long result = gpu_let_install_direct_chunks(device_windows.recv[w], win.in_bytes,
@@ -6655,7 +6670,27 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
     if(foreign_needed_out) *foreign_needed_out = foreign_needed;
     const long long needs_grow_local = force_tree_foreign_needs_physical_grow_mode(foreign_needed, direct_device_only);
     int pre_sidecar_bad = 0;
-    if(direct && needs_grow_local == 0 && foreign_needed > 0 && AllocatedForeignNodes > 0)
+#ifdef LET_FOREIGN_LEAF_IDS
+    /* Keep vote slot 1 purely about physical node storage: ensure ForeignLeafID capacity
+     * locally on the steady direct no-grow path (without full memset since direct device
+     * decode overwrites every installed slot [Numforeignnodes..foreign_needed), zeroing
+     * non-leaves), folding any allocation failure into pre_sidecar_bad (vote slot [4] ->
+     * LET_FOREIGN_STORAGE_SHORT). */
+    if(direct && needs_grow_local == 0 && foreign_needed > 0 && slot_alloc_ok)
+    {
+        const int want_id = ((long long) AllocatedForeignNodes > foreign_needed)
+            ? AllocatedForeignNodes : (int) foreign_needed;
+        if(let_foreign_leaf_id_ensure_cap(want_id) != 0
+           && (want_id == (int) foreign_needed || let_foreign_leaf_id_ensure_cap((int) foreign_needed) != 0))
+        {
+            printf("LET install: rank %d could not allocate the foreign-leaf ID sidecar for %lld slots. Stopping.\n",
+                   ThisTask, foreign_needed);
+            fflush(stdout);
+            pre_sidecar_bad = 1;
+        }
+    }
+#endif
+    if(direct && needs_grow_local == 0 && !pre_sidecar_bad && foreign_needed > 0 && AllocatedForeignNodes > 0)
     {
         const struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
         const int host_ok = direct_device_only
@@ -6716,11 +6751,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
     static std::vector<int> s_send_offsets, s_recv_offsets, s_send_hdr_offsets, s_recv_hdr_offsets;
     static std::vector<int> s_round_send_units, s_round_recv_units, s_round_send_hdr_counts;
     static std::vector<int> s_round_recv_hdr_counts, s_round_recv_records;
-#ifndef LET_FOREIGN_LEAF_IDS
     const bool steady_direct_no_grow = (direct && foreign_vote_any[1] == 0);
-#else
-    const bool steady_direct_no_grow = false;
-#endif
     if(steady_direct_no_grow)
     {
         g_let_grow_s = timediff(grow_begin, my_second());
@@ -11343,6 +11374,11 @@ static long KetjuForeignLeafGeneration = -1;
 static int KetjuForeignLeafScanned = 0;
 void let_ketju_refresh_foreign_leaf(MyIDType id, MyIDType child, const double pos[3], const double vel[3], double mass)
 {
+    if(Numforeignnodes <= 0) {return;}
+    if(!gpu_gravity_tree_ensure_host_aos("ketju_refresh_foreign_leaf")
+       || !Nodes || !Extnodes || !ForeignLeafTag || !ForeignLeafType
+       || !ForeignLeafZeta || !ForeignLeafSoft
+       || force_tree_host_foreign_slots() < Numforeignnodes) {return;}
     const MyIDType key = let_ketju_leaf_key(id, child);
     const int base = All.TreeNodeIndexBase + MaxNodes;
     if(KetjuForeignLeafGeneration != force_treebuild_generation() || Numforeignnodes < KetjuForeignLeafScanned) { /* a new tree, or the old one retired by a domain decomposition: its leaves are gone */

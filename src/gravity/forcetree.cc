@@ -539,10 +539,13 @@ void tree_lifetime_compute(void)
      * the interval that matters.  Taken from the counts just reduced, not from global state. */
     if(trigger_bin < 0) {trigger_bin = highest_occupied;}
 
-#if !defined(HERMITE_INTEGRATION)
+#if !defined(HERMITE_INTEGRATION) || ((HERMITE_INTEGRATION) == (1 << 5))
     /* Active-horizon LET receiver cover: on normal post-sync gravity builds, exclude coarse timebins
      * that are not active now and are not scheduled to become active before the next cadence-triggered
-     * rebuild. To account for currently active particles migrating up to the coarsest bin aligned with
+     * rebuild. Under sink-only HERMITE_INTEGRATION (1<<5), Type==5 sinks are already unconditionally
+     * retained as LET receivers regardless of horizon_mask (let_pack.cc / gpu_let_pack.cc), so
+     * HermiteOnlyFlag predictor/corrector passes stay covered while coarse inactive non-sink bins prune.
+     * To account for currently active particles migrating up to the coarsest bin aligned with
      * All.Ti_Current, compute a conservative lower bound on the next-sync active count: inactive bins
      * up to B always count, while currently active particles count only once B >= max_aligned_bin.
      * Any rare woken particle that later opens an omitted subtree is caught and patched in place by
