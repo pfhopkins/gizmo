@@ -32,6 +32,9 @@
 #include "../mesh/kernel.h"
 #include "../gravity/ags_functions.h"
 #include "predict_functions.h"
+#if defined(ML_NEURAL_POTENTIAL) && defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(TIDAL_TIMESTEP_CRITERION)
+static double ws_compute_tidal_dynamical_time(int p);
+#endif
 #if defined(DM_SIDM)
 #include "../sidm/sidm_helper_functions.h"
 #ifdef GRAIN_COLLISIONS
@@ -278,7 +281,7 @@ void find_timesteps(void)
     /* Only bypass compute_raw_step() on macro-active steps when no compiled physics module
      * relies on per-particle side-effect mutations inside TimestepProductionWritePolicy
      * other than ADAPTIVE_TREEFORCE_UPDATE::tdyn_step_for_treeforce (which is refreshed
-     * bit-identically by ws_refresh_tdyn_step_for_treeforce() in the fast loop below). */
+     * through the SSOT helper timestep_tidal_dynamical_time() in timestep_functions.h). */
     const bool ws_macro_fast =
 #if defined(ML_NEURAL_POTENTIAL) && !defined(TRANSPORT_SUBCYCLE) && \
     !defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && !defined(SUPER_TIMESTEP_DIFFUSION) && \
@@ -288,26 +291,6 @@ void find_timesteps(void)
         ml_whole_state_is_macro_active();
 #else
         false;
-#endif
-#ifdef ADAPTIVE_TREEFORCE_UPDATE
-    auto ws_refresh_tdyn_step_for_treeforce = [&](int p_idx) {
-#ifdef TIDAL_TIMESTEP_CRITERION
-        const double tidal_mag_dt = P[p_idx].tidal_tensorps.frobenius_norm_sq();
-        double dt_dynamical = sqrt(All.ErrTolIntAccuracy / (All.cf_a3inv * sqrt(tidal_mag_dt / 6)));
-        if(P[p_idx].Type == 0 && CellP[p_idx].Density > 0) {
-            const double dt_selfgravity = sqrt(All.ErrTolIntAccuracy / (All.G * CellP[p_idx].Density * All.cf_a3inv));
-            dt_dynamical = DMIN(dt_selfgravity, dt_dynamical);
-        }
-        if(All.ComovingIntegrationOn) {
-            const double rho0 = (H0_CGS * H0_CGS * (3. / (8. * M_PI * GRAVITY_G_CGS)) * All.cf_a3inv / UNIT_DENSITY_IN_CGS);
-            const double dt_hubble = sqrt(All.ErrTolIntAccuracy / (All.G * rho0));
-            dt_dynamical = DMIN(dt_dynamical, dt_hubble);
-        }
-        P[p_idx].tdyn_step_for_treeforce = dt_dynamical;
-#else
-        (void)p_idx;
-#endif
-    };
 #endif
 #ifdef ML_NEURAL_POTENTIAL
     if(ml_whole_state_is_macro_active()) {allow_inplace = false;}
@@ -554,8 +537,8 @@ void find_timesteps(void)
 #ifdef ML_NEURAL_POTENTIAL
             if(ws_macro_fast && ws_fast_bin > 0 && ws_fast_bin < TIMEBINS && ws_fast_dt > 0)
               {
-#ifdef ADAPTIVE_TREEFORCE_UPDATE
-                ws_refresh_tdyn_step_for_treeforce(ii);
+#if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(TIDAL_TIMESTEP_CRITERION)
+                P[ii].tdyn_step_for_treeforce = ws_compute_tidal_dynamical_time(ii);
 #endif
                 step.bin   = ws_fast_bin;
                 step.ti    = ws_fast_dt;
@@ -620,8 +603,8 @@ void find_timesteps(void)
 #ifdef ML_NEURAL_POTENTIAL
         } else if(ws_macro_fast) {
             if(!records_threaded) {domain_record_step_work(i);}
-#ifdef ADAPTIVE_TREEFORCE_UPDATE
-            ws_refresh_tdyn_step_for_treeforce(i);
+#if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(TIDAL_TIMESTEP_CRITERION)
+            P[i].tdyn_step_for_treeforce = ws_compute_tidal_dynamical_time(i);
 #endif
             bin = ml_whole_state_active_bin();
             ti_step = ml_whole_state_active_dt_step();
@@ -1578,6 +1561,13 @@ void calc_shearing_box_pos_offset(void) /* function that calculates the shear-of
 #define GIZMO_TIMESTEP_ASSIGN_HOST
 #include "timestep_functions.h"
 #undef GIZMO_TIMESTEP_ASSIGN_HOST
+
+#if defined(ML_NEURAL_POTENTIAL) && defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(TIDAL_TIMESTEP_CRITERION)
+static double ws_compute_tidal_dynamical_time(int p)
+{
+    return timestep_tidal_dynamical_time(p, P, CellP, true, false, nullptr);
+}
+#endif
 
 static inline void resolve_step_and_bin(int ii, integertime raw_step,
                                         integertime *ti_out, int *bin_out,

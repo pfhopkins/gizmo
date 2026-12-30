@@ -1963,6 +1963,43 @@ struct TimestepReadOnlyDiagPolicy {
 #define TS_LIMIT_ML_COVERED_DMIN(dt_var, cand) \
     do { const double _m_c = (cand); if constexpr (Policy::is_readonly) { if(_m_c < (dt_var)) { dom_lim_id = (uint8_t)ML_TS_LIM_NONE; } } (dt_var) = DMIN((dt_var), _m_c); } while(0)
 
+/* Optional factor on the tidal timestep (Config option, default 1: the tidal step is set by ErrTolIntAccuracy alone). It scales
+   only the tidal-tensor estimate, not the gas self-gravity and cosmological floors below nor the dynamical time that sets the
+   tree-force update cadence. */
+#ifndef TIDAL_TIMESTEP_PREFAC
+#define TIDAL_TIMESTEP_PREFAC (1.0)
+#endif
+static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "TIDAL_TIMESTEP_PREFAC shortens the tidal timestep: it must lie in (0,1]");
+
+#ifdef TIDAL_TIMESTEP_CRITERION
+/* Single-source-of-truth dynamical timescale for both native tidal timestep evaluation and
+ * ADAPTIVE_TREEFORCE_UPDATE::tdyn_step_for_treeforce refreshes (host and device). */
+template<class ParticlePtrT, class CellPtrT>
+static KOKKOS_INLINE_FUNCTION double timestep_tidal_dynamical_time(int p, ParticlePtrT pp, CellPtrT cell,
+                                                                   bool apply_hubble_floor, bool is_readonly,
+                                                                   double *out_dt_tidal)
+{
+    const double tidal_mag_dt = pp[p].tidal_tensorps.frobenius_norm_sq();
+    double dt_dynamical = (is_readonly && tidal_mag_dt <= 0.0)
+                        ? HUGE_VAL
+                        : sqrt(All.ErrTolIntAccuracy / (All.cf_a3inv * sqrt(tidal_mag_dt / 6))); // recovers sqrt(eta) * tdyn for a Keplerian potential
+    double dt_tidal = (TIDAL_TIMESTEP_PREFAC) * dt_dynamical;
+    if(pp[p].Type == 0 && cell[p].Density > 0) { // gas self-gravity timescale as a bare minimum
+        const double dt_selfgravity = sqrt(All.ErrTolIntAccuracy / (All.G * cell[p].Density * All.cf_a3inv));
+        dt_tidal = DMIN(dt_selfgravity, dt_tidal);
+        dt_dynamical = DMIN(dt_selfgravity, dt_dynamical);
+    }
+    if(All.ComovingIntegrationOn && apply_hubble_floor) { // floor to the dynamical time of the universe
+        const double rho0 = (H0_CGS * H0_CGS * (3. / (8. * M_PI * GRAVITY_G_CGS)) * All.cf_a3inv / UNIT_DENSITY_IN_CGS);
+        const double dt_hubble = sqrt(All.ErrTolIntAccuracy / (All.G * rho0));
+        dt_tidal = DMIN(dt_tidal, dt_hubble);
+        dt_dynamical = DMIN(dt_dynamical, dt_hubble);
+    }
+    if(out_dt_tidal != nullptr) {*out_dt_tidal = dt_tidal;}
+    return dt_dynamical;
+}
+#endif
+
 template<class Policy>
 static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step_impl(Policy &policy, int p, double *aphys, int flag,
                                       double dt_displacement, double dt_turb_driving,
@@ -2219,7 +2256,9 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step_impl(Policy &policy,
         tidal_mag_prev_loc = tidal_mag;
         policy.set_tidal_ags_prev(p, pp, tidal_frac_change_loc, tidal_mag_prev_loc);
     }
-    double dt_tidalsoft = All.CourantFac * NUMDIMS * DMAX(DMAX(policy.particle_dt_phys(p, pp), dt), All.MinSizeTimestep) / (tidal_frac_change_loc + MIN_REAL_NUMBER);
+    double dt_tidalsoft = (Policy::is_readonly && dt == ro_init_dt)
+                        ? HUGE_VAL
+                        : (All.CourantFac * NUMDIMS * DMAX(DMAX(policy.particle_dt_phys(p, pp), dt), All.MinSizeTimestep) / (tidal_frac_change_loc + MIN_REAL_NUMBER));
     if(((1 << pp[p].Type) & (ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)) && (tidal_mag_prev_loc>0 && All.Time>All.TimeBegin)) {TS_LIMIT_UNCOVERED_DMIN(dt, dt_uncov_loc, dt_uncov_id, dt_tidalsoft, ML_TS_LIM_AGS_SIDM_FUZZY);} // use as a timestep criterion for tidal-ags-active particles
     {
         double tt2 = pp[p].tidal_tensorps.frobenius_norm_sq();
@@ -2241,29 +2280,10 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step_impl(Policy &policy,
 #define SINK_TIMESTEP_SAFETY_FACTOR (0.3)
 #endif
 
-/* Optional factor on the tidal timestep (Config option, default 1: the tidal step is set by ErrTolIntAccuracy alone). It scales
-   only the tidal-tensor estimate, not the gas self-gravity and cosmological floors below nor the dynamical time that sets the
-   tree-force update cadence. */
-#ifndef TIDAL_TIMESTEP_PREFAC
-#define TIDAL_TIMESTEP_PREFAC (1.0)
-#endif
-static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "TIDAL_TIMESTEP_PREFAC shortens the tidal timestep: it must lie in (0,1]");
-
 #ifdef TIDAL_TIMESTEP_CRITERION // tidal criterion obtains the same energy error in an optimally-softened Plummer sphere over ~100 crossing times as the Power 2003 criterion
-    double tidal_mag_dt = pp[p].tidal_tensorps.frobenius_norm_sq();
-    double dt_dynamical = (Policy::is_readonly && tidal_mag_dt <= 0.0)
-                        ? HUGE_VAL
-                        : sqrt(All.ErrTolIntAccuracy / (All.cf_a3inv * sqrt(tidal_mag_dt / 6))); // recovers sqrt(eta) * tdyn for a Keplerian potential
-    double dt_tidal = (TIDAL_TIMESTEP_PREFAC) * dt_dynamical;
-    if(pp[p].Type == 0 && cell[p].Density > 0) { // gas self-gravity timescale as a bare minimum
-        double dt_selfgravity = sqrt(All.ErrTolIntAccuracy/(All.G*cell[p].Density*All.cf_a3inv));
-        dt_tidal = DMIN(dt_selfgravity, dt_tidal); dt_dynamical = DMIN(dt_selfgravity, dt_dynamical);
-    }
-    if(All.ComovingIntegrationOn && policy.apply_hubble_floor()){ // floor to the dynamical time of the universe
-        double rho0 = (H0_CGS*H0_CGS*(3./(8.*M_PI*GRAVITY_G_CGS))*All.cf_a3inv / UNIT_DENSITY_IN_CGS);
-        double dt_hubble = sqrt(All.ErrTolIntAccuracy / (All.G * rho0));
-        dt_tidal = DMIN(dt_tidal, dt_hubble); dt_dynamical = DMIN(dt_dynamical, dt_hubble);
-    }
+    double dt_tidal = HUGE_VAL;
+    double dt_dynamical = timestep_tidal_dynamical_time(p, pp, cell, policy.apply_hubble_floor(),
+                                                        Policy::is_readonly, &dt_tidal);
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
     policy.set_tdyn_step_for_treeforce(p, pp, dt_dynamical); // hang onto this to decide how frequently to update the treeforce
 #endif
