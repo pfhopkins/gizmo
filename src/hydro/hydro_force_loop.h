@@ -807,6 +807,10 @@ struct HydroForceSpec
 #endif
 
     static bool device_writeback_enabled(const neighbor_loop_args& args, int num_active);
+    static double active_writeback_device_config(particle_arena::FieldMask &reads,
+                                                 particle_arena::FieldMask &writes,
+                                                 bool *host_result_required = nullptr);
+    static void check_active_writeback_device(int invalid_face_sum);
     static void apply_active_writeback_device(const neighbor_loop_args& args,
                                               const int *d_active_chunk,
                                               int chunk_offset,

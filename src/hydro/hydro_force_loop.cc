@@ -819,6 +819,33 @@ bool HydroForceSpec::device_writeback_enabled(const neighbor_loop_args& /*args*/
 #endif
 }
 
+double HydroForceSpec::active_writeback_device_config(particle_arena::FieldMask &reads,
+                                                       particle_arena::FieldMask &writes,
+                                                       bool *host_result_required)
+{
+    reads = hf_reads;
+    writes = hf_pair_writes;
+#ifdef EOS_ELASTIC
+    if(host_result_required) {*host_result_required = true;}
+    return All.cf_atime * All.cf_atime * All.cf_atime;
+#else
+    if(host_result_required) {*host_result_required = false;}
+    return 1.0;
+#endif
+}
+
+void HydroForceSpec::check_active_writeback_device(int invalid_face_sum)
+{
+#ifdef EOS_ELASTIC
+    if(invalid_face_sum != 0) {
+        PRINT_WARNING("invalid face signal-speed sum in hf_dev_wb for the finite-volume step limit");
+        endrun(1158);
+    }
+#else
+    (void)invalid_face_sum;
+#endif
+}
+
 void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*args*/,
                                                    const int *d_active_chunk,
                                                    int /*chunk_offset*/,
@@ -830,13 +857,14 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
 #if HYDRO_FORCE_GPU_ACTIVE_SUPPORTED
     if(chunk_count <= 0) { return; }
     GIZMO_GPU_ENSURE_ALL_FRESH();
-    auto phase = device_begin(hf_reads, hf_pair_writes, "hf_dev_wb");
+    particle_arena::FieldMask wb_reads, wb_writes;
+    [[maybe_unused]] const double cf_atime3 = active_writeback_device_config(wb_reads, wb_writes);
+    auto phase = device_begin(wb_reads, wb_writes, "hf_dev_wb");
     auto *kp = phase.p;
     auto *kc = phase.cell;
     (void)P_canon;
     (void)CellP_canon;
 #ifdef EOS_ELASTIC
-    const double cf_atime3 = All.cf_atime * All.cf_atime * All.cf_atime;
     int invalid_face_sum_count = 0;
     Kokkos::parallel_reduce("hf_dev_wb", Kokkos::RangePolicy<>(0, chunk_count), KOKKOS_LAMBDA(const int kk, int &l_invalid) {
 #else
@@ -852,10 +880,7 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
 #endif
 #ifdef EOS_ELASTIC
     }, invalid_face_sum_count);
-    if(invalid_face_sum_count != 0) {
-        PRINT_WARNING("invalid face signal-speed sum in hf_dev_wb for the finite-volume step limit");
-        endrun(1158);
-    }
+    check_active_writeback_device(invalid_face_sum_count);
 #else
     });
 #endif
