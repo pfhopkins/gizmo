@@ -44,9 +44,9 @@
 #include <Kokkos_Core.hpp>
 #include <Kokkos_Sort.hpp>
 
-#include "../declarations/gpu_numeric_macros.h" /* device-safe isfinite()/isnan() before timestep_functions.h */
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
+#include "../declarations/gpu_numeric_macros.h" /* device-safe isfinite()/isnan() after GIZMO_GPU_COMPILER and before timestep_functions.h */
 #include "../core/proto.h"
 #include "../declarations/gpu_error_check.h"
 #include "../mesh/mode_b_local_walker.h"
