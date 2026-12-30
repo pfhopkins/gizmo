@@ -218,7 +218,7 @@ static int64_t  g_substep_dev_csr_pairs_cap = 0;
 static int      g_substep_dev_csr_active = 0;
 #if defined(TRANSPORT_SUBSTEP_COMPACT_HBM)
 static inline int tsub_check_launch_error_unfenced(const char *tag, int n);
-static constexpr int transport_flux_serial_degree = 64;
+static constexpr int transport_flux_serial_degree = 256;
 static std::vector<int> g_substep_long_ids;
 static int *g_substep_dev_long_ids = nullptr;
 static size_t g_substep_dev_long_cap = 0;
@@ -497,6 +497,49 @@ static int g_substep_dev_dyn_alloc_cap = 0;
 static int g_substep_host_dyn_cap     = 0;
 static int g_substep_dev_cells_packed = 0;
 static int g_substep_dev_cells_active = 0;
+#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+static const struct transport_substep_kick_ghost_export *g_substep_pending_pub_buf = nullptr;
+static int g_substep_pending_pub_count = 0;
+static int g_substep_pending_pub_slots = 0;
+
+void hydro_substep_dev_cache_set_pending_boundary_publish(
+    const struct transport_substep_kick_ghost_export *buf, int count, int slots)
+{
+    g_substep_pending_pub_buf = (buf && count > 0) ? buf : nullptr;
+    g_substep_pending_pub_count = (buf && count > 0) ? count : 0;
+    g_substep_pending_pub_slots = (buf && count > 0) ? slots : 0;
+}
+
+void hydro_substep_dev_cache_clear_pending_boundary_publish(void)
+{
+    g_substep_pending_pub_buf = nullptr;
+    g_substep_pending_pub_count = 0;
+    g_substep_pending_pub_slots = 0;
+}
+
+void hydro_substep_dev_cache_flush_pending_boundary_publish(const Kokkos::DefaultExecutionSpace &exec)
+{
+    const struct transport_substep_kick_ghost_export *kpub = g_substep_pending_pub_buf;
+    const int n_pub = g_substep_pending_pub_count;
+    const int pub_slots = g_substep_pending_pub_slots;
+    hydro_substep_dev_cache_clear_pending_boundary_publish();
+    if(!kpub || n_pub <= 0 || !g_substep_dev_cells || pub_slots <= 0) {return;}
+    struct transport_substep_cell_compact *kcells = g_substep_dev_cells;
+    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> pol(exec, 0, n_pub);
+    Kokkos::parallel_for("transport_substep_kick_publish_slice", pol, KOKKOS_LAMBDA(int q_idx) {
+        const struct transport_substep_kick_ghost_export &src = kpub[q_idx];
+        if(src.cell_idx >= 0 && src.cell_idx < pub_slots) {
+            struct transport_substep_cell_compact &dst = kcells[src.cell_idx];
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                dst.Rad_E_gamma_Pred[kf] = src.Rad_E_gamma_Pred[kf];
+                dst.Rad_Flux_Pred[kf]    = src.Rad_Flux_Pred[kf];
+            }
+            dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
+            dst.Radiation_Temperature           = src.Radiation_Temperature;
+        }
+    });
+}
+#endif
 static int g_substep_allow_later_full_pack = 0;
 static int g_substep_has_later_rows   = 0;
 static int g_substep_dirty_prefix_max = 0;
@@ -1002,6 +1045,9 @@ static void hydro_substep_cells_release(bool already_fenced = false, bool free_d
     g_substep_dev_cells_slots = 0;
     g_substep_dev_cells_packed = 0;
     g_substep_dev_cells_active = 0;
+#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+    hydro_substep_dev_cache_clear_pending_boundary_publish();
+#endif
     g_substep_allow_later_full_pack = 0;
     g_substep_has_later_rows = 0;
     g_substep_dirty_prefix_max = 0;
@@ -3893,6 +3939,19 @@ int hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *CellP_hos
 
 int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *buf, int n, size_t rb)
 {
+#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+    if(g_substep_pending_pub_count > 0 && n > 0) {
+        try {
+            Kokkos::DefaultExecutionSpace pub_exec;
+            hydro_substep_dev_cache_flush_pending_boundary_publish(pub_exec);
+        } catch(...) {
+            hydro_substep_dev_cache_clear_pending_boundary_publish();
+            gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_unpack_ghosts_direct: pending publish failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return 1;
+        }
+    }
+#endif
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
     if(!g_substep_direct_ghost_recv_en || !g_substep_dev_cells_active || !g_substep_dev_cells_packed
        || !g_substep_has_later_rows || g_substep_ghost_sync_all || g_substep_prepacked_act_rows > 0
@@ -4150,6 +4209,15 @@ int hydro_substep_dev_cache_pack_ghosts_device_enqueue(const Kokkos::DefaultExec
     if(rb != TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES) {return 0;}
     if(n == 0) {return 1;}
     if(!d_slots || !d_buf || n < 0) {return 0;}
+#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+    if(g_substep_pending_pub_count > 0) {
+        try { hydro_substep_dev_cache_flush_pending_boundary_publish(exec); }
+        catch(...) {
+            hydro_substep_dev_cache_clear_pending_boundary_publish();
+            return -1;
+        }
+    }
+#endif
     const struct transport_substep_cell_compact *cells = g_substep_dev_cells;
     const int max_slots = g_substep_dev_cells_slots;
     struct transport_substep_direct_ghost_wire_rec *d_wire =
@@ -4239,7 +4307,20 @@ int hydro_substep_dev_cache_unpack_ghosts_device(const int *d_slots, const char 
 {
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
     if(n == -2) {
-        /* Drain any prior async device unpack reading d_recv_buf before MPI_Irecv overwrites it. */
+        /* Drain any prior async device unpack reading d_recv_buf before MPI_Irecv overwrites it.
+         * Also flush any deferred boundary publish before a host fallback or fence. */
+#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+        if(g_substep_pending_pub_count > 0) {
+            try {
+                Kokkos::DefaultExecutionSpace pub_exec;
+                hydro_substep_dev_cache_flush_pending_boundary_publish(pub_exec);
+            } catch(...) {
+                hydro_substep_dev_cache_clear_pending_boundary_publish();
+                gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_unpack_ghosts_device: pending publish failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+#endif
         if(g_substep_dev_recv_inflight) {
             Kokkos::DefaultExecutionSpace exec;
             try {
@@ -4292,19 +4373,43 @@ int hydro_substep_dev_cache_unpack_ghosts_device(const int *d_slots, const char 
     struct transport_substep_cell_compact *cells = g_substep_dev_cells;
     const struct transport_substep_direct_ghost_wire_rec *d_wire =
         (const struct transport_substep_direct_ghost_wire_rec *)d_buf;
+#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+    const struct transport_substep_kick_ghost_export *kpub = g_substep_pending_pub_buf;
+    const int n_pub = g_substep_pending_pub_count;
+    const int pub_slots = g_substep_pending_pub_slots;
+    hydro_substep_dev_cache_clear_pending_boundary_publish();
+#else
+    const int n_pub = 0;
+#endif
     try {
-        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace> policy(exec, 0, n);
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace> policy(exec, 0, n + n_pub);
         Kokkos::parallel_for(g_substep_unpack_gh_dev_lbl, policy, KOKKOS_LAMBDA(int k) {
-            const int s = d_slots[k];
-            if(s < 0 || s >= max_slots) {return;}
-            struct transport_substep_cell_compact &dst = cells[s];
-            const struct transport_substep_direct_ghost_wire_rec &src = d_wire[k];
-            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                dst.Rad_E_gamma_Pred[kf] = src.Rad_E_gamma_Pred[kf];
-                dst.Rad_Flux_Pred[kf]    = src.Rad_Flux_Pred[kf];
+            if(k < n) {
+                const int s = d_slots[k];
+                if(s < 0 || s >= max_slots) {return;}
+                struct transport_substep_cell_compact &dst = cells[s];
+                const struct transport_substep_direct_ghost_wire_rec &src = d_wire[k];
+                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                    dst.Rad_E_gamma_Pred[kf] = src.Rad_E_gamma_Pred[kf];
+                    dst.Rad_Flux_Pred[kf]    = src.Rad_Flux_Pred[kf];
+                }
+                dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
+                dst.Radiation_Temperature           = src.Radiation_Temperature;
             }
-            dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
-            dst.Radiation_Temperature           = src.Radiation_Temperature;
+#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+            else if(kpub) {
+                const struct transport_substep_kick_ghost_export &src = kpub[k - n];
+                if(src.cell_idx >= 0 && src.cell_idx < pub_slots) {
+                    struct transport_substep_cell_compact &dst = cells[src.cell_idx];
+                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                        dst.Rad_E_gamma_Pred[kf] = src.Rad_E_gamma_Pred[kf];
+                        dst.Rad_Flux_Pred[kf]    = src.Rad_Flux_Pred[kf];
+                    }
+                    dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
+                    dst.Radiation_Temperature           = src.Radiation_Temperature;
+                }
+            }
+#endif
         });
     } catch(...) {
         try { exec.fence(g_substep_direct_gh_err_lbl); }
@@ -9059,40 +9164,30 @@ struct TransportTiledFlux {
         }
         team.team_barrier();
 
-        // Every lane uses the same trip count so partial teams and rows with
-        // different degrees take both barriers, even after their last edge.
-        int64_t max_degree = 0;
-        for(int i = 0; i < rows_per_team; ++i) {
-            const auto &r = tile.rows[i];
-            const int64_t degree = r.end - r.begin;
-            if(degree > max_degree) {max_degree = degree;}
-        }
-        for(int64_t base = 0; base < max_degree; base += Width) {
-            const int64_t edge = row.begin + base + lane;
-            if(edge < row.end) {
-                transport_substep_out pair = {};
+        // Accumulate each lane's strided edge subset in lane-private registers with
+        // zero inner barriers and zero cross-row max_degree lockstep, then reduce once
+        // across Width lanes in LDS.
+        transport_substep_out lane_sum = {};
+        if(row.aa >= 0) {
+            const auto &c = row.center;
+            for(int64_t edge = row.begin + lane; edge < row.end; edge += Width) {
                 if(edge < geom_pairs && geom[edge].Face_Area_Norm > 0.0) {
-                    const auto &c = row.center;
                     hydro_accumulate_neighbor_substep_cached(
-                        c.local, pair, neighbors[edge + row.pair_shift],
+                        c.local, lane_sum, neighbors[edge + row.pair_shift],
                         c.V_i, c.V_i_phys, c.inv_V_i_phys, inv_a3inv, inv_atime,
                         c.size, geom[edge], cells, cells);
                 }
-                tile.edges[rank] = pair;
             }
-            team.team_barrier();
-            if(lane == 0 && row.aa >= 0) {
-                const int64_t remaining = row.end - row.begin - base;
-                const int64_t tile_len = remaining < Width ? remaining : Width;
-                auto sum = row.sum;
-                for(int k = 0; k < tile_len; ++k) {
-                    hydro_substep_fold_pair(sum, tile.edges[slot * Width + k]);
-                }
-                row.sum = sum;
+        }
+        tile.edges[rank] = lane_sum;
+        team.team_barrier();
+        for(int off = Width / 2; off > 0; off >>= 1) {
+            if(lane < off) {
+                hydro_substep_fold_pair(tile.edges[rank], tile.edges[rank + off]);
             }
             team.team_barrier();
         }
-        if(lane == 0 && row.aa >= 0) {out[row.aa] = row.sum;}
+        if(lane == 0 && row.aa >= 0) {out[row.aa] = tile.edges[slot * Width];}
     }
 };
 #endif
@@ -9103,6 +9198,11 @@ void hydro_substep_cached_launch_slice(const Kokkos::DefaultExecutionSpace &exec
                                        TransportLongRowSlice long_rows)
 {
     if(count <= 0) {return;}
+#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+    if(g_substep_pending_pub_count > 0) {
+        hydro_substep_dev_cache_flush_pending_boundary_publish(exec);
+    }
+#endif
     g_substep_dev_out_inflight = 1;
     const int64_t *offsets   = transport_substep_device_offsets();
     const int64_t *pair_starts = g_substep_dev_pair_starts;

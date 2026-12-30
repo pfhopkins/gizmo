@@ -50,6 +50,13 @@ void hydro_substep_cached_launch_slice(const Kokkos::DefaultExecutionSpace &exec
                                        const int *row_map, transport_level_rows levels,
                                        const transport_substep_pair_geom *geom, int64_t geom_pairs,
                                        TransportLongRowSlice long_rows = {});
+#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+struct transport_substep_kick_ghost_export;
+void hydro_substep_dev_cache_set_pending_boundary_publish(
+    const struct transport_substep_kick_ghost_export *buf, int count, int slots);
+void hydro_substep_dev_cache_clear_pending_boundary_publish(void);
+void hydro_substep_dev_cache_flush_pending_boundary_publish(const Kokkos::DefaultExecutionSpace &exec);
+#endif
 int hydro_substep_dev_staging_is_warm(int n_act, int64_t n_pairs);
 
 using GhostStrideUnpackOnExecFn = int (*)(const Kokkos::DefaultExecutionSpace &exec,

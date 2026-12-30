@@ -680,6 +680,15 @@ static constexpr particle_arena::FieldMask transport_restore_tier2_write_mask(vo
     !defined(HYDRO_MULTIFLUID_DM) && !defined(COOLING_OPERATOR_SPLIT)
 #define TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
 
+struct transport_substep_kick_ghost_export {
+    int cell_idx;
+    MyFloat Rad_E_gamma_Pred[N_RT_FREQ_BINS];
+    Vec3<MyFloat> Rad_Flux_Pred[N_RT_FREQ_BINS];
+    MyFloat Rad_Kappa_IR;
+    MyFloat Radiation_Temperature;
+    MyFloat Dust_Temperature;
+};
+
 #if (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)) && \
     defined(RT_EVOLVE_ENERGY) && !defined(RT_EVOLVE_INTENSITIES)
 #define TRANSPORT_SUBSTEP_TILED_FLUX

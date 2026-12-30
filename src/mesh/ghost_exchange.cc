@@ -941,6 +941,7 @@ static int gx_drift_distinct_begin(void)
 
 static int gx_drift_distinct_add(const int *idx, int n, integertime t_now)
 {
+    gpu_finish_second_halfstep_kick();
     int shadow_n = 0;
     const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
     try {
@@ -1013,6 +1014,7 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
         return 1;
     }
 
+    gpu_finish_second_halfstep_kick();
     int shadow_n = 0;
     const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
 
@@ -4383,25 +4385,33 @@ static void gx_walk_export_discover(
     gate_vote[received_vote] = -tot_r;
     const bool fuse_post_recv = (NTask > 1 && NTask <= GX_FUSED_CTRL_MAX_TASKS && res != nullptr);
     if(fuse_post_recv) {
-        constexpr int kFusedStride = 1 + gate_words;
-        long long fsend[kFusedStride * GX_FUSED_CTRL_MAX_TASKS];
-        long long frecv[kFusedStride * GX_FUSED_CTRL_MAX_TASKS];
+        /* Sparse P2P receive-count exchange over the already-known envelope peer graph
+         * ({sc[t]>0} receives from peers we sent envelopes to; {rc[t]>0} sends to peers
+         * that sent us envelopes) overlapped with an unconditional MPI_Iallreduce of
+         * gate_vote — eliminates the O(NTask) 72 B/peer MPI_Alltoall while preserving
+         * exact global receiver_ok_all and cold-probe symmetry. */
+        static constexpr int GX_SPARSE_RECV_CNT_MPI_TAG = 331;
+        int p2p_send_vals[GX_FUSED_CTRL_MAX_TASKS];
+        MPI_Request p2p_reqs[2 * GX_FUSED_CTRL_MAX_TASKS];
+        int n_req = 0, n_s = 0;
+        memset(res->fused_recv_count, 0, (size_t)NTask * sizeof(int));
+        res->fused_recv_count[ThisTask] = (receiver_ok && send_set && send_set->count) ? send_set->count[ThisTask] : 0;
         for(int t = 0; t < NTask; ++t) {
-            long long *row = fsend + (size_t)t * kFusedStride;
-            row[0] = (receiver_ok && send_set && send_set->count) ? (long long)send_set->count[t] : 0LL;
-            for(int k = 0; k < gate_words; ++k) {row[1 + k] = gate_vote[k];}
+            if(t == ThisTask || sc[t] <= 0) {continue;}
+            MPI_Irecv(&res->fused_recv_count[t], 1, MPI_INT, t, GX_SPARSE_RECV_CNT_MPI_TAG,
+                      MPI_COMM_WORLD, &p2p_reqs[n_req++]);
         }
-        MPI_Alltoall(fsend, kFusedStride, MPI_LONG_LONG, frecv, kFusedStride, MPI_LONG_LONG, MPI_COMM_WORLD);
-        for(int k = 0; k < gate_words; ++k) {gate_all[k] = frecv[1 + k];}
-        for(int r = 1; r < NTask; ++r) {
-            const long long *row = frecv + (size_t)r * kFusedStride;
-            for(int k = 0; k < gate_words; ++k) {
-                if(row[1 + k] < gate_all[k]) {gate_all[k] = row[1 + k];}
-            }
+        for(int t = 0; t < NTask; ++t) {
+            if(t == ThisTask || rc[t] <= 0) {continue;}
+            p2p_send_vals[n_s] = (receiver_ok && send_set && send_set->count) ? send_set->count[t] : 0;
+            MPI_Isend(&p2p_send_vals[n_s], 1, MPI_INT, t, GX_SPARSE_RECV_CNT_MPI_TAG,
+                      MPI_COMM_WORLD, &p2p_reqs[n_req++]);
+            ++n_s;
         }
-        for(int r = 0; r < NTask; ++r) {
-            res->fused_recv_count[r] = (int)frecv[(size_t)r * kFusedStride + 0];
-        }
+        MPI_Request gate_req = MPI_REQUEST_NULL;
+        MPI_Iallreduce(gate_vote, gate_all, gate_words, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD, &gate_req);
+        if(n_req > 0) {MPI_Waitall(n_req, p2p_reqs, MPI_STATUSES_IGNORE);}
+        MPI_Wait(&gate_req, MPI_STATUS_IGNORE);
     } else {
         MPI_Allreduce(gate_vote, gate_all, gate_words, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
     }
@@ -4606,6 +4616,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
             step_materialize_active();
             OTH_HOST_ACQ_IF(search_mode == NGB_SEARCH_SYMMETRIC && request_mask == GHOST_TYPE_0 && !ActiveParticleList.empty());
             OTH_HOT_DEP_IF(search_mode == NGB_SEARCH_SYMMETRIC && request_mask == GHOST_TYPE_0 && !ActiveParticleList.empty());
+            gpu_finish_second_halfstep_kick();
             int shadow_n = 0;
             const auto *shadow = host_walk_shadow_ptr(&shadow_n);
             auto requests = [&](long kk) {
