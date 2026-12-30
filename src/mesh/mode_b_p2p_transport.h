@@ -75,10 +75,13 @@ public:
     std::vector<int> sent_counts;
     std::vector<int> recv_counts;
 
-    /* Size every metadata array for ntask peers. Returns 0 when granted, 1 when memory was
-     * refused. After a successful reserve no call on this core allocates: a caller that
+    /* Size fixed-size protocol metadata for ntask peers. Returns 0 when granted, 1 when memory was
+     * refused. After a successful reserve its fixed-size calls allocate no metadata: a caller that
      * must not fail inside the protocol reserves before it commits to the exchange. */
     int  reserve(int ntask);
+    /* Optional capacity-mode metadata preflight, BEFORE advertising queries.
+     * Fixed-size callers keep reserve() without these extra allocations. */
+    int  reserve_capacity(int ntask);
     /* Give the metadata memory back. */
     void release_storage();
 
@@ -96,6 +99,14 @@ public:
 
     /* reply_from_peer[p] has room for sent_counts[p] replies of reply_bytes each. */
     void post_reply_recvs(void *const *reply_from_peer, size_t reply_bytes);
+
+    /* Capacity-mode replies: capacities are indexed by PEER, are physical byte
+     * spans already reserved (wire + decode/device retention) BEFORE queries,
+     * and include the caller's scalar fallback/header minimum. Query schema
+     * stays uniform even when a rank opts out numerically. reserve_capacity(NTask) must
+     * have succeeded before committing the round. No payload allocation here.
+     * Fixed-size users keep post_reply_recvs/finish and their exact validator. */
+    void post_reply_recvs_capacity(void *const *reply_from_peer, const size_t *capacity_bytes);
 
     /* The next whole-peer group of incoming queries, ascending rank order, while its
      * (query + reply) payload stays within budget_bytes; always >= 1 peer. A single
@@ -117,6 +128,20 @@ public:
      * valid until wait_group_replies(ticket) or finish(). */
     int  send_group_replies(const std::vector<int>& group_peers, const void *const *src,
                             size_t reply_bytes);
+    /* Exactly one packet per peer in this group. used_bytes and advertised_cap
+     * are indexed by GROUP POSITION. Both lengths must fit MPI's int count.
+     * Held bytes cover sized sends until wait_group_replies(ticket) or finish.
+     * Returns -1 with NO sends posted if the whole group exceeds held_byte_limit.
+     * Caller retains its ready payload, may drain an earlier group, then retries
+     * the SAME payload; refusal never authorizes numerical replay after enqueue.
+     * A group itself larger than the limit cannot be cured by waiting: its
+     * conservative bound must fit before enqueue or use scalar fallback then.
+     * The caller also charges ready/pack/retained buffers outside this MPI hold.
+     * OWNER answers must not wait for the origin's own outgoing entry replies. */
+    int send_group_replies_sized(const std::vector<int>& group_peers, const void *const *src,
+                                 const size_t *used_bytes, const size_t *advertised_cap,
+                                 size_t held_byte_limit);
+    size_t held_sized_reply_bytes() const {return capacity_held_send_bytes;}
     void wait_group_replies(int ticket);
 
     /* Non-blocking MPI progress nudge on in-flight sends/receives (call only from the MPI thread). */
@@ -126,7 +151,22 @@ public:
      * replies. */
     void finish(size_t reply_bytes, double *dt_reply_finish_wait = nullptr);
 
+    /* Drain, preserve the FIRST completed statuses (including progress/Testall),
+     * and return actual bytes by PEER, zero for peers with no posted receive.
+     * Caller supplies NTask output slots before any operation. Capacity mode
+     * validates only the transport bound; version/header/count/identity/offset
+     * checks and complete numerical-row coverage remain the caller's job.
+     * All incoming owner replies must be posted before this closing wait. */
+    void finish_capacity(size_t *actual_bytes, double *dt_reply_finish_wait = nullptr);
+
 private:
+    void drain_reply_requests(double *dt_reply_finish_wait);
+    void clear_reply_requests();
+    std::vector<size_t>      reply_capacity_bytes;       /* indexed by peer */
+    std::vector<size_t>      capacity_reply_group_bytes; /* indexed by ticket */
+    std::vector<unsigned char> capacity_reply_sent;      /* one sized send/peer */
+    size_t capacity_held_send_bytes = 0;
+    bool capacity_reply_mode = false;
     std::vector<int>         send_pairs;
     std::vector<int>         recv_pairs;
     std::vector<MPI_Request> reqs_query_send;

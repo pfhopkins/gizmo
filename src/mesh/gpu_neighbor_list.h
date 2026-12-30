@@ -28,6 +28,18 @@
    neighbors: DeviceSpace (GPU HBM on CUDA; never host-accessed directly).
    The list owns only these three arrays; it holds no part of the spatial index
    it was searched from. */
+/* A validated device count is the terminal offset in the list's OWNED
+ * offsets allocation. No scratch-pool pointer escapes its build lease. */
+struct gpu_ngb_resident_count_t {
+    const int64_t *device_count = nullptr;
+    int num_rows = 0;
+    int64_t pair_capacity = 0;
+    int64_t ti_current = 0;
+    uint64_t layout_generation = 0;
+    uint64_t pool_epoch = 0;
+    bool validated = false;
+};
+
 struct gpu_neighbor_list_t {
     int64_t *offsets;   /* [num_active+1] in SharedSpace (CSR row pointers; 64-bit) */
     int *neighbors;     /* [total_pairs] in DeviceSpace (GPU HBM — no UVM fault).
@@ -35,7 +47,9 @@ struct gpu_neighbor_list_t {
                            the array length is 64-bit. */
     int *d_active;      /* [num_active] in SharedSpace: the active particle of each row */
     int num_active;
-    int64_t total_pairs;
+    int64_t total_pairs; /* Exact only when host_count_ready. */
+    bool host_count_ready = true;
+    gpu_ngb_resident_count_t resident_count{};
     /* Allocation capacities for the recyclable symmetric CSR. */
     int row_capacity = 0;
     int64_t pair_capacity = 0;
@@ -311,6 +325,10 @@ void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_tot
                                        neighbor_list_t *out, double search_radius_factor, int try_heap,
                                        gpu_neighbor_list_t *keep_device, int copy_host_neighbors = 1,
                                        double *raw_radii_out = nullptr, const int *device_active_indices = nullptr);
+/* Explicit host acquire for future count-unavailable producers; this intermediate
+ * publishes exact count in the existing completion receipt. */
+bool gpu_ngb_resident_count_valid(const gpu_neighbor_list_t *list);
+bool gpu_ngb_materialize_host_count(gpu_neighbor_list_t *list);
 /* Device selection scratch is leased until CSR construction has consumed the IDs. */
 bool gpu_sym_filter_active_gas(const int *ids, int count, const int **gas_ids, int *gas_count, bool *all_eligible);
 void gpu_sym_release_active_gas();

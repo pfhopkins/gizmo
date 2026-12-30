@@ -361,23 +361,41 @@ int64_t *gizmo_sym_csr_offsets(void)
 bool gizmo_sym_ensure_host_csr(void)
 {
     auto &host = gizmo_sym_neighbor_list;
-    const auto &device = gizmo_sym_neighbor_list_device;
-    if(host.neighbors) {return true;}
-    if(!device.offsets || (host.total_pairs > 0 && !device.neighbors)) {return false;}
-    const size_t bytes = (size_t)(host.total_pairs > 0 ? host.total_pairs : 1) * sizeof(int);
-    int *neighbors = (int *)malloc(bytes);
-    if(!neighbors) {
+    auto &device = gizmo_sym_neighbor_list_device;
+    if(host.offsets && host.neighbors) {return true;}
+    if(!host.on_heap && (host.offsets || host.neighbors)) {return false;}
+    if(!device.host_count_ready) {
+        if(!gpu_ngb_materialize_host_count(&device)) {return false;}
+        host.total_pairs = device.total_pairs;
+    }
+    if(!device.offsets || host.num_active < 0 || host.total_pairs < 0
+       || (host.total_pairs > 0 && !host.neighbors && !device.neighbors)) {return false;}
+    const size_t off_bytes = ((size_t)host.num_active + 1) * sizeof(int64_t);
+    const uint64_t pairs = (uint64_t)(host.total_pairs > 0 ? host.total_pairs : 1);
+    if(pairs > (SIZE_MAX - off_bytes) / sizeof(int)) {return false;}
+    const size_t ngb_bytes = (size_t)pairs * sizeof(int);
+    int64_t *offsets = (int64_t *)malloc(off_bytes);
+    int *neighbors = offsets ? (int *)malloc(ngb_bytes) : nullptr;
+    if(!offsets || !neighbors) {
+        free(offsets); free(neighbors);
         gizmo_request_controlled_stop(7714, "Unable to materialize symmetric CSR on host",
                                       __FILE__, __LINE__, __FUNCTION__);
         return false;
     }
-    if(host.total_pairs > 0 && !gizmo_gpu_copy_from_device_staged(neighbors, device.neighbors, bytes)) {
-        free(neighbors);
-        return false;
+    bool ok = true;
+    if(host.offsets) {memcpy(offsets, host.offsets, off_bytes);}
+    else {ok = gizmo_gpu_copy_from_device_staged(offsets, device.offsets, off_bytes);}
+    if(ok && host.total_pairs > 0) {
+        if(host.neighbors) {memcpy(neighbors, host.neighbors, ngb_bytes);}
+        else {ok = gizmo_gpu_copy_from_device_staged(neighbors, device.neighbors, ngb_bytes);}
     }
-    host.neighbors = neighbors;
-    host.on_heap = 1;
-    gizmo_kept_list_grow((long long)bytes);
+    if(!ok) {free(offsets); free(neighbors); return false;}
+    const int rows = host.num_active;
+    const int64_t exact_pairs = host.total_pairs;
+    free_neighbor_list(&host); // release old optional partial view through its owner
+    host.num_active = rows; host.total_pairs = exact_pairs;
+    host.offsets = offsets; host.neighbors = neighbors; host.on_heap = 1;
+    gizmo_kept_list_grow((long long)(off_bytes + ngb_bytes));
     return true;
 }
 

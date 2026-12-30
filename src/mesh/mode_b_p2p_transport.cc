@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <new>
+#include <limits>
 
 #include "../system/tags.h"
 
@@ -42,6 +43,18 @@ void bounded_peer_exchange_reply_count_mismatch(int peer, size_t have, int want)
         __FILE__, __LINE__, __FUNCTION__);
 }
 
+/* Capacity API misuse/corruption after a round commits is a protocol fault,
+ * never a local fallback with unmatched receives. */
+static void mode_b_capacity_broken(const char *what, int peer, size_t have, size_t bound)
+{
+    fprintf(stderr, "[mode_b ABORT rank=%d] %s (peer=%d have=%zu bound=%zu).\n",
+            ThisTask, what, peer, have, bound);
+    fflush(stderr);
+    gizmo_fatal_hard_exit_reviewed(90002003,
+        "REVIEWED_HARD_MID_PROTOCOL: mode_b capacity reply contract",
+        __FILE__, __LINE__, __FUNCTION__);
+}
+
 int BoundedPeerExchangeCore::reserve(int ntask)
 {
     /* Per round: at most one query send, reply receive, group receive and reply send per peer;
@@ -57,6 +70,18 @@ int BoundedPeerExchangeCore::reserve(int ntask)
     return 0;
 }
 
+int BoundedPeerExchangeCore::reserve_capacity(int ntask)
+{
+    if(reserve(ntask) != 0) {return 1;}
+    const size_t n = (size_t)(ntask > 0 ? ntask : 1);
+    try {
+        reply_capacity_bytes.reserve(n);
+        capacity_reply_group_bytes.reserve(n);
+        capacity_reply_sent.reserve(n);
+    } catch(const std::bad_alloc &) {return 1;}
+    return 0;
+}
+
 void BoundedPeerExchangeCore::release_storage()
 {
     std::vector<int>().swap(sent_counts); std::vector<int>().swap(recv_counts);
@@ -65,6 +90,11 @@ void BoundedPeerExchangeCore::release_storage()
     std::vector<MPI_Request>().swap(reqs_reply_recv); std::vector<int>().swap(reply_recv_peer);
     std::vector<MPI_Status>().swap(reply_recv_status); std::vector<MPI_Request>().swap(reqs_group_query);
     std::vector<MPI_Request>().swap(reqs_reply_send); std::vector<int>().swap(reply_send_group_start);
+    std::vector<size_t>().swap(reply_capacity_bytes);
+    std::vector<size_t>().swap(capacity_reply_group_bytes);
+    std::vector<unsigned char>().swap(capacity_reply_sent);
+    capacity_held_send_bytes = 0;
+    capacity_reply_mode = false;
 }
 
 void BoundedPeerExchangeCore::exchange_counts(const int *counts_to_peer, double *dt_count_exch,
@@ -80,6 +110,11 @@ void BoundedPeerExchangeCore::exchange_counts(const int *counts_to_peer, double 
     reply_recv_peer.clear();
     reqs_reply_send.clear();
     reply_send_group_start.clear();
+    reply_capacity_bytes.clear();
+    capacity_reply_group_bytes.clear();
+    capacity_reply_sent.clear();
+    capacity_held_send_bytes = 0;
+    capacity_reply_mode = false;
     has_payload_ = false;
     reply_recvs_done = false;
     next_peer = 0;
@@ -135,6 +170,35 @@ void BoundedPeerExchangeCore::post_reply_recvs(void *const *reply_from_peer, siz
         const int nbytes = payload_bytes_as_int(sent_counts[p], reply_bytes, p);
         MPI_Request rq;
         MPI_Irecv(reply_from_peer[p], nbytes, MPI_BYTE, p, TAG_MODE_B_REPLY_PAYLOAD, MPI_COMM_WORLD, &rq);
+        reqs_reply_recv.push_back(rq);
+        reply_recv_peer.push_back(p);
+    }
+}
+
+void BoundedPeerExchangeCore::post_reply_recvs_capacity(void *const *dst, const size_t *cap)
+{
+    const size_t nt = (size_t)NTask;
+    if(capacity_reply_mode || !reqs_reply_recv.empty() || reply_capacity_bytes.capacity() < nt ||
+       reqs_reply_recv.capacity() < nt || reply_recv_peer.capacity() < nt || reply_recv_status.capacity() < nt ||
+       !cap || !dst) {
+        mode_b_capacity_broken("unreserved or repeated capacity receives", -1, nt, reply_capacity_bytes.capacity());
+    }
+    /* Validate ALL promises before posting the first dependent operation. */
+    for(int p = 0; p < NTask; ++p) {
+        if(p == ThisTask || sent_counts[p] <= 0) {continue;}
+        if(cap[p] > (size_t)INT_MAX || (cap[p] && !dst[p])) {
+            mode_b_capacity_broken("invalid receive capacity/backing", p, cap[p], (size_t)INT_MAX);
+        }
+    }
+    reply_capacity_bytes.resize(nt); /* reserve_capacity() guarantees no allocation */
+    std::fill(reply_capacity_bytes.begin(), reply_capacity_bytes.end(), 0);
+    capacity_reply_mode = true;
+    for(int p = 0; p < NTask; ++p) {
+        if(p == ThisTask || sent_counts[p] <= 0) {continue;}
+        reply_capacity_bytes[p] = cap[p];
+        MPI_Request rq;
+        const int status = MPI_Irecv(dst[p], (int)cap[p], MPI_BYTE, p, TAG_MODE_B_REPLY_PAYLOAD, MPI_COMM_WORLD, &rq);
+        if(status != MPI_SUCCESS) {mode_b_capacity_broken("capacity receive post failed", p, (size_t)status, 0);}
         reqs_reply_recv.push_back(rq);
         reply_recv_peer.push_back(p);
     }
@@ -197,45 +261,113 @@ int BoundedPeerExchangeCore::send_group_replies(const std::vector<int>& group_pe
     return ticket;
 }
 
+int BoundedPeerExchangeCore::send_group_replies_sized(
+    const std::vector<int>& peers, const void *const *src, const size_t *used,
+    const size_t *advertised, size_t held_limit)
+{
+    const size_t nt = (size_t)NTask;
+    if(!capacity_reply_mode || !src || !used || !advertised || peers.size() > nt ||
+       capacity_reply_sent.capacity() < nt || capacity_reply_group_bytes.capacity() < nt ||
+       reply_send_group_start.size() >= reply_send_group_start.capacity() ||
+       reply_send_group_start.size() >= capacity_reply_group_bytes.capacity()) {
+        mode_b_capacity_broken("unreserved sized reply metadata", -1, peers.size(), nt);
+    }
+    size_t total = 0, messages = 0;
+    for(size_t k = 0; k < peers.size(); ++k) {
+        const int p = peers[k];
+        if(p < 0 || p >= NTask || p == ThisTask || recv_counts[p] <= 0) {
+            mode_b_capacity_broken("sized reply for unqueried peer", p, k, peers.size());
+        }
+        if(advertised[k] > (size_t)INT_MAX || used[k] > advertised[k] || (used[k] && !src[k])) {
+            mode_b_capacity_broken("sized reply exceeds advertised backing", p, used[k], advertised[k]);
+        }
+        if(used[k] > std::numeric_limits<size_t>::max() - total) {
+            mode_b_capacity_broken("sized reply byte sum overflow", p, used[k], total);
+        }
+        total += used[k];
+        ++messages;
+    }
+    if(total > held_limit || capacity_held_send_bytes > held_limit - total) {return -1;}
+    if(reqs_reply_send.size() > reqs_reply_send.capacity() ||
+       messages > reqs_reply_send.capacity() - reqs_reply_send.size()) {
+        mode_b_capacity_broken("unreserved sized send requests", -1, messages, reqs_reply_send.capacity());
+    }
+    if(capacity_reply_sent.empty()) {capacity_reply_sent.resize(nt, 0);}
+    /* Original select_group yields each peer once; reject any extra message. */
+    for(const int p : peers) {
+        if(capacity_reply_sent[p]) {mode_b_capacity_broken("duplicate sized reply peer", p, 1, 0);}
+        capacity_reply_sent[p] = 1;
+    }
+    const int ticket = (int)reply_send_group_start.size();
+    reply_send_group_start.push_back((int)reqs_reply_send.size());
+    capacity_reply_group_bytes.resize((size_t)ticket + 1u, 0);
+    capacity_reply_group_bytes[ticket] = total;
+    capacity_held_send_bytes += total;
+    for(size_t k = 0; k < peers.size(); ++k) {
+        MPI_Request rq;
+        const int status = MPI_Isend(src[k], (int)used[k], MPI_BYTE, peers[k], TAG_MODE_B_REPLY_PAYLOAD, MPI_COMM_WORLD, &rq);
+        if(status != MPI_SUCCESS) {mode_b_capacity_broken("sized send post failed", peers[k], (size_t)status, 0);}
+        reqs_reply_send.push_back(rq);
+    }
+    return ticket;
+}
+
 void BoundedPeerExchangeCore::wait_group_replies(int ticket)
 {
     const int first = reply_send_group_start[ticket];
     const int last  = (ticket + 1 < (int) reply_send_group_start.size()) ? reply_send_group_start[ticket + 1]
                                                                          : (int) reqs_reply_send.size();
     /* Completed requests become MPI_REQUEST_NULL, which finish()'s Waitall passes over. */
-    MPI_Waitall(last - first, reqs_reply_send.data() + first, MPI_STATUSES_IGNORE);
+    const int status = MPI_Waitall(last - first, reqs_reply_send.data() + first, MPI_STATUSES_IGNORE);
+    if(capacity_reply_mode && status != MPI_SUCCESS) {mode_b_capacity_broken("reply group drain failed", -1, 0, 0);}
+    if((size_t)ticket < capacity_reply_group_bytes.size()) {
+        capacity_held_send_bytes -= capacity_reply_group_bytes[ticket];
+        capacity_reply_group_bytes[ticket] = 0; /* repeat wait never double-retires */
+    }
 }
 
 void BoundedPeerExchangeCore::progress()
 {
     int flag = 0;
     if(!reqs_query_send.empty()) {
-        MPI_Testall((int) reqs_query_send.size(), reqs_query_send.data(), &flag, MPI_STATUSES_IGNORE);
+        const int status = MPI_Testall((int) reqs_query_send.size(), reqs_query_send.data(), &flag, MPI_STATUSES_IGNORE);
+        if(capacity_reply_mode && status != MPI_SUCCESS) {mode_b_capacity_broken("query progress failed", -1, 0, 0);}
     }
     if(!reqs_reply_send.empty()) {
-        MPI_Testall((int) reqs_reply_send.size(), reqs_reply_send.data(), &flag, MPI_STATUSES_IGNORE);
+        const int status = MPI_Testall((int) reqs_reply_send.size(), reqs_reply_send.data(), &flag, MPI_STATUSES_IGNORE);
+        if(capacity_reply_mode && status != MPI_SUCCESS) {mode_b_capacity_broken("reply send progress failed", -1, 0, 0);}
     }
     if(!reply_recvs_done && !reqs_reply_recv.empty()) {
         reply_recv_status.resize(reqs_reply_recv.size());
-        MPI_Testall((int) reqs_reply_recv.size(), reqs_reply_recv.data(), &flag, reply_recv_status.data());
+        const int status = MPI_Testall((int) reqs_reply_recv.size(), reqs_reply_recv.data(), &flag, reply_recv_status.data());
+        if(capacity_reply_mode && status != MPI_SUCCESS) {mode_b_capacity_broken("reply receive progress failed", -1, 0, 0);}
         if(flag) {reply_recvs_done = true;}
     }
 }
 
-void BoundedPeerExchangeCore::finish(size_t reply_bytes, double *dt_reply_finish_wait)
+void BoundedPeerExchangeCore::drain_reply_requests(double *dt_reply_finish_wait)
 {
     const double t0 = dt_reply_finish_wait ? MPI_Wtime() : 0.0;
-    MPI_Waitall((int) reqs_query_send.size(), reqs_query_send.data(), MPI_STATUSES_IGNORE);
+    const int query_status = MPI_Waitall((int) reqs_query_send.size(), reqs_query_send.data(), MPI_STATUSES_IGNORE);
+    if(capacity_reply_mode && query_status != MPI_SUCCESS) {mode_b_capacity_broken("query drain failed", -1, 0, 0);}
     /* Reply sends still in flight: waiting them here lets their completion overlap the
      * reply-recv wait below instead of blocking per group. */
-    MPI_Waitall((int) reqs_reply_send.size(), reqs_reply_send.data(), MPI_STATUSES_IGNORE);
+    const int send_status = MPI_Waitall((int) reqs_reply_send.size(), reqs_reply_send.data(), MPI_STATUSES_IGNORE);
+    if(capacity_reply_mode && send_status != MPI_SUCCESS) {mode_b_capacity_broken("reply send drain failed", -1, 0, 0);}
     if(!reply_recvs_done) {
         reply_recv_status.resize(reqs_reply_recv.size());
-        MPI_Waitall((int) reqs_reply_recv.size(), reqs_reply_recv.data(), reply_recv_status.data());
+        const int recv_status = MPI_Waitall((int) reqs_reply_recv.size(), reqs_reply_recv.data(), reply_recv_status.data());
+        if(capacity_reply_mode && recv_status != MPI_SUCCESS) {mode_b_capacity_broken("reply receive drain failed", -1, 0, 0);}
     } else if(reqs_reply_recv.empty()) {
         reply_recv_status.clear();
     }
     if(dt_reply_finish_wait) {*dt_reply_finish_wait += MPI_Wtime() - t0;}
+}
+
+void BoundedPeerExchangeCore::finish(size_t reply_bytes, double *dt_reply_finish_wait)
+{
+    if(capacity_reply_mode) {mode_b_capacity_broken("fixed finish used for capacity receives", -1, 1, 0);}
+    drain_reply_requests(dt_reply_finish_wait);
     for(size_t i = 0; i < reply_recv_status.size(); i++) {
         int got_bytes = 0;
         MPI_Get_count(&reply_recv_status[i], MPI_BYTE, &got_bytes);
@@ -251,12 +383,42 @@ void BoundedPeerExchangeCore::finish(size_t reply_bytes, double *dt_reply_finish
                 __FILE__, __LINE__, __FUNCTION__);
         }
     }
+    clear_reply_requests();
+}
+
+void BoundedPeerExchangeCore::finish_capacity(size_t *actual_bytes, double *dt_reply_finish_wait)
+{
+    if(!capacity_reply_mode || !actual_bytes) {
+        mode_b_capacity_broken("capacity finish without receive mode/output", -1, 0, 1);
+    }
+    std::fill(actual_bytes, actual_bytes + NTask, 0);
+    drain_reply_requests(dt_reply_finish_wait);
+    for(size_t i = 0; i < reply_recv_status.size(); ++i) {
+        int got = 0;
+        const int p = reply_recv_peer[i];
+        if(MPI_Get_count(&reply_recv_status[i], MPI_BYTE, &got) != MPI_SUCCESS ||
+           got < 0 || (size_t)got > reply_capacity_bytes[p]) {
+            mode_b_capacity_broken("reply status exceeds preposted capacity", p,
+                                   got < 0 ? 0u : (size_t)got, reply_capacity_bytes[p]);
+        }
+        actual_bytes[p] = (size_t)got;
+    }
+    clear_reply_requests();
+}
+
+void BoundedPeerExchangeCore::clear_reply_requests()
+{
     reqs_query_send.clear();
     reqs_reply_recv.clear();
     reply_recv_peer.clear();
     reqs_reply_send.clear();
     reply_send_group_start.clear();
     reply_recvs_done = false;
+    reply_capacity_bytes.clear();
+    capacity_reply_group_bytes.clear();
+    capacity_reply_sent.clear();
+    capacity_held_send_bytes = 0;
+    capacity_reply_mode = false;
 }
 
 static void mode_d_stream_broken(const char *what, int peer, long long a, long long b);

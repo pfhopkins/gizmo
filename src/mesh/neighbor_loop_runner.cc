@@ -1344,6 +1344,169 @@ struct ModeBNativePairRows {
 
 struct ModeBNoNativeRows {};
 
+/* Foreign entries are read-only snapshots, never local P[] indices. Missing
+ * capability defaults to false. Any Spec opting in must provide a cached loader
+ * with provenance-only neighbor_index and no hidden locally indexed reads,
+ * under the existing independent one-way NoScatter local-epoch contract. */
+template<typename Spec, typename = void>
+struct ModeBForeignDensityEligible : std::false_type {};
+template<typename Spec>
+struct ModeBForeignDensityEligible<Spec, std::void_t<typename Spec::ModeBCacheEntry,
+    decltype(Spec::mode_b_foreign_entries_readonly)>>
+    : std::bool_constant<Spec::mode_b_foreign_entries_readonly &&
+        nlr_spec_modeb_fused_local_epoch_eligible_v<Spec> &&
+        Spec::search_mode == MODE_B_SEARCH_ONEWAY &&
+        Spec::radius_policy == MODE_B_RADIUS_DEFAULT &&
+        Spec::write_pattern == WritePattern::ActiveReduceOnly &&
+        !Spec::uses_ghost_writeback && !Spec::uses_ghost_write_detector> {};
+
+struct ModeBForeignDensityRun {
+    int entry_offset = 0, entry_count = 0;
+    int scalar_index = -1; /* -1: Entry run; >=0: current-iteration Scalar partial */
+    int owner_rank = -1, owner_num_local = 0, query_ordinal = -1;
+    uint64_t owner_layout_generation = 0; /* wire-validated owner stamp */
+};
+struct ModeBForeignDensityRow {
+    int run_offset = 0, run_count = 0;
+    int expected_chunks = 0, complete_chunks = 0, call_slot = -1;
+    uint64_t call_token = 0;
+    double covered_radius = 0.0, pos[3] = {};
+};
+
+template<typename Spec, bool = ModeBForeignDensityEligible<Spec>::value>
+struct ModeBForeignDensityHost {};
+template<typename Spec>
+struct ModeBForeignDensityHost<Spec, true> {
+    using Entry = typename Spec::ModeBCacheEntry;
+    const std::vector<Entry> *entries = nullptr;
+    const std::vector<typename Spec::AccumData> *scalar_accums = nullptr;
+    const std::vector<int> *owner_indices = nullptr;
+    const std::vector<ModeBForeignDensityRun> *runs = nullptr;
+    const std::vector<ModeBForeignDensityRow> *rows = nullptr;
+    uint64_t call_token = 0, local_layout_generation = 0;
+    integertime ti_current = -1;
+};
+
+template<typename Spec, bool = ModeBForeignDensityEligible<Spec>::value>
+struct ModeBForeignDensityDevice {};
+template<typename Spec>
+struct ModeBForeignDensityDevice<Spec, true> {
+    using Entry = typename Spec::ModeBCacheEntry;
+    const Entry *entries = nullptr;
+    const typename Spec::AccumData *scalar_accums = nullptr;
+    const int *owner_indices = nullptr;
+    const ModeBForeignDensityRun *runs = nullptr;
+    const ModeBForeignDensityRow *rows = nullptr;
+};
+
+/* Owner emits EVERY conservative raw-row occurrence; cardinality is known
+ * from row.length before enqueue. False positives remain for SAME pair body.
+ * Packet caps must use sizeof(Packed), not sizeof(Entry). */
+/* Reuse the wire codec's actual typed object; no lookalike layout/memcpy cast. */
+struct ModeBForeignOwnerPackRow { int output_offset = -1; }; /* -1: Scalar */
+
+template<typename Spec, bool = ModeBForeignDensityEligible<Spec>::value>
+struct ModeBForeignOwnerHost {};
+template<typename Spec>
+struct ModeBForeignOwnerHost<Spec, true> {
+    using Packed = NlrModeBForeignEntry<typename Spec::ModeBCacheEntry>;
+    const std::vector<ModeBForeignOwnerPackRow> *rows = nullptr;
+    Packed *output = nullptr; /* caller-owned, preallocated, survives completion */
+    size_t output_capacity = 0; /* Packed objects, not bytes */
+};
+template<typename Spec, bool = ModeBForeignDensityEligible<Spec>::value>
+struct ModeBForeignOwnerDevice {};
+template<typename Spec>
+struct ModeBForeignOwnerDevice<Spec, true> {
+    using Packed = NlrModeBForeignEntry<typename Spec::ModeBCacheEntry>;
+    const ModeBForeignOwnerPackRow *rows = nullptr;
+    Packed *output = nullptr;
+};
+
+template<typename Spec>
+KOKKOS_INLINE_FUNCTION
+static bool mode_b_owner_packs_row(const ModeBForeignOwnerDevice<Spec> &pack, int row)
+{
+    if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+        return pack.rows && pack.rows[row].output_offset >= 0;
+    }
+    return false;
+}
+
+/* Preserve local partial first, then original owner/query run order. Each run
+ * has its own zero/merge identity, just like the original accumulator reply.
+ * The cached loader records owner-local j only as diagnostic provenance; it
+ * NEVER loads local P[j], local CellP[j], or the native local-ID accept mask.
+ * Density's SAME pair body performs true-h/mass/gas/wind/periodic acceptance. */
+template<typename Spec, typename DeviceCtx>
+KOKKOS_INLINE_FUNCTION
+static void mode_b_add_foreign_density_runs(const ModeBForeignDensityDevice<Spec> &foreign,
+    int row, const DeviceCtx &ctx, const typename Spec::ActiveData &active,
+    typename Spec::AccumData &accum, const typename Spec::CallScalars &cs)
+{
+    if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+        if(!foreign.rows) {return;}
+        const auto &span = foreign.rows[row];
+        for(int rr = 0; rr < span.run_count; ++rr) {
+            const auto &run = foreign.runs[span.run_offset + rr];
+            if(run.scalar_index >= 0) {
+                Spec::merge_accum(accum, foreign.scalar_accums[run.scalar_index]);
+                continue;
+            }
+            typename Spec::AccumData partial;
+            Spec::zero_accum(partial);
+            typename Spec::ScatterData scatter{};
+            for(int k = 0; k < run.entry_count; ++k) {
+                const int entry = run.entry_offset + k;
+                auto neighbor = Spec::load_neighbor_cached(ctx, foreign.owner_indices[entry], foreign.entries[entry]);
+                Spec::pair_kernel(active, neighbor, partial, scatter, cs);
+            }
+            Spec::merge_accum(accum, partial);
+        }
+    }
+}
+
+/* After the existing canonical drift, use the SAME pack/accept contracts.
+ * accept writes retained IDs/keep for HostRows, but never drops raw outputs.
+ * No count reduction/readback/scan and no per-Newton controller. */
+template<typename Spec, typename DeviceCtx>
+struct ModeBForeignOwnerPackKernel {
+    using Policy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+    DeviceCtx ctx{};
+    ModeBNativePairRows native{};
+    ModeBForeignOwnerDevice<Spec> pack{};
+
+    KOKKOS_INLINE_FUNCTION
+    void operator()(const typename Policy::member_type &team) const {
+        const int row = team.league_rank();
+        if(!mode_b_owner_packs_row<Spec>(pack, row)) {return;}
+        const int offset = pack.rows[row].output_offset;
+        for(int k = team.team_rank(); k < native.rows[row].length; k += team.team_size()) {
+            const int j = native.candidate(row, k);
+            (void)native.accept(row, k, j, ctx.P);
+            typename ModeBForeignOwnerDevice<Spec>::Packed value{};
+            Spec::pack_mode_b_cache_entry(ctx, j, value.value);
+            value.owner_index = j;
+            pack.output[offset + k] = value;
+        }
+    }
+};
+
+template<typename Spec, typename DeviceCtx>
+static void launch_modeb_foreign_owner_pack_kernel(const Kokkos::DefaultExecutionSpace &exec,
+    DeviceCtx ctx, const ModeBNativePairRows &native, const ModeBForeignOwnerDevice<Spec> &pack,
+    int n, int admitted_width)
+{
+    if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+        /* Width was probed for THIS functor before enqueue; no late query/fallback. */
+        using Kernel = ModeBForeignOwnerPackKernel<Spec, DeviceCtx>;
+        ctx.host_only = 0;
+        const Kernel kernel{ctx, native, pack};
+        Kokkos::parallel_for("modeb_pack_foreign_entries",
+            typename Kernel::Policy(exec, n, admitted_width, 1), kernel);
+    }
+}
+
 /* Shared Mode-B flat-scratch device pair-eval kernel dispatcher used by both
  * evaluate_pairs_mode_b_device (CheckHeader=false) and evaluate_pairs_mode_b_device_fused
  * (CheckHeader=true, which aborts cleanly before dereferencing d_off/d_cands if the
@@ -1360,7 +1523,8 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
                                           size_t n_raw_v,
                                           int N,
                                           const typename Spec::CallScalars& cs,
-                                          std::conditional_t<NativeRows, ModeBNativePairRows, ModeBNoNativeRows> native = {})
+                                          std::conditional_t<NativeRows, ModeBNativePairRows, ModeBNoNativeRows> native = {},
+                                          ModeBForeignOwnerDevice<Spec> owner_pack = {})
 {
     using Exec         = Kokkos::DefaultExecutionSpace;
     using ActiveData   = typename Spec::ActiveData;
@@ -1393,6 +1557,7 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
                         return;
                     }
                 }
+                if(mode_b_owner_packs_row<Spec>(owner_pack, aa)) {return;}
                 AccumData local;
                 Spec::zero_accum(local);
                 ActiveData a = d_active_ptr[aa];
@@ -1444,6 +1609,8 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
                 }
                 const int aa = team.league_rank();
                 const int lane = team.team_rank();
+                /* Uniform across this team, before any barrier/scratch use. */
+                if(mode_b_owner_packs_row<Spec>(owner_pack, aa)) {return;}
                 ActiveData a = d_active_ptr[aa];
                 (void)dctx;
                 (void)targets;
@@ -1634,7 +1801,8 @@ static void launch_modeb_pair_eval_local_epoch_kernel(const Kokkos::DefaultExecu
                                                       integertime ti_current,
                                                       bool envelope_mode,
                                                       bool check_pos,
-                                                      std::conditional_t<NativeRows, ModeBNativePairRows, ModeBNoNativeRows> native = {})
+                                                      std::conditional_t<NativeRows, ModeBNativePairRows, ModeBNoNativeRows> native = {},
+                                                      ModeBForeignDensityDevice<Spec> foreign = {})
 {
     using Exec         = Kokkos::DefaultExecutionSpace;
     using ActiveData   = typename Spec::ActiveData;
@@ -1681,6 +1849,7 @@ static void launch_modeb_pair_eval_local_epoch_kernel(const Kokkos::DefaultExecu
                 NeighborData nb = Spec::load_neighbor(dctx, j, id, a);
                 Spec::pair_kernel(a, nb, local, scatter, cs);
             }
+            mode_b_add_foreign_density_runs<Spec>(foreign, aa, dctx, a, local, cs);
             if(!d_interior_ptr[aa]) {
                 d_out_ptr[aa] = local;
                 return;
@@ -1772,6 +1941,7 @@ static void launch_modeb_pair_eval_local_epoch_kernel(const Kokkos::DefaultExecu
                     NeighborData nb = Spec::load_neighbor(dctx, j, id, a_it);
                     Spec::pair_kernel(a_it, nb, local, scatter_it, cs);
                 }
+                mode_b_add_foreign_density_runs<Spec>(foreign, aa, dctx, a_it, local, cs);
                 stop_code = 0;
                 const NlrDeviceIterContext<Spec> ci{
                     dctx.P, dctx.CellP, 0, cslot, pidx, next_it, radius, cs, sc, dctx, this_task, stop_code
@@ -2357,6 +2527,13 @@ struct ModeBNativeBatchRole {
     const std::vector<int> *staged_ids = nullptr;
     const std::vector<int> *drift_ids = nullptr;
     ModeBNativeRowBuffer *retained = nullptr;
+    ModeBForeignDensityHost<Spec> foreign;
+    ModeBForeignOwnerHost<Spec> owner_pack;
+    size_t owner_plan_offset = 0, owner_output_offset = 0, owner_entry_count = 0;
+    int owner_entry_rows = 0, owner_pack_width = 0;
+    size_t foreign_entries_offset = 0, foreign_indices_offset = 0, foreign_scalars_offset = 0;
+    size_t foreign_scalar_count = 0;
+    size_t foreign_runs_offset = 0, foreign_rows_offset = 0;
     size_t active_offset = 0, row_offset = 0, ids_offset = 0, drift_offset = 0;
     size_t accum_offset = 0, status_offset = 0, scratch_offset = 0;
     size_t edge_count = 0;
@@ -2367,6 +2544,16 @@ struct ModeBNativeBatchRole {
     size_t epoch_radii = 0, epoch_scratch = 0, epoch_next = 0, epoch_done = 0, epoch_stop = 0;
 
     int count() const {return rows ? (int)rows->size() : 0;}
+    bool has_numerical_work() const {return count() > 0 && (edge_count > 0 || foreign_scalar_count > 0);}
+    /* Plan mask, valid as a completed-current result ONLY after evaluate_roles
+     * succeeds. It is NOT epoch_io.done (which means after_iter consumed).
+     * The wire wrapper skips ALL host reply merges for these handled rows. */
+    bool handles_foreign_row(size_t row) const {
+        if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+            return foreign.rows && row < foreign.rows->size() && (*foreign.rows)[row].expected_chunks > 0;
+        }
+        return false;
+    }
 
     static bool append(size_t &cursor, size_t &offset, size_t count, size_t stride, size_t cap) {
         if(stride == 0 || count > cap / stride) {return false;}
@@ -2375,6 +2562,123 @@ struct ModeBNativeBatchRole {
         offset = cursor;
         cursor = ModeBDeviceEvalPool::align256(cursor + bytes);
         return cursor <= cap;
+    }
+
+    /* Caller has validated wire identity/owner stamps and ALL expected chunks.
+     * Here validate typed spans/readiness again BEFORE any canonical enqueue.
+     * Flatten occurrences (no dedup/reorder): rows/runs/entries are dense ordered
+     * prefixes; foreign owner indices remain distinct from local staged IDs. */
+    bool layout_foreign(size_t &cursor) {
+        foreign_scalar_count = 0;
+        if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+            if(!foreign.rows) {return true;}
+            using Entry = typename Spec::ModeBCacheEntry;
+            static_assert(std::is_trivially_copyable_v<Entry>, "foreign density entry must transfer as bytes");
+            if(!epoch_io || !run_epoch || !epoch_io->envelope_mode || !epoch_io->check_pos ||
+               !foreign.entries || !foreign.scalar_accums || !foreign.owner_indices || !foreign.runs ||
+               foreign.rows->size() != rows->size() ||
+               foreign.entries->size() != foreign.owner_indices->size() ||
+               foreign.entries->size() > (size_t)INT_MAX - edge_count ||
+               foreign.runs->size() > (size_t)INT_MAX || foreign.scalar_accums->size() > (size_t)INT_MAX ||
+               foreign.call_token == 0 ||
+               foreign.ti_current != All.Ti_Current || epoch_io->ti_current != foreign.ti_current ||
+               foreign.local_layout_generation != particle_arena::layout_stamp().generation) {return false;}
+            size_t run_cursor = 0, entry_cursor = 0, scalar_cursor = 0;
+            for(size_t row = 0; row < rows->size(); ++row) {
+                const auto &span = (*foreign.rows)[row];
+                if(span.run_offset < 0 || (size_t)span.run_offset != run_cursor || span.run_count < 0 ||
+                   span.expected_chunks != span.run_count || span.complete_chunks != span.expected_chunks ||
+                   run_cursor > foreign.runs->size() ||
+                   (size_t)span.run_count > foreign.runs->size() - run_cursor) {return false;}
+                if(span.run_count) {
+                    const double h = (double)actives[row].h_search, cached = epoch_io->cached_radius[row];
+                    if(span.call_token != foreign.call_token ||
+                       span.call_slot != epoch_io->call_slot[row] ||
+                       !(h > 0.0) || !std::isfinite(h) || epoch_io->radii[row] != h ||
+                       !std::isfinite(span.covered_radius) || h > span.covered_radius ||
+                       (epoch_io->is_interior[row] &&
+                        (!(cached > 0.0) || !std::isfinite(cached) || h > cached ||
+                         cached > span.covered_radius))) {return false;}
+                    for(int d = 0; d < 3; ++d) {
+                        if(!std::isfinite(span.pos[d]) || span.pos[d] != (double)actives[row].pos[d] ||
+                           span.pos[d] != epoch_io->cached_pos[row * 3u + (size_t)d]) {return false;}
+                    }
+                }
+                int previous_owner = -1, previous_query = -1;
+                for(int r = 0; r < span.run_count; ++r) {
+                    const auto &run = (*foreign.runs)[run_cursor++];
+                    if(run.entry_offset < 0 || (size_t)run.entry_offset != entry_cursor || run.entry_count < 0 ||
+                       entry_cursor > foreign.entries->size() ||
+                       (size_t)run.entry_count > foreign.entries->size() - entry_cursor ||
+                       run.owner_rank < 0 || run.owner_rank >= NTask || run.owner_rank == ThisTask ||
+                       run.owner_num_local < 0 || run.query_ordinal < 0 || run.owner_rank < previous_owner ||
+                       (run.owner_rank == previous_owner && run.query_ordinal <= previous_query)) {return false;}
+                    previous_owner = run.owner_rank; previous_query = run.query_ordinal;
+                    if(run.scalar_index >= 0) {
+                        if(run.entry_count != 0 || (size_t)run.scalar_index != scalar_cursor ||
+                           scalar_cursor >= foreign.scalar_accums->size() || epoch_io->is_interior[row]) {return false;}
+                        ++scalar_cursor;
+                    } else if(run.scalar_index != -1) {return false;}
+                    for(int k = 0; k < run.entry_count; ++k) {
+                        const int index = (*foreign.owner_indices)[entry_cursor + (size_t)k];
+                        if(index < 0 || index >= run.owner_num_local) {return false;}
+                    }
+                    entry_cursor += (size_t)run.entry_count;
+                }
+            }
+            if(run_cursor != foreign.runs->size() || entry_cursor != foreign.entries->size() ||
+               scalar_cursor != foreign.scalar_accums->size()) {return false;}
+            constexpr size_t cap = ModeBDeviceEvalPool::kRetainPinCapBytes;
+            if(!(append(cursor, foreign_entries_offset, foreign.entries->size(), sizeof(Entry), cap) &&
+                 append(cursor, foreign_indices_offset, foreign.owner_indices->size(), sizeof(int), cap) &&
+                 append(cursor, foreign_scalars_offset, foreign.scalar_accums->size(), sizeof(AccumData), cap) &&
+                 append(cursor, foreign_runs_offset, foreign.runs->size(), sizeof(ModeBForeignDensityRun), cap) &&
+                 append(cursor, foreign_rows_offset, foreign.rows->size(), sizeof(ModeBForeignDensityRow), cap))) {return false;}
+            edge_count += entry_cursor;
+            foreign_scalar_count = scalar_cursor;
+        }
+        return true;
+    }
+
+    bool layout_owner_pack(size_t &cursor) {
+        owner_entry_count = 0; owner_entry_rows = 0; owner_pack_width = 0;
+        if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+            if(!owner_pack.rows) {return true;}
+            using Packed = typename ModeBForeignOwnerHost<Spec>::Packed;
+            static_assert(std::is_trivially_copyable_v<Packed>, "packed entry must transfer as bytes");
+            /* Owner answers and origin epoch consumption are different roles. */
+            if(epoch_io || foreign.rows || owner_pack.rows->size() != rows->size()) {return false;}
+            for(size_t k = 0; k < rows->size(); ++k) {
+                const int offset = (*owner_pack.rows)[k].output_offset;
+                if(offset == -1) {continue;}
+                const size_t length = (size_t)(*rows)[k].length;
+                if(offset < 0 || (size_t)offset != owner_entry_count ||
+                   length > (size_t)INT_MAX - owner_entry_count) {return false;}
+                ++owner_entry_rows;
+                owner_entry_count += length;
+            }
+            if(owner_entry_count > owner_pack.output_capacity || (owner_entry_count && !owner_pack.output)) {return false;}
+            if(owner_entry_count) {
+                /* Query the actual pack functor, with the SAME policy/vector shape.
+                 * Dummy pointer values are never dereferenced by this host query.
+                 * Refusal is still before canonical drift or any batch enqueue. */
+                using Kernel = ModeBForeignOwnerPackKernel<Spec, typename Spec::DeviceContext>;
+                try {
+                    static const int legal_max = []() {
+                        const Kernel probe{};
+                        typename Kernel::Policy policy(Kokkos::DefaultExecutionSpace(), 1, Kokkos::AUTO, 1);
+                        return policy.team_size_max(probe, Kokkos::ParallelForTag());
+                    }();
+                    if(legal_max <= 0) {return false;}
+                    const int preferred = gizmo_gpu_default_space_is_host() ? 1 : NLR_TEAM_WIDTH_ONEWAY;
+                    owner_pack_width = std::min(preferred, legal_max);
+                    if(owner_pack_width <= 0) {return false;}
+                } catch(...) {return false;}
+            }
+            return append(cursor, owner_plan_offset, owner_pack.rows->size(), sizeof(ModeBForeignOwnerPackRow),
+                          ModeBDeviceEvalPool::kRetainPinCapBytes);
+        }
+        return true;
     }
 
     bool layout_inputs(size_t &cursor) {
@@ -2426,11 +2730,17 @@ struct ModeBNativeBatchRole {
                 run_epoch = run_epoch || epoch_io->is_interior[k] != 0;
             }
         }
+        if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+            /* The existing row kernel also handles a mixed current-only sum;
+             * Scalar rows MUST have is_interior==0 and do not run after_iter. */
+            if(foreign.rows) {run_epoch = true;}
+        }
         constexpr size_t cap = ModeBDeviceEvalPool::kRetainPinCapBytes;
         if(!(append(cursor, active_offset, rows->size(), sizeof(ActiveData), cap)
             && append(cursor, row_offset, rows->size(), sizeof(ModeBNativePairRow), cap)
             && append(cursor, ids_offset, staged_ids->size(), sizeof(int), cap)
             && append(cursor, drift_offset, drift_ids->size(), sizeof(int), cap))) {return false;}
+        if(!layout_foreign(cursor) || !layout_owner_pack(cursor)) {return false;}
         if(!run_epoch) {return true;}
         return append(cursor, epoch_pidx, rows->size(), sizeof(int), cap)
             && append(cursor, epoch_cslot, rows->size(), sizeof(int), cap)
@@ -2444,6 +2754,10 @@ struct ModeBNativeBatchRole {
         constexpr size_t cap = ModeBDeviceEvalPool::kRetainPinCapBytes;
         if(!append(cursor, accum_offset, rows->size(), sizeof(AccumData), cap) ||
            !append(cursor, status_offset, 1u, sizeof(ModeBNativeBatchStatus), cap)) {return false;}
+        if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+            if(owner_pack.rows && !append(cursor, owner_output_offset, owner_entry_count,
+                    sizeof(typename ModeBForeignOwnerHost<Spec>::Packed), cap)) {return false;}
+        }
         if(!run_epoch) {return true;}
         return append(cursor, epoch_radii, rows->size(), sizeof(double), cap)
             && append(cursor, epoch_scratch, rows->size(), sizeof(IterScratch), cap)
@@ -2453,7 +2767,7 @@ struct ModeBNativeBatchRole {
     }
 
     bool layout_scratch(size_t &cursor) {
-        if(count() == 0 || row_serial || run_epoch) {return true;}
+        if(count() == 0 || row_serial || run_epoch || owner_entry_rows == count()) {return true;}
         return append(cursor, scratch_offset, rows->size(), 32u * sizeof(AccumData),
                       ModeBDeviceEvalPool::kRetainCapBytes);
     }
@@ -2465,7 +2779,36 @@ struct ModeBNativeBatchRole {
         memcpy(base + row_offset, rows->data(), rows->size() * sizeof(ModeBNativePairRow));
         if(!staged_ids->empty()) {memcpy(base + ids_offset, staged_ids->data(), staged_ids->size() * sizeof(int));}
         if(!drift_ids->empty()) {memcpy(base + drift_offset, drift_ids->data(), drift_ids->size() * sizeof(int));}
-        if(edge_count == 0) {
+        if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+            if(foreign.rows) {
+                if(!foreign.entries->empty()) {
+                    memcpy(base + foreign_entries_offset, foreign.entries->data(),
+                           foreign.entries->size() * sizeof(typename Spec::ModeBCacheEntry));
+                    memcpy(base + foreign_indices_offset, foreign.owner_indices->data(),
+                           foreign.owner_indices->size() * sizeof(int));
+                }
+                if(!foreign.scalar_accums->empty()) {memcpy(base + foreign_scalars_offset, foreign.scalar_accums->data(),
+                                                         foreign.scalar_accums->size() * sizeof(AccumData));}
+                if(!foreign.runs->empty()) {memcpy(base + foreign_runs_offset, foreign.runs->data(),
+                                                foreign.runs->size() * sizeof(ModeBForeignDensityRun));}
+                memcpy(base + foreign_rows_offset, foreign.rows->data(),
+                       foreign.rows->size() * sizeof(ModeBForeignDensityRow));
+            }
+        }
+        if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+            if(owner_pack.rows) {
+                memcpy(base + owner_plan_offset, owner_pack.rows->data(),
+                       owner_pack.rows->size() * sizeof(ModeBForeignOwnerPackRow));
+                AccumData zero;
+                Spec::zero_accum(zero);
+                for(size_t k = 0; k < rows->size(); ++k) {
+                    if((*owner_pack.rows)[k].output_offset >= 0) {
+                        memcpy(base + accum_offset + k * sizeof(AccumData), &zero, sizeof(zero));
+                    }
+                }
+            }
+        }
+        if(!has_numerical_work()) {
             AccumData zero;
             Spec::zero_accum(zero);
             for(size_t row = 0; row < rows->size(); ++row) {
@@ -2496,7 +2839,7 @@ struct ModeBNativeBatchRole {
     void enqueue(const typename Spec::DeviceContext &ctx, const typename Spec::CallScalars &cs,
                   unsigned int type_mask, mode_b_radius_policy_t radius_policy, double jscale,
                   ModeBNativeBatchArena &arena) const {
-        if(count() == 0 || edge_count == 0) {return;}
+        if(!has_numerical_work()) {return;}
         if(!arena.queued) {
             gizmo_fatal_hard_exit_reviewed(7791, "native Mode B evaluation preceded input submission",
                                            __FILE__, __LINE__, __FUNCTION__);
@@ -2522,6 +2865,28 @@ struct ModeBNativeBatchRole {
             native.search_mode = Spec::search_mode;
             native.radius_policy = radius_policy;
             native.jscale = jscale;
+            ModeBForeignOwnerDevice<Spec> owner_view;
+            if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+                if(owner_pack.rows) {
+                    owner_view.rows = reinterpret_cast<const ModeBForeignOwnerPackRow*>(base + owner_plan_offset);
+                    owner_view.output = reinterpret_cast<typename ModeBForeignOwnerHost<Spec>::Packed*>(base + owner_output_offset);
+                    if(owner_entry_count) {
+                        launch_modeb_foreign_owner_pack_kernel<Spec>(Kokkos::DefaultExecutionSpace(), ctx,
+                                                                    native, owner_view, count(), owner_pack_width);
+                    }
+                    if(owner_entry_rows == count()) {return;} /* pack INSTEAD of pair */
+                }
+            }
+            ModeBForeignDensityDevice<Spec> foreign_view;
+            if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+                if(foreign.rows) {
+                    foreign_view.entries = reinterpret_cast<const typename Spec::ModeBCacheEntry*>(base + foreign_entries_offset);
+                    foreign_view.scalar_accums = reinterpret_cast<const AccumData*>(base + foreign_scalars_offset);
+                    foreign_view.owner_indices = reinterpret_cast<const int*>(base + foreign_indices_offset);
+                    foreign_view.runs = reinterpret_cast<const ModeBForeignDensityRun*>(base + foreign_runs_offset);
+                    foreign_view.rows = reinterpret_cast<const ModeBForeignDensityRow*>(base + foreign_rows_offset);
+                }
+            }
             if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
                 if(run_epoch) {
                     launch_modeb_pair_eval_local_epoch_kernel<Spec, typename Spec::DeviceContext, true>(
@@ -2539,7 +2904,7 @@ struct ModeBNativeBatchRole {
                         reinterpret_cast<unsigned char*>(base + epoch_done),
                         reinterpret_cast<unsigned long long*>(base + epoch_stop),
                         epoch_io->iter_index, epoch_io->this_task, epoch_io->ti_current,
-                        epoch_io->envelope_mode, epoch_io->check_pos, native);
+                        epoch_io->envelope_mode, epoch_io->check_pos, native, foreign_view);
                     return;
                 }
             }
@@ -2547,7 +2912,7 @@ struct ModeBNativeBatchRole {
             launch_modeb_pair_eval_kernel<Spec, typename Spec::DeviceContext, false, true>(
                 Kokkos::DefaultExecutionSpace(), ctx, reinterpret_cast<const ActiveData*>(base + active_offset),
                 nullptr, nullptr, reinterpret_cast<AccumData*>(base + accum_offset), scratch,
-                nullptr, 0u, count(), cs, native);
+                nullptr, 0u, count(), cs, native, owner_view);
         } catch(...) {
             gizmo_fatal_hard_exit_reviewed(7791, "native Mode B evaluation failed after submission",
                                            __FILE__, __LINE__, __FUNCTION__);
@@ -2573,6 +2938,12 @@ struct ModeBNativeBatchRole {
             host_walk_shadow_mark_dirty_epoch();
         }
         memcpy(out, base + accum_offset, rows->size() * sizeof(AccumData));
+        if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+            if(owner_pack.rows && owner_entry_count) {
+                memcpy(owner_pack.output, base + owner_output_offset,
+                       owner_entry_count * sizeof(typename ModeBForeignOwnerHost<Spec>::Packed));
+            }
+        }
         if(run_epoch) {
             memcpy(epoch_io->radii, base + epoch_radii, rows->size() * sizeof(double));
             memcpy(epoch_io->scratch, base + epoch_scratch, rows->size() * sizeof(IterScratch));
@@ -2606,7 +2977,7 @@ static bool mode_b_native_evaluate_roles(
        peer.count() > INT_MAX - self.count()) {return false;}
     size_t cursor = 0;
     if(!peer.layout_inputs(cursor) || !self.layout_inputs(cursor)) {return false;}
-    if(peer.edge_count == 0 && self.edge_count == 0) {
+    if(!peer.has_numerical_work() && !self.has_numerical_work()) {
         for(int row = 0; row < peer.count(); ++row) {Spec::zero_accum(peer_out[row]);}
         for(int row = 0; row < self.count(); ++row) {Spec::zero_accum(self_out[row]);}
         for(auto *role : {&peer, &self}) {
@@ -5080,6 +5451,56 @@ void nlr_mode_b_sym_step_cache_release(void)
     if(!g_nlr_mode_b_remote_ws.in_use) {g_nlr_mode_b_remote_ws.release();}
 }
 
+/* Keep the stock true-h chunks intact. Full-envelope-only nodes fill spare
+ * slots, then additional chunks whose scalar answer is explicitly zero. Thus
+ * each entry/scalar alternative covers the same CURRENT numerical subset,
+ * including mixed replies, while all Entry chunks cover the whole envelope. */
+template <typename ActiveData>
+static void mode_b_append_entry_queries(
+    const NlrModeBEntryQueryEnvelope<ActiveData> &prototype,
+    const int *full_nodes, int count, const double pos[3],
+    std::vector<NlrModeBEntryQueryEnvelope<ActiveData>> &out)
+{
+    std::vector<int> current, extra;
+    current.reserve((size_t)count);
+    extra.reserve((size_t)count);
+    for(int k = 0; k < count; ++k) {
+        (mode_b_oneway_node_overlaps_query(pos, (double)prototype.active.h_search, full_nodes[k])
+            ? current : extra).push_back(full_nodes[k]);
+    }
+    const size_t first = out.size();
+    for(size_t begin = 0; begin < current.size(); begin += NODELISTLENGTH) {
+        auto query = prototype;
+        /* Chunk membership differs from the older pruned peer-cache key. Do
+         * not reuse that key without a matching full-envelope certificate. */
+        query.cache_slot = -1;
+        query.n_nodes = (int)std::min((size_t)NODELISTLENGTH, current.size() - begin);
+        query.full_n_nodes = query.n_nodes;
+        for(int k = 0; k < NODELISTLENGTH; ++k) {
+            query.NodeList[k] = query.full_nodes[k] = k < query.n_nodes ? current[begin + (size_t)k] : -1;
+        }
+        out.push_back(query);
+    }
+    size_t next = 0;
+    if(out.size() > first) {
+        auto &last = out.back();
+        while(last.full_n_nodes < NODELISTLENGTH && next < extra.size()) {
+            last.full_nodes[last.full_n_nodes++] = extra[next++];
+        }
+    }
+    while(next < extra.size()) {
+        auto query = prototype;
+        query.cache_slot = -1;
+        query.n_nodes = 0; /* ZERO scalar answer, never a root-walk request. */
+        query.full_n_nodes = 0;
+        for(int k = 0; k < NODELISTLENGTH; ++k) {query.NodeList[k] = query.full_nodes[k] = -1;}
+        while(query.full_n_nodes < NODELISTLENGTH && next < extra.size()) {
+            query.full_nodes[query.full_n_nodes++] = extra[next++];
+        }
+        out.push_back(query);
+    }
+}
+
 template <typename Spec>
 static void mode_b_remote_evaluate_into_buffer(
     const neighbor_loop_args& args,
@@ -6647,8 +7068,10 @@ nlr_external_csr_has_valid_device_backing(const nlr_external_csr *ec)
 {
     if(!ec || !ec->device) {return false;}
     const gpu_neighbor_list_t *dev = ec->device;
-    return (dev->num_active == ec->num_active &&
-            dev->total_pairs == ec->total_pairs &&
+    const bool count_valid = dev->host_count_ready
+        ? dev->total_pairs >= 0 && dev->total_pairs == ec->total_pairs
+        : gpu_ngb_resident_count_valid(dev);
+    return (dev->num_active == ec->num_active && count_valid &&
             dev->offsets != nullptr &&
             dev->d_active != nullptr &&
             (dev->total_pairs == 0 || dev->neighbors != nullptr));
@@ -6685,6 +7108,9 @@ nlr_external_csr_mismatch(const nlr_external_csr *ec, const int *rows, int n,
             *code = 7313; return "built against another ghost import";
         }
         return nullptr;
+    }
+    if(ec->device && !ec->device->host_count_ready) {
+        *code = 7304; return "device count requires explicit host materialization";
     }
     if(!ec->active_indices || (n > 0 && !rows))        {*code = 7302; return "null active_indices";}
     if(!ec->query_radii)                              {*code = 7302; return "null query_radii";}
@@ -7036,6 +7462,22 @@ static inline void nlr_stream_copy_hbm(void *dst, const void *src, size_t nbytes
     }
 }
 
+/* Routine corridor teardown owns only the Mode-A mirror. Mode-B owners retain
+ * bounded capacity after their row leases end; pressure trim and shutdown still
+ * reclaim those buffers through the full idle-trim entry point below. */
+static int nlr_mode_a_hbm_mirror_only_trim_if_idle()
+{
+    if(g_nlr_hbm_mirror_in_use > 0) {return 0;}
+    if(g_nlr_hbm_mirror_c == nullptr && g_nlr_hbm_mirror_p == nullptr) {return 0;}
+    Kokkos::fence("nlr_mode_a_hbm_mirror_trim");
+    if(g_nlr_hbm_mirror_c != nullptr) {gizmo_gpu_free_device(g_nlr_hbm_mirror_c); g_nlr_hbm_mirror_c = nullptr;}
+    if(g_nlr_hbm_mirror_p != nullptr) {gizmo_gpu_free_device(g_nlr_hbm_mirror_p); g_nlr_hbm_mirror_p = nullptr;}
+    g_nlr_hbm_mirror_cap_p = 0;
+    g_nlr_hbm_mirror_cap_c = 0;
+    g_nlr_hbm_mirror_meta  = NlrHbmMirrorMeta{};
+    return 1;
+}
+
 extern "C" int nlr_mode_a_hbm_mirror_trim_if_idle(void)
 {
     int trimmed = g_mode_b_eval_pool.trim_if_idle();
@@ -7048,20 +7490,13 @@ extern "C" int nlr_mode_a_hbm_mirror_trim_if_idle(void)
 #endif
 #endif
 #endif
-    if(g_nlr_hbm_mirror_in_use > 0) {return trimmed;}
-    if(g_nlr_hbm_mirror_c == nullptr && g_nlr_hbm_mirror_p == nullptr) {return trimmed;}
-    Kokkos::fence("nlr_mode_a_hbm_mirror_trim");
-    if(g_nlr_hbm_mirror_c != nullptr) {gizmo_gpu_free_device(g_nlr_hbm_mirror_c); g_nlr_hbm_mirror_c = nullptr;}
-    if(g_nlr_hbm_mirror_p != nullptr) {gizmo_gpu_free_device(g_nlr_hbm_mirror_p); g_nlr_hbm_mirror_p = nullptr;}
-    g_nlr_hbm_mirror_cap_p = 0;
-    g_nlr_hbm_mirror_cap_c = 0;
-    g_nlr_hbm_mirror_meta  = NlrHbmMirrorMeta{};
-    return 1;
+    trimmed |= nlr_mode_a_hbm_mirror_only_trim_if_idle();
+    return trimmed;
 }
 
 void nlr_mode_a_hbm_mirror_release(void)
 {
-    (void) nlr_mode_a_hbm_mirror_trim_if_idle();
+    (void) nlr_mode_a_hbm_mirror_only_trim_if_idle();
 }
 
 #if defined(KOKKOS_ENABLE_HIP)
@@ -7223,12 +7658,28 @@ struct NlrModeATeamPairKernel {
      * carries it without reaching for a global. */
     typename Spec::CallScalars cs;
     struct GxMotionTargetSet   motion_targets;   /* for a loop that writes neighbour motion */
+    const int    *stage_ids = nullptr;
+    const double *stage_radii = nullptr;
 
     KOKKOS_INLINE_FUNCTION void operator()(const TeamMember& team) const {
         const int i   = team.league_rank();
         const int out_idx = (active_set != nullptr) ? active_set[i] : i;
         const int row = (active_set != nullptr) ? csr_lookup[out_idx]
                                                 : chunk_base + i;
+        if constexpr (nlr_spec_mode_a_stage_pair_inputs_stable_v<Spec>) {
+            if(stage_ids != nullptr) {
+                Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                    if constexpr (nlr_spec_has_load_active_into_v<Spec>) {
+                        Spec::load_active_into(d_actives[i], ctx, row, stage_ids[row], stage_radii[row], cs);
+                    } else {
+                        d_actives[i] = Spec::load_active(ctx, row, stage_ids[row], stage_radii[row], cs);
+                    }
+                });
+                /* Publish the existing row buffer before any pair read. There is
+                 * no additional scratch capacity or per-row allocation. */
+                team.team_barrier();
+            }
+        }
         const ActiveData& a = d_actives[i];
         const int64_t start = offsets[row], end = offsets[row + 1];
 
@@ -7294,26 +7745,50 @@ static constexpr int nlr_mode_a_warp_lanes     = NLR_TEAM_WIDTH_SYMMETRIC;
 static_assert(NLR_TEAM_WIDTH_ONEWAY <= nlr_mode_a_team_max_lanes && NLR_TEAM_WIDTH_FAT_ACCUM <= nlr_mode_a_team_max_lanes &&
               NLR_TEAM_WIDTH_LOWDIM <= nlr_mode_a_team_max_lanes, "a Mode-A team width exceeds the declared launch bound");
 template <typename F> static inline int nlr_mode_a_team_size_max(const F& f) {return gizmo_gpu_bounded_team_size_max<nlr_mode_a_team_max_lanes>(f);}
-template <typename F> static inline void nlr_mode_a_team_launch(const char *tag, int league, int width, F&& f)
-    {gizmo_gpu_bounded_team_kernel_launch<nlr_mode_a_team_max_lanes>(tag, league, width, std::forward<F>(f));}
+template <typename F> static inline void nlr_mode_a_team_launch(const char *tag, int league, int width, F&& f, bool defer_fence = false)
+{
+    if(defer_fence) {
+        Kokkos::TeamPolicy<Kokkos::LaunchBounds<nlr_mode_a_team_max_lanes, 1>> policy(league, width, 1);
+        Kokkos::parallel_for(tag, policy, std::forward<F>(f));
+        gizmo_gpu_check_launch_error(tag, league);
+    } else {gizmo_gpu_bounded_team_kernel_launch<nlr_mode_a_team_max_lanes>(tag, league, width, std::forward<F>(f));}
+}
 using NlrModeAPackedTeamPolicy = Kokkos::TeamPolicy<Kokkos::LaunchBounds<nlr_mode_a_team_max_lanes, 1>>;
 template <typename F> static inline int nlr_mode_a_packed_vec_size_max(const F& f, int vec_len)
     {return gizmo_gpu_bounded_team_vec_size_max<nlr_mode_a_team_max_lanes>(f, vec_len);}
-template <typename F> static inline void nlr_mode_a_packed_vec_launch(const char *tag, int league, int team_size, int vec_len, F&& f)
-    {gizmo_gpu_bounded_team_vec_kernel_launch<nlr_mode_a_team_max_lanes>(tag, league, team_size, vec_len, std::forward<F>(f));}
+template <typename F> static inline void nlr_mode_a_packed_vec_launch(const char *tag, int league, int team_size, int vec_len, F&& f, bool defer_fence = false)
+{
+    if(defer_fence) {
+        NlrModeAPackedTeamPolicy policy(league, team_size, vec_len);
+        Kokkos::parallel_for(tag, policy, std::forward<F>(f));
+        gizmo_gpu_check_launch_error(tag, league);
+    } else {gizmo_gpu_bounded_team_vec_kernel_launch<nlr_mode_a_team_max_lanes>(tag, league, team_size, vec_len, std::forward<F>(f));}
+}
 #else
 /* CUDA (32-lane warps): keep unbounded TeamPolicy (no artificial LaunchBounds cap that could
  * force register spills) while packing rows_per_wg = 32 / team_width independent rows per warp
  * whenever team_width < 32 (e.g. team_width = 16 for fat-accum GradientsSpec, 8 for LOWDIM). */
 static constexpr int nlr_mode_a_warp_lanes = 32;
 template <typename F> static inline int nlr_mode_a_team_size_max(const F& f) {return gizmo_gpu_team_size_max(f);}
-template <typename F> static inline void nlr_mode_a_team_launch(const char *tag, int league, int width, F&& f)
-    {gizmo_gpu_team_kernel_launch(tag, league, width, std::forward<F>(f));}
+template <typename F> static inline void nlr_mode_a_team_launch(const char *tag, int league, int width, F&& f, bool defer_fence = false)
+{
+    if(defer_fence) {
+        Kokkos::TeamPolicy<> policy(league, width, 1);
+        Kokkos::parallel_for(tag, policy, std::forward<F>(f));
+        gizmo_gpu_check_launch_error(tag, league);
+    } else {gizmo_gpu_team_kernel_launch(tag, league, width, std::forward<F>(f));}
+}
 using NlrModeAPackedTeamPolicy = Kokkos::TeamPolicy<>;
 template <typename F> static inline int nlr_mode_a_packed_vec_size_max(const F& f, int vec_len)
     {return gizmo_gpu_team_vec_size_max(f, vec_len);}
-template <typename F> static inline void nlr_mode_a_packed_vec_launch(const char *tag, int league, int team_size, int vec_len, F&& f)
-    {gizmo_gpu_team_vec_kernel_launch(tag, league, team_size, vec_len, std::forward<F>(f));}
+template <typename F> static inline void nlr_mode_a_packed_vec_launch(const char *tag, int league, int team_size, int vec_len, F&& f, bool defer_fence = false)
+{
+    if(defer_fence) {
+        NlrModeAPackedTeamPolicy policy(league, team_size, vec_len);
+        Kokkos::parallel_for(tag, policy, std::forward<F>(f));
+        gizmo_gpu_check_launch_error(tag, league);
+    } else {gizmo_gpu_team_vec_kernel_launch(tag, league, team_size, vec_len, std::forward<F>(f));}
+}
 #endif
 
 /* Multi-row warp/wavefront-packed Mode-A pair kernel (64-lane wavefronts on HIP,
@@ -7342,9 +7817,31 @@ struct NlrModeAPackedTeamPairKernel {
     int            rows_per_wg;
     typename Spec::CallScalars cs;
     struct GxMotionTargetSet   motion_targets;
+    const int    *stage_ids = nullptr;
+    const double *stage_radii = nullptr;
 
     KOKKOS_INLINE_FUNCTION void operator()(const TeamMember& team) const {
         const int base_i = team.league_rank() * rows_per_wg;
+        if constexpr (nlr_spec_mode_a_stage_pair_inputs_stable_v<Spec>) {
+            if(stage_ids != nullptr) {
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, rows_per_wg), [&](int r) {
+                    const int i = base_i + r;
+                    if(i < n_items) {
+                        const int out_idx = (active_set != nullptr) ? active_set[i] : i;
+                        const int row = (active_set != nullptr) ? csr_lookup[out_idx] : chunk_base + i;
+                        Kokkos::single(Kokkos::PerThread(team), [&]() {
+                            if constexpr (nlr_spec_has_load_active_into_v<Spec>) {
+                                Spec::load_active_into(d_actives[i], ctx, row, stage_ids[row], stage_radii[row], cs);
+                            } else {
+                                d_actives[i] = Spec::load_active(ctx, row, stage_ids[row], stage_radii[row], cs);
+                            }
+                        });
+                    }
+                });
+                /* Tail rows also participate before any lane starts pairing. */
+                team.team_barrier();
+            }
+        }
         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, rows_per_wg), [&](int r) {
             const int i = base_i + r;
             if(i >= n_items) {return;}
@@ -7410,6 +7907,7 @@ static int nlr_mode_a_packed_rows_per_wg(const NlrModeAPackedTeamPairKernel<Spec
 
 #if defined(KOKKOS_ENABLE_HIP)
 constexpr int nlr_edge_wave = 64;
+constexpr int64_t nlr_edge_min_edges = 256;
 constexpr size_t nlr_edge_partial_cap = 45 * 1024 * 1024;
 /* Each team launches one wave. For larger accumulators (>280 B, e.g. M13
  * 648 B HydroForceSpec and TransportGradientsSpec), LaunchBounds<64, 1>
@@ -7567,7 +8065,6 @@ static bool nlr_mode_a_launch_edge_packed(const DeviceCtx &ctx, const typename S
 {
     if(fence_deferred_out) {*fence_deferred_out = false;}
     using AccumData = typename Spec::AccumData;
-    constexpr int64_t nlr_edge_min_edges = 256;
     if(rows < 1 || edges < nlr_edge_min_edges) {return false;}
     if(Kokkos::HIP::hip_device_prop().warpSize != nlr_edge_wave) {return false;}
     const int max_slice_waves = (int)(nlr_edge_partial_cap / sizeof(AccumData));
@@ -7658,7 +8155,7 @@ static bool nlr_mode_a_launch_edge_packed(const DeviceCtx &ctx, const typename S
 #endif
 #else
 template <typename F> static inline int nlr_mode_a_team_size_max(const F& f) {return gizmo_gpu_team_size_max(f);}
-template <typename F> static inline void nlr_mode_a_team_launch(const char *tag, int league, int width, F&& f)
+template <typename F> static inline void nlr_mode_a_team_launch(const char *tag, int league, int width, F&& f, bool = false)
     {gizmo_gpu_team_kernel_launch(tag, league, width, std::forward<F>(f));}
 #endif
 
@@ -8387,7 +8884,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
         if(!probe_exc) {
             try {
                 TeamKernel probe{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, 0, cs};
-                team_width = nlr_mode_a_team_width<Spec>(probe, N, gnl.total_pairs);
+                team_width = nlr_mode_a_team_width<Spec>(probe, N, gnl.host_count_ready ? gnl.total_pairs : -1);
             } catch(const std::exception &) {
                 probe_exc = 1;
                 gizmo_request_controlled_stop(7711, "run_mode_a: team_width occupancy query failed",
@@ -8398,13 +8895,27 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
 
     for(int c0 = 0; !probe_exc && c0 < N; c0 += K) {
         const int n = (N - c0 < K) ? (N - c0) : K;
+        bool fuse_stage_pair = nlr_spec_mode_a_stage_pair_inputs_stable_v<Spec>
+            && use_device_writeback && gnl_borrowed && !gizmo_gpu_memory_is_host_coherent();
+#if defined(KOKKOS_ENABLE_HIP)
+        if constexpr (nlr_mode_a_edge_pack_v<Spec>) {
+            /* Edge waves can span several rows. Keep their separately staged
+             * route whenever the existing edge admission could succeed, without
+             * adding a host count/offset projection merely to select fusion. */
+            if(Kokkos::HIP::hip_device_prop().warpSize == nlr_edge_wave
+               && gnl.host_count_ready
+               && (c0 != 0 || n != N || gnl.total_pairs >= nlr_edge_min_edges)) {
+                fuse_stage_pair = false;
+            }
+        }
+#endif
 
         /* Stage ActiveData for [c0, c0+n) into chunk-local [0,n) asynchronously on
          * the default in-order stream; the pair kernel runs immediately after on the
          * same stream and owns the fence + device error check. Catch Kokkos launch/fence
          * exceptions so cleanup and caller-side collective ghost hooks always execute. */
         int launch_exc = 0;
-        bool edge_fence_pending = false;
+        bool pair_fence_pending = false;
         particle_arena::DevicePhase pair_phase{};
         if constexpr (std::is_same_v<Spec, HydroForceSpec> || std::is_same_v<Spec, GradientsSpec>
 #ifdef MHD_CONSTRAINED_GRADIENT
@@ -8432,13 +8943,21 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
              * tiny-N steps like M13). On large batches (> NLR_STAGE_INPLACE_MAX_N, e.g. 16N CAAR),
              * value-return staging emits coalesced 16-byte global_store_dwordx4 bulk copies
              * instead of uncoalesced 4-byte strided field writes (~1.26 s faster on 16N CAAR). */
-            if constexpr (nlr_spec_has_load_active_into_v<Spec>) {
-                if(n <= NLR_STAGE_INPLACE_MAX_N) {
-                    Kokkos::parallel_for("nlr_stage_active_inplace", n, KOKKOS_LAMBDA(int kk) {
-                        const int aa = c0 + kk;
-                        Spec::load_active_into(d_actives[kk], ctx, aa, d_active_idx[aa],
-                                               radii_uvm[aa], cs);
-                    });
+            if(!fuse_stage_pair) {
+                if constexpr (nlr_spec_has_load_active_into_v<Spec>) {
+                    if(n <= NLR_STAGE_INPLACE_MAX_N) {
+                        Kokkos::parallel_for("nlr_stage_active_inplace", n, KOKKOS_LAMBDA(int kk) {
+                            const int aa = c0 + kk;
+                            Spec::load_active_into(d_actives[kk], ctx, aa, d_active_idx[aa],
+                                                   radii_uvm[aa], cs);
+                        });
+                    } else {
+                        Kokkos::parallel_for("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
+                            const int aa = c0 + kk;
+                            d_actives[kk] = Spec::load_active(ctx, aa, d_active_idx[aa],
+                                                              radii_uvm[aa], cs);
+                        });
+                    }
                 } else {
                     Kokkos::parallel_for("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
                         const int aa = c0 + kk;
@@ -8446,12 +8965,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                                                           radii_uvm[aa], cs);
                     });
                 }
-            } else {
-                Kokkos::parallel_for("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
-                    const int aa = c0 + kk;
-                    d_actives[kk] = Spec::load_active(ctx, aa, d_active_idx[aa],
-                                                      radii_uvm[aa], cs);
-                });
+
             }
 
             /* pair-kernel over [c0, c0+n) — generic over Spec.
@@ -8469,10 +8983,9 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                 bool edge_packed = false;
 #if defined(KOKKOS_ENABLE_HIP)
                 if constexpr (nlr_mode_a_edge_pack_v<Spec>) {
-                    const bool native_hydro_rows = std::is_same_v<Spec, HydroForceSpec>
-                        && use_device_writeback && gnl_borrowed
-                        && !gizmo_gpu_memory_is_host_coherent();
-                    if(!native_hydro_rows && n >= 1 && Kokkos::HIP::hip_device_prop().warpSize == nlr_edge_wave) {
+                    /* Optional host-sized edge packing never requests a
+                     * device-count projection just to choose its assignment. */
+                    if(gnl.host_count_ready && n >= 1 && Kokkos::HIP::hip_device_prop().warpSize == nlr_edge_wave) {
                         int64_t chunk_base_edge = 0;
                         int64_t chunk_edges = gnl.total_pairs;
                         bool bounds_ok = true;
@@ -8501,7 +9014,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                                 && use_device_writeback && gnl_borrowed && !gizmo_gpu_memory_is_host_coherent();
                             edge_packed = nlr_mode_a_launch_edge_packed<Spec>(ctx, d_actives, d_accums,
                                 offsets + c0, neighbors, n, chunk_base_edge, chunk_edges, cs,
-                                edge_defer_fence, &edge_fence_pending);
+                                edge_defer_fence, &pair_fence_pending);
                         }
                     }
                 }
@@ -8513,6 +9026,15 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                      * otherwise reach the capture only through the discarded branch. */
                     const struct GxMotionTargetSet &targets = motion_targets;
                     const int aa = c0 + kk;
+                    if constexpr (nlr_spec_mode_a_stage_pair_inputs_stable_v<Spec>) {
+                        if(fuse_stage_pair) {
+                            if constexpr (nlr_spec_has_load_active_into_v<Spec>) {
+                                Spec::load_active_into(d_actives[kk], ctx, aa, d_active_idx[aa], radii_uvm[aa], cs);
+                            } else {
+                                d_actives[kk] = Spec::load_active(ctx, aa, d_active_idx[aa], radii_uvm[aa], cs);
+                            }
+                        }
+                    }
                     Spec::zero_accum(d_accums[kk]);
                     const ActiveData& a = d_actives[kk];
                     ScatterData s{};                     /* NoScatter for ActiveReduceOnly */
@@ -8531,21 +9053,30 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
                         using PackedKernel = NlrModeAPackedTeamPairKernel<Spec, DeviceCtx>;
                         PackedKernel pfn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, n, 1, cs, motion_targets};
+                        if(fuse_stage_pair) {pfn.stage_ids = d_active_idx; pfn.stage_radii = radii_uvm;}
                         const int rpw = nlr_mode_a_packed_rows_per_wg<Spec, DeviceCtx>(pfn, team_width);
                         if(rpw > 1) {
                             pfn.rows_per_wg = rpw;
                             const int league = (n + rpw - 1) / rpw;
-                            nlr_mode_a_packed_vec_launch(Spec::loop_name, league, rpw, team_width, pfn);
+                            if(fuse_stage_pair) {pair_fence_pending = true;}
+                            nlr_mode_a_packed_vec_launch(Spec::loop_name, league, rpw, team_width, pfn, fuse_stage_pair);
                         } else {
                             TeamKernel fn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, cs, motion_targets};
-                            nlr_mode_a_team_launch(Spec::loop_name, n, team_width, fn);
+                            if(fuse_stage_pair) {fn.stage_ids = d_active_idx; fn.stage_radii = radii_uvm;}
+                            if(fuse_stage_pair) {pair_fence_pending = true;}
+                            nlr_mode_a_team_launch(Spec::loop_name, n, team_width, fn, fuse_stage_pair);
                         }
 #else
                         TeamKernel fn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, cs, motion_targets};
-                        nlr_mode_a_team_launch(Spec::loop_name, n, team_width, fn);
+                        if(fuse_stage_pair) {fn.stage_ids = d_active_idx; fn.stage_radii = radii_uvm;}
+                        nlr_mode_a_team_launch(Spec::loop_name, n, team_width, fn, fuse_stage_pair);
 #endif
                     } else if(!edge_packed) {
-                        gizmo_gpu_kernel_launch(Spec::loop_name, n, flat_kernel);
+                        if(fuse_stage_pair) {
+                            pair_fence_pending = true;
+                            Kokkos::parallel_for(Spec::loop_name, n, flat_kernel);
+                            gizmo_gpu_check_launch_error(Spec::loop_name, n);
+                        } else {gizmo_gpu_kernel_launch(Spec::loop_name, n, flat_kernel);}
                     }
                 } else if(use_device_writeback && gnl_borrowed && !gizmo_gpu_memory_is_host_coherent()) {
                     /* The resident writeback consumes these accumulators on the same
@@ -8561,7 +9092,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
             }
         } catch(const std::exception &) {
             launch_exc = 1;
-            edge_fence_pending = false;
+            pair_fence_pending = false;
             try { Kokkos::fence("run_mode_a_launch_err"); }
             catch(const std::exception &e) {
                 char fmsg[256];
@@ -8571,18 +9102,18 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
             gizmo_request_controlled_stop(7711, "run_mode_a: device staging or pair kernel launch failed",
                                           __FILE__, __LINE__, __FUNCTION__);
         }
-        /* Invariant when edge_fence_pending: no host acquire on pair_phase field groups
+        /* Invariant when pair_fence_pending: no host acquire on pair_phase field groups
          * occurs between device_end(pair_phase) and modea_dev_wb (or the stop fence below). */
         if(pair_phase.p) {particle_arena::device_end(pair_phase);}
         if(launch_exc || gizmo_controlled_stop_local_reason() != NULL) {
-            if(edge_fence_pending) {
-                try { Kokkos::fence("nlr_edge_pack_deferred_stop"); }
+            if(pair_fence_pending) {
+                try { Kokkos::fence("nlr_mode_a_pair_deferred_stop"); }
                 catch(const std::exception &e) {
                     char fmsg[256];
-                    snprintf(fmsg, sizeof(fmsg), "run_mode_a: deferred edge-pack stop fence failed: %s", e.what());
+                    snprintf(fmsg, sizeof(fmsg), "run_mode_a: deferred pair stop fence failed: %s", e.what());
                     gizmo_fatal_hard_exit_reviewed(7711, fmsg, __FILE__, __LINE__, __FUNCTION__);
                 }
-                edge_fence_pending = false;
+                pair_fence_pending = false;
             }
             break;
         }
@@ -8596,13 +9127,13 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                 try {
                     Spec::apply_active_writeback_device(args, d_active_idx + c0, c0, n, d_accums, P_gpu, CellP_gpu);
                     Kokkos::fence("modea_dev_wb");
-                    edge_fence_pending = false;
+                    pair_fence_pending = false;
                     if(gizmo_gpu_check_last_error(Spec::loop_name, n, c0)) {
                         dwb_err = 1;
                     }
                 } catch(const std::exception &) {
                     dwb_err = 1;
-                    edge_fence_pending = false;
+                    pair_fence_pending = false;
                     try { Kokkos::fence("modea_dev_wb_err"); }
                     catch(const std::exception &e) {
                         char fmsg[256];

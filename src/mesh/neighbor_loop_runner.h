@@ -170,6 +170,9 @@
 #include "../system/gpu_particles_arena.h"
 
 #include <cstdint>
+#include <climits>
+#include <cstring>
+#include <cmath>
 #include <vector>
 #include <type_traits>
 #include "../declarations/constants.h"  /* NODELISTLENGTH (NlrQueryEnvelope start-node list) */
@@ -560,6 +563,20 @@ template <typename Spec>
 inline constexpr bool nlr_spec_modeb_allow_self_overlap_v =
     (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly) ||
     nlr_spec_modeb_allow_self_overlap_opt<Spec>::value;
+
+/* Opt in only when loading one active record cannot observe pair-side writes
+ * to another row. Writeback remains a separate ordered phase. */
+template <typename Spec, typename = void>
+struct nlr_spec_mode_a_stage_pair_inputs_stable : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_mode_a_stage_pair_inputs_stable<
+    Spec, std::void_t<decltype(Spec::mode_a_stage_pair_inputs_stable)>>
+    : std::integral_constant<bool, Spec::mode_a_stage_pair_inputs_stable> {};
+
+template <typename Spec>
+inline constexpr bool nlr_spec_mode_a_stage_pair_inputs_stable_v =
+    nlr_spec_mode_a_stage_pair_inputs_stable<Spec>::value;
 
 /* Opt-in Mode-A read-only HBM gas mirror: when true and particle storage is
  * confirmed host-resident on a GPU build (CUDA system memory or confirmed HOST
@@ -2596,6 +2613,181 @@ struct NlrReplyEnvelope {
     int       origin_slot;
     int       origin_rank;
     AccumData accum;
+};
+
+/* The entry-capable wire is uniform across all ranks in an eligible exchange,
+ * including local opt-outs. Keep the stock true-h start nodes in the base:
+ * full-envelope nodes cannot be substituted into a scalar fallback walk. */
+enum class NlrModeBReplyKind : uint32_t { Scalar = 0, Entries = 1 };
+
+template <typename ActiveData>
+struct NlrModeBEntryQueryEnvelope : NlrQueryEnvelope<ActiveData> {
+    uint64_t call_token;
+    uint64_t layout_generation;
+    integertime ti_current;
+    uint64_t reply_capacity_bytes;
+    NlrModeBReplyKind request_kind;
+    double coverage_radius;
+    int full_n_nodes;
+    int full_nodes[NODELISTLENGTH];
+};
+
+/* One capacity-bounded packet per peer. Records follow in query order, then
+ * scalar/entry payloads. All host decoding uses memcpy, not unaligned casts.
+ * Offsets and counts are validated before publishing any row to a device. */
+struct NlrModeBEntryReplyHeader {
+    uint64_t used_bytes;
+    uint64_t call_token;
+    uint64_t layout_generation;
+    integertime ti_current;
+    uint32_t version;
+    uint32_t records;
+    int origin_rank;
+    int owner_rank;
+    uint64_t owner_layout_generation;
+    int owner_num_local;
+};
+
+template <typename Entry>
+struct NlrModeBForeignEntry {
+    Entry value;
+    int owner_index; /* Provenance only; never a local particle index. */
+};
+
+struct NlrModeBEntryReplyRecord {
+    uint64_t payload_offset;
+    double coverage_radius;
+    uint32_t query_ordinal;
+    uint32_t element_count;
+    int origin_slot;
+    NlrModeBReplyKind kind;
+};
+
+/* The caller preallocates decoded[query_count] with the receive/decode budget.
+ * False is a protocol fault: none of decoded may be published or replayed.
+ * This checks the entire packet before any numerical work is enqueued. */
+template <typename ActiveData, typename AccumData, typename Entry>
+bool nlr_mode_b_validate_entry_reply(
+    const void *packet, size_t bytes,
+    const NlrModeBEntryQueryEnvelope<ActiveData> *queries, size_t query_count,
+    int origin_rank, int owner_rank, NlrModeBEntryReplyRecord *decoded)
+{
+    static_assert(std::is_trivially_copyable_v<Entry> && std::is_trivially_copyable_v<AccumData>,
+                  "entry wire payloads must be trivially copyable");
+    if(!packet || bytes < sizeof(NlrModeBEntryReplyHeader)
+       || (query_count && (!queries || !decoded))) {return false;}
+    NlrModeBEntryReplyHeader header;
+    const auto *data = static_cast<const unsigned char *>(packet);
+    std::memcpy(&header, data, sizeof(header));
+    if(header.version != 1 || header.used_bytes != bytes || header.records != query_count
+       || header.origin_rank != origin_rank || header.owner_rank != owner_rank
+       || query_count > (bytes - sizeof(header)) / sizeof(NlrModeBEntryReplyRecord)) {return false;}
+    size_t cursor = sizeof(header) + query_count * sizeof(NlrModeBEntryReplyRecord);
+    for(size_t qi = 0; qi < query_count; ++qi) {
+        const auto &query = queries[qi];
+        if(query.origin_rank != origin_rank || query.call_token != header.call_token
+           || query.layout_generation != header.layout_generation
+           || query.ti_current != header.ti_current
+           || (query.request_kind != NlrModeBReplyKind::Scalar
+               && query.request_kind != NlrModeBReplyKind::Entries)) {return false;}
+        NlrModeBEntryReplyRecord record;
+        std::memcpy(&record, data + sizeof(header) + qi * sizeof(record), sizeof(record));
+        if(record.query_ordinal != qi || record.origin_slot != query.origin_slot) {return false;}
+        size_t stride, alignment;
+        if(record.kind == NlrModeBReplyKind::Scalar) {
+            if(record.element_count != 1 || record.coverage_radius != 0.0) {return false;}
+            stride = sizeof(AccumData); alignment = alignof(AccumData);
+        } else if(record.kind == NlrModeBReplyKind::Entries) {
+            if(query.request_kind != NlrModeBReplyKind::Entries || query.full_n_nodes <= 0
+               || query.full_n_nodes > NODELISTLENGTH
+               || header.owner_num_local < 0 || header.owner_layout_generation == 0
+               || record.element_count > (uint32_t)INT_MAX
+               || !(record.coverage_radius > 0.0) || !std::isfinite(record.coverage_radius)
+               || record.coverage_radius != query.coverage_radius) {return false;}
+            stride = sizeof(Entry); alignment = alignof(Entry);
+        } else {return false;}
+        const size_t before_payload = cursor;
+        const size_t padding = (alignment - cursor % alignment) % alignment;
+        if(padding > bytes - cursor) {return false;}
+        cursor += padding;
+        if(record.payload_offset != cursor || record.element_count > (bytes - cursor) / stride) {return false;}
+        cursor += (size_t)record.element_count * stride;
+        if(query.reply_capacity_bytes < sizeof(record)
+           || cursor - before_payload > query.reply_capacity_bytes - sizeof(record)) {return false;}
+        decoded[qi] = record;
+    }
+    return cursor == bytes;
+}
+
+/* Payload storage belongs to the admitted peer window. This builder never
+ * allocates or initializes unused capacity. The owner must prove append sizes
+ * before enqueue; a later refusal is a protocol fault, not numerical replay. */
+template <typename AccumData, typename WireEntry>
+class NlrModeBEntryReplyBuilder {
+    static_assert(std::is_trivially_copyable_v<WireEntry> && std::is_trivially_copyable_v<AccumData>,
+                  "entry wire payloads must be trivially copyable");
+    unsigned char *data_ = nullptr;
+    size_t capacity_ = 0, cursor_ = 0;
+    uint32_t written_ = 0;
+    NlrModeBEntryReplyHeader header_{};
+public:
+    bool begin(void *storage, size_t capacity, const NlrModeBEntryReplyHeader &header)
+    {
+        data_ = nullptr;
+        if(!storage || capacity < sizeof(header)
+           || header.version != 1
+           || header.records > (capacity - sizeof(header)) / sizeof(NlrModeBEntryReplyRecord)) {return false;}
+        header_ = header;
+        capacity_ = capacity;
+        cursor_ = sizeof(header) + (size_t)header.records * sizeof(NlrModeBEntryReplyRecord);
+        written_ = 0;
+        data_ = static_cast<unsigned char *>(storage);
+        return true;
+    }
+
+    template <typename ActiveData>
+    bool append(const NlrModeBEntryQueryEnvelope<ActiveData> &query,
+                NlrModeBReplyKind kind, const void *payload, uint32_t count, double coverage)
+    {
+        if(!data_ || written_ >= header_.records || query.origin_rank != header_.origin_rank
+           || query.call_token != header_.call_token || query.ti_current != header_.ti_current
+           || query.layout_generation != header_.layout_generation
+           || (query.request_kind != NlrModeBReplyKind::Scalar
+               && query.request_kind != NlrModeBReplyKind::Entries)) {return false;}
+        size_t stride, alignment;
+        if(kind == NlrModeBReplyKind::Scalar) {
+            if(count != 1 || coverage != 0.0) {return false;}
+            stride = sizeof(AccumData); alignment = alignof(AccumData);
+        } else if(kind == NlrModeBReplyKind::Entries) {
+            if(query.request_kind != NlrModeBReplyKind::Entries || count > (uint32_t)INT_MAX
+               || query.full_n_nodes <= 0 || query.full_n_nodes > NODELISTLENGTH
+               || header_.owner_num_local < 0 || header_.owner_layout_generation == 0
+               || !(coverage > 0.0) || !std::isfinite(coverage)
+               || coverage != query.coverage_radius) {return false;}
+            stride = sizeof(WireEntry); alignment = alignof(WireEntry);
+        } else {return false;}
+        const size_t padding = (alignment - cursor_ % alignment) % alignment;
+        if(padding > capacity_ - cursor_) {return false;}
+        const size_t offset = cursor_ + padding;
+        if(count > (capacity_ - offset) / stride || (count && !payload)) {return false;}
+        const size_t bytes = (size_t)count * stride;
+        if(query.reply_capacity_bytes < sizeof(NlrModeBEntryReplyRecord)
+           || padding + bytes > query.reply_capacity_bytes - sizeof(NlrModeBEntryReplyRecord)) {return false;}
+        const NlrModeBEntryReplyRecord record{offset, coverage, written_, count, query.origin_slot, kind};
+        if(bytes) {std::memcpy(data_ + offset, payload, bytes);}
+        std::memcpy(data_ + sizeof(header_) + (size_t)written_ * sizeof(record), &record, sizeof(record));
+        cursor_ = offset + bytes;
+        ++written_;
+        return true;
+    }
+
+    size_t finish()
+    {
+        if(!data_ || written_ != header_.records) {return 0;}
+        header_.used_bytes = cursor_;
+        std::memcpy(data_, &header_, sizeof(header_));
+        return cursor_;
+    }
 };
 
 

@@ -1427,6 +1427,14 @@ struct DensitySpec {
 #ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
     using ModeBCacheEntry = DensityHbmGasMirror;
 
+    /* Structural opt-in: cached neighbor_index is owner-local provenance ONLY,
+     * never an index for local P/CellP reads. pack/load snapshot every pair input;
+     * pair evaluation is read-only NoScatter and after_iter changes only the
+     * active's own state under the independent local-epoch/coverage contract.
+     * Specs without this capability (including excluded mirror configs) default
+     * to false; any Spec meeting the same contract may opt in. */
+    static constexpr bool mode_b_foreign_entries_readonly = true;
+
     KOKKOS_INLINE_FUNCTION
     static void pack_mode_b_cache_entry(const DeviceContext& ctx, int j, ModeBCacheEntry& entry)
     {
