@@ -293,6 +293,7 @@ static double g_phase_dur_ms[ML_IDLE_N_PHASES][ML_PHASE_HIST] = {{0}};
 static int    g_phase_dur_cnt[ML_IDLE_N_PHASES] = {0};
 static double g_phase_cap_ms[ML_IDLE_N_PHASES] = {0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10};
 static int    g_phase_clean_streak[ML_IDLE_N_PHASES] = {0};
+static int    g_phase_overrun_cooldown[ML_IDLE_N_PHASES] = {0};
 static double g_est_fixed_ms = 0.08; /* conservative H2D + holdout/publish overhead */
 static double g_est_step_ms  = 0.04; /* conservative per-Adam-step cost on 16 SMs */
 static int    g_pending_n_steps  = 0;
@@ -414,17 +415,20 @@ static double ml_phase_p10_ms(int phase_id)
 
 static inline double ml_phase_max_cap_ms(int phase_id)
 {
-    /* Strictly CPU/MPI wait phases may scale up to 1.0 ms (0.5 ms per indivisible launch) once
-     * >= 6 measured windows prove sustained idle headroom; DOMAIN runs foreground GPU kernels
-     * so it stays bounded at 0.25 ms; short GPU-adjacent phases stay locked at 0.10 ms. */
+    /* Adaptive ceiling (always further clamped by 0.25 * measured p10 idle duration and halved
+     * immediately on any real window overrun): pure CPU/MPI wait phases may grow up to 4.0 ms
+     * (only when p10 >= 16 ms), DOMAIN up to 2.0 ms (p10 >= 8 ms), TREEBUILD up to 1.0 ms (p10 >= 4 ms). */
     if(phase_id == ML_IDLE_PHASE_TREEWAIT || phase_id == ML_IDLE_PHASE_NLR_WAIT ||
        phase_id == ML_IDLE_PHASE_COOLING || phase_id == ML_IDLE_PHASE_GHOST) {
-        return 1.00;
+        return 4.00;
     }
     if(phase_id == ML_IDLE_PHASE_DOMAIN) {
-        return 0.50;
+        return 2.00;
     }
-    return 0.10;
+    if(phase_id == ML_IDLE_PHASE_TREEBUILD) {
+        return 1.00;
+    }
+    return 0.25;
 }
 
 } /* anonymous namespace */
@@ -577,6 +581,7 @@ void ml_engine_release_device_pools(void)
             g_phase_dur_cnt[p] = 0;
             g_phase_cap_ms[p] = 0.10;
             g_phase_clean_streak[p] = 0;
+            g_phase_overrun_cooldown[p] = 0;
         }
         /* Strict teardown order: destroy Kokkos execution space BEFORE destroying native CUDA/HIP stream. */
         g_bg_stream.destroy();
@@ -771,15 +776,18 @@ void ml_engine_idle_window_end(int phase_id)
 #endif
         const bool had_ours = (g_dag_inflight_gslot >= 0 && g_dag_inflight_phase == phase_id);
         (void)ml_engine_dag_poll();
+        const double max_cap = ml_phase_max_cap_ms(phase_id);
         if(had_ours) {
             const bool still_ours = (g_dag_inflight_gslot >= 0 && g_dag_inflight_phase == phase_id);
             if(still_ours) {
                 g_phase_cap_ms[phase_id] = std::max(0.10, 0.50 * g_phase_cap_ms[phase_id]);
                 g_phase_clean_streak[phase_id] = 0;
+                g_phase_overrun_cooldown[phase_id] = 4;
             } else {
                 g_phase_clean_streak[phase_id]++;
-                const double max_cap = ml_phase_max_cap_ms(phase_id);
-                if(g_phase_dur_cnt[phase_id] >= 3 && max_cap > 0.10 && g_phase_clean_streak[phase_id] >= 2) {
+                if(g_phase_overrun_cooldown[phase_id] > 0) {g_phase_overrun_cooldown[phase_id]--;}
+                if(g_phase_overrun_cooldown[phase_id] == 0 && g_phase_dur_cnt[phase_id] >= 3 &&
+                   max_cap > 0.10 && g_phase_clean_streak[phase_id] >= 2) {
                     const double p10_allow = 0.25 * ml_phase_p10_ms(phase_id);
                     const double grown = std::min(max_cap, std::max(0.25, 2.00 * g_phase_cap_ms[phase_id]));
                     if(p10_allow > g_phase_cap_ms[phase_id]) {
@@ -787,6 +795,15 @@ void ml_engine_idle_window_end(int phase_id)
                     }
                     g_phase_clean_streak[phase_id] = 0;
                 }
+            }
+        } else if(g_phase_overrun_cooldown[phase_id] > 0) {
+            g_phase_overrun_cooldown[phase_id]--;
+        } else if(g_phase_dur_cnt[phase_id] >= 3 && max_cap > 0.10) {
+            /* Warm up phase cap directly from measured p10 idle headroom even when no quantum
+             * launched yet (prevents permanent 0.10/0.25 ms deadlock when measured TRAIN > 0.25 ms). */
+            const double p10_allow = std::min(max_cap, 0.25 * ml_phase_p10_ms(phase_id));
+            if(p10_allow > g_phase_cap_ms[phase_id]) {
+                g_phase_cap_ms[phase_id] = std::min(p10_allow, std::max(0.25, 2.00 * g_phase_cap_ms[phase_id]));
             }
         }
     }
@@ -4434,9 +4451,6 @@ static void ml_dag_finish_inflight_stage(void)
     if(was_schema) {
         if(gpu_ms > 0.0) {
             ml_schema_dag::report_quantum_latency_ms(gs, stage, n_steps_done, gpu_ms);
-            if(phase >= 0 && phase < ML_IDLE_N_PHASES && gpu_ms > g_phase_cap_ms[phase] * 1.25) {
-                g_phase_cap_ms[phase] = std::max(0.10, 0.5 * g_phase_cap_ms[phase]);
-            }
         }
         (void)ml_schema_dag::poll_inflight(true);
         return;
