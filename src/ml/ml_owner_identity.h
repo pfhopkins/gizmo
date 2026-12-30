@@ -8,11 +8,22 @@
 #ifdef ML_NEURAL_POTENTIAL
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 namespace ml_owner {
 using Handle = std::uint64_t; // rank-local attachment; zero means absent, never a raw scientific ID
 using Ancestry = std::uint64_t; // opaque native history handle, not holdout certification
+// Host index placement and device probing must use this exact same primitive.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr std::uint64_t handle_hash(std::uint64_t value) noexcept
+{
+    value ^= value >> 30; value *= UINT64_C(0xbf58476d1ce4e5b9);
+    value ^= value >> 27; value *= UINT64_C(0x94d049bb133111eb);
+    return value ^ (value >> 31);
+}
 struct Token {
     std::uint64_t incarnation = 0, issuer = 0, serial = 0;
     constexpr bool operator==(const Token &other) const noexcept
@@ -20,14 +31,32 @@ struct Token {
     constexpr bool operator!=(const Token &other) const noexcept { return !(*this == other); }
 };
 struct Record { Token token{}; Ancestry ancestry = 0; };
+// Shared handle-index layout; zero means the requested capacity is unrepresentable.
+std::size_t handle_bucket_count(std::size_t capacity) noexcept;
+struct ProjectionEntry { Handle handle = 0; Token token{}; std::uint64_t version = 0; };
+struct ProjectionPatch { std::uint64_t bucket = 0; ProjectionEntry entry{}; };
+struct ProjectionReceipt {
+    std::uint64_t layout = 0, from = 0, to = 0, count = 0;
+    bool full = false;
+};
+static_assert(std::is_standard_layout<ProjectionEntry>::value, "projection entry layout");
+static_assert(sizeof(ProjectionEntry) == 5 * sizeof(std::uint64_t), "projection entry size");
+static_assert(offsetof(ProjectionEntry, token) == sizeof(Handle), "projection token offset");
+static_assert(offsetof(ProjectionEntry, version) == 4 * sizeof(std::uint64_t), "projection version offset");
+static_assert(sizeof(ProjectionPatch) == 6 * sizeof(std::uint64_t), "projection patch size");
 struct TransferExport { Handle handle = 0; Record record{}; std::uint64_t version = 0; };
 struct TransferImportResult { Handle handle = 0; std::uint64_t version = 0; };
 struct TransferScratch {
     std::size_t *ordinals = nullptr;
     std::size_t ordinal_slots = 0;
+    // Retained for source compatibility; no result staging is used.
     TransferImportResult *results = nullptr;
     std::size_t result_slots = 0;
 };
+struct SemanticBirth { Ancestry ancestry = 0; };
+struct SemanticUpdate { TransferExport owner{}; Ancestry ancestry = 0; };
+struct SemanticResult { Handle handle = 0; Record record{}; std::uint64_t version = 0; };
+struct SemanticScratch { std::size_t *ordinals = nullptr; std::size_t ordinal_slots = 0; };
 struct Scope {
     std::uint64_t incarnation = 0, issuer = 0;
     // Highest previously issued serial, including retired/exported records.
@@ -81,11 +110,35 @@ public:
     // Requested element storage for a fresh reservation, excluding vector
     // headers/allocator bookkeeping. Growth must budget old and new together.
     static bool reservation_bytes(std::size_t capacity, std::size_t &bytes) noexcept;
+    // Actual retained vector extents; reserve peak includes these OLD allocations
+    // and every requested successor allocation, excluding allocator bookkeeping.
+    bool allocated_bytes(std::size_t &bytes) const noexcept;
+    bool reservation_peak_bytes(std::size_t capacity, std::size_t &requested,
+                                std::size_t &peak) const noexcept;
+    std::size_t projection_bucket_count() const noexcept { return handles_.size(); }
+    std::uint64_t projection_layout() const noexcept { return projection_layout_; }
+    std::uint64_t projection_revision() const noexcept { return projection_revision_; }
+    bool projection_full_rebase_required() const noexcept { return projection_full_; }
+    // Native-exclusive read; resolves actual index ordinals, never exposes them.
+    // Failure leaves out unchanged; an empty bucket returns an all-zero payload.
+    bool projection_at(std::size_t bucket, ProjectionEntry &out) const noexcept;
+    // Caller storage is private/prepared and remains immutable through its event.
+    // All failure checks precede writes to patch/receipt/journal. A delta starts
+    // at the previous successful freeze's to; a full rebase starts from zero.
+    Status freeze_projection(ProjectionPatch *patch, std::size_t capacity,
+                             ProjectionReceipt &receipt) noexcept;
+    // Required if a frozen patch is abandoned. Source must stay closed until a
+    // new full image completes; this does not authenticate GPU completion.
+    void require_full_projection() noexcept { projection_full_ = true; }
     // Checked requested scratch storage; allocation and old/new peak accounting
     // belong to the caller's startup/idle reservation lifecycle.
     static bool transfer_scratch_size(std::size_t exports, std::size_t imports,
         std::size_t &ordinal_slots, std::size_t &result_slots,
         std::size_t &ordinal_bytes, std::size_t &result_bytes) noexcept;
+    // Uses only ordinal scratch; all products/sums are checked. No result staging.
+    static bool semantic_scratch_size(std::size_t removals, std::size_t imports,
+        std::size_t updates, std::size_t &ordinal_slots,
+        std::size_t &ordinal_bytes) noexcept;
     // Exclusive, non-suspending native phase only. Inputs are immutable and history
     // references already translated locally; native handoff authority is external.
     // All used buffers must be mutually disjoint and outside this Table's storage.
@@ -96,6 +149,19 @@ public:
         const Record *imports, std::size_t import_count,
         TransferImportResult *outputs, std::size_t output_slots,
         TransferScratch scratch) noexcept;
+    // Same exclusive phase/alias/failure contract as transfer. Removal reasons,
+    // real birth authority and translated opaque histories are producer-owned.
+    // Results are imports, births, updates; no caller callbacks or allocations.
+    // Survivors keep Handle/Token; unchanged ancestry keeps its version. Physical
+    // writes still require independent native epochs and Engine2 write fences.
+    // Fully empty initialized batches return Ready; unchanged update-only batches
+    // validate ranges/claims/output but advance no watermark/journal/revision.
+    Status apply_native_semantics(const TransferExport *removals, std::size_t removal_count,
+        const Record *imports, std::size_t import_count,
+        const SemanticBirth *births, std::size_t birth_count,
+        const SemanticUpdate *updates, std::size_t update_count,
+        SemanticResult *outputs, std::size_t output_slots,
+        SemanticScratch scratch) noexcept;
     Status mint(Ancestry ancestry, Handle &handle, Record &record);
     Status import_owner(Record record, Handle &handle);
     Status export_owner(Handle handle, Record &record) const;
@@ -136,14 +202,26 @@ private:
     struct Entry { Handle handle = 0; Record record{}; std::uint64_t version = 0; bool live = false; };
     std::vector<Entry> entries_;
     std::vector<std::size_t> handles_, tokens_, free_;
+    std::vector<std::size_t> dirty_buckets_;
+    std::vector<std::uint8_t> dirty_flags_;
+    std::size_t dirty_count_ = 0;
+    std::uint64_t projection_layout_ = 0, projection_revision_ = 0, frozen_revision_ = 0;
+    bool projection_full_ = false;
     std::size_t size_ = 0, free_count_ = 0;
     Scope scope_{};
     Handle handle_watermark_ = 0;
     std::uint64_t version_watermark_ = 0;
     bool initialized_ = false;
-    std::size_t find_handle(Handle) const;
+    template<class Result> Status apply_semantic_core(
+        const TransferExport *, std::size_t, const Record *, std::size_t,
+        const SemanticBirth *, std::size_t, const SemanticUpdate *, std::size_t,
+        Result *, std::size_t, SemanticScratch) noexcept;
+    std::size_t find_handle(Handle, std::size_t *bucket = nullptr) const;
     std::size_t find_token(Token) const;
     Status insert(Record, Handle &);
+    Status projection_preflight() const noexcept;
+    void mark_projection(std::size_t bucket) noexcept;
+    void erase_owner(std::size_t entry, std::size_t handle_bucket) noexcept;
     friend class Binding;
 };
 

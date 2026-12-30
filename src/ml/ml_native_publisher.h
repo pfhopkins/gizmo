@@ -1,6 +1,7 @@
 #ifndef GIZMO_ML_NATIVE_PUBLISHER_H
 #define GIZMO_ML_NATIVE_PUBLISHER_H
 
+#include "ml_owner_identity.h"
 #include "ml_state_registry.h"
 
 #ifdef ML_NEURAL_POTENTIAL
@@ -14,6 +15,11 @@ struct Status {
     Operation operation = Operation::Empty;
     uint64_t covered_revoke = 0; // Grow attests this exact preceding own Revoke
     size_t live_owners = 0; // validated occupied lookup count on Grow only
+};
+struct OwnerProjectionStatus {
+    ml_owner::ProjectionReceipt receipt{};
+    uint64_t generation = 0;
+    uint32_t fault = 0, complete = 0;
 };
 
 // Native allocator/layout owner, not an ML sample caller, supplies this read.
@@ -64,6 +70,7 @@ struct Memory {
     size_t host_map_bytes = 0, pending_host_map_bytes = 0;
     size_t retired_host_map_bytes = 0, total_host_map_bytes = 0;
     size_t quarantined_host_map_bytes = 0;
+    size_t projection_patch_bytes = 0; // included in actual pinned allocation totals
 };
 bool reservation_memory(size_t capacity, size_t initial_owners, Memory &) noexcept;
 
@@ -153,6 +160,10 @@ public:
     // host-write exclusion. This does not promise physical-page HBM pinning.
     Code publish();
     Code poll(Status &); // nonblocking, prepared pinned status/event
+    // Prepared immutable delta slot, retained until this separate event completes.
+    // Full rebases belong to explicit resource preparation, never a local-event fallback.
+    Code enqueue_owner_projection();
+    Code poll_owner_projection(OwnerProjectionStatus &);
     Code acquire(ml_state::DeviceExecutionRef, Lease &);
     template<class Exec> Code acquire(const Exec &exec, Lease &lease)
     {return acquire(ml_state::device_execution_ref(exec), lease);}
@@ -198,10 +209,19 @@ public:
     // the native resize's existing foreground fence. Real Engine1 idle gates
     // allocation. May chain only behind this publisher's own Revoke. No imports
     // or new owners are admitted; the accepted capacity changes only on accept.
+    // Genuine full-projection debt also takes this explicit idle resource path
+    // at unchanged capacity. Matching active lookup/patch extents are reused;
+    // Pending then names only the existing projection event, observed through
+    // poll_owner_projection or accept_capacity_growth, with no Grow receipt or
+    // marker rebind. Ordinary delta debt returns NeedsPreparation for the sparse
+    // queue. Current no-growth requests return in O(1) before idle queries.
     Code prepare_capacity_growth(size_t native_target_capacity);
     // Nonblocking completion observation + view swaps at a recovered native
     // boundary. After resize, storage acceptance is still required; unchanged
     // native backing permits capacity-only acceptance. Retains old allocations.
+    // Without a successor, observes an active full-recovery projection if any;
+    // Pending retains source closure and does not grant native write admission.
+    // A storage resize still needs its actual storage-preserving receipt.
     Code accept_capacity_growth();
     // Explicit idle/shutdown-only frees. No frees on accept or failure paths.
     Code reclaim_capacity_storage();
@@ -215,6 +235,7 @@ public:
     Code release();
 private:
     void *impl_ = nullptr;
+    Code publish(uint64_t permit);
     uint64_t generation_ = 0, lease_watermark_ = 0;
     // Issuer highwaters survive failed startup and released storage. A new
     // Table is a new ownership initialization, never a growth/remap operation.
@@ -226,7 +247,6 @@ private:
     Code seal_native_host_permutation(uint64_t expected_revoke);
     Code bind_native_authority(const NativeAuthority &, uint64_t permit);
     Code retain_native_permit(uint64_t permit);
-    Code publish(uint64_t permit);
     Code begin_native_ownership(uint64_t permit);
     Code apply_native_host_operation(uint64_t permit, uint64_t operation);
     bool read_lease(const Lease &, ml_state::DeviceNativeView &) const noexcept;

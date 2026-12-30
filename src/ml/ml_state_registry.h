@@ -266,11 +266,9 @@ bool prepare_restore(const OwnedArrays &arrays, const Members &members,
  * This module never infers them from a managed pointer or requested tokens.
  * The independent control allocation remains alive while any reader is pinned;
  * revoke before mutation, wait for native readers, then replace/free storage. */
-struct DeviceOwnerSlot {
-    ml_owner::Handle handle = 0;
-    ml_owner::Token token{};
-    uint64_t version = 0; // zero is not live; handle zero is an empty hash slot
-};
+// Zero version is not live; zero handle is an empty hash slot. The native
+// Table and device lookup share this payload definition and checked layout.
+using DeviceOwnerSlot = ml_owner::ProjectionEntry;
 // Actual allocator-owner facts, independent for P and CellP. These describe
 // allocation provenance, never preferred placement or physical page residency.
 // Every kind is admissible. Engine 2 must price access conservatively using
@@ -311,11 +309,7 @@ struct DeviceOwnerClaim { ml_owner::Handle handle = 0; ml_owner::Token token{}; 
 GIZMO_ML_STATE_DEVICE_INLINE bool device_token_equal(ml_owner::Token a, ml_owner::Token b)
 { return a.incarnation == b.incarnation && a.issuer == b.issuer && a.serial == b.serial; }
 GIZMO_ML_STATE_DEVICE_INLINE uint64_t device_owner_hash(uint64_t value)
-{
-    value ^= value >> 30; value *= UINT64_C(0xbf58476d1ce4e5b9);
-    value ^= value >> 27; value *= UINT64_C(0x94d049bb133111eb);
-    return value ^ (value >> 31);
-}
+{ return ml_owner::handle_hash(value); }
 GIZMO_ML_STATE_DEVICE_INLINE bool device_native_current(DeviceNativeView view)
 {
     if(!view.control) {return false;}

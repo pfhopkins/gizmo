@@ -31,9 +31,13 @@ using MarkerSpace = Pinned;
 using Markers = Kokkos::View<ml_owner::Handle *, MarkerSpace>;
 using HostHandles = Kokkos::View<ml_owner::Handle *, Kokkos::HostSpace>;
 using HostSeen = Kokkos::View<size_t *, Kokkos::HostSpace>;
+using ProjectionPatch = Kokkos::View<ml_owner::ProjectionPatch *, Pinned>;
 static_assert(sizeof(ml_owner::Handle) == 8);
 static_assert(Kokkos::SpaceAccessibility<Kokkos::HostSpace, MarkerSpace>::accessible);
 static_assert(Kokkos::SpaceAccessibility<Exec, MarkerSpace>::accessible);
+static_assert(sizeof(ml_state::DeviceOwnerSlot) == sizeof(ml_owner::ProjectionEntry));
+static_assert(offsetof(ml_state::DeviceOwnerSlot, token) == offsetof(ml_owner::ProjectionEntry, token));
+static_assert(offsetof(ml_state::DeviceOwnerSlot, version) == offsetof(ml_owner::ProjectionEntry, version));
 constexpr bool host_backend = std::is_same_v<Device, Kokkos::HostSpace>;
 
 bool add(size_t &a, size_t b) noexcept
@@ -41,12 +45,7 @@ bool add(size_t &a, size_t b) noexcept
 bool product(size_t a, size_t b, size_t &out) noexcept
 {if(a && b > size_t(-1)/a) {return false;} out = a*b; return true;}
 size_t lookup_size(size_t count) noexcept
-{
-    if(count > size_t(-1)/2) {return 0;}
-    size_t result = 2;
-    while(result < 2*count) {if(result > size_t(-1)/2) {return 0;} result *= 2;}
-    return result;
-}
+{return ml_owner::handle_bucket_count(count);}
 const Exec *execution(ml_state::DeviceExecutionRef ref) noexcept
 {
     return ref.instance && ref.type == &ml_state::device_execution_type<Exec>
@@ -137,6 +136,12 @@ bool valid_map(const Permutation &map, size_t owned) noexcept
     }
     return true;
 }
+struct ProjectionControl {
+    OwnerProjectionStatus status{};
+    ml_state::DeviceOwnerSlot *lookup = nullptr;
+    size_t buckets = 0, live_owners = 0;
+    uint64_t layout = 0, revision = 0;
+};
 struct Resources {
     Markers markers;
     Buffer<ml_owner::Handle> gathered;
@@ -145,6 +150,7 @@ struct Resources {
     HostSeen host_seen;
     Buffer<ml_state::DeviceOwnerSlot> lookup;
     Kokkos::View<size_t *, Pinned> host_indices;
+    ProjectionPatch patch;
     Memory bytes{};
 };
 // Exact allocated element extents, including a partially allocated successor.
@@ -153,7 +159,8 @@ void resource_bytes(const Resources &r, size_t &backend, size_t &pinned, size_t 
     backend = r.gathered.span()*sizeof(ml_owner::Handle)
         + r.indices.span()*sizeof(size_t) + r.seen.span()*sizeof(size_t)
         + r.lookup.span()*sizeof(ml_state::DeviceOwnerSlot);
-    pinned = r.host_indices.span()*sizeof(size_t) + r.markers.span()*sizeof(ml_owner::Handle);
+    pinned = r.host_indices.span()*sizeof(size_t) + r.markers.span()*sizeof(ml_owner::Handle)
+        + r.patch.span()*sizeof(ml_owner::ProjectionPatch);
     host_map = r.host_gathered.span()*sizeof(ml_owner::Handle) + r.host_seen.span()*sizeof(size_t);
 }
 auto growth_range(const Exec &exec, size_t count)
@@ -161,15 +168,87 @@ auto growth_range(const Exec &exec, size_t count)
     return Kokkos::Experimental::require(Range(exec, 0, count, Kokkos::ChunkSize(1)),
         Kokkos::Experimental::WorkItemProperty::HintLightWeight);
 }
+struct ProjectionInitialize {
+    Kokkos::View<ProjectionControl, Device> control;
+    KOKKOS_INLINE_FUNCTION void operator()(size_t) const {control() = {};}
+};
+struct ProjectionStart {
+    Kokkos::View<ProjectionControl, Device> control;
+    Buffer<ml_state::DeviceOwnerSlot> target;
+    ml_owner::ProjectionReceipt receipt;
+    uint64_t generation;
+    KOKKOS_INLINE_FUNCTION void operator()(size_t) const
+    {
+        auto &c = control();
+        c.status = {receipt, generation, 0, 0}; c.live_owners = 0;
+        if(!receipt.layout || !receipt.to || receipt.to < receipt.from ||
+           receipt.count > target.extent(0)) {c.status.fault = uint32_t(Code::Invalid); return;}
+        if(receipt.to < c.revision || receipt.layout < c.layout) {c.status.fault = uint32_t(Code::Stale); return;}
+        if(receipt.full) {
+            if(receipt.from || receipt.count != target.extent(0)) {c.status.fault = uint32_t(Code::Invalid); return;}
+        } else if(c.lookup != target.data() || c.buckets != target.extent(0) ||
+                  c.layout != receipt.layout || c.revision != receipt.from) {c.status.fault = uint32_t(Code::Stale);}
+    }
+};
+struct ProjectionValidate {
+    Kokkos::View<ProjectionControl, Device> control;
+    ProjectionPatch patch;
+    size_t buckets;
+    bool full;
+    KOKKOS_INLINE_FUNCTION void operator()(size_t i) const
+    {
+        if(Kokkos::atomic_load(&control().status.fault)) {return;}
+        const auto p = patch(i); const auto e = p.entry;
+        if(p.bucket >= buckets || (full && p.bucket != i) ||
+           (!e.handle && (e.version || e.token.incarnation || e.token.issuer || e.token.serial)) ||
+           (e.handle && (!e.version || !e.token.incarnation || !e.token.serial))) {
+            Kokkos::atomic_exchange(&control().status.fault, uint32_t(Code::Invalid)); return;
+        }
+        if(e.handle) {Kokkos::atomic_increment(&control().live_owners);}
+    }
+};
+struct ProjectionCount {
+    Kokkos::View<ProjectionControl, Device> control;
+    size_t owners;
+    KOKKOS_INLINE_FUNCTION void operator()(size_t) const
+    {
+        if(control().status.fault) {return;}
+        if(control().status.receipt.full && control().live_owners != owners) {
+            control().status.fault = uint32_t(Code::Invalid);
+        }
+    }
+};
+struct ProjectionScatter {
+    Kokkos::View<ProjectionControl, Device> control;
+    Buffer<ml_state::DeviceOwnerSlot> target;
+    ProjectionPatch patch;
+    KOKKOS_INLINE_FUNCTION void operator()(size_t i) const
+    {
+        if(control().status.fault) {return;}
+        const auto p = patch(i);
+        target(size_t(p.bucket)) = {p.entry.handle, p.entry.token, p.entry.version};
+    }
+};
+struct ProjectionFinish {
+    Kokkos::View<ProjectionControl, Device> control;
+    Buffer<ml_state::DeviceOwnerSlot> target;
+    size_t owners;
+    KOKKOS_INLINE_FUNCTION void operator()(size_t) const
+    {
+        auto &c = control();
+        if(!c.status.fault && c.status.receipt.full && c.live_owners != owners) {c.status.fault = uint32_t(Code::Invalid);}
+        if(!c.status.fault) {
+            c.lookup = target.data(); c.buckets = target.extent(0);
+            c.layout = c.status.receipt.layout; c.revision = c.status.receipt.to;
+        }
+        c.status.complete = 1;
+    }
+};
 struct GrowthStart {
     Kokkos::View<Status, Device> status;
     uint64_t generation, covered;
     KOKKOS_INLINE_FUNCTION void operator()(size_t) const
     { status() = {generation, 0, 0, Operation::Grow, covered, 0}; }
-};
-struct GrowthClear {
-    Buffer<ml_state::DeviceOwnerSlot> lookup;
-    KOKKOS_INLINE_FUNCTION void operator()(size_t i) const {lookup(i) = {};}
 };
 struct GrowthRows {
     // Device execution reads and writes pinned Handles: 16 logical bytes per
@@ -183,43 +262,17 @@ struct GrowthRows {
         indices(i) = i; seen(i) = 0;
     }
 };
-struct GrowthRehash {
-    Buffer<ml_state::DeviceOwnerSlot> old_lookup, lookup;
-    Kokkos::View<Status, Device> status;
-    KOKKOS_INLINE_FUNCTION void operator()(size_t i) const
-    {
-        const auto owner = old_lookup(i);
-        if(!owner.handle) {
-            if(owner.version || owner.token.incarnation || owner.token.issuer || owner.token.serial) {
-                Kokkos::atomic_exchange(&status().fault, uint32_t(Code::Invalid));
-            }
-            return;
-        }
-        if(!owner.version || !owner.token.incarnation || !owner.token.serial) {
-            Kokkos::atomic_exchange(&status().fault, uint32_t(Code::Invalid)); return;
-        }
-        const size_t mask = lookup.extent(0)-1;
-        size_t slot = ml_state::device_owner_hash(owner.handle) & mask;
-        for(size_t probe = 0; probe < lookup.extent(0); ++probe, slot = (slot+1)&mask) {
-            const auto prior = Kokkos::atomic_compare_exchange(&lookup(slot).handle, ml_owner::Handle(0), owner.handle);
-            if(!prior) {
-                lookup(slot).token = owner.token;
-                lookup(slot).version = owner.version;
-                Kokkos::atomic_increment(&status().live_owners);
-                return;
-            }
-            if(prior == owner.handle) {
-                Kokkos::atomic_exchange(&status().fault, uint32_t(Code::Invalid)); return;
-            }
-        }
-        Kokkos::atomic_exchange(&status().fault, uint32_t(Code::Invalid));
-    }
-};
 struct GrowthFinish {
     Kokkos::View<Status, Device> status;
+    Kokkos::View<ProjectionControl, Device> projection;
     size_t owners;
+    bool full;
     KOKKOS_INLINE_FUNCTION void operator()(size_t) const
     {
+        if(full && (!projection().status.complete || projection().status.fault)) {
+            status().fault = projection().status.fault ? projection().status.fault : uint32_t(Code::Invalid);
+        }
+        status().live_owners = full ? projection().live_owners : owners;
         if(status().live_owners != owners) {status().fault = uint32_t(Code::Invalid);}
         status().complete = 1;
     }
@@ -242,12 +295,24 @@ struct Impl {
     Kokkos::View<Status, Device> status;
     Kokkos::View<Status, Pinned> host_status;
     Kokkos::View<size_t *, Pinned> host_indices;
+    ProjectionPatch patch;
+    Kokkos::View<ProjectionControl, Device> projection;
+    Kokkos::View<ProjectionControl, Pinned> host_projection;
+    GizmoGpuEvent projection_completion;
+    bool projection_event_created = false, projection_inflight = false, projection_rebase = true;
+    uint64_t projection_generation = 0;
+    OwnerProjectionStatus projection_expected{};
+    OwnerProjectionStatus projection_last{};
+    ml_state::DeviceOwnerSlot *projection_target = nullptr;
+    size_t projection_buckets = 0;
+    ProjectionControl projected{};
     Resources successor, retired;
     Storage growth_binding{};
     uint64_t revoke_generation = 0, growth_generation = 0, growth_covered_revoke = 0;
     size_t table_growth_peak_bytes = 0, table_allocated_bytes = 0;
     bool successor_present = false, retired_present = false;
     bool growth_completed = false, growth_failed = false;
+    bool growth_projection = false;
     GizmoGpuEvent completion;
     Lease *lease = nullptr;
     ml_state::DeviceNativeControl expected{};
@@ -269,7 +334,10 @@ struct Impl {
     bool native_registered = false, ownership_open = false;
     size_t aggregate_prefix = 0, aggregate_blocks = 0, aggregate_expected_blocks = 0;
     explicit Impl(const Exec &instance) : exec(instance) {}
-    ~Impl() {if(event_created) {completion.destroy();}}
+    ~Impl() {
+        if(event_created) {completion.destroy();}
+        if(projection_event_created) {projection_completion.destroy();}
+    }
     bool read(Storage &out) const noexcept
     {
         return registration.read && registration.read(registration.context, out) &&
@@ -277,6 +345,12 @@ struct Impl {
     }
     bool current() const noexcept
     {Storage actual{}; return read(actual) && same_storage(actual, native);}
+    bool projection_current() const noexcept
+    {
+        return !projection_inflight && !projection_rebase && !table.projection_full_rebase_required() &&
+            projected.lookup == lookup.data() && projected.buckets == table.projection_bucket_count() &&
+            projected.layout == table.projection_layout() && projected.revision == table.projection_revision();
+    }
     bool same_exec(ml_state::DeviceExecutionRef ref) const noexcept
     {const auto *instance = execution(ref); return instance && instance->impl_instance_id() == exec.impl_instance_id();}
     Code fail(Code code, uint64_t generation, Operation operation) noexcept
@@ -306,6 +380,90 @@ bool mutation_receipt(const Status &status, uint64_t generation) noexcept
         ((status.operation == Operation::Revoke && status.generation == generation) ||
          (status.operation == Operation::Grow && status.covered_revoke == generation &&
           status.generation > generation));
+}
+bool same_projection_receipt(const ml_owner::ProjectionReceipt &a, const ml_owner::ProjectionReceipt &b) noexcept
+{return a.layout == b.layout && a.from == b.from && a.to == b.to && a.count == b.count && a.full == b.full;}
+Code queue_projection(Impl &impl, Buffer<ml_state::DeviceOwnerSlot> target, ProjectionPatch patch, bool full)
+{
+    if(impl.projection_inflight) {return Code::Busy;}
+    if(impl.projection_generation == UINT64_MAX) {return Code::Exhausted;}
+    if(target.extent(0) != impl.table.projection_bucket_count() || patch.extent(0) < target.extent(0)) {return Code::NeedsPreparation;}
+    if(full) {impl.table.require_full_projection(); impl.projection_rebase = true;}
+    ml_owner::ProjectionReceipt receipt{};
+    if(impl.table.freeze_projection(patch.data(), patch.extent(0), receipt) != ml_owner::Status::Ready) {
+        impl.table.require_full_projection(); impl.projection_rebase = true;
+        impl.projection_last = {receipt,impl.projection_generation,uint32_t(Code::Invalid),0}; return Code::Invalid;
+    }
+    if(receipt.to < impl.projected.revision || receipt.layout < impl.projected.layout || receipt.full != full || (!full &&
+       (impl.projected.lookup != target.data() || impl.projected.buckets != target.extent(0) ||
+        impl.projected.layout != receipt.layout || impl.projected.revision != receipt.from))) {
+        impl.table.require_full_projection(); impl.projection_rebase = true;
+        impl.projection_last = {receipt,impl.projection_generation,uint32_t(Code::NeedsPreparation),0}; return Code::NeedsPreparation;
+    }
+    const auto generation = ++impl.projection_generation;
+    impl.projection_expected = {receipt, generation, 0, 0}; impl.projection_inflight = true;
+    impl.projection_last = impl.projection_expected;
+    impl.projection_target = target.data(); impl.projection_buckets = target.extent(0);
+    try {
+        Kokkos::parallel_for("mlpj_start", growth_range(impl.exec, 1), ProjectionStart{impl.projection,target,receipt,generation});
+        Kokkos::parallel_for("mlpj_check", growth_range(impl.exec, size_t(receipt.count)), ProjectionValidate{impl.projection,patch,target.extent(0),full});
+        Kokkos::parallel_for("mlpj_count", growth_range(impl.exec, 1), ProjectionCount{impl.projection,impl.table.size()});
+        Kokkos::parallel_for("mlpj_write", growth_range(impl.exec, size_t(receipt.count)), ProjectionScatter{impl.projection,target,patch});
+        Kokkos::parallel_for("mlpj_done", growth_range(impl.exec, 1), ProjectionFinish{impl.projection,target,impl.table.size()});
+        Kokkos::deep_copy(impl.exec, impl.host_projection, impl.projection);
+        if(impl.projection_completion.record(impl.exec)) {impl.poisoned = true;}
+    } catch(...) {impl.poisoned = true;}
+    if(impl.poisoned) {
+        impl.projection_last.fault = uint32_t(Code::IntegrityFault);
+        impl.table.require_full_projection(); impl.projection_rebase = true; return Code::IntegrityFault;
+    }
+    return Code::Pending;
+}
+Code observe_projection(Impl &impl, OwnerProjectionStatus &out)
+{
+    out = impl.projection_last;
+    if(impl.poisoned) {return Code::IntegrityFault;}
+    if(!impl.projection_inflight) {return out.fault ? Code(out.fault) : (out.complete ? Code::Ready : Code::NeedsPreparation);}
+    const auto event = impl.projection_completion.query();
+    if(event == GIZMO_GPU_EVENT_NOT_READY) {return Code::Pending;}
+    if(event != GIZMO_GPU_EVENT_COMPLETE) {
+        impl.projection_last.fault = uint32_t(Code::IntegrityFault); out = impl.projection_last;
+        impl.poisoned = true; impl.table.require_full_projection(); impl.projection_rebase = true;
+        return Code::IntegrityFault;
+    }
+    impl.projection_inflight = false;
+    const auto completed = impl.host_projection(); out = completed.status;
+    impl.projection_last = out;
+    if(!out.complete || out.generation != impl.projection_expected.generation ||
+       !same_projection_receipt(out.receipt, impl.projection_expected.receipt)) {
+        impl.poisoned = true; impl.table.require_full_projection(); impl.projection_rebase = true;
+        impl.projection_last.fault = uint32_t(Code::IntegrityFault); out = impl.projection_last;
+        return Code::IntegrityFault;
+    }
+    if(out.fault) {
+        impl.table.require_full_projection(); impl.projection_rebase = true;
+        // All observers apply the same quarantine to a rejected immutable Grow
+        // image, including the public projection poll before the Grow poll.
+        if(impl.successor_present && impl.growth_projection &&
+           impl.projection_target == impl.successor.lookup.data()) {
+            impl.poisoned = true; impl.growth_failed = true; impl.published = false;
+            impl.projection_last.fault = uint32_t(Code::IntegrityFault); out = impl.projection_last;
+            return Code::IntegrityFault;
+        }
+        return Code(out.fault);
+    }
+    if(completed.layout != out.receipt.layout || completed.revision != out.receipt.to ||
+       completed.revision < impl.projected.revision || completed.layout < impl.projected.layout ||
+       completed.lookup != impl.projection_target || completed.buckets != impl.projection_buckets) {
+        impl.poisoned = true; impl.table.require_full_projection(); impl.projection_rebase = true;
+        impl.projection_last.fault = uint32_t(Code::IntegrityFault); out = impl.projection_last;
+        return Code::IntegrityFault;
+    }
+    impl.projected = completed;
+    impl.projection_rebase = completed.lookup != impl.lookup.data() ||
+        completed.buckets != impl.table.projection_bucket_count() || completed.layout != impl.table.projection_layout() ||
+        impl.table.projection_full_rebase_required();
+    return Code::Ready;
 }
 Code acknowledge_markers(Impl &impl, MarkerAllocation candidate, MarkerBinding &accepted)
 {
@@ -344,14 +502,16 @@ bool reservation_memory(size_t capacity, size_t initial_owners, Memory &out) noe
        !product(capacity, sizeof(size_t), seen) || !add(next.map_bytes, gathered) ||
        !add(next.map_bytes, indices) || !add(next.map_bytes, seen) ||
        !product(next.lookup_slots, sizeof(ml_state::DeviceOwnerSlot), next.lookup_bytes)) {return false;}
-    next.control_status_bytes = sizeof(ml_state::DeviceNativeControl)+sizeof(Status);
+    if(!product(next.lookup_slots, sizeof(ml_owner::ProjectionPatch), next.projection_patch_bytes)) {return false;}
+    next.control_status_bytes = sizeof(ml_state::DeviceNativeControl)+sizeof(Status)+sizeof(ProjectionControl);
     next.backend_bytes = 0;
     if(!add(next.backend_bytes, next.map_bytes) || !add(next.backend_bytes, next.lookup_bytes) ||
        !add(next.backend_bytes, next.control_status_bytes)) {return false;}
     next.pinned_bytes = next.control_status_bytes;
     if(!add(next.pinned_bytes, indices) || !add(next.pinned_bytes, next.marker_bytes) ||
+       !add(next.pinned_bytes, next.projection_patch_bytes) ||
        !add(next.host_map_bytes, gathered) || !add(next.host_map_bytes, seen)) {return false;}
-    next.startup_staging_bytes = next.lookup_bytes;
+    next.startup_staging_bytes = 0; // full image is the already charged pinned patch
     next.host_control_bytes = sizeof(Impl);
     if(!ml_owner::Table::reservation_bytes(capacity, next.host_table_bytes)) {return false;}
     out = next; return true;
@@ -386,7 +546,7 @@ Code Publisher::reserve(ml_state::DeviceExecutionRef reference, Registration reg
         next = new Impl(*instance); next->registration = registration; next->native = native; next->bytes = bytes;
         if(next->table.initialize(scope) != ml_owner::Status::Ready ||
            next->table.reserve(capacity) != ml_owner::Status::Ready) {delete next; return Code::NeedsPreparation;}
-        next->table_allocated_bytes = bytes.host_table_bytes;
+        if(!next->table.allocated_bytes(next->table_allocated_bytes)) {delete next; return Code::NeedsPreparation;}
         next->markers = Markers(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_markers"), capacity);
         next->gathered = Buffer<ml_owner::Handle>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_gathered"), capacity);
         next->indices = Buffer<size_t>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_indices"), capacity);
@@ -394,12 +554,14 @@ Code Publisher::reserve(ml_state::DeviceExecutionRef reference, Registration reg
         next->host_gathered = HostHandles(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlnh_gath"), capacity);
         next->host_seen = HostSeen(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlnh_seen"), capacity);
         next->lookup = Buffer<ml_state::DeviceOwnerSlot>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_lookup"), bytes.lookup_slots);
+        next->patch = ProjectionPatch(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlpj_patch"), bytes.lookup_slots);
+        next->projection = decltype(next->projection)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlpj_ctrl"));
+        next->host_projection = decltype(next->host_projection)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlpj_host"));
         next->control = decltype(next->control)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_control"));
         next->host_control = decltype(next->host_control)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_host_control"));
         next->status = decltype(next->status)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_status"));
         next->host_status = decltype(next->host_status)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_host_status"));
         next->host_indices = decltype(next->host_indices)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_host_indices"), capacity);
-        Kokkos::View<ml_state::DeviceOwnerSlot *, Kokkos::HostSpace> lookup("ml_native_initial_lookup", bytes.lookup_slots);
         for(size_t row = 0; row < native.owned; ++row) {
             ml_owner::Handle handle = 0; ml_owner::Record record{}; uint64_t version = 0;
             const auto minted = next->table.mint(0, handle, record);
@@ -411,12 +573,21 @@ Code Publisher::reserve(ml_state::DeviceExecutionRef reference, Registration reg
             if(minted != ml_owner::Status::Ready ||
                !next->table.lookup(handle, record, version)) {delete next; return Code::Exhausted;}
             next->markers(row) = handle;
-            size_t slot = ml_state::device_owner_hash(handle) & (bytes.lookup_slots-1);
-            while(lookup(slot).handle) {slot = (slot+1) & (bytes.lookup_slots-1);}
-            lookup(slot) = {handle, record.token, version};
         }
         next->host_control() = {};
-        Kokkos::deep_copy(next->exec, next->lookup, lookup);
+        if(next->projection_completion.create()) {delete next; return Code::IntegrityFault;}
+        next->projection_event_created = true;
+        Kokkos::parallel_for("mlpj_init", growth_range(next->exec, 1), ProjectionInitialize{next->projection});
+        const auto queued = queue_projection(*next, next->lookup, next->patch, true);
+        if(queued != Code::Pending) {
+            if(!next->poisoned && !next->projection_inflight) {
+                // A prelaunch rejection leaves only the initialization queued.
+                // Startup alone may drain its instance before releasing storage.
+                next->exec.fence("native publisher rejected startup preparation");
+                delete next; return queued;
+            }
+            next->poisoned = true; impl_ = next; return Code::IntegrityFault;
+        }
         Kokkos::deep_copy(next->exec, next->control, next->host_control);
         // Reservation is the only allocation/warmup/fence path. No native rows
         // are read; the initial marker/lookup images are detached metadata.
@@ -425,6 +596,10 @@ Code Publisher::reserve(ml_state::DeviceExecutionRef reference, Registration reg
             indices(i) = i; seen(i) = 0;
         });
         next->exec.fence("native publisher explicit startup preparation");
+        OwnerProjectionStatus projection{};
+        if(observe_projection(*next, projection) != Code::Ready) {
+            next->poisoned = true; impl_ = next; return Code::IntegrityFault;
+        }
         if(!next->current()) {delete next; return Code::Stale;}
         next->marker_binding = native; next->binding_valid = true;
         if(next->completion.create()) {delete next; return Code::IntegrityFault;}
@@ -711,6 +886,7 @@ Code Publisher::publish(uint64_t permit)
     if(impl->poisoned) {return Code::IntegrityFault;}
     if(impl->inflight || impl->lease || impl->published || impl->aggregate_open ||
        impl->mutation_requested) {return Code::Busy;}
+    if(!impl->projection_current()) {return Code::NeedsPreparation;}
     if(impl->map_failed) {return Code::Invalid;}
     if(impl->ownership_open) {return Code::NeedsPreparation;}
     if(impl->native_registered && (!impl->native_markers.generation ||
@@ -766,7 +942,8 @@ Code Publisher::publish(uint64_t permit)
     control.marker_stride = sizeof(ml_owner::Handle);
     control.owner_slots = impl->lookup.data(); control.owner_capacity = impl->bytes.lookup_slots;
     control.layout_epoch = generation_; control.phase = native.phase;
-    control.placement_epoch = native.placement_generation; control.owner_epoch = 1;
+    control.placement_epoch = native.placement_generation;
+    control.owner_epoch = impl->table.projection_revision();
     control.layout_fingerprint = impl->registration.layout.fingerprint;
     control.schema = impl->registration.layout.schema; control.source_identity = native.source_identity;
     control.particle_allocation = native.particle_allocation;
@@ -781,6 +958,26 @@ Code Publisher::publish(uint64_t permit)
         Kokkos::deep_copy(impl->exec, impl->control, impl->host_control);
         return queue_status(*impl, generation_, Operation::Publish);
     } catch(...) {impl->poisoned = true; return impl->fail(Code::IntegrityFault, generation_, Operation::Publish);}
+}
+
+Code Publisher::enqueue_owner_projection()
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::NeedsPreparation;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    if(impl->projection_current()) {return Code::Ready;}
+    if(impl->projection_inflight || impl->lease || impl->published || !impl->closing ||
+       impl->successor_present || (impl->inflight && impl->last.operation != Operation::Revoke)) {return Code::Busy;}
+    if(impl->projection_rebase || impl->table.projection_full_rebase_required()) {return Code::NeedsPreparation;}
+    return queue_projection(*impl, impl->lookup, impl->patch, false);
+}
+Code Publisher::poll_owner_projection(OwnerProjectionStatus &out)
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {out = {}; return Code::NeedsPreparation;}
+    const auto code = observe_projection(*impl, out);
+    // A completed historical receipt does not certify the current Table.
+    return code == Code::Ready && !impl->projection_current() ? Code::NeedsPreparation : code;
 }
 
 Code Publisher::poll(Status &out)
@@ -825,6 +1022,18 @@ Code Publisher::poll(Status &out)
             impl->revoke_completed = !impl->last.fault;
             if(impl->last.fault) {impl->fail_aggregate();}
         } else if(impl->last.operation == Operation::Grow) {
+            if(impl->projection_inflight) {
+                OwnerProjectionStatus projection{};
+                if(observe_projection(*impl, projection) != Code::Ready) {
+                    // Grow projects a host-prevalidated immutable full image.
+                    // A device rejection here is an invariant breach; retain
+                    // all backing and quarantine rather than accept a successor.
+                    impl->table.require_full_projection(); impl->projection_rebase = true;
+                    impl->growth_failed = true; impl->published = false; impl->poisoned = true;
+                    impl->fail(Code::IntegrityFault, generation_, Operation::Grow);
+                    out = impl->last; return Code::IntegrityFault;
+                }
+            }
             if(impl->last.generation != impl->growth_generation ||
                impl->last.covered_revoke != impl->growth_covered_revoke ||
                impl->last.covered_revoke != impl->revoke_generation || !impl->successor_present) {
@@ -857,7 +1066,7 @@ Code Publisher::acquire(ml_state::DeviceExecutionRef reference, Lease &lease)
     if(impl->poisoned) {return Code::IntegrityFault;}
     if(impl->inflight || impl->closing || impl->lease || lease.publisher_) {return Code::Busy;}
     if(!impl->same_exec(reference)) {return Code::Invalid;}
-    if(!impl->published || !impl->current() || !native_binding_current(*impl)) {return Code::Stale;}
+    if(!impl->published || !impl->current() || !impl->projection_current() || !native_binding_current(*impl)) {return Code::Stale;}
     if(lease_watermark_ == UINT64_MAX) {return Code::Exhausted;}
     lease.publisher_ = this; lease.ticket_ = ++lease_watermark_; lease.generation_ = generation_;
     impl->lease = &lease; return Code::Ready;
@@ -868,7 +1077,7 @@ bool Publisher::read_lease(const Lease &lease, ml_state::DeviceNativeView &out) 
     const auto *impl = static_cast<const Impl *>(impl_);
     if(!impl || impl->poisoned || impl->inflight || !impl->published || impl->lease != &lease ||
        lease.publisher_ != this || !lease.ticket_ || lease.generation_ != generation_ ||
-       !impl->current() || !native_binding_current(*impl)) {return false;}
+       !impl->current() || !impl->projection_current() || !native_binding_current(*impl)) {return false;}
     out = {impl->control.data(), impl->expected}; return true;
 }
 bool Lease::read(void *context, ml_state::DeviceNativeView &out) noexcept
@@ -1046,6 +1255,7 @@ Code enqueue_native_permutation(Impl *impl, Permutation map, bool staged, uint64
     if(!impl) {return Code::NeedsPreparation;}
     if(impl->poisoned) {return Code::IntegrityFault;}
     if(impl->ownership_open) {return Code::Busy;}
+    if(!impl->projection_current()) {return Code::NeedsPreparation;}
     const bool chain_revoke = staged && impl->inflight && impl->last.operation == Operation::Revoke;
     if(impl->lease || (impl->inflight && !chain_revoke) || (impl->aggregate_open && !staged)) {return Code::Busy;}
     if((!impl->mutating && !chain_revoke) || impl->published || impl->map_failed) {return Code::Invalid;}
@@ -1158,9 +1368,19 @@ Code Publisher::prepare_capacity_growth(size_t capacity)
     auto *impl = static_cast<Impl *>(impl_);
     if(!impl) {return Code::NeedsPreparation;}
     if(impl->poisoned) {return Code::IntegrityFault;}
-    if(capacity <= impl->bytes.capacity) {return Code::Ready;}
+    if(capacity <= impl->bytes.capacity && impl->projection_current()) {return Code::Ready;}
+    if(capacity <= impl->bytes.capacity && !impl->projection_rebase &&
+       !impl->table.projection_full_rebase_required() &&
+       impl->projected.lookup == impl->lookup.data() &&
+       impl->projected.buckets == impl->table.projection_bucket_count() &&
+       impl->projected.layout == impl->table.projection_layout()) {
+        // Ordinary revision debt belongs to the sparse projection queue.
+        // Capacity preparation must never turn it into a full-table fallback.
+        return Code::NeedsPreparation;
+    }
+    capacity = std::max(capacity, impl->bytes.capacity);
     if(!Kokkos::is_initialized() || Kokkos::is_finalized()) {return Code::Invalid;}
-    if(impl->lease || impl->aggregate_open || impl->successor_present || impl->retired_present ||
+    if(impl->projection_inflight || impl->lease || impl->aggregate_open || impl->successor_present || impl->retired_present ||
        impl->ownership_open ||
        (impl->inflight && impl->last.operation != Operation::Revoke)) {return Code::Busy;}
     if(impl->map_failed || !impl->binding_valid || impl->permutation_pending) {return Code::Invalid;}
@@ -1169,29 +1389,46 @@ Code Publisher::prepare_capacity_growth(size_t capacity)
     Storage native{};
     if(!impl->read(native) || !same_marker_binding(native, impl->marker_binding) ||
        native.owned != impl->bytes.owners || impl->table.size() != native.owned) {return Code::Stale;}
-    if(generation_ == UINT64_MAX) {return Code::Exhausted;}
     // Host allocation/scheduling is externally serialized. Neither a cached
     // Boolean nor a foreground fence proves the independent Engine1 idle.
     if(ml_engine_bg_stream_is_busy()) {return Code::Busy;}
+    // Explicit recovery may reuse the revoked dictionary when its actual
+    // bucket storage already fits. This queues only a full projection receipt;
+    // row backing, native marker acknowledgement and Revoke status stay intact.
+    if(capacity == impl->bytes.capacity && capacity <= impl->table.capacity() &&
+       impl->lookup.extent(0) == impl->table.projection_bucket_count() &&
+       impl->patch.extent(0) >= impl->table.projection_bucket_count()) {
+        return queue_projection(*impl, impl->lookup, impl->patch, true);
+    }
+    if(generation_ == UINT64_MAX) {return Code::Exhausted;}
     Memory next{};
     if(!reservation_memory(capacity, native.owned, next)) {return Code::NeedsPreparation;}
-    next.startup_staging_bytes = 0; // no full host marker/lookup images on growth
+    const size_t buckets = lookup_size(std::max(capacity, impl->table.capacity()));
+    size_t lookup_bytes = 0, patch_bytes = 0;
+    if(!buckets || !product(buckets, sizeof(ml_state::DeviceOwnerSlot), lookup_bytes) ||
+       !product(buckets, sizeof(ml_owner::ProjectionPatch), patch_bytes)) {return Code::NeedsPreparation;}
+    next.backend_bytes -= next.lookup_bytes; next.pinned_bytes -= next.projection_patch_bytes;
+    if(!add(next.backend_bytes, lookup_bytes) || !add(next.pinned_bytes, patch_bytes)) {return Code::NeedsPreparation;}
+    next.lookup_slots = buckets; next.lookup_bytes = lookup_bytes; next.projection_patch_bytes = patch_bytes;
+    next.startup_staging_bytes = 0; // full image uses its charged pinned patch
     next.backend_bytes -= next.control_status_bytes;
     next.pinned_bytes -= next.control_status_bytes;
-    const size_t old_table = impl->table_allocated_bytes;
     const bool table_grows = capacity > impl->table.capacity();
-    if(!table_grows) {next.host_table_bytes = old_table;}
-    size_t peak_table = old_table;
+    const bool full = table_grows || !impl->projection_current();
+    size_t requested_table = 0, peak_table = 0;
+    if(!impl->table.reservation_peak_bytes(capacity, requested_table, peak_table)) {return Code::NeedsPreparation;}
+    if(!table_grows) {next.host_table_bytes = impl->table_allocated_bytes;}
     // Existing allocations are already deducted from physical headroom. Price
     // only new backing here; retain old+new separately as the Table peak.
     size_t host = next.pinned_bytes, device = next.backend_bytes;
+    if(!full) {device -= next.lookup_bytes; host -= next.projection_patch_bytes;}
     if(!add(host, next.host_map_bytes)) {return Code::NeedsPreparation;}
-    if(table_grows && (!add(peak_table, next.host_table_bytes) ||
-                       !add(host, next.host_table_bytes))) {return Code::NeedsPreparation;}
+    if(!add(host, requested_table)) {return Code::NeedsPreparation;}
     if constexpr(host_backend) {if(!add(host, device)) {return Code::NeedsPreparation;} device = 0;}
     if(!gizmo_tree_speculative_grow_fits(host, device)) {return Code::NeedsPreparation;}
     impl->successor_present = true; impl->growth_completed = false; impl->growth_failed = false;
     impl->successor.bytes = next; impl->growth_binding = impl->marker_binding;
+    impl->growth_projection = full;
     impl->closing = true; impl->published = false;
     auto &r = impl->successor;
     try {
@@ -1201,17 +1438,25 @@ Code Publisher::prepare_capacity_growth(size_t capacity)
         r.seen = Buffer<size_t>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlng_seen"), capacity);
         r.host_gathered = HostHandles(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlnh_gath"), capacity);
         r.host_seen = HostSeen(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlnh_seen"), capacity);
-        r.lookup = Buffer<ml_state::DeviceOwnerSlot>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlng_lookup"), next.lookup_slots);
+        if(full) {
+            r.lookup = Buffer<ml_state::DeviceOwnerSlot>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlng_lookup"), next.lookup_slots);
+            r.patch = ProjectionPatch(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlng_patch"), next.lookup_slots);
+        }
         r.host_indices = decltype(r.host_indices)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlng_hostidx"), capacity);
         impl->table_growth_peak_bytes = peak_table;
         if(impl->table.reserve(capacity) != ml_owner::Status::Ready) {
             impl->growth_failed = true; return Code::NeedsPreparation;
         }
-        impl->table_allocated_bytes = next.host_table_bytes;
+        if(!impl->table.allocated_bytes(impl->table_allocated_bytes)) {lifetime_fault("REVIEWED_HARD_MID_PROTOCOL: native Table allocation accounting failed");}
+        if(impl->table.projection_full_rebase_required()) {impl->projection_rebase = true;}
     } catch(...) {
         // Successfully acquired views remain owned, even on a partial failure.
         // Only explicit idle reclamation may destroy them.
         impl->growth_failed = true; return Code::NeedsPreparation;
+    }
+    if(full) {
+        const auto queued = queue_projection(*impl, r.lookup, r.patch, true);
+        if(queued != Code::Pending) {impl->growth_failed = true; return queued;}
     }
     impl->growth_generation = ++generation_;
     impl->growth_covered_revoke = impl->revoke_generation;
@@ -1220,13 +1465,10 @@ Code Publisher::prepare_capacity_growth(size_t capacity)
     try {
         Kokkos::parallel_for("mlng_start", growth_range(impl->exec, 1),
             GrowthStart{impl->status, generation_, impl->growth_covered_revoke});
-        Kokkos::parallel_for("mlng_clear", growth_range(impl->exec, next.lookup_slots), GrowthClear{r.lookup});
         Kokkos::parallel_for("mlng_rows", growth_range(impl->exec, capacity),
             GrowthRows{impl->markers, r.markers, r.indices, r.seen, native.owned});
-        Kokkos::parallel_for("mlng_rehash", growth_range(impl->exec, impl->bytes.lookup_slots),
-            GrowthRehash{impl->lookup, r.lookup, impl->status});
         Kokkos::parallel_for("mlng_finish", growth_range(impl->exec, 1),
-            GrowthFinish{impl->status, impl->table.size()});
+            GrowthFinish{impl->status, impl->projection, impl->table.size(), full});
         Kokkos::deep_copy(impl->exec, impl->host_status, impl->status);
         if(impl->completion.record(impl->exec)) {
             impl->poisoned = true; return impl->fail(Code::IntegrityFault, generation_, Operation::Grow);
@@ -1242,7 +1484,17 @@ Code Publisher::accept_capacity_growth()
     auto *impl = static_cast<Impl *>(impl_);
     if(!impl) {return Code::NeedsPreparation;}
     if(impl->poisoned) {return Code::IntegrityFault;}
-    if(!impl->successor_present) {return Code::Ready;}
+    if(!impl->successor_present) {
+        // An in-place full recovery has no Grow receipt or successor to accept.
+        // Observe only its own event; do not certify a queued image as current.
+        if(impl->projection_inflight && impl->projection_expected.receipt.full &&
+           impl->projection_target == impl->lookup.data()) {
+            OwnerProjectionStatus status{};
+            return poll_owner_projection(status);
+        }
+        return impl->projection_rebase || impl->table.projection_full_rebase_required()
+            ? Code::NeedsPreparation : Code::Ready;
+    }
     if(impl->inflight) {
         if(impl->last.operation != Operation::Grow) {return Code::Busy;}
         Status status{}; const auto code = poll(status);
@@ -1264,6 +1516,11 @@ Code Publisher::accept_capacity_growth()
        impl->table.size() != bound.owned) {return Code::Stale;}
     auto &r = impl->successor;
     const auto old = impl->bytes;
+    if(impl->projection_inflight || (impl->growth_projection
+       ? (impl->projected.lookup != r.lookup.data() || impl->projected.buckets != impl->table.projection_bucket_count() ||
+          impl->projected.layout != impl->table.projection_layout() || impl->projected.revision != impl->table.projection_revision() ||
+          impl->table.projection_full_rebase_required())
+       : !impl->projection_current())) {return Code::NeedsPreparation;}
     MarkerBinding accepted{};
     const auto acknowledgement = acknowledge_markers(*impl, {r.markers.data(), r.bytes.capacity}, accepted);
     if(acknowledgement != Code::Ready) {return acknowledgement;}
@@ -1271,7 +1528,8 @@ Code Publisher::accept_capacity_growth()
     swap(impl->markers, r.markers); swap(impl->gathered, r.gathered);
     swap(impl->indices, r.indices); swap(impl->seen, r.seen);
     swap(impl->host_gathered, r.host_gathered); swap(impl->host_seen, r.host_seen);
-    swap(impl->lookup, r.lookup); swap(impl->host_indices, r.host_indices);
+    if(impl->growth_projection) {swap(impl->lookup, r.lookup); swap(impl->patch, r.patch);}
+    swap(impl->host_indices, r.host_indices);
     impl->bytes = r.bytes;
     impl->bytes.control_status_bytes = old.control_status_bytes;
     impl->bytes.backend_bytes += old.control_status_bytes;
@@ -1281,6 +1539,7 @@ Code Publisher::accept_capacity_growth()
     swap(impl->retired, impl->successor); // all old backing stays alive
     impl->retired_present = true; impl->successor_present = false;
     impl->growth_completed = false;
+    impl->projection_rebase = impl->table.projection_full_rebase_required();
     if(impl->native_registered) {impl->native_markers = accepted;}
     return Code::Ready;
 }
@@ -1292,11 +1551,15 @@ Code Publisher::reclaim_capacity_storage()
     if(impl->poisoned) {return Code::IntegrityFault;}
     if(!impl->retired_present && !impl->successor_present) {return Code::Ready;}
     if(Kokkos::is_finalized()) {lifetime_fault("REVIEWED_HARD_MID_PROTOCOL: reclaim native publisher storage before Kokkos::finalize; no GPU frees issued");}
-    if(impl->inflight || impl->lease || impl->aggregate_open ||
+    if(impl->projection_inflight || impl->inflight || impl->lease || impl->aggregate_open ||
        (impl->successor_present && !impl->growth_failed)) {return Code::Busy;}
     if(ml_engine_bg_stream_is_busy()) {return Code::Busy;}
     impl->retired = {}; impl->retired_present = false;
     if(impl->successor_present) {
+        if(impl->projected.lookup == impl->successor.lookup.data() ||
+           impl->table.projection_layout() != impl->projected.layout) {
+            impl->table.require_full_projection(); impl->projection_rebase = true;
+        }
         impl->successor = {}; impl->successor_present = false;
         impl->growth_completed = false;
     }
@@ -1371,7 +1634,7 @@ Code Publisher::release()
     if(!impl) {return Code::Ready;}
     if(impl->poisoned) {return Code::IntegrityFault;} // quarantine until controlled process exit
     if(Kokkos::is_finalized()) {lifetime_fault("REVIEWED_HARD_MID_PROTOCOL: native publisher must release before Kokkos::finalize; no GPU frees issued");}
-    if(impl->inflight || impl->lease) {return Code::Busy;}
+    if(impl->projection_inflight || impl->inflight || impl->lease) {return Code::Busy;}
     if(ml_engine_bg_stream_is_busy()) {return Code::DeferredRelease;}
     if(impl->native_registered && impl->native_markers.generation) {
         MarkerBinding detached{};
@@ -1404,8 +1667,17 @@ Code Publisher::shutdown_drain()
         if(result == Code::Pending) {impl->poisoned = true; return impl->fail(Code::IntegrityFault, generation_, impl->last.operation);}
         if(impl->poisoned) {return Code::IntegrityFault;}
     }
+    Code projected = Code::Ready;
+    if(impl->projection_inflight) {
+        try {
+            if(impl->projection_completion.synchronize()) {impl->poisoned = true; return Code::IntegrityFault;}
+        } catch(...) {impl->poisoned = true; return Code::IntegrityFault;}
+        OwnerProjectionStatus status{}; projected = observe_projection(*impl, status);
+        if(projected == Code::Pending) {impl->poisoned = true; return Code::IntegrityFault;}
+        if(impl->poisoned) {return Code::IntegrityFault;}
+    }
     const auto observed = impl->last.fault ? Code(impl->last.fault) : Code::Ready;
-    const auto freed = release(); return freed == Code::Ready ? observed : freed;
+    const auto freed = release(); return freed == Code::Ready ? (projected != Code::Ready ? projected : observed) : freed;
 }
 Publisher::~Publisher()
 {
@@ -1532,9 +1804,13 @@ Code NativeObserver::phase_begin(std::uint64_t ticket)
     if(code == Code::Busy) {return fault();}
     if(code != Code::Ready && code != Code::Pending) {return reject_change(code);}
     mutation_generation_ = publisher_->revoke_generation();
-    if(code == Code::Ready && publisher_->accept_capacity_growth() != Code::Ready) {return fault();}
-    permit_ = ticket; state_ = code == Code::Pending ? State::PhaseAwait : State::PhaseWrite;
-    return code;
+    Code prepared = code;
+    if(code == Code::Ready) {
+        prepared = publisher_->accept_capacity_growth();
+        if(prepared != Code::Ready && prepared != Code::Pending) {return fault();}
+    }
+    permit_ = ticket; state_ = prepared == Code::Pending ? State::PhaseAwait : State::PhaseWrite;
+    return prepared;
 }
 Code NativeObserver::phase_end(std::uint64_t ticket)
 {
@@ -1632,7 +1908,9 @@ Code NativeObserver::poll()
         Status status{}; const auto code = publisher_->poll(status);
         if(code == Code::Pending) {return code;}
         if(code != Code::Ready || !mutation_receipt(status, mutation_generation_) || !current(permit_)) {return fault();}
-        if(publisher_->accept_capacity_growth() != Code::Ready) {return fault();}
+        const auto prepared = publisher_->accept_capacity_growth();
+        if(prepared == Code::Pending) {return prepared;}
+        if(prepared != Code::Ready) {return fault();}
         state_ = State::PhaseWrite; return Code::Ready;
     }
     if(state_ != State::Map && state_ != State::Publish) {return Code::Invalid;}

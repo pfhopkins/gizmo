@@ -8,16 +8,22 @@
 #include <stdexcept>
 
 namespace ml_owner {
+std::size_t handle_bucket_count(std::size_t capacity) noexcept
+{
+    const auto limit = std::numeric_limits<std::size_t>::max();
+    if(capacity > limit / 2) { return 0; }
+    std::size_t buckets = 2;
+    while(buckets < capacity * 2) {
+        if(buckets > limit / 2) { return 0; }
+        buckets *= 2;
+    }
+    return buckets;
+}
 namespace {
 constexpr std::size_t absent = std::numeric_limits<std::size_t>::max();
 constexpr std::uint64_t last = std::numeric_limits<std::uint64_t>::max();
-std::uint64_t hash(std::uint64_t x)
-{
-    x ^= x >> 30; x *= UINT64_C(0xbf58476d1ce4e5b9);
-    x ^= x >> 27; x *= UINT64_C(0x94d049bb133111eb);
-    return x ^ (x >> 31);
-}
-std::uint64_t hash(Token t) { return hash(t.incarnation) ^ hash(t.issuer + 1) ^ hash(t.serial + 2); }
+std::uint64_t hash(Token t)
+{ return handle_hash(t.incarnation) ^ handle_hash(t.issuer + 1) ^ handle_hash(t.serial + 2); }
 bool real(Token t) { return t.incarnation != 0 && t.serial != 0; }
 std::size_t index_size(std::size_t count)
 {
@@ -29,11 +35,19 @@ std::size_t index_size(std::size_t count)
     }
     return n;
 }
-void add_index(std::vector<std::size_t> &index, std::uint64_t key, std::size_t entry)
+std::size_t add_index(std::vector<std::size_t> &index, std::uint64_t key, std::size_t entry)
 {
     std::size_t slot = key & (index.size() - 1);
     while(index[slot] != absent) { slot = (slot + 1) & (index.size() - 1); }
     index[slot] = entry;
+    return slot;
+}
+bool add_bytes(std::size_t count, std::size_t width, std::size_t &bytes) noexcept
+{
+    const auto limit = std::numeric_limits<std::size_t>::max();
+    if(count > (limit - bytes) / width) { return false; }
+    bytes += count * width;
+    return true;
 }
 struct ByteRange { std::uintptr_t begin = 0, end = 0; };
 template<class T> bool byte_range(const T *pointer, std::size_t count, ByteRange &range) noexcept
@@ -82,15 +96,138 @@ Status Table::initialize(Scope scope)
 bool Table::reservation_bytes(std::size_t capacity, std::size_t &bytes) noexcept
 {
     bytes = 0;
-    if(!capacity) {return true;}
-    const std::size_t buckets = index_size(capacity);
-    const auto limit = std::numeric_limits<std::size_t>::max();
-    constexpr std::size_t row_bytes = sizeof(Entry) + sizeof(std::size_t);
-    constexpr std::size_t bucket_bytes = 2 * sizeof(std::size_t);
-    if(!buckets || capacity > limit / row_bytes || buckets > limit / bucket_bytes) {return false;}
-    const std::size_t rows = capacity * row_bytes, indices = buckets * bucket_bytes;
-    if(indices > limit - rows) {return false;}
-    bytes = rows + indices;
+    const auto handles = handle_bucket_count(capacity), tokens = index_size(capacity);
+    std::size_t total = 0;
+    if(!handles || !tokens || !add_bytes(capacity, sizeof(Entry) + sizeof(std::size_t), total) ||
+       !add_bytes(handles, 2 * sizeof(std::size_t) + sizeof(std::uint8_t), total) ||
+       !add_bytes(tokens, sizeof(std::size_t), total)) { return false; }
+    bytes = total;
+    return true;
+}
+
+bool Table::allocated_bytes(std::size_t &bytes) const noexcept
+{
+    bytes = 0;
+    std::size_t total = 0;
+    if(!add_bytes(entries_.capacity(), sizeof(Entry), total) ||
+       !add_bytes(handles_.capacity(), sizeof(std::size_t), total) ||
+       !add_bytes(tokens_.capacity(), sizeof(std::size_t), total) ||
+       !add_bytes(free_.capacity(), sizeof(std::size_t), total) ||
+       !add_bytes(dirty_buckets_.capacity(), sizeof(std::size_t), total) ||
+       !add_bytes(dirty_flags_.capacity(), sizeof(std::uint8_t), total)) { return false; }
+    bytes = total;
+    return true;
+}
+
+bool Table::reservation_peak_bytes(std::size_t capacity, std::size_t &requested,
+                                   std::size_t &peak) const noexcept
+{
+    requested = peak = 0;
+    std::size_t old = 0, next = 0;
+    if(!allocated_bytes(old)) { return false; }
+    if(capacity <= entries_.size() && !handles_.empty()) { peak = old; return true; }
+    if(!reservation_bytes(capacity, next) || next > absent - old) { return false; }
+    requested = next; peak = old + next;
+    return true;
+}
+
+Status Table::projection_preflight() const noexcept
+{
+    if(!initialized_) { return Status::Invalid; }
+    if(projection_revision_ == last) { return Status::Exhausted; }
+    if(!projection_layout_ || handles_.empty() || dirty_buckets_.size() != handles_.size() ||
+       dirty_flags_.size() != handles_.size() || dirty_count_ > handles_.size()) { return Status::Resource; }
+    return Status::Ready;
+}
+
+void Table::mark_projection(std::size_t bucket) noexcept
+{
+    if(bucket >= dirty_flags_.size()) { std::terminate(); }
+    if(dirty_flags_[bucket]) { return; }
+    if(dirty_count_ >= dirty_buckets_.size()) { std::terminate(); }
+    dirty_buckets_[dirty_count_++] = bucket;
+    dirty_flags_[bucket] = 1;
+}
+
+bool Table::projection_at(std::size_t bucket, ProjectionEntry &out) const noexcept
+{
+    if(bucket >= handles_.size()) { return false; }
+    ProjectionEntry entry{};
+    const auto i = handles_[bucket];
+    if(i != absent) {
+        if(i >= entries_.size()) { return false; }
+        const auto &owner = entries_[i];
+        if(!owner.live || !owner.handle || !real(owner.record.token) || !owner.version) { return false; }
+        entry = {owner.handle, owner.record.token, owner.version};
+    }
+    out = entry;
+    return true;
+}
+
+Status Table::freeze_projection(ProjectionPatch *patch, std::size_t capacity,
+                                 ProjectionReceipt &receipt) noexcept
+{
+    if(!initialized_ || !projection_layout_ || !projection_revision_) { return Status::Invalid; }
+    if(dirty_buckets_.size() != handles_.size() || dirty_flags_.size() != handles_.size() ||
+       dirty_count_ > handles_.size()) { return Status::Invalid; }
+    const auto count = projection_full_ ? handles_.size() : dirty_count_;
+    if(capacity < count) { return Status::Resource; }
+    if(static_cast<std::size_t>(static_cast<std::uint64_t>(count)) != count ||
+       static_cast<std::size_t>(static_cast<std::uint64_t>(handles_.size())) != handles_.size()) {
+        return Status::Resource;
+    }
+    ByteRange ranges[9];
+    if(!byte_range(patch, count, ranges[0]) || !byte_range(&receipt, std::size_t{1}, ranges[1]) ||
+       !byte_range(this, std::size_t{1}, ranges[2]) ||
+       !byte_range(entries_.data(), entries_.capacity(), ranges[3]) ||
+       !byte_range(handles_.data(), handles_.capacity(), ranges[4]) ||
+       !byte_range(tokens_.data(), tokens_.capacity(), ranges[5]) ||
+       !byte_range(free_.data(), free_.capacity(), ranges[6]) ||
+       !byte_range(dirty_buckets_.data(), dirty_buckets_.capacity(), ranges[7]) ||
+       !byte_range(dirty_flags_.data(), dirty_flags_.capacity(), ranges[8])) { return Status::Invalid; }
+    for(std::size_t i = 0; i < 9; ++i) {
+        for(std::size_t j = 0; j < i; ++j) {
+            if(overlaps(ranges[i], ranges[j])) { return Status::Invalid; }
+        }
+    }
+    // Validate every used final payload before changing caller output or debt.
+    for(std::size_t i = 0; i < dirty_count_; ++i) {
+        if(dirty_buckets_[i] >= handles_.size() || dirty_flags_[dirty_buckets_[i]] != 1) {
+            return Status::Invalid;
+        }
+    }
+    for(std::size_t i = 0; i < count; ++i) {
+        const auto bucket = projection_full_ ? i : dirty_buckets_[i];
+        ProjectionEntry entry{};
+        if(bucket >= handles_.size() || (!projection_full_ && dirty_flags_[bucket] != 1) ||
+           !projection_at(bucket, entry)) { return Status::Invalid; }
+    }
+    const ProjectionReceipt next{projection_layout_, projection_full_ ? 0 : frozen_revision_,
+        projection_revision_, static_cast<std::uint64_t>(count), projection_full_};
+    for(std::size_t i = 0; i < count; ++i) {
+        const auto bucket = projection_full_ ? i : dirty_buckets_[i];
+        ProjectionEntry entry{};
+        if(!projection_at(bucket, entry)) { std::terminate(); }
+        patch[i] = {static_cast<std::uint64_t>(bucket), entry};
+    }
+    for(std::size_t i = 0; i < dirty_count_; ++i) { dirty_flags_[dirty_buckets_[i]] = 0; }
+    dirty_count_ = 0; frozen_revision_ = projection_revision_; projection_full_ = false;
+    receipt = next;
+    return Status::Ready;
+}
+
+bool Table::semantic_scratch_size(std::size_t removals, std::size_t imports,
+    std::size_t updates, std::size_t &ordinal_slots,
+    std::size_t &ordinal_bytes) noexcept
+{
+    ordinal_slots = ordinal_bytes = 0;
+    if(removals > absent - updates) { return false; }
+    const auto count = std::max(removals + updates, imports);
+    if(!count) { return true; }
+    const auto buckets = index_size(count);
+    if(!buckets || buckets > absent / sizeof(std::size_t)) { return false; }
+    ordinal_slots = buckets;
+    ordinal_bytes = buckets * sizeof(std::size_t);
     return true;
 }
 
@@ -98,79 +235,94 @@ bool Table::transfer_scratch_size(std::size_t exports, std::size_t imports,
     std::size_t &ordinal_slots, std::size_t &result_slots,
     std::size_t &ordinal_bytes, std::size_t &result_bytes) noexcept
 {
-    ordinal_slots = result_slots = ordinal_bytes = result_bytes = 0;
-    const auto count = std::max(exports, imports);
-    if(!count) { return true; }
-    const auto buckets = index_size(count);
-    const auto limit = std::numeric_limits<std::size_t>::max();
-    if(!buckets || buckets > limit / sizeof(std::size_t) ||
-       imports > limit / sizeof(TransferImportResult)) { return false; }
-    ordinal_slots = buckets;
-    result_slots = imports;
-    ordinal_bytes = buckets * sizeof(std::size_t);
-    result_bytes = imports * sizeof(TransferImportResult);
-    return true;
+    result_slots = result_bytes = 0;
+    return semantic_scratch_size(exports, imports, 0, ordinal_slots, ordinal_bytes);
 }
 
-Status Table::apply_native_transfer(const TransferExport *exports, std::size_t export_count,
+namespace {
+void semantic_result(TransferImportResult &out, Handle handle, const Record &,
+                     std::uint64_t version) noexcept
+{ out = {handle, version}; }
+void semantic_result(SemanticResult &out, Handle handle, const Record &record,
+                     std::uint64_t version) noexcept
+{ out = {handle, record, version}; }
+} // namespace
+
+template<class Result> Status Table::apply_semantic_core(
+    const TransferExport *removals, std::size_t removal_count,
     const Record *imports, std::size_t import_count,
-    TransferImportResult *outputs, std::size_t output_slots, TransferScratch scratch) noexcept
+    const SemanticBirth *births, std::size_t birth_count,
+    const SemanticUpdate *updates, std::size_t update_count,
+    Result *outputs, std::size_t output_slots, SemanticScratch scratch) noexcept
 {
     if(!initialized_) { return Status::Invalid; }
-    if(!export_count && !import_count) { return Status::Ready; }
-    std::size_t buckets, results, ordinal_bytes, result_bytes;
-    if(!transfer_scratch_size(export_count, import_count, buckets, results,
-                              ordinal_bytes, result_bytes)) { return Status::Resource; }
-    if(output_slots < import_count || scratch.ordinal_slots < buckets ||
-       scratch.result_slots < results) { return Status::Resource; }
+    if(!removal_count && !import_count && !birth_count && !update_count) { return Status::Ready; }
+    if(import_count > absent - birth_count) { return Status::Resource; }
+    const auto added = import_count + birth_count;
+    if(added > absent - update_count || removal_count > absent - update_count) {
+        return Status::Resource;
+    }
+    const auto result_count = added + update_count;
+    const auto claim_count = removal_count + update_count;
+    std::size_t buckets, ordinal_bytes;
+    if(!semantic_scratch_size(removal_count, import_count, update_count,
+                              buckets, ordinal_bytes)) { return Status::Resource; }
+    if(output_slots < result_count || scratch.ordinal_slots < buckets) { return Status::Resource; }
 
-    // Validate even offset aliases before the first scratch write. Include vector
-    // slack: no caller buffer may borrow any allocation owned by this Table.
-    ByteRange ranges[10];
-    if(!byte_range(exports, export_count, ranges[0]) ||
+    // Validate all used spans before any dereference or scratch write. Legacy
+    // transfer result-scratch fields are unused and never reinterpreted.
+    ByteRange ranges[13];
+    if(!byte_range(removals, removal_count, ranges[0]) ||
        !byte_range(imports, import_count, ranges[1]) ||
-       !byte_range(outputs, import_count, ranges[2]) ||
-       !byte_range(scratch.ordinals, buckets, ranges[3]) ||
-       !byte_range(scratch.results, results, ranges[4]) ||
-       !byte_range(this, std::size_t{1}, ranges[5]) ||
-       !byte_range(entries_.data(), entries_.capacity(), ranges[6]) ||
-       !byte_range(handles_.data(), handles_.capacity(), ranges[7]) ||
-       !byte_range(tokens_.data(), tokens_.capacity(), ranges[8]) ||
-       !byte_range(free_.data(), free_.capacity(), ranges[9])) { return Status::Invalid; }
-    for(std::size_t i = 0; i < 10; ++i) {
+       !byte_range(births, birth_count, ranges[2]) ||
+       !byte_range(updates, update_count, ranges[3]) ||
+       !byte_range(outputs, result_count, ranges[4]) ||
+       !byte_range(scratch.ordinals, buckets, ranges[5]) ||
+       !byte_range(this, std::size_t{1}, ranges[6]) ||
+       !byte_range(entries_.data(), entries_.capacity(), ranges[7]) ||
+       !byte_range(handles_.data(), handles_.capacity(), ranges[8]) ||
+       !byte_range(tokens_.data(), tokens_.capacity(), ranges[9]) ||
+       !byte_range(free_.data(), free_.capacity(), ranges[10]) ||
+       !byte_range(dirty_buckets_.data(), dirty_buckets_.capacity(), ranges[11]) ||
+       !byte_range(dirty_flags_.data(), dirty_flags_.capacity(), ranges[12])) { return Status::Invalid; }
+    for(std::size_t i = 0; i < 13; ++i) {
         for(std::size_t j = 0; j < i; ++j) {
             if(overlaps(ranges[i], ranges[j])) { return Status::Invalid; }
         }
     }
-    if(export_count > size_) { return Status::Missing; }
-    if(export_count > absent - free_count_ || import_count > free_count_ + export_count) {
-        return Status::Resource;
-    }
-    if(import_count > last || import_count > last - handle_watermark_ ||
-       import_count > last - version_watermark_) { return Status::Exhausted; }
+    if(removal_count > size_) { return Status::Missing; }
+    if(removal_count > absent - free_count_ || added > free_count_ + removal_count ||
+       added > absent - (size_ - removal_count) ||
+       size_ - removal_count + added > entries_.size()) { return Status::Resource; }
 
-    std::fill_n(scratch.ordinals, buckets, absent);
-    for(std::size_t j = 0; j < export_count; ++j) {
-        const auto &claim = exports[j];
+    const auto claim_at = [&](std::size_t j) -> const TransferExport & {
+        return j < removal_count ? removals[j] : updates[j - removal_count].owner;
+    };
+    std::size_t changed = 0;
+    if(buckets) { std::fill_n(scratch.ordinals, buckets, absent); }
+    for(std::size_t j = 0; j < claim_count; ++j) {
+        const auto &claim = claim_at(j);
         const auto i = find_handle(claim.handle);
         if(i == absent) { return Status::Missing; }
         const auto &entry = entries_[i];
         if(entry.record.token != claim.record.token || entry.record.ancestry != claim.record.ancestry ||
            entry.version != claim.version) { return Status::Stale; }
-        auto slot = hash(claim.handle) & (buckets - 1);
+        auto slot = handle_hash(claim.handle) & (buckets - 1);
         std::size_t probes = 0;
         for(; probes < buckets; ++probes, slot = (slot + 1) & (buckets - 1)) {
             const auto prior = scratch.ordinals[slot];
             if(prior == absent) { scratch.ordinals[slot] = j; break; }
-            if(exports[prior].handle == claim.handle) { return Status::Duplicate; }
+            if(claim_at(prior).handle == claim.handle) { return Status::Duplicate; }
         }
         if(probes == buckets) { return Status::Resource; }
+        if(j >= removal_count && claim.record.ancestry != updates[j - removal_count].ancestry) { ++changed; }
     }
-    std::fill_n(scratch.ordinals, buckets, absent);
+    if(buckets) { std::fill_n(scratch.ordinals, buckets, absent); }
+    auto serial_floor = scope_.serial_watermark;
     for(std::size_t j = 0; j < import_count; ++j) {
         const auto token = imports[j].token;
         if(!real(token)) { return Status::Invalid; }
-        // A current local owner cannot be reimported, even when exported here.
+        // Even an owner removed in this batch may not be imported again.
         if(find_token(token) != absent) { return Status::Duplicate; }
         auto slot = hash(token) & (buckets - 1);
         std::size_t probes = 0;
@@ -180,55 +332,116 @@ Status Table::apply_native_transfer(const TransferExport *exports, std::size_t e
             if(imports[prior].token == token) { return Status::Duplicate; }
         }
         if(probes == buckets) { return Status::Resource; }
+        if(token.incarnation == scope_.incarnation && token.issuer == scope_.issuer) {
+            serial_floor = std::max(serial_floor, token.serial);
+        }
+    }
+    // Every live same-scope token is <= the durable serial watermark. Taking
+    // the maximum over ALL matching imports before births preserves uniqueness.
+    if(birth_count > last - serial_floor || added > last - handle_watermark_ ||
+       added > last - version_watermark_ || changed > last - version_watermark_ - added) {
+        return Status::Exhausted;
+    }
+    const bool mutates = removal_count || added || changed;
+    if(mutates) {
+        const auto projection = projection_preflight();
+        if(projection != Status::Ready) { return projection; }
     }
 
-    // No ordinary failure remains under exclusive native serialization. Reuse the
-    // SSOT erase/insert operations; an invariant violation must not return a prefix.
-    for(std::size_t j = 0; j < export_count; ++j) {
-        if(retire(exports[j].handle) != Status::Ready) { std::terminate(); }
+    // No ordinary failure remains under exclusive native serialization. Use
+    // SSOT private mutations, emit typed results directly, then one revision.
+    for(std::size_t j = 0; j < removal_count; ++j) {
+        std::size_t bucket = absent;
+        const auto i = find_handle(removals[j].handle, &bucket);
+        if(i == absent) { std::terminate(); }
+        erase_owner(i, bucket);
     }
-    for(std::size_t j = 0; j < import_count; ++j) {
+    for(std::size_t j = 0; j < added; ++j) {
+        const Record record = j < import_count ? imports[j]
+            : Record{{scope_.incarnation, scope_.issuer, serial_floor + (j - import_count) + 1},
+                     births[j - import_count].ancestry};
         Handle handle = 0;
-        if(insert(imports[j], handle) != Status::Ready) { std::terminate(); }
+        if(insert(record, handle) != Status::Ready) { std::terminate(); }
         const auto i = find_handle(handle);
         if(i == absent) { std::terminate(); }
-        scratch.results[j] = {handle, entries_[i].version};
+        semantic_result(outputs[j], handle, entries_[i].record, entries_[i].version);
     }
-    for(std::size_t j = 0; j < import_count; ++j) { outputs[j] = scratch.results[j]; }
+    for(std::size_t j = 0; j < update_count; ++j) {
+        std::size_t bucket = absent;
+        const auto i = find_handle(updates[j].owner.handle, &bucket);
+        if(i == absent) { std::terminate(); }
+        auto &entry = entries_[i];
+        if(updates[j].owner.record.ancestry != updates[j].ancestry) {
+            entry.record.ancestry = updates[j].ancestry;
+            entry.version = ++version_watermark_;
+            mark_projection(bucket);
+        }
+        semantic_result(outputs[added + j], entry.handle, entry.record, entry.version);
+    }
+    if(mutates) { ++projection_revision_; }
     return Status::Ready;
+}
+
+Status Table::apply_native_transfer(const TransferExport *exports, std::size_t export_count,
+    const Record *imports, std::size_t import_count,
+    TransferImportResult *outputs, std::size_t output_slots, TransferScratch scratch) noexcept
+{
+    return apply_semantic_core(exports, export_count, imports, import_count,
+        nullptr, 0, nullptr, 0, outputs, output_slots, {scratch.ordinals, scratch.ordinal_slots});
+}
+
+Status Table::apply_native_semantics(const TransferExport *removals, std::size_t removal_count,
+    const Record *imports, std::size_t import_count,
+    const SemanticBirth *births, std::size_t birth_count,
+    const SemanticUpdate *updates, std::size_t update_count,
+    SemanticResult *outputs, std::size_t output_slots, SemanticScratch scratch) noexcept
+{
+    return apply_semantic_core(removals, removal_count, imports, import_count,
+        births, birth_count, updates, update_count, outputs, output_slots, scratch);
 }
 
 Status Table::reserve(std::size_t capacity)
 {
-    if(capacity <= entries_.size()) { return Status::Ready; }
-    const std::size_t buckets = index_size(capacity);
-    if(!buckets) { return Status::Resource; }
+    if(capacity <= entries_.size() && !handles_.empty()) { return Status::Ready; }
+    const auto handle_buckets = handle_bucket_count(capacity), token_buckets = index_size(capacity);
+    std::size_t bytes = 0;
+    if(!handle_buckets || !token_buckets || !reservation_bytes(capacity, bytes)) { return Status::Resource; }
+    if(projection_layout_ == last || projection_revision_ == last) { return Status::Exhausted; }
     try {
         std::vector<Entry> entries(capacity);
         std::copy(entries_.begin(), entries_.end(), entries.begin());
-        std::vector<std::size_t> handles(buckets, absent), tokens(buckets, absent), free(capacity);
+        std::vector<std::size_t> handles(handle_buckets, absent), tokens(token_buckets, absent), free(capacity);
+        std::vector<std::size_t> dirty_buckets(handle_buckets);
+        std::vector<std::uint8_t> dirty_flags(handle_buckets, 0);
         std::size_t free_count = 0;
         for(std::size_t i = 0; i < capacity; ++i) {
             if(entries[i].live) {
-                add_index(handles, hash(entries[i].handle), i);
+                add_index(handles, handle_hash(entries[i].handle), i);
                 add_index(tokens, hash(entries[i].record.token), i);
             } else { free[free_count++] = i; }
         }
         entries_.swap(entries); handles_.swap(handles); tokens_.swap(tokens); free_.swap(free);
+        dirty_buckets_.swap(dirty_buckets); dirty_flags_.swap(dirty_flags);
         free_count_ = free_count;
+        dirty_count_ = 0; frozen_revision_ = 0; projection_full_ = true;
+        ++projection_layout_; ++projection_revision_;
     } catch(const std::bad_alloc &) { return Status::Resource; }
       catch(const std::length_error &) { return Status::Resource; }
     return Status::Ready;
 }
 
-std::size_t Table::find_handle(Handle handle) const
+std::size_t Table::find_handle(Handle handle, std::size_t *bucket) const
 {
+    if(bucket) { *bucket = absent; }
     if(handle == 0 || handles_.empty()) { return absent; }
-    std::size_t slot = hash(handle) & (handles_.size() - 1);
+    std::size_t slot = handle_hash(handle) & (handles_.size() - 1);
     for(std::size_t probes = 0; probes < handles_.size(); ++probes) {
         const auto i = handles_[slot];
         if(i == absent) { return absent; }
-        if(i < entries_.size() && entries_[i].live && entries_[i].handle == handle) { return i; }
+        if(i < entries_.size() && entries_[i].live && entries_[i].handle == handle) {
+            if(bucket) { *bucket = slot; }
+            return i;
+        }
         slot = (slot + 1) & (handles_.size() - 1);
     }
     return absent;
@@ -253,9 +466,11 @@ Status Table::insert(Record record, Handle &handle)
     if(find_token(record.token) != absent) { return Status::Duplicate; }
     if(free_count_ == 0) { return Status::Resource; }
     if(handle_watermark_ == last || version_watermark_ == last) { return Status::Exhausted; }
+    const auto projection = projection_preflight();
+    if(projection != Status::Ready) { return projection; }
     const auto i = free_[--free_count_];
     entries_[i] = {++handle_watermark_, record, ++version_watermark_, true};
-    add_index(handles_, hash(entries_[i].handle), i);
+    mark_projection(add_index(handles_, handle_hash(entries_[i].handle), i));
     add_index(tokens_, hash(record.token), i);
     ++size_;
     handle = entries_[i].handle;
@@ -273,10 +488,15 @@ Status Table::mint(Ancestry ancestry, Handle &handle, Record &record)
     if(scope_.serial_watermark == last) { return Status::Exhausted; }
     Record next{{scope_.incarnation, scope_.issuer, scope_.serial_watermark + 1}, ancestry};
     const auto status = insert(next, handle);
-    if(status == Status::Ready) { record = next; }
+    if(status == Status::Ready) { ++projection_revision_; record = next; }
     return status;
 }
-Status Table::import_owner(Record record, Handle &handle) { return insert(record, handle); }
+Status Table::import_owner(Record record, Handle &handle)
+{
+    const auto status = insert(record, handle);
+    if(status == Status::Ready) { ++projection_revision_; }
+    return status;
+}
 bool Table::lookup(Handle handle, Record &record) const
 {
     record = {};
@@ -301,14 +521,23 @@ Status Table::export_owner(Handle handle, Record &record) const
 }
 Status Table::retire(Handle handle)
 {
-    const auto i = find_handle(handle);
+    std::size_t bucket = absent;
+    const auto i = find_handle(handle, &bucket);
     if(i == absent) { return Status::Missing; }
-    auto erase = [this, i](std::vector<std::size_t> &index, bool by_token) {
+    const auto projection = projection_preflight();
+    if(projection != Status::Ready) { return projection; }
+    erase_owner(i, bucket);
+    ++projection_revision_;
+    return Status::Ready;
+}
+void Table::erase_owner(std::size_t i, std::size_t handle_bucket) noexcept
+{
+    auto erase = [this, i, handle_bucket](std::vector<std::size_t> &index, bool by_token) {
         const auto mask = index.size() - 1;
         auto key_of = [this, by_token](std::size_t entry) {
-            return by_token ? hash(entries_[entry].record.token) : hash(entries_[entry].handle);
+            return by_token ? hash(entries_[entry].record.token) : handle_hash(entries_[entry].handle);
         };
-        std::size_t hole = key_of(i) & mask;
+        std::size_t hole = by_token ? key_of(i) & mask : handle_bucket;
         while(index[hole] != i) { hole = (hole + 1) & mask; }
         // Back-shift the probe cluster; long-running retire/import churn does not
         // accumulate tombstones or turn empty lookups into whole-table scans.
@@ -316,25 +545,31 @@ Status Table::retire(Handle handle)
             const auto home = key_of(index[scan]) & mask;
             if(((scan - home) & mask) >= ((scan - hole) & mask)) {
                 index[hole] = index[scan];
+                if(!by_token) { mark_projection(hole); }
                 hole = scan;
             }
         }
         index[hole] = absent;
+        if(!by_token) { mark_projection(hole); }
     };
     erase(handles_, false); erase(tokens_, true);
     entries_[i].live = false;
     free_[free_count_++] = i;
     --size_;
-    return Status::Ready;
 }
 Status Table::set_ancestry(Handle handle, Ancestry ancestry)
 {
-    const auto i = find_handle(handle);
+    std::size_t bucket = absent;
+    const auto i = find_handle(handle, &bucket);
     if(i == absent) { return Status::Missing; }
     if(entries_[i].record.ancestry == ancestry) { return Status::Ready; }
     if(version_watermark_ == last) { return Status::Exhausted; }
+    const auto projection = projection_preflight();
+    if(projection != Status::Ready) { return projection; }
     entries_[i].record.ancestry = ancestry;
     entries_[i].version = ++version_watermark_;
+    mark_projection(bucket);
+    ++projection_revision_;
     return Status::Ready;
 }
 
@@ -374,7 +609,7 @@ Status Binding::prepare(const Table &table, NativeView view, const std::size_t *
         const auto &owner = table.entries_[entry];
         members_[i] = {rows[i], handle, owner.record.token, owner.version};
         const auto mask = seen_rows_.size() - 1;
-        auto slot = hash(rows[i]) & mask;
+        auto slot = handle_hash(rows[i]) & mask;
         while(seen_rows_[slot].stamp == stamp_) {
             if(members_[seen_rows_[slot].member].row == rows[i]) { return Status::Duplicate; }
             slot = (slot + 1) & mask;
