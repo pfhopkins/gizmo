@@ -677,9 +677,9 @@ static AggregatePeakMemory compute_slot_peak_memory(const ml_schema::ShapeView &
     rspec.slots             = 1;
     rspec.train_rows        = n_global_target;
     rspec.holdout_rows      = n_global_target;
-    rspec.training_lanes    = 64;
-    rspec.inference_lanes   = 64;
-    rspec.gradient_lanes    = 64;
+    rspec.training_lanes    = 128;
+    rspec.inference_lanes   = 128;
+    rspec.gradient_lanes    = 128;
     rspec.pinned_wire_bytes = (sv.parameters + sv.auxiliary + 2ULL * sv.spec.input + spec.frame_values) * sizeof(double) + 4096ULL;
     rspec.device_backend    = kExecIsDevice;
     rspec.frame_values      = spec.frame_values;
@@ -748,9 +748,9 @@ static bool allocate_slot_backing(SchemaSlotState &sl, const SchemaOpState &op, 
     rspec.slots             = 1;
     rspec.train_rows        = op.agreed_n_global_target;
     rspec.holdout_rows      = op.agreed_n_global_target;
-    rspec.training_lanes    = 64;
-    rspec.inference_lanes   = 64;
-    rspec.gradient_lanes    = 64;
+    rspec.training_lanes    = 128;
+    rspec.inference_lanes   = 128;
+    rspec.gradient_lanes    = 128;
     rspec.pinned_wire_bytes = wire_doubles * sizeof(double) + 4096ULL;
     rspec.device_backend    = kExecIsDevice;
     rspec.frame_values      = op.spec.frame_values;
@@ -1909,7 +1909,7 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
     const uint64_t n_params  = sv.parameters;
     const uint64_t tape_el   = sv.tape_elements;
     const uint64_t n_train   = sl.n_train;
-    const uint64_t batch_rows = std::min<uint64_t>(n_train, 256ULL);
+    const uint64_t batch_rows = std::min<uint64_t>(n_train, 512ULL);
     const uint64_t n_lanes   = std::min<uint64_t>(
         std::min<uint64_t>(bk.layout.spec.training_lanes, bk.layout.spec.gradient_lanes),
         std::max<uint64_t>(1ULL, batch_rows));
@@ -4662,7 +4662,7 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                         sl.cost_refusals = 0;
                     }
                 } else {
-                    const int max_q = sl.train_lat_measured ? 96 : 1;
+                    const int max_q = sl.train_lat_measured ? 64 : 1;
                     q_steps = std::min(rem, std::min(fit, max_q));
                     est     = per_step * static_cast<double>(q_steps);
                 }
@@ -4797,11 +4797,11 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
     if(sl.dag_stage == ML_DAG_FREEZE) {
         if(sl.freeze_sub == FreezeSubstate::Begin) {
             /* On multi-rank runs, give rotating remote cohort credits/replies a bounded non-blocking
-             * progress window before sealing until reserved reaches target or 16 polls elapse. */
+             * progress window (up to 8 polls while reserved < target) so all ranks contribute
+             * without stalling sparse-window runs once a full global cohort is already staged. */
             if(g_n_ranks > 1 && !sync_now &&
-               (sl.recv_pool[0].in_use || sl.recv_pool[1].in_use ||
-                sl.stage[sl.fill_idx].reserved < op.agreed_n_global_target) &&
-               sl.freeze_wait_remote_polls < 16) {
+               sl.stage[sl.fill_idx].reserved < op.agreed_n_global_target &&
+               sl.freeze_wait_remote_polls < 8) {
                 sl.freeze_wait_remote_polls++;
                 progress_transport_and_staging();
                 return false;
@@ -4917,7 +4917,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
         }
         const int rem   = sl.train_steps_total - sl.train_steps_done;
         const int cap_s = (max_train_steps > 0) ? max_train_steps : 4;
-        const int chunk = std::min(rem, std::min(cap_s, 96));
+        const int chunk = std::min(rem, std::min(cap_s, 64));
         if(out_dispatched_steps) {*out_dispatched_steps = chunk;}
         if(!sl.active_warm_start && sl.train_steps_done == 0) {
             sl.keep_adam      = false;

@@ -432,15 +432,16 @@ static inline double ml_phase_max_cap_ms(int phase_id)
 {
     /* Adaptive ceiling (always further clamped by ml_phase_p10_frac() * measured p10 idle duration
      * and halved immediately with exponential backoff on any real window overrun):
-     * - DOMAIN, TREEBUILD: 96.0 ms ceiling (matched to <= 96 schema steps per dispatch on
-     *   multi-hundred-ms host domain/tree phases; TREEBUILD closes before device node unpack in
-     *   let_pack.cc, or at forcetree.cc on early exits where leaf-chain frees defer when busy).
+     * - DOMAIN, TREEBUILD: 64.0 ms ceiling (matched to <= 64 schema steps per dispatch on
+     *   multi-hundred-ms host domain/tree phases, keeping host launch latency < 0.5 ms;
+     *   TREEBUILD closes before device node unpack in let_pack.cc, or at forcetree.cc on early
+     *   exits where leaf-chain frees defer when busy).
      * - COOLING, GHOST: 48.0 ms ceiling.
      * - TREEWAIT, NLR_WAIT: 2.0 ms ceiling for bimodal MPI wait loops so rare long waits cannot
      *   launch multi-millisecond quanta that overrun subsequent short waits.
      * - TIMESTEP/EXPLICIT: locked at 0.10 ms because helper call sites lack paired window ends. */
     if(phase_id == ML_IDLE_PHASE_DOMAIN || phase_id == ML_IDLE_PHASE_TREEBUILD) {
-        return 96.00;
+        return 64.00;
     }
     if(phase_id == ML_IDLE_PHASE_COOLING || phase_id == ML_IDLE_PHASE_GHOST) {
         return 48.00;

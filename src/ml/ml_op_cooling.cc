@@ -12,6 +12,7 @@
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/gizmo_fatal.h"
 
 #ifdef ML_NEURAL_POTENTIAL
 
@@ -4701,6 +4702,15 @@ struct MlRtChemCtx {
     uint64_t             stat_tot = 0ULL, stat_ml = 0ULL, stat_ood = 0ULL;
     long long            prev_loc_tot = 0LL, prev_loc_ood = 0LL;
     /* Persistent GPU scratch buffers (freed cleanly in rtchem_finalize_and_report before Kokkos::finalize) */
+#if defined(GIZMO_KOKKOS_PINNED_HOST_SPACE)
+    using PinnedHostSpace = GIZMO_KOKKOS_PINNED_HOST_SPACE;
+#elif defined(KOKKOS_ENABLE_CUDA)
+    using PinnedHostSpace = Kokkos::CudaHostPinnedSpace;
+#elif defined(KOKKOS_ENABLE_HIP)
+    using PinnedHostSpace = Kokkos::HIPHostPinnedSpace;
+#else
+    using PinnedHostSpace = Kokkos::HostSpace;
+#endif
     uint8_t             *d_ood_flag     = nullptr;
     int                 *d_ood_map      = nullptr;
     int                  d_buf_cap      = 0;
@@ -4709,6 +4719,18 @@ struct MlRtChemCtx {
     uint8_t             *d_cap_valid    = nullptr;
     double              *d_cap_y1       = nullptr;
     int                  d_cap_pending_n = 0;
+    /* Persistent pinned host staging & completion event for zero-fence async GPU D2H capture */
+    Kokkos::View<int*,     PinnedHostSpace> h_cap_idx;
+    Kokkos::View<double*,  PinnedHostSpace> h_cap_xraw;
+    Kokkos::View<uint8_t*, PinnedHostSpace> h_cap_valid;
+    Kokkos::View<double*,  PinnedHostSpace> h_cap_y1;
+    GizmoGpuEvent        cap_ev{};
+    bool                 cap_ev_created         = false;
+    bool                 cap_ev_recorded        = false;
+    bool                 cap_dma_quarantined    = false;
+    int                  cap_inflight_n         = 0;
+    bool                 cap_inflight_published = false;
+    uint64_t             cap_inflight_tgen      = 0ULL;
 };
 static MlRtChemCtx g_rtchem_ctx{};
 
@@ -4864,28 +4886,92 @@ bool rtchem_decode_and_write_impl(int i, struct gas_cell_data *kc,
     return true;
 }
 
+static bool rtchem_drain_inflight_sync(const char *tag, bool fatal_on_fail)
+{
+    if(g_rtchem_ctx.cap_inflight_n <= 0 && !g_rtchem_ctx.cap_dma_quarantined) {return true;}
+    bool drained = false;
+    /* Only trust event synchronize when cap_ev was recorded for THIS in-flight capture;
+     * otherwise require a checked execution-space fence covering all queued work. */
+    if(g_rtchem_ctx.cap_ev_created && g_rtchem_ctx.cap_ev_recorded &&
+       g_rtchem_ctx.cap_ev.synchronize() == 0) {
+        drained = true;
+    } else {
+        try {
+            Kokkos::DefaultExecutionSpace{}.fence(tag ? tag : "ml_op_rtchem_cap_drain");
+            drained = true;
+        } catch(...) {
+            drained = false;
+        }
+    }
+    if(drained) {
+        g_rtchem_ctx.cap_inflight_n         = 0;
+        g_rtchem_ctx.cap_ev_recorded        = false;
+        g_rtchem_ctx.cap_dma_quarantined    = false;
+        g_rtchem_ctx.cap_inflight_published = false;
+        g_rtchem_ctx.cap_inflight_tgen      = 0ULL;
+        return true;
+    }
+    g_rtchem_ctx.cap_ev_recorded     = false;
+    g_rtchem_ctx.cap_dma_quarantined = true;
+    if(fatal_on_fail) {
+        gizmo_fatal_hard_exit_reviewed(
+            90009003,
+            "ml_op_rtchem: capture teardown drain fence failed before Kokkos::finalize",
+            __FILE__, __LINE__, __FUNCTION__);
+    }
+    return false;
+}
+
 static void rtchem_free_device_buffers(void)
 {
+    /* Fail-fast if an active capture stream cannot be drained before teardown/Kokkos::finalize. */
+    (void)rtchem_drain_inflight_sync("ml_op_rtchem_cap_free_drain", /*fatal_on_fail=*/true);
     if(g_rtchem_ctx.d_ood_flag)  {gizmo_gpu_free_device(g_rtchem_ctx.d_ood_flag);  g_rtchem_ctx.d_ood_flag  = nullptr;}
     if(g_rtchem_ctx.d_ood_map)   {gizmo_gpu_free_device(g_rtchem_ctx.d_ood_map);   g_rtchem_ctx.d_ood_map   = nullptr;}
+    g_rtchem_ctx.d_buf_cap       = 0;
+    g_rtchem_ctx.d_cap_pending_n = 0;
+    if(g_rtchem_ctx.cap_ev_created) {
+        g_rtchem_ctx.cap_ev.destroy();
+        g_rtchem_ctx.cap_ev_created  = false;
+        g_rtchem_ctx.cap_ev_recorded = false;
+    }
+    g_rtchem_ctx.h_cap_idx   = Kokkos::View<int*,     MlRtChemCtx::PinnedHostSpace>();
+    g_rtchem_ctx.h_cap_xraw  = Kokkos::View<double*,  MlRtChemCtx::PinnedHostSpace>();
+    g_rtchem_ctx.h_cap_valid = Kokkos::View<uint8_t*, MlRtChemCtx::PinnedHostSpace>();
+    g_rtchem_ctx.h_cap_y1    = Kokkos::View<double*,  MlRtChemCtx::PinnedHostSpace>();
     if(g_rtchem_ctx.d_cap_idx)   {gizmo_gpu_free_device(g_rtchem_ctx.d_cap_idx);   g_rtchem_ctx.d_cap_idx   = nullptr;}
     if(g_rtchem_ctx.d_cap_xraw)  {gizmo_gpu_free_device(g_rtchem_ctx.d_cap_xraw);  g_rtchem_ctx.d_cap_xraw  = nullptr;}
     if(g_rtchem_ctx.d_cap_valid) {gizmo_gpu_free_device(g_rtchem_ctx.d_cap_valid); g_rtchem_ctx.d_cap_valid = nullptr;}
     if(g_rtchem_ctx.d_cap_y1)    {gizmo_gpu_free_device(g_rtchem_ctx.d_cap_y1);    g_rtchem_ctx.d_cap_y1    = nullptr;}
-    g_rtchem_ctx.d_buf_cap       = 0;
-    g_rtchem_ctx.d_cap_pending_n = 0;
 }
 
 static bool rtchem_ensure_cap_device_buffers(void)
 {
-    if(g_rtchem_ctx.d_cap_idx && g_rtchem_ctx.d_cap_xraw &&
-       g_rtchem_ctx.d_cap_valid && g_rtchem_ctx.d_cap_y1) {return true;}
     if(!g_rtchem_ctx.d_cap_idx)   {g_rtchem_ctx.d_cap_idx   = (int *)    gizmo_gpu_alloc_device((size_t)ML_RTCHEM_CAP_MAX * sizeof(int),                         "ml_rtchem_cap_idx");}
     if(!g_rtchem_ctx.d_cap_xraw)  {g_rtchem_ctx.d_cap_xraw  = (double *) gizmo_gpu_alloc_device((size_t)ML_RTCHEM_CAP_MAX * (size_t)ML_RTCHEM_IN_DIM * sizeof(double), "ml_rtchem_cap_xraw");}
     if(!g_rtchem_ctx.d_cap_valid) {g_rtchem_ctx.d_cap_valid = (uint8_t *)gizmo_gpu_alloc_device((size_t)ML_RTCHEM_CAP_MAX * sizeof(uint8_t),                     "ml_rtchem_cap_valid");}
     if(!g_rtchem_ctx.d_cap_y1)    {g_rtchem_ctx.d_cap_y1    = (double *) gizmo_gpu_alloc_device((size_t)ML_RTCHEM_CAP_MAX * (size_t)ML_RTCHEM_OUT_DIM * sizeof(double), "ml_rtchem_cap_y1");}
+    try {
+        if(g_rtchem_ctx.h_cap_idx.extent(0)   < (size_t)ML_RTCHEM_CAP_MAX) {
+            g_rtchem_ctx.h_cap_idx   = Kokkos::View<int*,     MlRtChemCtx::PinnedHostSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_rtchem_h_cap_idx"),   (size_t)ML_RTCHEM_CAP_MAX);
+        }
+        if(g_rtchem_ctx.h_cap_xraw.extent(0)  < (size_t)ML_RTCHEM_CAP_MAX * (size_t)ML_RTCHEM_IN_DIM) {
+            g_rtchem_ctx.h_cap_xraw  = Kokkos::View<double*,  MlRtChemCtx::PinnedHostSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_rtchem_h_cap_xraw"),  (size_t)ML_RTCHEM_CAP_MAX * (size_t)ML_RTCHEM_IN_DIM);
+        }
+        if(g_rtchem_ctx.h_cap_valid.extent(0) < (size_t)ML_RTCHEM_CAP_MAX) {
+            g_rtchem_ctx.h_cap_valid = Kokkos::View<uint8_t*, MlRtChemCtx::PinnedHostSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_rtchem_h_cap_valid"), (size_t)ML_RTCHEM_CAP_MAX);
+        }
+        if(g_rtchem_ctx.h_cap_y1.extent(0)    < (size_t)ML_RTCHEM_CAP_MAX * (size_t)ML_RTCHEM_OUT_DIM) {
+            g_rtchem_ctx.h_cap_y1    = Kokkos::View<double*,  MlRtChemCtx::PinnedHostSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_rtchem_h_cap_y1"),    (size_t)ML_RTCHEM_CAP_MAX * (size_t)ML_RTCHEM_OUT_DIM);
+        }
+    } catch(...) {return false;}
+    if(!g_rtchem_ctx.cap_ev_created) {
+        g_rtchem_ctx.cap_ev_created = (g_rtchem_ctx.cap_ev.create() == 0);
+    }
     return (g_rtchem_ctx.d_cap_idx && g_rtchem_ctx.d_cap_xraw &&
-            g_rtchem_ctx.d_cap_valid && g_rtchem_ctx.d_cap_y1);
+            g_rtchem_ctx.d_cap_valid && g_rtchem_ctx.d_cap_y1 &&
+            g_rtchem_ctx.h_cap_idx.data() && g_rtchem_ctx.h_cap_xraw.data() &&
+            g_rtchem_ctx.h_cap_valid.data() && g_rtchem_ctx.h_cap_y1.data());
 }
 
 static inline int rtchem_live_cap_per_rank_quota(void)
@@ -4992,6 +5078,56 @@ static void rtchem_ingest_captured_rows(void)
     g_rtchem_ctx.cap_pending.clear();
 }
 
+static void rtchem_harvest_pinned_rows_now(void)
+{
+    const int n_take = g_rtchem_ctx.cap_inflight_n;
+    const bool was_pub = g_rtchem_ctx.cap_inflight_published;
+    const uint64_t was_gen = g_rtchem_ctx.cap_inflight_tgen;
+    g_rtchem_ctx.cap_inflight_n         = 0;
+    g_rtchem_ctx.cap_ev_recorded        = false;
+    g_rtchem_ctx.cap_inflight_published = false;
+    g_rtchem_ctx.cap_inflight_tgen      = 0ULL;
+    if(n_take <= 0) {return;}
+    const bool cur_pub = (g_rtchem_ctx.published != 0);
+    if(was_pub != cur_pub || (cur_pub && was_gen != g_rtchem_ctx.tgen)) {return;}
+    g_rtchem_ctx.cap_pending.clear();
+    try {
+        g_rtchem_ctx.cap_pending.reserve((size_t)n_take);
+        for(int t = 0; t < n_take; t++) {
+            if(!g_rtchem_ctx.h_cap_valid(t)) {continue;}
+            const double y0 = g_rtchem_ctx.h_cap_y1(t * ML_RTCHEM_OUT_DIM + 0);
+            if(y0 < 0.0 || !std::isfinite(y0)) {continue;}
+            MlRtChemRow row{};
+            row.idx = g_rtchem_ctx.h_cap_idx(t);
+            for(int d = 0; d < ML_RTCHEM_IN_DIM;  d++) {row.xraw[d] = g_rtchem_ctx.h_cap_xraw(t * ML_RTCHEM_IN_DIM  + d);}
+            for(int c = 0; c < ML_RTCHEM_OUT_DIM; c++) {row.y1[c]   = g_rtchem_ctx.h_cap_y1(  t * ML_RTCHEM_OUT_DIM + c);}
+            g_rtchem_ctx.cap_pending.push_back(row);
+        }
+    } catch(...) {
+        g_rtchem_ctx.cap_pending.clear();
+        return;
+    }
+    if(!g_rtchem_ctx.cap_pending.empty()) {rtchem_ingest_captured_rows();}
+}
+
+static void rtchem_try_harvest_async_capture(bool force_sync)
+{
+    if(g_rtchem_ctx.cap_inflight_n <= 0 || g_rtchem_ctx.cap_dma_quarantined) {return;}
+    if(!g_rtchem_ctx.cap_ev_created || !g_rtchem_ctx.cap_ev_recorded) {
+        (void)rtchem_drain_inflight_sync("ml_op_rtchem_cap_noev_drain", false);
+        return;
+    }
+    const int st = force_sync
+                 ? ((g_rtchem_ctx.cap_ev.synchronize() == 0) ? GIZMO_GPU_EVENT_COMPLETE : GIZMO_GPU_EVENT_ERROR)
+                 : g_rtchem_ctx.cap_ev.query();
+    if(st == GIZMO_GPU_EVENT_NOT_READY) {return;}
+    if(st == GIZMO_GPU_EVENT_COMPLETE) {
+        rtchem_harvest_pinned_rows_now();
+    } else {
+        (void)rtchem_drain_inflight_sync("ml_op_rtchem_cap_err_drain", false);
+    }
+}
+
 } /* anonymous namespace */
 
 static bool rtchem_init_op(void)
@@ -5022,6 +5158,7 @@ static bool rtchem_init_op(void)
 
 static void rtchem_reset_published(void)
 {
+    (void)rtchem_drain_inflight_sync("ml_op_rtchem_cap_reset_drain", false);
     g_rtchem_ctx.published      = 0;
     g_rtchem_ctx.cooldown_steps = 0;
     g_rtchem_ctx.audit_se_loc   = 0.0;
@@ -5059,6 +5196,7 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
 {
     (void)n_active;
     if(!ml_op_cooling_standalone_enabled()) {return;}
+    rtchem_try_harvest_async_capture(false);
     g_rtchem_ctx.poll_tick++;
     if(g_rtchem_ctx.cooldown_steps > 0) {g_rtchem_ctx.cooldown_steps--;}
 
@@ -5575,9 +5713,11 @@ bool ml_op_rtchem_wants_live_capture(void)
 
 bool ml_op_rtchem_live_capture_begin_device(const int *d_indices, int n_active)
 {
+    rtchem_try_harvest_async_capture(false);
     g_rtchem_ctx.cap_pending.clear();
     g_rtchem_ctx.d_cap_pending_n = 0;
-    if(!ml_op_rtchem_wants_live_capture() || !d_indices || n_active <= 0) {return false;}
+    if(g_rtchem_ctx.cap_dma_quarantined || g_rtchem_ctx.cap_inflight_n > 0 ||
+       !ml_op_rtchem_wants_live_capture() || !d_indices || n_active <= 0) {return false;}
     const int rk_quota    = rtchem_live_cap_per_rank_quota();
     const int audit_quota = rtchem_live_cap_audit_quota();
     const int want = g_rtchem_ctx.published
@@ -5613,43 +5753,21 @@ bool ml_op_rtchem_live_capture_begin_device(const int *d_indices, int n_active)
                     d_cv[t] = 0u;
                 }
             });
-        std::vector<int>     h_idx((size_t)n_take, -1);
-        std::vector<uint8_t> h_val((size_t)n_take, 0u);
-        std::vector<double>  h_x((size_t)n_take * (size_t)ML_RTCHEM_IN_DIM, 0.0);
-        Kokkos::deep_copy(exec,
-            Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_idx.data(), (size_t)n_take),
-            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_ci, (size_t)n_take));
-        Kokkos::deep_copy(exec,
-            Kokkos::View<uint8_t*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_val.data(), (size_t)n_take),
-            Kokkos::View<const uint8_t*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cv, (size_t)n_take));
-        Kokkos::deep_copy(exec,
-            Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_x.data(), (size_t)n_take * (size_t)ML_RTCHEM_IN_DIM),
-            Kokkos::View<const double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cx, (size_t)n_take * (size_t)ML_RTCHEM_IN_DIM));
-        exec.fence("ml_op_rtchem_cap_begin_d2h");
-
-        g_rtchem_ctx.cap_pending.reserve((size_t)n_take);
-        for(int t = 0; t < n_take; t++) {
-            if(!h_val[(size_t)t]) {continue;}
-            MlRtChemRow row{};
-            row.idx = h_idx[(size_t)t];
-            for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {row.xraw[d] = h_x[(size_t)t * (size_t)ML_RTCHEM_IN_DIM + (size_t)d];}
-            g_rtchem_ctx.cap_pending.push_back(row);
-        }
         g_rtchem_ctx.d_cap_pending_n = n_take;
     } catch(...) {
-        g_rtchem_ctx.cap_pending.clear();
         g_rtchem_ctx.d_cap_pending_n = 0;
         return false;
     }
-    return !g_rtchem_ctx.cap_pending.empty();
+    return true;
 }
 
 void ml_op_rtchem_live_capture_end_device(void)
 {
     const int n_take = g_rtchem_ctx.d_cap_pending_n;
     g_rtchem_ctx.d_cap_pending_n = 0;
-    if(n_take <= 0 || g_rtchem_ctx.cap_pending.empty() || !g_rtchem_ctx.d_cap_idx || !g_rtchem_ctx.d_cap_y1) {
-        g_rtchem_ctx.cap_pending.clear();
+    if(n_take <= 0 || g_rtchem_ctx.cap_inflight_n > 0 ||
+       !g_rtchem_ctx.d_cap_idx || !g_rtchem_ctx.d_cap_xraw ||
+       !g_rtchem_ctx.d_cap_valid || !g_rtchem_ctx.d_cap_y1) {
         return;
     }
     const Kokkos::DefaultExecutionSpace exec{};
@@ -5657,12 +5775,17 @@ void ml_op_rtchem_live_capture_end_device(void)
     const struct gas_cell_data *kc = CellP;
     const int n_gas_lim            = N_gas;
     const int     *d_ci  = g_rtchem_ctx.d_cap_idx;
+    const double  *d_cx  = g_rtchem_ctx.d_cap_xraw;
     const uint8_t *d_cv  = g_rtchem_ctx.d_cap_valid;
     double        *d_cy  = g_rtchem_ctx.d_cap_y1;
+    g_rtchem_ctx.cap_ev_recorded = false;
     try {
         Kokkos::parallel_for("ml_op_rtchem_cap_end_gpu", Kokkos::RangePolicy<>(exec, 0, n_take),
             KOKKOS_LAMBDA(const int t) {
-                if(!d_cv[t]) {return;}
+                if(!d_cv[t]) {
+                    d_cy[t * ML_RTCHEM_OUT_DIM + 0] = -1.0;
+                    return;
+                }
                 const int i = d_ci[t];
                 if(i < 0 || i >= n_gas_lim || kp[i].Type != 0) {
                     d_cy[t * ML_RTCHEM_OUT_DIM + 0] = -1.0;
@@ -5679,37 +5802,38 @@ void ml_op_rtchem_live_capture_end_device(void)
                 d_cy[t * ML_RTCHEM_OUT_DIM + 2] = 0.0;
 #endif
             });
-        std::vector<uint8_t> h_val((size_t)n_take, 0u);
-        std::vector<double>  h_y((size_t)n_take * (size_t)ML_RTCHEM_OUT_DIM, 0.0);
         Kokkos::deep_copy(exec,
-            Kokkos::View<uint8_t*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_val.data(), (size_t)n_take),
+            Kokkos::subview(g_rtchem_ctx.h_cap_idx, Kokkos::make_pair(0, n_take)),
+            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_ci, (size_t)n_take));
+        Kokkos::deep_copy(exec,
+            Kokkos::subview(g_rtchem_ctx.h_cap_valid, Kokkos::make_pair(0, n_take)),
             Kokkos::View<const uint8_t*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cv, (size_t)n_take));
         Kokkos::deep_copy(exec,
-            Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_y.data(), (size_t)n_take * (size_t)ML_RTCHEM_OUT_DIM),
+            Kokkos::subview(g_rtchem_ctx.h_cap_xraw, Kokkos::make_pair(0, n_take * ML_RTCHEM_IN_DIM)),
+            Kokkos::View<const double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cx, (size_t)n_take * (size_t)ML_RTCHEM_IN_DIM));
+        Kokkos::deep_copy(exec,
+            Kokkos::subview(g_rtchem_ctx.h_cap_y1, Kokkos::make_pair(0, n_take * ML_RTCHEM_OUT_DIM)),
             Kokkos::View<const double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cy, (size_t)n_take * (size_t)ML_RTCHEM_OUT_DIM));
-        exec.fence("ml_op_rtchem_cap_end_d2h");
 
-        size_t p_cursor = 0;
-        std::vector<MlRtChemRow> valid_rows;
-        valid_rows.reserve(g_rtchem_ctx.cap_pending.size());
-        for(int t = 0; t < n_take && p_cursor < g_rtchem_ctx.cap_pending.size(); t++) {
-            if(!h_val[(size_t)t]) {continue;}
-            MlRtChemRow row = g_rtchem_ctx.cap_pending[p_cursor++];
-            const double y0 = h_y[(size_t)t * (size_t)ML_RTCHEM_OUT_DIM + 0];
-            if(y0 < 0.0 || !std::isfinite(y0)) {continue;}
-            for(int c = 0; c < ML_RTCHEM_OUT_DIM; c++) {row.y1[c] = h_y[(size_t)t * (size_t)ML_RTCHEM_OUT_DIM + (size_t)c];}
-            valid_rows.push_back(row);
+        g_rtchem_ctx.cap_inflight_n         = n_take;
+        g_rtchem_ctx.cap_inflight_published = (g_rtchem_ctx.published != 0);
+        g_rtchem_ctx.cap_inflight_tgen      = g_rtchem_ctx.tgen;
+        if(g_rtchem_ctx.cap_ev_created && g_rtchem_ctx.cap_ev.record(exec) == 0) {
+            g_rtchem_ctx.cap_ev_recorded = true;
+        } else {
+            exec.fence("ml_op_rtchem_cap_end_fallback_d2h");
+            rtchem_harvest_pinned_rows_now();
         }
-        g_rtchem_ctx.cap_pending.swap(valid_rows);
     } catch(...) {
-        g_rtchem_ctx.cap_pending.clear();
-        return;
+        g_rtchem_ctx.cap_ev_recorded = false;
+        g_rtchem_ctx.cap_inflight_n  = n_take;
+        (void)rtchem_drain_inflight_sync("ml_op_rtchem_cap_end_err", false);
     }
-    rtchem_ingest_captured_rows();
 }
 
 bool ml_op_rtchem_live_capture_begin(const int *h_indices, int n_active)
 {
+    rtchem_try_harvest_async_capture(false);
     g_rtchem_ctx.cap_pending.clear();
     if(!ml_op_rtchem_wants_live_capture() || !h_indices || n_active <= 0) {return false;}
     const int rk_quota    = rtchem_live_cap_per_rank_quota();
@@ -6019,9 +6143,12 @@ bool ml_op_rtchem_apply_scratch_device(int n_cells, struct particle_data *d_P_su
 bool ml_op_rtchem_scratch_capture_begin_device(int n_cells, const struct particle_data *d_P_sub,
                                                const struct gas_cell_data *d_C_sub, const double *d_dt_phys)
 {
+    rtchem_try_harvest_async_capture(false);
     g_rtchem_ctx.cap_pending.clear();
     g_rtchem_ctx.d_cap_pending_n = 0;
-    if(!ml_op_rtchem_wants_live_capture() || n_cells <= 0 || !d_P_sub || !d_C_sub || !d_dt_phys) {return false;}
+    if(g_rtchem_ctx.cap_dma_quarantined || g_rtchem_ctx.cap_inflight_n > 0 ||
+       !ml_op_rtchem_wants_live_capture() ||
+       n_cells <= 0 || !d_P_sub || !d_C_sub || !d_dt_phys) {return false;}
     const int rk_quota    = rtchem_live_cap_per_rank_quota();
     const int audit_quota = rtchem_live_cap_audit_quota();
     const int want = g_rtchem_ctx.published
@@ -6053,35 +6180,12 @@ bool ml_op_rtchem_scratch_capture_begin_device(int n_cells, const struct particl
                     d_cv[t] = 0u;
                 }
             });
-        std::vector<int>     h_idx((size_t)n_take, -1);
-        std::vector<uint8_t> h_val((size_t)n_take, 0u);
-        std::vector<double>  h_x((size_t)n_take * (size_t)ML_RTCHEM_IN_DIM, 0.0);
-        Kokkos::deep_copy(exec,
-            Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_idx.data(), (size_t)n_take),
-            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_ci, (size_t)n_take));
-        Kokkos::deep_copy(exec,
-            Kokkos::View<uint8_t*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_val.data(), (size_t)n_take),
-            Kokkos::View<const uint8_t*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cv, (size_t)n_take));
-        Kokkos::deep_copy(exec,
-            Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_x.data(), (size_t)n_take * (size_t)ML_RTCHEM_IN_DIM),
-            Kokkos::View<const double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cx, (size_t)n_take * (size_t)ML_RTCHEM_IN_DIM));
-        exec.fence("ml_op_rtchem_scratch_cap_begin_d2h");
-
-        g_rtchem_ctx.cap_pending.reserve((size_t)n_take);
-        for(int t = 0; t < n_take; t++) {
-            if(!h_val[(size_t)t]) {continue;}
-            MlRtChemRow row{};
-            row.idx = h_idx[(size_t)t];
-            for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {row.xraw[d] = h_x[(size_t)t * (size_t)ML_RTCHEM_IN_DIM + (size_t)d];}
-            g_rtchem_ctx.cap_pending.push_back(row);
-        }
         g_rtchem_ctx.d_cap_pending_n = n_take;
     } catch(...) {
-        g_rtchem_ctx.cap_pending.clear();
         g_rtchem_ctx.d_cap_pending_n = 0;
         return false;
     }
-    return !g_rtchem_ctx.cap_pending.empty();
+    return true;
 }
 
 void ml_op_rtchem_scratch_capture_end_device(const struct particle_data *d_P_sub,
@@ -6090,18 +6194,24 @@ void ml_op_rtchem_scratch_capture_end_device(const struct particle_data *d_P_sub
     const int n_take = g_rtchem_ctx.d_cap_pending_n;
     g_rtchem_ctx.d_cap_pending_n = 0;
     if(n_take <= 0 || n_cells <= 0 || !d_P_sub || !d_C_sub ||
-       g_rtchem_ctx.cap_pending.empty() || !g_rtchem_ctx.d_cap_idx || !g_rtchem_ctx.d_cap_y1) {
-        g_rtchem_ctx.cap_pending.clear();
+       g_rtchem_ctx.cap_inflight_n > 0 ||
+       !g_rtchem_ctx.d_cap_idx || !g_rtchem_ctx.d_cap_xraw ||
+       !g_rtchem_ctx.d_cap_valid || !g_rtchem_ctx.d_cap_y1) {
         return;
     }
     const Kokkos::DefaultExecutionSpace exec{};
     const int     *d_ci  = g_rtchem_ctx.d_cap_idx;
+    const double  *d_cx  = g_rtchem_ctx.d_cap_xraw;
     const uint8_t *d_cv  = g_rtchem_ctx.d_cap_valid;
     double        *d_cy  = g_rtchem_ctx.d_cap_y1;
+    g_rtchem_ctx.cap_ev_recorded = false;
     try {
         Kokkos::parallel_for("ml_op_rtchem_scratch_cap_end_gpu", Kokkos::RangePolicy<>(exec, 0, n_take),
             KOKKOS_LAMBDA(const int t) {
-                if(!d_cv[t]) {return;}
+                if(!d_cv[t]) {
+                    d_cy[t * ML_RTCHEM_OUT_DIM + 0] = -1.0;
+                    return;
+                }
                 const int i = d_ci[t];
                 if(i < 0 || i >= n_cells || d_P_sub[i].Type != 0) {
                     d_cy[t * ML_RTCHEM_OUT_DIM + 0] = -1.0;
@@ -6118,33 +6228,33 @@ void ml_op_rtchem_scratch_capture_end_device(const struct particle_data *d_P_sub
                 d_cy[t * ML_RTCHEM_OUT_DIM + 2] = 0.0;
 #endif
             });
-        std::vector<uint8_t> h_val((size_t)n_take, 0u);
-        std::vector<double>  h_y((size_t)n_take * (size_t)ML_RTCHEM_OUT_DIM, 0.0);
         Kokkos::deep_copy(exec,
-            Kokkos::View<uint8_t*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_val.data(), (size_t)n_take),
+            Kokkos::subview(g_rtchem_ctx.h_cap_idx, Kokkos::make_pair(0, n_take)),
+            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_ci, (size_t)n_take));
+        Kokkos::deep_copy(exec,
+            Kokkos::subview(g_rtchem_ctx.h_cap_valid, Kokkos::make_pair(0, n_take)),
             Kokkos::View<const uint8_t*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cv, (size_t)n_take));
         Kokkos::deep_copy(exec,
-            Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_y.data(), (size_t)n_take * (size_t)ML_RTCHEM_OUT_DIM),
+            Kokkos::subview(g_rtchem_ctx.h_cap_xraw, Kokkos::make_pair(0, n_take * ML_RTCHEM_IN_DIM)),
+            Kokkos::View<const double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cx, (size_t)n_take * (size_t)ML_RTCHEM_IN_DIM));
+        Kokkos::deep_copy(exec,
+            Kokkos::subview(g_rtchem_ctx.h_cap_y1, Kokkos::make_pair(0, n_take * ML_RTCHEM_OUT_DIM)),
             Kokkos::View<const double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cy, (size_t)n_take * (size_t)ML_RTCHEM_OUT_DIM));
-        exec.fence("ml_op_rtchem_scratch_cap_end_d2h");
 
-        size_t p_cursor = 0;
-        std::vector<MlRtChemRow> valid_rows;
-        valid_rows.reserve(g_rtchem_ctx.cap_pending.size());
-        for(int t = 0; t < n_take && p_cursor < g_rtchem_ctx.cap_pending.size(); t++) {
-            if(!h_val[(size_t)t]) {continue;}
-            MlRtChemRow row = g_rtchem_ctx.cap_pending[p_cursor++];
-            const double y0 = h_y[(size_t)t * (size_t)ML_RTCHEM_OUT_DIM + 0];
-            if(y0 < 0.0 || !std::isfinite(y0)) {continue;}
-            for(int c = 0; c < ML_RTCHEM_OUT_DIM; c++) {row.y1[c] = h_y[(size_t)t * (size_t)ML_RTCHEM_OUT_DIM + (size_t)c];}
-            valid_rows.push_back(row);
+        g_rtchem_ctx.cap_inflight_n         = n_take;
+        g_rtchem_ctx.cap_inflight_published = (g_rtchem_ctx.published != 0);
+        g_rtchem_ctx.cap_inflight_tgen      = g_rtchem_ctx.tgen;
+        if(g_rtchem_ctx.cap_ev_created && g_rtchem_ctx.cap_ev.record(exec) == 0) {
+            g_rtchem_ctx.cap_ev_recorded = true;
+        } else {
+            exec.fence("ml_op_rtchem_scratch_cap_end_fallback_d2h");
+            rtchem_harvest_pinned_rows_now();
         }
-        g_rtchem_ctx.cap_pending.swap(valid_rows);
     } catch(...) {
-        g_rtchem_ctx.cap_pending.clear();
-        return;
+        g_rtchem_ctx.cap_ev_recorded = false;
+        g_rtchem_ctx.cap_inflight_n  = n_take;
+        (void)rtchem_drain_inflight_sync("ml_op_rtchem_scratch_cap_end_err", false);
     }
-    rtchem_ingest_captured_rows();
 }
 #endif /* RT_IMPLICIT_SCHUR_CORE */
 #endif /* ML_RTCHEM_STANDALONE_COMPILED */
