@@ -362,8 +362,12 @@ OwnerStatus OwnerLedger::check_authority(bool payload) const
        live.control != authority_.local.control || exchange_view.control != authority_.exchange.control) {
         return OwnerStatus::AuthorityChanged;
     }
-    // Control before all payload access, INCLUDING empty transactions.
-    if(!ml_state::device_native_current(authority_.local) || !authority_.binding ||
+    // Control before all payload access, INCLUDING empty transactions. This
+    // HOST path uses legacy Table Binding; direct native rows need a host adapter.
+    if(!ml_state::device_native_current(authority_.local) ||
+       !ml_state::same_native_identity_source(live.expected.identity_source, authority_.local.expected.identity_source) ||
+       authority_.local.expected.identity_source.kind != ml_state::NativeIdentityKind::Hash ||
+       !authority_.binding ||
        authority_.binding->stamp() != authority_.binding_stamp || !authority_.binding->valid()) {
         return OwnerStatus::AuthorityChanged;
     }
@@ -713,7 +717,8 @@ bool same_owner_publication(ml_state::DeviceNativeView a, ml_state::DeviceNative
         x.layout_epoch == y.layout_epoch && x.phase == y.phase && x.placement_epoch == y.placement_epoch &&
         x.owner_epoch == y.owner_epoch && x.layout_fingerprint == y.layout_fingerprint && x.schema == y.schema &&
         x.source_identity == y.source_identity && x.flags == y.flags &&
-        x.particle_allocation == y.particle_allocation && x.cell_allocation == y.cell_allocation;
+        x.particle_allocation == y.particle_allocation && x.cell_allocation == y.cell_allocation &&
+        ml_state::same_native_identity_source(x.identity_source, y.identity_source);
 }
 bool same_exchange_publication(NativeExchangeView a, NativeExchangeView b)
 {

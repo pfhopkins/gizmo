@@ -274,6 +274,31 @@ using DeviceOwnerSlot = ml_owner::ProjectionEntry;
 // Every kind is admissible. Engine 2 must price access conservatively using
 // kind and placement_epoch; Unknown/Host/Managed are never OOD/config vetoes.
 enum class NativeAllocationKind : uint32_t { Unknown, DeviceLocal, Host, Managed };
+// Internal authenticated source ABI, never a physics/configuration switch.
+enum class NativeIdentityKind : uint32_t { Hash = 0, NativeRows = 1 };
+// NativeRows names actual canonical bytes held immutable by the SAME readable
+// native lease as P/CellP. Revoke before writes/reuse; keep both backing and
+// independent control alive through consumer completion. This is not a writer.
+struct NativeIdentitySource {
+    NativeIdentityKind kind = NativeIdentityKind::Hash;
+    uint32_t abi = 0;
+    const unsigned char *row_refs = nullptr;
+    size_t row_ref_stride = 0, row_ref_slots = 0;
+    uint64_t row_storage_generation = 0;
+    const unsigned char *slots = nullptr;
+    size_t slot_stride = 0, slot_capacity = 0;
+    uint64_t slot_storage_generation = 0, store_incarnation = 0;
+};
+static_assert(sizeof(NativeIdentityKind) == 4 &&
+    std::is_standard_layout<NativeIdentitySource>::value &&
+    std::is_trivially_copyable<NativeIdentitySource>::value, "native identity descriptor POD");
+static_assert(sizeof(NativeIdentitySource) == 80 && offsetof(NativeIdentitySource, kind) == 0 &&
+    offsetof(NativeIdentitySource, abi) == 4 && offsetof(NativeIdentitySource, row_refs) == 8 &&
+    offsetof(NativeIdentitySource, row_ref_stride) == 16 && offsetof(NativeIdentitySource, row_ref_slots) == 24 &&
+    offsetof(NativeIdentitySource, row_storage_generation) == 32 && offsetof(NativeIdentitySource, slots) == 40 &&
+    offsetof(NativeIdentitySource, slot_stride) == 48 && offsetof(NativeIdentitySource, slot_capacity) == 56 &&
+    offsetof(NativeIdentitySource, slot_storage_generation) == 64 &&
+    offsetof(NativeIdentitySource, store_incarnation) == 72, "native identity descriptor ABI");
 struct DeviceNativeControl {
     particle_data *particles = nullptr;
     gas_cell_data *cells = nullptr;
@@ -287,6 +312,7 @@ struct DeviceNativeControl {
     uint32_t flags = 0;
     NativeAllocationKind particle_allocation = NativeAllocationKind::Unknown;
     NativeAllocationKind cell_allocation = NativeAllocationKind::Unknown;
+    NativeIdentitySource identity_source{};
 };
 // Readable identifies a native backend-readable phase protected against host
 // writes and backing replacement through consumer completion. CPU host storage
@@ -310,6 +336,34 @@ GIZMO_ML_STATE_DEVICE_INLINE bool device_token_equal(ml_owner::Token a, ml_owner
 { return a.incarnation == b.incarnation && a.issuer == b.issuer && a.serial == b.serial; }
 GIZMO_ML_STATE_DEVICE_INLINE uint64_t device_owner_hash(uint64_t value)
 { return ml_owner::handle_hash(value); }
+GIZMO_ML_STATE_DEVICE_INLINE bool native_identity_domain_valid(const NativeIdentitySource &source)
+{
+    return (source.kind == NativeIdentityKind::Hash && source.abi == 0 && source.store_incarnation == 0) ||
+        (source.kind == NativeIdentityKind::NativeRows && source.abi == 1 && source.store_incarnation != 0);
+}
+GIZMO_ML_STATE_DEVICE_INLINE bool same_native_identity_source(const NativeIdentitySource &a,
+                                                            const NativeIdentitySource &b)
+{
+    return a.kind == b.kind && a.abi == b.abi && a.row_refs == b.row_refs &&
+        a.row_ref_stride == b.row_ref_stride && a.row_ref_slots == b.row_ref_slots &&
+        a.row_storage_generation == b.row_storage_generation && a.slots == b.slots &&
+        a.slot_stride == b.slot_stride && a.slot_capacity == b.slot_capacity &&
+        a.slot_storage_generation == b.slot_storage_generation && a.store_incarnation == b.store_incarnation;
+}
+GIZMO_ML_STATE_DEVICE_INLINE bool native_identity_extent(const unsigned char *base, size_t stride,
+                                                       size_t count, size_t width)
+{
+    const uintptr_t limit = uintptr_t(-1), address = reinterpret_cast<uintptr_t>(base);
+    return base && count && width && stride >= width && width <= limit && address <= limit - width &&
+        count - 1 <= (limit - address - width) / stride;
+}
+template<class T> GIZMO_ML_STATE_DEVICE_INLINE T read_native_identity(const unsigned char *source)
+{
+    T value{};
+    auto *bytes = reinterpret_cast<unsigned char *>(&value);
+    for(size_t i = 0; i < sizeof(T); ++i) {bytes[i] = source[i];}
+    return value;
+}
 GIZMO_ML_STATE_DEVICE_INLINE bool device_native_current(DeviceNativeView view)
 {
     if(!view.control) {return false;}
@@ -323,13 +377,31 @@ GIZMO_ML_STATE_DEVICE_INLINE bool device_native_current(DeviceNativeView view)
         a.cell_stride == b.cell_stride && a.num_owned == b.num_owned && a.cell_slots == b.cell_slots &&
         a.marker_base == b.marker_base && a.marker_stride == b.marker_stride &&
         a.owner_slots == b.owner_slots && a.owner_capacity == b.owner_capacity &&
-        a.particle_allocation == b.particle_allocation && a.cell_allocation == b.cell_allocation;
+        a.particle_allocation == b.particle_allocation && a.cell_allocation == b.cell_allocation &&
+        native_identity_domain_valid(b.identity_source) &&
+        same_native_identity_source(a.identity_source, b.identity_source);
 }
 GIZMO_ML_STATE_DEVICE_INLINE bool device_native_claim(DeviceNativeView view, size_t row, DeviceOwnerClaim &claim)
 {
     claim = {};
     if(!device_native_current(view)) {return false;} // BEFORE native addresses
     const DeviceNativeControl &native = view.expected;
+    if(native.identity_source.kind == NativeIdentityKind::NativeRows) {
+        const auto &source = native.identity_source;
+        if(row >= native.num_owned || native.num_owned > source.row_ref_slots ||
+           !source.row_storage_generation || !source.slot_storage_generation ||
+           !native_identity_extent(source.row_refs, source.row_ref_stride, source.row_ref_slots, sizeof(ml_owner::RowRef)) ||
+           !native_identity_extent(source.slots, source.slot_stride, source.slot_capacity, sizeof(ml_owner::SlotIdentity))) {
+            return false;
+        }
+        const auto reference = read_native_identity<ml_owner::RowRef>(source.row_refs + row * source.row_ref_stride);
+        if(!reference.generation || reference.slot >= source.slot_capacity) {return false;}
+        const auto owner = read_native_identity<ml_owner::SlotIdentity>(source.slots + reference.slot * source.slot_stride);
+        if(owner.live != 1 || owner.slot_generation != reference.generation || !owner.handle ||
+           !owner.semantic_version || !owner.token.incarnation || !owner.token.serial) {return false;}
+        claim = {owner.handle, owner.token, owner.semantic_version};
+        return true;
+    }
     const size_t limit = size_t(-1);
     if(row >= native.num_owned || !native.marker_base || native.marker_stride < sizeof(ml_owner::Handle) ||
        row > (limit - sizeof(ml_owner::Handle)) / native.marker_stride || !native.owner_slots ||

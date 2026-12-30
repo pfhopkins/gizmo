@@ -1402,6 +1402,20 @@ size_t region_hash_capacity(size_t count)
     while(capacity < 2 * count) {if(capacity > size_t(-1) / 2) {return 0;} capacity *= 2;}
     return capacity;
 }
+struct RegionTag {
+    NativeIdentityKind kind = NativeIdentityKind::Hash;
+    uint32_t abi = 0;
+    uint64_t store_incarnation = 0;
+};
+bool native_region_tag(const NativeIdentitySource &source, RegionTag &tag)
+{
+    // Validate raw Hash ABI/incarnation before deriving its canonical domain.
+    if(!native_identity_domain_valid(source)) {return false;}
+    tag = {source.kind, source.abi, source.store_incarnation};
+    return true;
+}
+bool same_region_tag(const RegionTag &a, const RegionTag &b)
+{return a.kind == b.kind && a.abi == b.abi && a.store_incarnation == b.store_incarnation;}
 struct DeviceRegionImpl {
     RegionExec exec;
     DeviceNativeSource source{};
@@ -1409,6 +1423,7 @@ struct DeviceRegionImpl {
     size_t capacity = 0, observations = 0, count = 0;
     bool inflight = false, poisoned = false, captured = false, leased = false, prepared = false;
     DeviceNativeView target{};
+    RegionTag capture_tag{}, pending_capture_tag{};
     DeviceRegionStatus last{}, capture_summary{};
     DeviceRegionCode host_failure = DeviceRegionCode::Ready;
     RegionBuffer<unsigned char> particle_image, cell_image, valid;
@@ -1440,7 +1455,8 @@ DeviceRegionCode authenticate(DeviceRegionImpl &region, DeviceNativeView &view)
     if((native.flags & (device_native_ready | device_native_readable)) != (device_native_ready | device_native_readable)) {
         return DeviceRegionCode::NeedsPreparation;
     }
-    if(!native.layout_epoch || !native.placement_epoch || !native.owner_epoch ||
+    if(!native_identity_domain_valid(native.identity_source) ||
+       !native.layout_epoch || !native.placement_epoch || !native.owner_epoch ||
        native.source_identity != region.layout.source_identity || native.schema != region.layout.schema ||
        native.layout_fingerprint != region.layout.fingerprint || native.particle_stride != sizeof(particle_data) ||
        native.cell_stride != sizeof(gas_cell_data) || (native.num_owned && !native.particles) ||
@@ -1979,7 +1995,10 @@ DeviceRegionCode DeviceRegionSnapshot::poll(DeviceRegionStatus &status)
         region->inflight = false;
         if(region->last.stage == DeviceRegionStage::Capture) {
             region->captured = region->last.faults == 0;
-            if(region->captured) {region->capture_summary = region->last;}
+            if(region->captured) {
+                region->capture_summary = region->last;
+                region->capture_tag = region->pending_capture_tag;
+            }
         } else if(region->last.stage == DeviceRegionStage::Prepare) {region->prepared = region->last.faults == 0;}
     }
     status = region->last;
@@ -2041,6 +2060,7 @@ DeviceRegionCode capture_device(DeviceExecutionRef execution, DeviceMemberReques
     if(snapshot.capture_generation_ == UINT64_MAX) {return DeviceRegionCode::Exhausted;}
     const uint64_t generation = ++snapshot.capture_generation_;
     region->count = request.count; region->captured = false;
+    region->capture_tag = {}; region->pending_capture_tag = {};
     region->last = {generation, 0, request.count, 0, DeviceRegionStage::Capture};
     region->host_failure = DeviceRegionCode::Ready;
     if(!request.count) {
@@ -2049,10 +2069,10 @@ DeviceRegionCode capture_device(DeviceExecutionRef execution, DeviceMemberReques
     }
     DeviceNativeView native;
     const auto auth = authenticate(*region, native);
-    if(auth != DeviceRegionCode::Ready) {
+    if(auth != DeviceRegionCode::Ready || !native_region_tag(native.expected.identity_source, region->pending_capture_tag)) {
         region->last.faults = DeviceControlChanged;
-        region->host_failure = auth;
-        return auth;
+        region->host_failure = auth == DeviceRegionCode::Ready ? DeviceRegionCode::Stale : auth;
+        return region->host_failure;
     }
     return enqueue_region(*region, [&] {
     begin_region(*region, DeviceRegionStage::Capture, generation, request.count);
@@ -2111,6 +2131,10 @@ DeviceRegionCode prepare_restore_device(DeviceExecutionRef execution, DeviceMemb
     if(request.count) {
         const auto auth = authenticate(*region, native);
         if(auth != DeviceRegionCode::Ready) {return auth;}
+        RegionTag tag{};
+        if(!native_region_tag(native.expected.identity_source, tag) || !same_region_tag(tag, region->capture_tag)) {
+            return DeviceRegionCode::Stale;
+        }
     }
     plan.snapshot_ = &snapshot; plan.generation_ = ++snapshot.plan_generation_;
     region->leased = true; region->prepared = false; region->target = native;
@@ -2137,7 +2161,12 @@ DeviceRegionCode restore_device(DeviceExecutionRef execution, DeviceRestorePlan 
     region->last = {plan.generation_, 0, region->count, region->capture_summary.gas_count, DeviceRegionStage::Apply};
     if(!region->count) {return DeviceRegionCode::Ready;}
     DeviceNativeView current;
-    if(authenticate(*region, current) != DeviceRegionCode::Ready || current.control != region->target.control) {
+    RegionTag current_tag{}, target_tag{};
+    if(authenticate(*region, current) != DeviceRegionCode::Ready || current.control != region->target.control ||
+       !native_region_tag(current.expected.identity_source, current_tag) ||
+       !native_region_tag(region->target.expected.identity_source, target_tag) ||
+       !same_region_tag(current_tag, region->capture_tag) || !same_region_tag(target_tag, region->capture_tag) ||
+       !same_native_identity_source(current.expected.identity_source, region->target.expected.identity_source)) {
         region->last.faults = DeviceControlChanged; return DeviceRegionCode::IntegrityFault;
     }
     // Reuse the exact prepared publication; a new native epoch is never silently

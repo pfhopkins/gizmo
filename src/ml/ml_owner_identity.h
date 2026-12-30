@@ -31,6 +31,26 @@ struct Token {
     constexpr bool operator!=(const Token &other) const noexcept { return !(*this == other); }
 };
 struct Record { Token token{}; Ancestry ancestry = 0; };
+// Read-only canonical native identity ABI; publication and lifetime are native-owned.
+struct alignas(8) RowRef { std::uint64_t slot = 0, generation = 0; };
+struct alignas(8) SlotIdentity {
+    Handle handle = 0;
+    Token token{};
+    std::uint64_t semantic_version = 0, slot_generation = 0;
+    std::uint32_t live = 0; // 0 dead, 1 live; other values are invalid
+};
+static_assert(sizeof(Token) == 24 && offsetof(Token, incarnation) == 0 &&
+    offsetof(Token, issuer) == 8 && offsetof(Token, serial) == 16, "native token ABI");
+static_assert(std::is_standard_layout<RowRef>::value && std::is_trivially_copyable<RowRef>::value,
+    "native row reference POD");
+static_assert(sizeof(RowRef) == 16 && alignof(RowRef) == 8 && offsetof(RowRef, slot) == 0 &&
+    offsetof(RowRef, generation) == 8, "native row reference ABI");
+static_assert(std::is_standard_layout<SlotIdentity>::value && std::is_trivially_copyable<SlotIdentity>::value,
+    "native slot identity POD");
+static_assert(sizeof(SlotIdentity) == 56 && alignof(SlotIdentity) == 8 &&
+    offsetof(SlotIdentity, handle) == 0 && offsetof(SlotIdentity, token) == 8 &&
+    offsetof(SlotIdentity, semantic_version) == 32 && offsetof(SlotIdentity, slot_generation) == 40 &&
+    offsetof(SlotIdentity, live) == 48, "native slot identity ABI");
 // Shared handle-index layout; zero means the requested capacity is unrepresentable.
 std::size_t handle_bucket_count(std::size_t capacity) noexcept;
 struct ProjectionEntry { Handle handle = 0; Token token{}; std::uint64_t version = 0; };
