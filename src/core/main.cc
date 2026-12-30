@@ -31,6 +31,7 @@
 #include "../ml/ml_op_cooling.h"
 #include "../ml/ml_pm_predictor.h"
 #include "../ml/ml_whole_state_census.h"
+#include "../ml/ml_whole_state_step.h"
 #endif
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"
@@ -309,6 +310,7 @@ int main(int argc, char **argv)
 #endif
 #ifdef ML_NEURAL_POTENTIAL
   ml_pm_finalize();
+  ml_whole_state_step_finalize();
   ml_whole_state_census_finalize();
   ml_op_cooling_finalize();
   ml_engine_finalize_transport();

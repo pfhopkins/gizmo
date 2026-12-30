@@ -23,6 +23,7 @@
 #include "../ml/ml_op_cooling.h"
 #include "../ml/ml_pm_predictor.h"
 #include "../ml/ml_whole_state_census.h"
+#include "../ml/ml_whole_state_step.h"
 #endif
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"
@@ -389,6 +390,7 @@ void begrun(void)
   ml_op_cooling_set_mode(g_ml_cooling_op_mode_param);
   ml_pm_set_mode(g_ml_pm_mode_param);
   ml_whole_state_set_mode(g_ml_whole_state_mode_param);
+  ml_whole_state_step_register();
   if(g_ml_pm_mode_param != 0 && !ml_pm_init())
     {
       gizmo_request_controlled_stop(7888, "begrun: failed to register ML_PM_PREDICTOR operator",
@@ -3830,7 +3832,7 @@ void read_parameter_file(char *fname)
 #ifdef ML_NEURAL_POTENTIAL
                 if(strcmp("MLCoolingOpMode",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to Native GIZMO cooling (=%d; 0=Native, 1=Engine 1 on-the-fly thermochemistry) \n",tag[i],alternate_tag[i],g_ml_cooling_op_mode_param); continue;}
                 if(strcmp("MLPmMode",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to Native GIZMO PM gravity (=%d; 0=Native, 1=Reuse, 2=LinearJerk, 3=Neural4BPM, 4=IdleProbe) \n",tag[i],alternate_tag[i],g_ml_pm_mode_param); continue;}
-                if(strcmp("MLWholeStateMode",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to OFF (=%d; 0=OFF, 1=Zero-Mutation Whole-State Census) \n",tag[i],alternate_tag[i],g_ml_whole_state_mode_param); continue;}
+                if(strcmp("MLWholeStateMode",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to OFF (=%d; 0=OFF, 1=Census, 2=Neural Macro-Step, 3=Classical Kx Control) \n",tag[i],alternate_tag[i],g_ml_whole_state_mode_param); continue;}
 #endif
 #ifdef ML_SUPERSTEP
                 if(strcmp("MLSuperstepMode",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to Native GIZMO (=%d; 0=Native, 1=Neural, 2=Classical KDK, 3=Classical Fast Map) \n",tag[i],alternate_tag[i],g_ml_superstep_mode_param); continue;}

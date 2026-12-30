@@ -1135,6 +1135,62 @@ void log_turb_temp(void)
 }
 
 
+/* Rollback checkpoint/restore of all mutable turbulent driving state (phases, OU buffer,
+ * RNG, timestamps, and GPU mode-table freshness flag). */
+namespace {
+struct TurbRollbackState {
+    bool valid = false;
+    int nmodes = 0;
+    integertime t_prev = 0;
+    integertime t_updated_at = 0;
+    int init_pending = 0;
+    gizmo_rng_t rng{};
+    std::vector<double> ou_phases;
+    std::vector<double> aka;
+    std::vector<double> akb;
+};
+static TurbRollbackState g_turb_rb;
+} /* anonymous namespace */
+
+void turb_driving_save_rollback_state(void)
+{
+    g_turb_rb.valid        = false;
+    g_turb_rb.nmodes       = StNModes;
+    g_turb_rb.t_prev       = StTPrev;
+    g_turb_rb.t_updated_at = StTUpdatedAt;
+    g_turb_rb.init_pending = StTInitialFieldPending;
+    g_turb_rb.rng          = StRng;
+    if(StNModes > 0 && StOUPhases && StAka && StAkb) {
+        g_turb_rb.ou_phases.assign(StOUPhases, StOUPhases + (size_t)StNModes * 6);
+        g_turb_rb.aka.assign(StAka, StAka + (size_t)StNModes * 3);
+        g_turb_rb.akb.assign(StAkb, StAkb + (size_t)StNModes * 3);
+    } else {
+        g_turb_rb.ou_phases.clear();
+        g_turb_rb.aka.clear();
+        g_turb_rb.akb.clear();
+    }
+    g_turb_rb.valid = true;
+}
+
+void turb_driving_restore_rollback_state(void)
+{
+    if(!g_turb_rb.valid) {return;}
+    StTPrev                = g_turb_rb.t_prev;
+    StTUpdatedAt           = g_turb_rb.t_updated_at;
+    StTInitialFieldPending = g_turb_rb.init_pending;
+    StRng                  = g_turb_rb.rng;
+    if(StNModes == g_turb_rb.nmodes && StNModes > 0 && StOUPhases && StAka && StAkb &&
+       g_turb_rb.ou_phases.size() == (size_t)StNModes * 6 &&
+       g_turb_rb.aka.size() == (size_t)StNModes * 3 &&
+       g_turb_rb.akb.size() == (size_t)StNModes * 3) {
+        memcpy(StOUPhases, g_turb_rb.ou_phases.data(), g_turb_rb.ou_phases.size() * sizeof(double));
+        memcpy(StAka,      g_turb_rb.aka.data(),       g_turb_rb.aka.size() * sizeof(double));
+        memcpy(StAkb,      g_turb_rb.akb.data(),       g_turb_rb.akb.size() * sizeof(double));
+    }
+    turb_modes_dev_current = 0; /* force device table refresh on next GPU driving evaluation */
+    g_turb_rb.valid = false;
+}
+
 /* Per-TU init function: sets this TU's All_ptr to the shared UVM allocation */
 
 

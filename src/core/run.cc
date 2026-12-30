@@ -41,6 +41,7 @@
 #include "../ml/ml_op_cooling.h"
 #include "../ml/ml_pm_predictor.h"
 #include "../ml/ml_whole_state_census.h"
+#include "../ml/ml_whole_state_step.h"
 #endif
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"
@@ -171,6 +172,7 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
     ml_superstep_finalize();
 #endif
     ml_pm_finalize();
+    ml_whole_state_step_finalize();
     ml_whole_state_census_finalize();
     ml_op_cooling_finalize();
     ml_engine_transport_retain_local();
@@ -522,9 +524,14 @@ void run(void)
             TreeReconstructFlag_local = 1;
         }
 #ifdef HERMITE_INTEGRATION
-        HermiteOnlyFlag = 1;
-        gravity_tree();	/* re-compute gravitational accelerations for synchronous particles */
-        HermiteOnlyFlag = 0;
+#ifdef ML_NEURAL_POTENTIAL
+        if(!ml_whole_state_is_macro_active())
+#endif
+        {
+            HermiteOnlyFlag = 1;
+            gravity_tree();	/* re-compute gravitational accelerations for synchronous particles */
+            HermiteOnlyFlag = 0;
+        }
 #endif
 #ifdef HYDRO_PSEUDOSPECTRAL
         gizmo_pseudospectral_before_first_kick();	/* snapshot pre-kick velocities so mid-step snapshots do not start from a full-step half-kick */
@@ -545,7 +552,7 @@ void run(void)
             ml_engine_schema_attrition_commit_non_hermite(ml_attr_glob);
 #endif
             ml_engine_schema_note_step_timebin(All.HighestOccupiedTimeBin, (uint64_t)All.Ti_Current, All.Time);
-            if(ml_pub_ready_now) {
+            if(ml_pub_ready_now && !ml_whole_state_is_macro_active()) {
                 long long ml_decomps = 0, ml_rearranges = 0;
                 ghost_exchange_topology_stamp(&ml_decomps, &ml_rearranges);
                 (void)ml_engine_collective_publish(MPI_COMM_WORLD, ml_engine_pack_topology_epoch(ml_decomps, ml_rearranges));
@@ -604,7 +611,15 @@ void run(void)
 #endif
         cpu_charge(CPU_DRIFT, measure_time());
 #ifdef ML_NEURAL_POTENTIAL
-        if(g_ml_whole_state_mode_param != 0) {ml_whole_state_census_after_drift();}
+        if(g_ml_whole_state_mode_param == 1) {ml_whole_state_census_after_drift();}
+        if(g_ml_whole_state_mode_param >= 2 && ml_whole_state_is_macro_active()) {
+            if(!ml_whole_state_after_drift_apply_item1()) {
+                continue; /* Item-1 rollback to t_0; re-enter native find_timesteps() cleanly */
+            }
+            DomainReconstructFlag = 1;
+            TreeReconstructFlag = 1;
+            TreeReconstructFlag_local = 1;
+        }
 #endif
 #ifdef HYDRO_PSEUDOSPECTRAL
         gizmo_pseudospectral_advance_to_ti(All.Ti_Current);	/* advance spectral Euler state before tree/gravity so self-gravity sees rho(t_1) */
@@ -948,14 +963,30 @@ void run(void)
         ml_fewbody_before_hermite_step();
 #endif
 #ifdef HERMITE_INTEGRATION // we do a prediction step using the saved "old" pos, accel and jerk from the beginning of the timestep. Then we recompute accel and jerk and do the correction
-        do_hermite_prediction();
-        cpu_charge(CPU_KICKS, measure_time());
-        HermiteOnlyFlag = 2;
-        gravity_tree();	/* re-compute gravitational accelerations for synchronous particles */
-        HermiteOnlyFlag = 0;
-        do_hermite_correction();
-        source_reach_map_drop();	/* Hermite corrector overwrites P[i].Pos; fall back to exact node bounds until next build */
-        cpu_charge(CPU_KICKS, measure_time());
+#ifdef ML_NEURAL_POTENTIAL
+        /* During an active whole-state macro-step, Item-1 residuals match the native endpoint
+         * on the KDK macro operator; skip the Hermite corrector so it does not overwrite them. */
+        if(!ml_whole_state_is_macro_active())
+#endif
+        {
+            do_hermite_prediction();
+            cpu_charge(CPU_KICKS, measure_time());
+            HermiteOnlyFlag = 2;
+            gravity_tree();	/* re-compute gravitational accelerations for synchronous particles */
+            HermiteOnlyFlag = 0;
+            do_hermite_correction();
+            source_reach_map_drop();	/* Hermite corrector overwrites P[i].Pos; fall back to exact node bounds until next build */
+            cpu_charge(CPU_KICKS, measure_time());
+        }
+#endif
+#ifdef ML_NEURAL_POTENTIAL
+        /* Post-Hermite step-end hook: commits or rolls back active macro-steps and harvests
+         * aligned native capture windows strictly after calculate_non_standard_physics() and Hermite. */
+        if(g_ml_whole_state_mode_param >= 2) {
+            if(!ml_whole_state_step_end()) {
+                continue; /* post-endpoint reject or scheduled audit rollback: replay native 1x from t_0 */
+            }
+        }
 #endif
         /* Check whether we need to interrupt the run */
 #ifdef ML_SUPERSTEP

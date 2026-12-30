@@ -48,6 +48,9 @@
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"
 #endif
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_whole_state_step.h"
+#endif
 
 static Vec3<double> merged_position(int i, int j);
 #include "../mesh/ghost_writeback.h"
@@ -1207,6 +1210,11 @@ void merge_and_split_particles(void)
         MPI_Allreduce(local, total, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         MPI_n_particles_merged = total[0]; MPI_n_particles_split = total[1]; MPI_n_particles_gas_split = total[2];
     }
+#ifdef ML_NEURAL_POTENTIAL
+    if(MPI_n_particles_merged + MPI_n_particles_split > 0) {
+        ml_whole_state_note_global_discrete_events(MPI_n_particles_merged + MPI_n_particles_split);
+    }
+#endif
     if(ThisTask == 0)
     {
         if(MPI_n_particles_merged > 0 || MPI_n_particles_split > 0)

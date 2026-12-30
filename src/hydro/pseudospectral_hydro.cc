@@ -1376,11 +1376,42 @@ void gizmo_pseudospectral_hydro_forces(void)
     gizmo_pseudospectral_advance_to_ti(All.Ti_Current);
 }
 
+namespace {
+struct PsRollbackState {
+    bool valid = false;
+    bool pre_kick_valid = false;
+    integertime pre_kick_ti = 0;
+    std::vector<double> pre_kick_vel;
+};
+static PsRollbackState g_ps_rb;
+} /* anonymous namespace */
+
+void gizmo_pseudospectral_save_rollback_state(void)
+{
+    g_ps_rb.pre_kick_valid = g_pre_kick_valid;
+    g_ps_rb.pre_kick_ti    = g_pre_kick_ti;
+    g_ps_rb.pre_kick_vel   = g_pre_kick_vel;
+    g_ps_rb.valid          = true;
+}
+
+void gizmo_pseudospectral_restore_rollback_state(void)
+{
+    if(!g_ps_rb.valid) {return;}
+    g_pre_kick_valid = g_ps_rb.pre_kick_valid;
+    g_pre_kick_ti    = g_ps_rb.pre_kick_ti;
+    g_pre_kick_vel   = g_ps_rb.pre_kick_vel;
+    g_midstep_backup = MidstepSnapshotBackup{};
+    refresh_local_cell_primitives_and_zero_rates();
+    gizmo_gpu_sync_all();
+    g_ps_rb.valid = false;
+}
+
 void gizmo_pseudospectral_release(void)
 {
     g_pre_kick_valid = false;
     g_pre_kick_vel.clear();
     g_midstep_backup = MidstepSnapshotBackup{};
+    g_ps_rb = PsRollbackState{};
     g_ps_runtime.reset();
 }
 

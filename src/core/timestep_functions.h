@@ -1429,6 +1429,18 @@ static KOKKOS_INLINE_FUNCTION TimestepBinEntry timestep_resolve_bin(integertime 
     return {ts, bin, flags};
 }
 
+static KOKKOS_INLINE_FUNCTION integertime timestep_dt_to_ticks(double dt_tl, double tl_ceil,
+                                                               double timebase_interval,
+                                                               bool &out_valid)
+{
+    double clamped = dt_tl;
+    if(!isfinite(clamped) || clamped > tl_ceil) {clamped = tl_ceil;}
+    integertime ts = (integertime)(clamped / timebase_interval);
+    if(ts <= 1) {ts = 2;}
+    out_valid = (ts > 0 && ts < TIMEBASE);
+    return ts;
+}
+
 static KOKKOS_INLINE_FUNCTION double timestep_live_dilation(int i, const struct particle_data *pp)
 {
 #if defined(__clang__)
@@ -1827,13 +1839,13 @@ struct TimestepProductionWritePolicy {
                                             uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t) const {}
 };
 
-#if defined(GIZMO_TIMESTEP_ASSIGN_HOST) && defined(ML_NEURAL_POTENTIAL)
+#if defined(ML_NEURAL_POTENTIAL)
 struct TimestepReadOnlyDiagPolicy {
     static constexpr bool is_readonly = true;
     using ParticlePtr = const particle_data *;
     using CellPtr     = const gas_cell_data *;
 
-    double max_ts_cap = All.MaxSizeTimestep;
+    double max_ts_cap = 0.0;
     bool   hubble_floor = true;
     double shadow_dilation = 1.0;
     double shadow_transport_dt_subcycle = MAX_REAL_NUMBER;
@@ -1842,12 +1854,19 @@ struct TimestepReadOnlyDiagPolicy {
     MyFloat shadow_super_dt_explicit = (MyFloat)0;
     TimestepReadOnlyDiagResult *out = nullptr;
 
-    double max_size_timestep() const { return max_ts_cap; }
-    bool   apply_hubble_floor() const { return hubble_floor; }
-    bool   is_global_P(const particle_data *pp) const { return (pp == P); }
-    int    wind_set_mode() const { return 0; }
+    KOKKOS_INLINE_FUNCTION double max_size_timestep() const { return max_ts_cap; }
+    KOKKOS_INLINE_FUNCTION bool   apply_hubble_floor() const { return hubble_floor; }
+    KOKKOS_INLINE_FUNCTION bool   is_global_P(const particle_data *pp) const {
+#if defined(KOKKOS_IF_ON_HOST)
+        KOKKOS_IF_ON_HOST((return (pp == P);))
+        KOKKOS_IF_ON_DEVICE(((void)pp; return false;))
+#else
+        return (pp == P);
+#endif
+    }
+    KOKKOS_INLINE_FUNCTION int    wind_set_mode() const { return 0; }
 
-    void init_super_state(int p, const particle_data *pp, const gas_cell_data *cell) {
+    KOKKOS_INLINE_FUNCTION void init_super_state(int p, const particle_data *pp, const gas_cell_data *cell) {
 #ifdef SUPER_TIMESTEP_DIFFUSION
         if(pp[p].Type == 0 && cell != nullptr) {
             shadow_super_j = cell[p].Super_Timestep_j;
@@ -1862,49 +1881,49 @@ struct TimestepReadOnlyDiagPolicy {
         (void)p; (void)pp;
 #endif
     }
-    void reset_transport_dt_subcycle(int, const particle_data *, const gas_cell_data *) {
+    KOKKOS_INLINE_FUNCTION void reset_transport_dt_subcycle(int, const particle_data *, const gas_cell_data *) {
         shadow_transport_dt_subcycle = MAX_REAL_NUMBER;
     }
-    void update_transport_dt_subcycle(int, const gas_cell_data *, double v) {
+    KOKKOS_INLINE_FUNCTION void update_transport_dt_subcycle(int, const gas_cell_data *, double v) {
         shadow_transport_dt_subcycle = DMIN(shadow_transport_dt_subcycle, v);
     }
-    void set_dilation_factor(int, const particle_data *, double d) { shadow_dilation = d; }
-    double get_dilation_factor(int p, const particle_data *) const {
+    KOKKOS_INLINE_FUNCTION void set_dilation_factor(int, const particle_data *, double d) { shadow_dilation = d; }
+    KOKKOS_INLINE_FUNCTION double get_dilation_factor(int p, const particle_data *) const {
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
         return (p < 0) ? 1.0 : shadow_dilation;
 #else
         (void)p; return 1.0;
 #endif
     }
-    double unit_dt_phys(int p, const particle_data *pp) const {
+    KOKKOS_INLINE_FUNCTION double unit_dt_phys(int p, const particle_data *pp) const {
         return (All.Timebase_interval / All.cf_hubble_a) * get_dilation_factor(p, pp);
     }
-    double particle_dt_phys(int p, const particle_data *pp) const {
+    KOKKOS_INLINE_FUNCTION double particle_dt_phys(int p, const particle_data *pp) const {
         return pp[p].integertime_step() * unit_dt_phys(p, pp);
     }
-    double bin_dt_phys(int bin, int p, const particle_data *pp) const {
+    KOKKOS_INLINE_FUNCTION double bin_dt_phys(int bin, int p, const particle_data *pp) const {
         return GET_INTEGERTIME_FROM_TIMEBIN(bin) * unit_dt_phys(p, pp);
     }
-    void set_super_timestep_flag(int, const particle_data *, int f) { shadow_super_ts_flag = f; }
-    int  get_super_timestep_flag(int, const particle_data *) const { return shadow_super_ts_flag; }
-    void set_acc_total_prevstep(int, const particle_data *, const Vec3<double> &) {}
-    void set_tidal_ags_prev(int, const particle_data *, double, double) {}
+    KOKKOS_INLINE_FUNCTION void set_super_timestep_flag(int, const particle_data *, int f) { shadow_super_ts_flag = f; }
+    KOKKOS_INLINE_FUNCTION int  get_super_timestep_flag(int, const particle_data *) const { return shadow_super_ts_flag; }
+    KOKKOS_INLINE_FUNCTION void set_acc_total_prevstep(int, const particle_data *, const Vec3<double> &) {}
+    KOKKOS_INLINE_FUNCTION void set_tidal_ags_prev(int, const particle_data *, double, double) {}
     template<class T>
-    void set_tidal_tensorps_prevstep(int, const particle_data *, const T &) {}
-    void set_tdyn_step_for_treeforce(int, const particle_data *, double) {}
-    int  get_super_j(int, const gas_cell_data *) const { return shadow_super_j; }
-    void set_super_j(int, const gas_cell_data *, int j) { shadow_super_j = j; }
-    MyFloat get_super_dt_explicit(int, const gas_cell_data *) const { return shadow_super_dt_explicit; }
-    void set_super_dt_explicit(int, const gas_cell_data *, double v) { shadow_super_dt_explicit = (MyFloat)v; }
+    KOKKOS_INLINE_FUNCTION void set_tidal_tensorps_prevstep(int, const particle_data *, const T &) {}
+    KOKKOS_INLINE_FUNCTION void set_tdyn_step_for_treeforce(int, const particle_data *, double) {}
+    KOKKOS_INLINE_FUNCTION int  get_super_j(int, const gas_cell_data *) const { return shadow_super_j; }
+    KOKKOS_INLINE_FUNCTION void set_super_j(int, const gas_cell_data *, int j) { shadow_super_j = j; }
+    KOKKOS_INLINE_FUNCTION MyFloat get_super_dt_explicit(int, const gas_cell_data *) const { return shadow_super_dt_explicit; }
+    KOKKOS_INLINE_FUNCTION void set_super_dt_explicit(int, const gas_cell_data *, double v) { shadow_super_dt_explicit = (MyFloat)v; }
 
-    int is_hermite_eligible(int p, const particle_data *pp) const {
+    KOKKOS_INLINE_FUNCTION int is_hermite_eligible(int p, const particle_data *pp) const {
 #ifdef HERMITE_INTEGRATION
         return eligible_for_hermite_impl(p, pp, *this);
 #else
         (void)p; (void)pp; return 0;
 #endif
     }
-    void record_diag(double dt_phys, double dt_timeline, double aphys, double dil, double dt_uncov,
+    KOKKOS_INLINE_FUNCTION void record_diag(double dt_phys, double dt_timeline, double aphys, double dil, double dt_uncov,
                      uint8_t dom_lim_id, uint8_t uncov_lim_id,
                      uint8_t hit_max_ts, uint8_t hit_disp_cap,
                      uint8_t hit_min_floor, uint8_t hit_gradual_restart) const {
@@ -3165,7 +3184,21 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                            dom_lim_id, dt_uncov_id, hit_max_ts, hit_disp_cap, hit_min_floor, 0);
         if(out_dt_uncov != nullptr) {*out_dt_uncov = u_tl;}
         if(out_uncov_id != nullptr) {*out_uncov_id = dt_uncov_id;}
-        return 0;
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+        if(hit_min_floor) {return -1;}
+#endif
+        double dt_tl_conv = dt_tl_out;
+        if(hit_min_floor && dt_min_policy > 0.0 && dilation_fac > 0.0) {dt_tl_conv = dt_min_policy / dilation_fac;}
+        bool valid_ro = false;
+        integertime ti_ro = timestep_dt_to_ticks(dt_tl_conv, tl_ceil, All.Timebase_interval, valid_ro);
+        if(!valid_ro) {
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+            return -1;
+#else
+            ti_ro = 2;
+#endif
+        }
+        return ti_ro;
     }
     /* Physical MinSizeTimestep policy (on the local interval) and "below two ticks of the integer timeline"
        (on the raw timeline interval dt / dilation_fac), compared in floating point before integer conversion. */
@@ -3232,14 +3265,11 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     }
 
     double dt_timeline = dt / dilation_fac;
-    if(dt_timeline > 0.5 * TIMEBASE * All.Timebase_interval) {dt_timeline = 0.5 * TIMEBASE * All.Timebase_interval;} /* prevent integer timeline overflow */
-    ti_step = (integertime) (dt_timeline / All.Timebase_interval);
-    /* Floor the step on the integer timeline. This is not the MinSizeTimestep policy: a run that
-       has asked for a controlled stop still has to reach the next phase boundary to take it, and a
-       zero-length step here would instead abort hard from inside a per-particle loop. */
-    if(ti_step<=1) ti_step=2;
+    const double tl_ceil_prod = 0.5 * TIMEBASE * All.Timebase_interval;
+    bool ti_valid_prod = false;
+    ti_step = timestep_dt_to_ticks(dt_timeline, tl_ceil_prod, All.Timebase_interval, ti_valid_prod);
 
-    if(!(ti_step > 0 && ti_step < TIMEBASE))
+    if(!ti_valid_prod)
     {
 #ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
@@ -3308,24 +3338,71 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
                                   , out_dt_uncov, out_uncov_id);
 }
 
-#if defined(GIZMO_TIMESTEP_ASSIGN_HOST) && defined(ML_NEURAL_POTENTIAL)
+#if defined(ML_NEURAL_POTENTIAL)
+#if defined(GIZMO_TIMESTEP_ASSIGN_DEVICE) && defined(SUPER_TIMESTEP_DIFFUSION)
+static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step_readonly(
+    int p, double dt_displacement, double dt_turb_driving,
+    const particle_data *pp, const gas_cell_data *cell,
+    double max_ts_override, bool apply_hubble_floor,
+    uint64_t active_bins_mask, SuperTimestepDenoms super_denoms,
+    TimestepReadOnlyDiagResult *out_diag = nullptr)
+{
+    TimestepReadOnlyDiagPolicy policy;
+    policy.max_ts_cap = max_ts_override;
+    policy.hubble_floor = apply_hubble_floor;
+    policy.out = out_diag;
+    double aphys = 0.0, dt_uncov = 0.0;
+    uint8_t uncov_id = (uint8_t)ML_TS_LIM_GLOBAL_CAP;
+    return timestep_raw_step_impl(policy, p, &aphys, 0, dt_displacement, dt_turb_driving,
+                                  pp, cell, active_bins_mask, super_denoms, &dt_uncov, &uncov_id);
+}
+#elif defined(GIZMO_TIMESTEP_ASSIGN_DEVICE)
+static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step_readonly(
+    int p, double dt_displacement, double dt_turb_driving,
+    const particle_data *pp, const gas_cell_data *cell,
+    double max_ts_override, bool apply_hubble_floor,
+    uint64_t active_bins_mask,
+    TimestepReadOnlyDiagResult *out_diag = nullptr)
+{
+    TimestepReadOnlyDiagPolicy policy;
+    policy.max_ts_cap = max_ts_override;
+    policy.hubble_floor = apply_hubble_floor;
+    policy.out = out_diag;
+    double aphys = 0.0, dt_uncov = 0.0;
+    uint8_t uncov_id = (uint8_t)ML_TS_LIM_GLOBAL_CAP;
+    return timestep_raw_step_impl(policy, p, &aphys, 0, dt_displacement, dt_turb_driving,
+                                  pp, cell, active_bins_mask, &dt_uncov, &uncov_id);
+}
+#else
+static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step_readonly(
+    int p, double dt_displacement, double dt_turb_driving,
+    const particle_data *pp, const gas_cell_data *cell,
+    double max_ts_override, bool apply_hubble_floor,
+    TimestepReadOnlyDiagResult *out_diag = nullptr)
+{
+    TimestepReadOnlyDiagPolicy policy;
+    policy.max_ts_cap = max_ts_override;
+    policy.hubble_floor = apply_hubble_floor;
+    policy.out = out_diag;
+    double aphys = 0.0, dt_uncov = 0.0;
+    uint8_t uncov_id = (uint8_t)ML_TS_LIM_GLOBAL_CAP;
+    return timestep_raw_step_impl(policy, p, &aphys, 0, dt_displacement, dt_turb_driving,
+                                  pp, cell, &dt_uncov, &uncov_id);
+}
+#endif
+
+#if defined(GIZMO_TIMESTEP_ASSIGN_HOST)
 static inline TimestepReadOnlyDiagResult timestep_diag_readonly(
     int p, double dt_displacement, double dt_turb_driving,
     const particle_data *pp, const gas_cell_data *cell,
     double max_ts_override, bool apply_hubble_floor = true)
 {
     TimestepReadOnlyDiagResult res{};
-    TimestepReadOnlyDiagPolicy policy;
-    policy.max_ts_cap = max_ts_override;
-    policy.hubble_floor = apply_hubble_floor;
-    policy.out = &res;
-    double aphys = 0.0;
-    double dt_uncov = 0.0;
-    uint8_t uncov_id = (uint8_t)ML_TS_LIM_GLOBAL_CAP;
-    (void)timestep_raw_step_impl(policy, p, &aphys, 0, dt_displacement, dt_turb_driving,
-                                 pp, cell, &dt_uncov, &uncov_id);
+    (void)timestep_raw_step_readonly(p, dt_displacement, dt_turb_driving,
+                                     pp, cell, max_ts_override, apply_hubble_floor, &res);
     return res;
 }
+#endif
 #endif
 
 #undef TS_NOTE_DOM

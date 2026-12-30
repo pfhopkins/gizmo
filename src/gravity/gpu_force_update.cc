@@ -1064,6 +1064,129 @@ bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_tu
 #endif
 }
 
+#ifdef ML_NEURAL_POTENTIAL
+/* Zero-mutation read-only GPU native timestep & bin pass using portable TimestepReadOnlyDiagPolicy
+ * and the exact shared timestep_resolve_bin() rule. Never modifies P[], CellP[], All, or work counters. */
+bool gpu_timestep_readonly_bins(int count, double dt_displacement, double dt_turb_driving,
+                                int *d_bins_out, integertime *d_ti_out,
+                                int *out_max_bin, std::vector<int> &host_fallback_idx)
+{
+    host_fallback_idx.clear();
+    if(out_max_bin) {*out_max_bin = 0;}
+#ifdef GIZMO_TIMESTEP_DEVICE_SUPPORTED
+    if(count <= 0) {return true;}
+    if(!d_bins_out || !d_ti_out || !P) {return false;}
+    const size_t flg_b = (size_t)count * sizeof(unsigned char);
+    const size_t idx_b = (size_t)count * sizeof(int);
+    if(!gizmo_device_has_room(2u * idx_b + flg_b + 64u, 0.5)) {return false;}
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    } catch(const std::exception &) {
+        return false;
+    }
+    auto active = scan_active_indices(count, "timestep_ro_act");
+    if(!active) {return false;}
+    DeviceBuffer d_fb_buf(gizmo_gpu_alloc_device(idx_b, "timestep_ro_fb"), gpu_force_update_safe_free_device);
+    DeviceBuffer d_need_buf(d_fb_buf ? gizmo_gpu_alloc_device(flg_b, "timestep_ro_need") : nullptr, gpu_force_update_safe_free_device);
+    DeviceBuffer d_meta_buf(d_need_buf ? gizmo_gpu_alloc_device(2u * sizeof(int), "timestep_ro_meta") : nullptr, gpu_force_update_safe_free_device);
+    if(!d_meta_buf) {return false;}
+
+    static_assert(TIMEBINS <= 64, "active time bins must fit the device mask");
+    ActiveBins active_bins{0};
+    for(int bin = 0; bin < TIMEBINS; ++bin) {
+        if(TimeBinActive[bin]) {active_bins.mask |= uint64_t(1) << bin;}
+    }
+
+    const int *indices = static_cast<const int *>(active.get());
+    int *d_fb = static_cast<int *>(d_fb_buf.get());
+    unsigned char *d_need = static_cast<unsigned char *>(d_need_buf.get());
+    int *d_meta = static_cast<int *>(d_meta_buf.get());
+    const particle_data *pp = P;
+    const gas_cell_data *cell = CellP;
+    const integertime now = All.Ti_Current;
+    const double max_ts = All.MaxSizeTimestep;
+    const Kokkos::DefaultExecutionSpace exec;
+#ifdef SUPER_TIMESTEP_DIFFUSION
+    const SuperTimestepDenoms super_denoms = make_super_timestep_denoms();
+#endif
+    int h_meta[2] = {0, 0}; /* [0]=n_fb, [1]=max_bin */
+    bool ok = false;
+    try {
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_meta, 2),
+                          0);
+        Kokkos::parallel_for("gpu_timestep_readonly_bins", Kokkos::RangePolicy<>(exec, 0, count),
+                             KOKKOS_LAMBDA(const int j) {
+            const int i = indices[j];
+            volatile int uses_host_physics = 0;
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
+            if(pp[i].Type == 3) {uses_host_physics = 1;}
+#endif
+#ifdef SINK_PARTICLES
+            if(pp[i].Type == 5) {uses_host_physics = 1;}
+#endif
+#if (defined(GIZMO_TIMESTEP_STELLAR_AGE) || (defined(GALSF) && !defined(CHIMES))) && !defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
+            if(is_galsf_stellar_candidate_type(pp[i].Type, All.ComovingIntegrationOn) && pp[i].Mass > 0) {uses_host_physics = 1;}
+#endif
+            if(uses_host_physics != 0) {
+                d_bins_out[i] = -1;
+                d_ti_out[i] = 0;
+                d_need[j] = 1;
+                return;
+            }
+            const integertime raw = timestep_raw_step_readonly(
+                i, dt_displacement, dt_turb_driving, pp, cell, max_ts, true, active_bins.mask
+#ifdef SUPER_TIMESTEP_DIFFUSION
+                , super_denoms
+#endif
+                , nullptr);
+            if(raw < 0) {
+                d_bins_out[i] = -1;
+                d_ti_out[i] = 0;
+                d_need[j] = 1;
+                return;
+            }
+            const TimestepBinEntry e = timestep_resolve_bin(raw, (int)pp[i].TimeBin, now, active_bins);
+            d_bins_out[i] = e.bin;
+            d_ti_out[i]   = e.ti;
+            d_need[j]     = 0;
+            Kokkos::atomic_max(&d_meta[1], e.bin);
+        });
+        Kokkos::parallel_scan("gpu_timestep_ro_compact_fb", Kokkos::RangePolicy<>(exec, 0, count),
+                              KOKKOS_LAMBDA(const int j, int &before, const bool final_pass) {
+            const int f = (int)d_need[j];
+            if(final_pass) {
+                if(f) {d_fb[before] = indices[j];}
+                if(j == count - 1) {d_meta[0] = before + f;}
+            }
+            before += f;
+        });
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_meta, 2),
+                          Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_meta, 2));
+        exec.fence("gpu_timestep_readonly_bins");
+        if(!gizmo_gpu_check_last_error("gpu_timestep_readonly_bins", count) && h_meta[0] >= 0 && h_meta[0] <= count) {
+            if(h_meta[0] > 0) {
+                host_fallback_idx.resize((size_t)h_meta[0]);
+                ok = gizmo_gpu_copy_from_device_staged(host_fallback_idx.data(), d_fb, (size_t)h_meta[0] * sizeof(int));
+            } else {
+                ok = true;
+            }
+        }
+    } catch(...) {
+        scan_recover("gpu_timestep_readonly_bins");
+        ok = false;
+    }
+    if(ok && out_max_bin) {*out_max_bin = h_meta[1];}
+    return ok;
+#else
+    (void)count; (void)dt_displacement; (void)dt_turb_driving;
+    (void)d_bins_out; (void)d_ti_out; (void)out_max_bin;
+    return false;
+#endif
+}
+#endif
+
 bool gpu_timestep_zoom_minmax(int count, integertime *ti_min_out, integertime *ti_max_out)
 {
 #if !defined(FORCE_EQUAL_TIMESTEPS) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)

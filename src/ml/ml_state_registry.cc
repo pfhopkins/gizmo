@@ -429,6 +429,16 @@ constexpr Field catalogue[] = {
     P_FIELD(IMF_WeightedMeanStellarFormationTime, "simulation time or scale factor", Primary, Intensive, "last massive-star formation"),
 #endif
 #endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    P_FIELD(CBE_Rad_moments, "radiation moments per bin and basis", Primary, Extensive, "last radiation update"),
+    P_FIELD(CBE_Rad_moments_pred, "radiation moments per bin and basis", Predicted, Extensive, "prediction time"),
+    P_FIELD(CBE_Rad_moments_dt, "radiation moments per time per bin and basis", Pending, Extensive, "transport source interval"),
+#ifdef RT_INFRARED
+    P_FIELD(CBE_Rad_IR_S, "IR radiation source moments per basis", Primary, Extensive, "last radiation update"),
+    P_FIELD(CBE_Rad_IR_S_pred, "IR radiation source moments per basis", Predicted, Extensive, "prediction time"),
+    P_FIELD(CBE_Rad_IR_S_dt, "IR radiation source moments per time per basis", Pending, Extensive, "transport source interval"),
+#endif
+#endif
     C_FIELD(Mass, "mass", Primary, Extensive, "current gas state"),
     C_FIELD(Density, "native density", Rebuildable, Intensive, "density evaluation or drift"),
     C_FIELD(Pressure, "native pressure", Rebuildable, Intensive, "equation-of-state evaluation"),
@@ -443,6 +453,16 @@ constexpr Field catalogue[] = {
 #ifdef GRAIN_EVOLUTION
     C_FIELD(CBE_DustSpeciesMass, "native mass per species", Primary, Extensive, "last dust transport update"),
     C_FIELD(CBE_DustSpeciesMass_dt, "native mass per species per time", Pending, Extensive, "dust transport source interval"),
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    C_FIELD(CBE_Rad_moments, "radiation moments per bin and basis", Primary, Extensive, "last radiation update"),
+    C_FIELD(CBE_Rad_moments_pred, "radiation moments per bin and basis", Predicted, Extensive, "prediction time"),
+    C_FIELD(CBE_Rad_moments_dt, "radiation moments per time per bin and basis", Pending, Extensive, "transport source interval"),
+#ifdef RT_INFRARED
+    C_FIELD(CBE_Rad_IR_S, "IR radiation source moments per basis", Primary, Extensive, "last radiation update"),
+    C_FIELD(CBE_Rad_IR_S_pred, "IR radiation source moments per basis", Predicted, Extensive, "prediction time"),
+    C_FIELD(CBE_Rad_IR_S_dt, "IR radiation source moments per time per basis", Pending, Extensive, "transport source interval"),
 #endif
 #endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
@@ -536,6 +556,15 @@ constexpr Field catalogue[] = {
     C_FIELD(MeanMolecularWeight, "proton masses", Primary, Intensive, "composition update"),
 #ifdef EOS_GENERAL
     C_FIELD(SoundSpeed, "velocity", Rebuildable, Intensive, "equation-of-state evaluation"),
+#ifdef EOS_ELASTIC
+    C_FIELD(Elastic_Stress_Tensor, "deviatoric stress tensor", Primary, Intensive, "last elastic stress update"),
+    C_FIELD(Elastic_Stress_Tensor_Pred, "deviatoric stress tensor", Predicted, Intensive, "prediction time"),
+    C_FIELD(Dt_Elastic_Stress_Tensor, "deviatoric stress tensor per time", Pending, Intensive, "hydro source interval"),
+#ifdef EOS_ELASTIC_MELT
+    C_FIELD(StrengthFraction, "dimensionless thermal softening fraction", Primary, Intensive, "last elastic melt update"),
+    C_FIELD(StrengthFractionPred, "dimensionless thermal softening fraction", Predicted, Intensive, "prediction time"),
+#endif
+#endif
 #endif
 #if defined(COOLING) || (defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION))
     C_FIELD(Ne, "electrons per hydrogen nucleus", Primary, Intensive, "chemistry update"),
@@ -644,6 +673,10 @@ constexpr Field catalogue[] = {
 #endif
 #if defined(SPH_TP12_ARTIFICIAL_RESISTIVITY)
     C_FIELD(Balpha, "dimensionless resistivity parameter", Primary, Intensive, "last resistivity update"),
+#endif
+#if defined(MHD_NON_IDEAL) && defined(MHD_NON_IDEAL_EVOLVED_FLUX)
+    C_FIELD(NonIdealMHDFlux, "non-ideal MHD electric field times c", Primary, Intensive, "last non-ideal MHD update"),
+    C_FIELD(NonIdealMHDFluxPred, "non-ideal MHD electric field times c", Predicted, Intensive, "prediction time"),
 #endif
 #endif
 #ifdef COSMIC_RAY_FLUID
@@ -784,6 +817,66 @@ constexpr bool valid_catalogue()
 }
 
 static_assert(valid_catalogue(), "The state catalogue must describe each native byte range once.");
+
+constexpr bool str_eq_cx(const char *a, const char *b)
+{
+    while(*a && *b && *a == *b) {++a; ++b;}
+    return (*a == '\0' && *b == '\0');
+}
+
+constexpr int find_field_cx(const char *name, Storage storage)
+{
+    for(size_t i = 0; i < field_count; ++i) {
+        if(catalogue[i].storage == storage && str_eq_cx(catalogue[i].name, name)) {return (int)i;}
+    }
+    return -1;
+}
+
+/* Single SSOT mapping from conserved Primary fields to their drift-predicted partners. */
+constexpr auto predicted_partner_table = [] {
+    std::array<int, field_count> out{};
+    for(size_t i = 0; i < field_count; ++i) {out[i] = -1;}
+    struct PairSpec { Storage primary_storage; const char *primary; Storage pred_storage; const char *pred; };
+    constexpr PairSpec specs[] = {
+        {Storage::Particle, "Vel",                     Storage::Cell,     "VelPred"},
+        {Storage::Cell,     "InternalEnergy",          Storage::Cell,     "InternalEnergyPred"},
+        {Storage::Cell,     "Volume_ExplicitInt",      Storage::Cell,     "Volume_Pred"},
+        {Storage::Cell,     "B",                       Storage::Cell,     "BPred"},
+        {Storage::Cell,     "Phi",                     Storage::Cell,     "PhiPred"},
+        {Storage::Cell,     "NonIdealMHDFlux",         Storage::Cell,     "NonIdealMHDFluxPred"},
+        {Storage::Cell,     "CosmicRayEnergy",         Storage::Cell,     "CosmicRayEnergyPred"},
+        {Storage::Cell,     "CosmicRayFlux",           Storage::Cell,     "CosmicRayFluxPred"},
+        {Storage::Cell,     "CosmicRayAlfvenEnergy",   Storage::Cell,     "CosmicRayAlfvenEnergyPred"},
+        {Storage::Cell,     "Rad_E_gamma",             Storage::Cell,     "Rad_E_gamma_Pred"},
+        {Storage::Cell,     "Rad_Flux",                Storage::Cell,     "Rad_Flux_Pred"},
+        {Storage::Cell,     "Rad_Intensity",           Storage::Cell,     "Rad_Intensity_Pred"},
+        {Storage::Cell,     "Elastic_Stress_Tensor",   Storage::Cell,     "Elastic_Stress_Tensor_Pred"},
+        {Storage::Cell,     "StrengthFraction",        Storage::Cell,     "StrengthFractionPred"},
+        {Storage::Cell,     "CBE_Rad_moments",         Storage::Cell,     "CBE_Rad_moments_pred"},
+        {Storage::Cell,     "CBE_Rad_IR_S",            Storage::Cell,     "CBE_Rad_IR_S_pred"},
+        {Storage::Particle, "CBE_Rad_moments",         Storage::Particle, "CBE_Rad_moments_pred"},
+        {Storage::Particle, "CBE_Rad_IR_S",            Storage::Particle, "CBE_Rad_IR_S_pred"},
+    };
+    for(const auto &s : specs) {
+        const int pi = find_field_cx(s.primary, s.primary_storage);
+        const int qi = find_field_cx(s.pred, s.pred_storage);
+        if(pi >= 0 && qi >= 0) {out[(size_t)pi] = qi;}
+    }
+    return out;
+}();
+
+constexpr bool valid_predicted_partners()
+{
+    for(size_t i = 0; i < field_count; ++i) {
+        const int q = predicted_partner_table[i];
+        if(q < 0) {continue;}
+        if((size_t)q >= field_count) {return false;}
+        if(catalogue[(size_t)q].role != Role::Predicted) {return false;}
+        if(catalogue[i].elements != catalogue[(size_t)q].elements) {return false;}
+    }
+    return true;
+}
+static_assert(valid_predicted_partners(), "Every predicted_partner entry must point to a matching Role::Predicted field.");
 
 // Declaration/catalogue metadata derived once from the same publication SSOT as
 // FullPhysics; selected foreground validation is O(number of requested fields).
@@ -971,6 +1064,12 @@ const Field *find_field(const char *name, Storage storage)
         }
     }
     return nullptr;
+}
+
+int predicted_partner(size_t field_index)
+{
+    if(field_index >= field_count) {return -1;}
+    return predicted_partner_table[field_index];
 }
 
 bool is_native_work_counter(const char *name, Storage storage)

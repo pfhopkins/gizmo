@@ -173,4 +173,68 @@ void single_star_xfer_finish(struct single_star_xfer &x, struct particle_data *b
 template void single_star_xfer_finish<int>(struct single_star_xfer &, struct particle_data *, const int *, const int *);    /* SUBFIND */
 template void single_star_xfer_finish<long>(struct single_star_xfer &, struct particle_data *, const long *, const long *); /* domain_exchange */
 
+struct SsrRollbackBuf {
+    bool valid = false;
+    int  capacity = 0;
+    std::vector<uint8_t> used;
+#define SSR_RB_FIELD(type, name, comment) std::vector<type> name;
+    GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_RB_FIELD)
+#undef SSR_RB_FIELD
+};
+static SsrRollbackBuf g_ssr_rb;
+
+int single_star_records_save_rollback_state(void)
+{
+    g_ssr_rb.valid = false;
+    try {
+        const int cap = SingleStars.capacity;
+        g_ssr_rb.capacity = cap;
+        if(cap > 0 && SingleStars.used) {
+            g_ssr_rb.used.assign(SingleStars.used, SingleStars.used + cap);
+#define SSR_RB_SAVE(type, name, comment) \
+            if(SingleStars.name) {g_ssr_rb.name.assign(SingleStars.name, SingleStars.name + cap);} else {g_ssr_rb.name.clear();}
+            GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_RB_SAVE)
+#undef SSR_RB_SAVE
+        } else {
+            g_ssr_rb.used.clear();
+#define SSR_RB_CLR(type, name, comment) g_ssr_rb.name.clear();
+            GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_RB_CLR)
+#undef SSR_RB_CLR
+        }
+        g_ssr_rb.valid = true;
+        return 1;
+    } catch(...) {
+        g_ssr_rb.valid = false;
+        return 0;
+    }
+}
+
+int single_star_records_restore_rollback_state(void)
+{
+    if(!g_ssr_rb.valid) {return 1;}
+    const int cap = g_ssr_rb.capacity;
+    if(cap > SingleStars.capacity) {
+        if(!single_star_record_resize(cap)) {return 0;}
+    }
+    if(SingleStars.capacity > 0 && SingleStars.used) {
+        memset(SingleStars.used, 0, (size_t)SingleStars.capacity * sizeof(uint8_t));
+        if(cap > 0 && (int)g_ssr_rb.used.size() == cap) {
+            memcpy(SingleStars.used, g_ssr_rb.used.data(), (size_t)cap * sizeof(uint8_t));
+        }
+#define SSR_RB_REST(type, name, comment) \
+        if(SingleStars.name) { \
+            memset(SingleStars.name, 0, (size_t)SingleStars.capacity * sizeof(type)); \
+            if(cap > 0 && (int)g_ssr_rb.name.size() == cap) { \
+                memcpy(SingleStars.name, g_ssr_rb.name.data(), (size_t)cap * sizeof(type)); \
+            } \
+        }
+        GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_RB_REST)
+#undef SSR_RB_REST
+        single_star_record_rebuild_free_list();
+        ssr_publish();
+    }
+    g_ssr_rb.valid = false;
+    return 1;
+}
+
 #endif

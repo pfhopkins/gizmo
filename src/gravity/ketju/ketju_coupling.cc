@@ -29,6 +29,9 @@
 #ifdef KETJU_MERGER_FILE
 #include <unistd.h>
 #endif
+#ifdef ML_NEURAL_POTENTIAL
+#include "../../ml/ml_whole_state_step.h"
+#endif
 
 #ifdef KETJU_REGULARIZATION
 
@@ -755,7 +758,12 @@ static void ketju_write_back(const struct ketju_result &r, integertime step, std
         P[i].Vel[k] = chord; P[i].KetjuFinalVel[k] = r.Vel[k];
     }
 #ifdef KETJU_MERGERS
-    if(r.Merged) {ketju_apply_merger(i, r);}
+    if(r.Merged) {
+        ketju_apply_merger(i, r);
+#ifdef ML_NEURAL_POTENTIAL
+        ml_whole_state_note_global_discrete_events(1);
+#endif
+    }
 #endif
     host_walk_shadow_update_particle(i); /* other particles' walks drift the member with the chord velocity */
     P[i].KetjuIntegrated = 1;
@@ -1095,5 +1103,36 @@ void ketju_test_mstar_pair(void)
     kj_mstar_free_system(&R);
 }
 #endif
+
+struct KetjuRollbackState {
+    bool valid = false;
+    std::vector<std::vector<struct ketju_center>> regions;
+    std::vector<struct ketju_partner> partners;
+    std::vector<struct ketju_merger_row> merger_rows;
+    std::vector<struct ketju_saved> saved;
+    std::vector<std::pair<int, struct ketju_output>> swapped;
+};
+static KetjuRollbackState g_ketju_rb;
+
+void ketju_save_rollback_state(void)
+{
+    g_ketju_rb.regions     = KetjuRegions;
+    g_ketju_rb.partners    = KetjuPartners;
+    g_ketju_rb.merger_rows = KetjuMergerRows;
+    g_ketju_rb.saved       = KetjuSaved;
+    g_ketju_rb.swapped     = KetjuSwapped;
+    g_ketju_rb.valid       = true;
+}
+
+void ketju_restore_rollback_state(void)
+{
+    if(!g_ketju_rb.valid) {return;}
+    KetjuRegions    = g_ketju_rb.regions;
+    KetjuPartners   = g_ketju_rb.partners;
+    KetjuMergerRows = g_ketju_rb.merger_rows;
+    KetjuSaved      = g_ketju_rb.saved;
+    KetjuSwapped    = g_ketju_rb.swapped;
+    g_ketju_rb.valid = false;
+}
 
 #endif

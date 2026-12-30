@@ -226,6 +226,8 @@ static void update_node_ram_gate(void)
 #endif
     double b_solver_peak = 0.0;
 #ifdef MHD_MODIFIED_GRADIENT
+    /* Conservative upper bound on GIZMO-side MG arrays; external HYPRE/PARDISO
+     * internal hierarchy allocations remain opaque and keep ram_estimate_complete=0. */
     b_solver_peak += (double)mg_gradient_correction_peak_bytes();
 #if !defined(MHD_MODIFIED_GRADIENT_CG_ONLY)
     /* External HYPRE/PARDISO internal matrix & hierarchy allocations are opaque to GIZMO:
@@ -586,8 +588,7 @@ void ml_whole_state_census_record_step(double dt_disp, int pm_synced_at_t0)
 
     /* 2. Close any window that ended at All.Ti_Current, then test synchronized full-box
      *    macro-window admission for the outgoing interval (All.Ti_Current, All.Ti_Current + K*dti_top]. */
-    int outgoing_in_win[WS_NK]  = {0, 0, 0, 0, 0};
-    int outgoing_win_end[WS_NK] = {0, 0, 0, 0, 0};
+    int outgoing_in_win[WS_NK] = {0, 0, 0, 0, 0};
     for(int k = 0; k < WS_NK; ++k) {
         if(g_ws.win_end_ti[k] > 0 && All.Ti_Current < g_ws.win_end_ti[k]) {
             outgoing_in_win[k] = 1;
@@ -660,7 +661,7 @@ void ml_whole_state_census_record_step(double dt_disp, int pm_synced_at_t0)
     g_ws.prev_hab      = hab;
     for(int k = 0; k < WS_NK; ++k) {
         g_ws.prev_in_win[k]  = outgoing_in_win[k];
-        g_ws.prev_win_end[k] = outgoing_win_end[k];
+        g_ws.prev_win_end[k] = 0;
     }
     const double after_census = MPI_Wtime();
     if(after_census > now) {g_ws.census_self_wall_s += (after_census - now);}

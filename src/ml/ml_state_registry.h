@@ -70,6 +70,8 @@ struct Field {
 /* Compile-time catalogue describing native particle and gas-cell byte ranges. */
 const Field *fields(size_t &count);
 const Field *find_field(const char *name, Storage storage);
+/* SSOT conserved-to-predicted partner index (-1 when field has no drift-predicted partner). */
+int predicted_partner(size_t field_index);
 
 /* Identify a domain routing counter owned by the native scheduler. */
 bool is_native_work_counter(const char *name, Storage storage);

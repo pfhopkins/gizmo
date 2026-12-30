@@ -18,6 +18,8 @@ void ketju_output_states(int before); /* around the write of a snapshot: members
 unsigned long long ketju_restart_io(void (*io)(void *, size_t, int), int modus); /* the saved start states of running regions */
 size_t ketju_restart_bytes(void);
 void ketju_halve_integer_times(void); /* the integer times of those states, when a restart with a larger TimeMax halves the timeline */
+void ketju_save_rollback_state(void);
+void ketju_restore_rollback_state(void);
 #ifdef KETJU_TEST_MSTAR_PAIR
 void ketju_test_mstar_pair(void);
 #endif

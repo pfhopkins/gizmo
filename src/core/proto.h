@@ -40,6 +40,10 @@ void init_turb(void);
 void set_turb_ampl(void);
 int new_turbforce_needed_this_timestep(void);
 void add_turb_accel(void);
+#ifdef TURB_DRIVING
+void turb_driving_save_rollback_state(void);
+void turb_driving_restore_rollback_state(void);
+#endif
 void turb_accel_refresh_for_new_step(int i, integertime ti_previous_step_start);
 void log_turb_temp(void);
 uint64_t particle_event_rng_key(int i);
@@ -1198,6 +1202,35 @@ TimestepReadOnlyDiagResult gizmo_timestep_diag_readonly_host(
 bool gizmo_timestep_policy_selfcheck_host(int *out_byte_exact, int *out_mono_ok, int *out_inf_ctrl, int *out_cap_ctrl);
 #endif
 struct TimestepBinEntry {integertime ti; int bin; int flags;};
+template<class ActiveBins>
+static inline integertime compute_pm_ti_step(double dt_disp, double timebase_interval,
+                                             integertime pm_begstep, integertime pm_endstep,
+                                             integertime ti_current,
+                                             const ActiveBins &active_bins,
+                                             bool allow_host_error_stop = false)
+{
+    if(ti_current == TIMEBASE) {return 0;}
+    integertime ti_step = TIMEBASE;
+    const double disp_ticks = (timebase_interval > 0.0) ? (dt_disp / timebase_interval) : 0.0;
+    while(ti_step > disp_ticks) {ti_step >>= 1;}
+    if(ti_step > (pm_endstep - pm_begstep)) {
+        int bin = 0;
+        if(allow_host_error_stop && ti_step == 1) {(void)get_timestep_bin(1);}
+        for(integertime s = ti_step; s > 1; s >>= 1) {++bin;}
+        int binold = 0;
+        if(allow_host_error_stop && (pm_endstep - pm_begstep) == 1) {(void)get_timestep_bin(1);}
+        for(integertime s = (pm_endstep - pm_begstep); s > 1; s >>= 1) {++binold;}
+        while(bin > binold && active_bins[bin] == 0) {--bin;}
+        ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+    }
+    return ti_step;
+}
+#ifdef ML_NEURAL_POTENTIAL
+TimestepBinEntry gizmo_timestep_readonly_bin_host(int p, double dt_displacement, double dt_turb_driving);
+bool gpu_timestep_readonly_bins(int count, double dt_displacement, double dt_turb_driving,
+                                int *d_bins_out, integertime *d_ti_out,
+                                int *out_max_bin, std::vector<int> &host_fallback_idx);
+#endif
 struct TimestepChangeEvent {int idx; int binold; int bin; int type; int host_fallback; int act_k; double sfr;};
 bool gpu_timestep_assignment_takes(long count);
 bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacement, double dt_turb_driving = 0.0,
@@ -1929,6 +1962,8 @@ void photoionization_per_direction(void);  /* collective: Stromgren fronts of th
 #endif
 #ifdef GALSF_RESOLVEDISM_RECORDS
 void single_star_records_free_all(void);  /* galaxy_sf/single_star_record.cc */
+int  single_star_records_save_rollback_state(void);
+int  single_star_records_restore_rollback_state(void);
 #endif
 int         gizmo_controlled_stop_code(void);
 const char *gizmo_controlled_stop_local_reason(void);
@@ -2338,6 +2373,8 @@ void gizmo_pseudospectral_advance_to_ti(integertime target_ti);
 void gizmo_pseudospectral_before_first_kick(void);
 void gizmo_pseudospectral_prepare_midstep_snapshot(integertime snap_ti, integertime step_end_ti);
 void gizmo_pseudospectral_restore_after_midstep_snapshot(void);
+void gizmo_pseudospectral_save_rollback_state(void);
+void gizmo_pseudospectral_restore_rollback_state(void);
 void gizmo_pseudospectral_release(void);
 #endif
 #ifdef SUBFIND_HBT /* structure/hbt/hbt_subfind.cc: where SUBFIND_HBT enters begrun, init, run, read_ic and fof */
@@ -2379,6 +2416,8 @@ void ledger_add(int row, double x, MyIDType id);
 void ledger_output(void);
 unsigned long long ledger_restart_io(void (*io)(void *, size_t, int), int modus);
 size_t ledger_restart_bytes(void);
+int  ledger_save_rollback_state(void);
+void ledger_restore_rollback_state(void);
 #ifdef OUTPUT_ENERGY_STEP_TRACE
 int ledger_collect(double *val);
 void energy_step_trace(void);

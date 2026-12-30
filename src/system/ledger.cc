@@ -229,4 +229,36 @@ unsigned long long ledger_restart_io(void (*io)(void *, size_t, int), int modus)
     return h;
 }
 
+static struct ledger_sum ledger_rb_total[LEDGER_NROWS];
+static struct ledger_sum *ledger_rb_thread = NULL;
+static int ledger_rb_nthreads = 0;
+static int ledger_rb_valid = 0;
+
+int ledger_save_rollback_state(void)
+{
+    ledger_rb_valid = 0;
+    memcpy(ledger_rb_total, ledger_total, sizeof(ledger_total));
+    if(ledger_thread && ledger_nthreads > 0) {
+        if(ledger_rb_nthreads != ledger_nthreads) {
+            free(ledger_rb_thread);
+            ledger_rb_thread = (struct ledger_sum *)calloc((size_t)ledger_nthreads * LEDGER_NROWS, sizeof(struct ledger_sum));
+            ledger_rb_nthreads = ledger_rb_thread ? ledger_nthreads : 0;
+        }
+        if(!ledger_rb_thread) {return 0;}
+        memcpy(ledger_rb_thread, ledger_thread, (size_t)ledger_nthreads * LEDGER_NROWS * sizeof(struct ledger_sum));
+    }
+    ledger_rb_valid = 1;
+    return 1;
+}
+
+void ledger_restore_rollback_state(void)
+{
+    if(!ledger_rb_valid) {return;}
+    memcpy(ledger_total, ledger_rb_total, sizeof(ledger_total));
+    if(ledger_thread && ledger_rb_thread && ledger_rb_nthreads == ledger_nthreads) {
+        memcpy(ledger_thread, ledger_rb_thread, (size_t)ledger_nthreads * LEDGER_NROWS * sizeof(struct ledger_sum));
+    }
+    ledger_rb_valid = 0;
+}
+
 #endif /* OUTPUT_MASS_METAL_ENERGY_LEDGER */

@@ -23,6 +23,7 @@
 #endif
 #ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_whole_state_census.h"
+#include "../ml/ml_whole_state_step.h"
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 #include "../gravity/fewbody_multiples.h"
@@ -124,6 +125,12 @@ void find_timesteps(void)
 
     if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin || dt_displacement == 0)
         find_dt_displacement_constraint(All.cf_hubble_a * All.cf_atime * All.cf_atime);
+
+#ifdef ML_NEURAL_POTENTIAL
+    if(g_ml_whole_state_mode_param >= 2) {
+        ml_whole_state_before_find_timesteps(dt_displacement);
+    }
+#endif
 
 #ifdef GRAVITY_DEEP_ORBIT
     ml_deep_orbit_prepare_step(dt_displacement);
@@ -268,6 +275,9 @@ void find_timesteps(void)
     int gpu_n_events = 0;
     int gpu_flags = 0;
     bool allow_inplace = true;
+#ifdef ML_NEURAL_POTENTIAL
+    if(ml_whole_state_is_macro_active()) {allow_inplace = false;}
+#endif
 #ifdef ML_SUPERSTEP
     if(ml_ss_two_pass) {allow_inplace = false;}
     const bool s4a_census_on = ml_superstep_s4a_census_enabled() && (n_steps > 0) && (n_steps <= (long)INT_MAX);
@@ -605,6 +615,16 @@ void find_timesteps(void)
                 }
             }
 #endif
+#ifdef ML_NEURAL_POTENTIAL
+            if(ml_whole_state_is_macro_active()) {
+                const int ws_bin = ml_whole_state_active_bin();
+                const integertime ws_dt = ml_whole_state_active_dt_step();
+                if(ws_bin > 0 && ws_bin < TIMEBINS && ws_dt > 0) {
+                    bin = ws_bin;
+                    ti_step = ws_dt;
+                }
+            }
+#endif
             if((TIMEBASE - All.Ti_Current) < ti_step) {
                 ti_step = TIMEBASE - All.Ti_Current;
                 ti_min = TIMEBASE;
@@ -714,16 +734,15 @@ void find_timesteps(void)
     const int pm_synced_at_t0 = (All.PM_Ti_endstep == All.Ti_Current) ? 1 : 0;
     if(All.PM_Ti_endstep == All.Ti_Current)	/* need to do long-range kick */
     {
-        ti_step = TIMEBASE;
-        while(ti_step > (dt_displacement / All.Timebase_interval)) {ti_step >>= 1;}
-        if(ti_step > (All.PM_Ti_endstep - All.PM_Ti_begstep))	/* PM-timestep wants to increase */
+        ti_step = 0;
+#ifdef ML_NEURAL_POTENTIAL
+        if(!ml_whole_state_override_pm_step(&ti_step))
+#endif
         {
-            bin = get_timestep_bin(ti_step);
-            binold = get_timestep_bin(All.PM_Ti_endstep - All.PM_Ti_begstep);
-            while(TimeBinActive[bin] == 0 && bin > binold) {bin--;}	/* make sure the new step is synchronized */
-            ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+            ti_step = compute_pm_ti_step(dt_displacement, All.Timebase_interval,
+                                         All.PM_Ti_begstep, All.PM_Ti_endstep,
+                                         All.Ti_Current, TimeBinActive, true);
         }
-        if(All.Ti_Current == TIMEBASE) {ti_step = 0;} /* we here finish the last timestep. */
         All.PM_Ti_begstep = All.PM_Ti_endstep;
         All.PM_Ti_endstep = All.PM_Ti_begstep + ti_step;
     }
@@ -758,8 +777,10 @@ void find_timesteps(void)
 #endif
 
 #ifdef ML_NEURAL_POTENTIAL
-    if(g_ml_whole_state_mode_param != 0) {
+    if(g_ml_whole_state_mode_param == 1) {
         ml_whole_state_census_record_step(dt_displacement, pm_synced_at_t0);
+    } else if(g_ml_whole_state_mode_param >= 2) {
+        ml_whole_state_after_find_timesteps_native(dt_displacement);
     }
 #else
     (void)pm_synced_at_t0;
@@ -1545,6 +1566,13 @@ TimestepReadOnlyDiagResult gizmo_timestep_diag_readonly_host(
                                   max_ts_override, apply_hubble_floor);
 }
 
+TimestepBinEntry gizmo_timestep_readonly_bin_host(int p, double dt_displacement, double dt_turb_driving)
+{
+    const integertime raw = timestep_raw_step_readonly(
+        p, dt_displacement, dt_turb_driving, P, CellP, All.MaxSizeTimestep, true, nullptr);
+    return timestep_resolve_bin(raw, (int)P[p].TimeBin, All.Ti_Current, TimeBinActive);
+}
+
 bool gizmo_timestep_policy_selfcheck_host(int *out_byte_exact, int *out_mono_ok, int *out_inf_ctrl, int *out_cap_ctrl)
 {
     int byte_exact = 1;
@@ -1553,14 +1581,17 @@ bool gizmo_timestep_policy_selfcheck_host(int *out_byte_exact, int *out_mono_ok,
     int cap_ctrl   = 0;
     const double pinf = std::numeric_limits<double>::infinity();
 
-    /* 1. Positive +inf control on zero-force stack particle (Type=0, Mass=0 skips gas/AGS/SIDM/sink/star blocks):
-     *    proves ReadOnlyDiagPolicy never clamps to MaxSizeTimestep, dt_displacement, ac=1e-30, or TIMEBASE. */
+    /* 1. Positive +inf and cap controls on zero-mass collisionless stack particle (Type=2, Mass=0 skips
+     *    gas/SINGLE_STAR_FB_TIMESTEPLIMIT/AGS/SIDM/sink/star blocks): proves ReadOnlyDiagPolicy never clamps
+     *    to MaxSizeTimestep, dt_displacement, ac=1e-30, or TIMEBASE, and detects finite max_ts_cap even when
+     *    All.cf_hubble_a < 1. */
     {
         struct particle_data p_zero{};
         struct gas_cell_data c_zero{};
-        p_zero.Type = 0;
+        p_zero.Type = 2;
         p_zero.Mass = 0.0;
         p_zero.KernelRadius = 1.0;
+        p_zero.ForceSoftening = 1.0;
         const TimestepReadOnlyDiagResult r_inf =
             gizmo_timestep_diag_readonly_host(0, &p_zero, &c_zero, pinf, pinf, false);
         if(!r_inf.hit_gradual_restart &&
@@ -1568,6 +1599,7 @@ bool gizmo_timestep_policy_selfcheck_host(int *out_byte_exact, int *out_mono_ok,
            std::isinf(r_inf.dt_timeline) && r_inf.dt_timeline > 0.0) {
             inf_ctrl = 1;
         }
+        p_zero.GravAccel = {1.0, 0.0, 0.0};
         const TimestepReadOnlyDiagResult r_cap =
             gizmo_timestep_diag_readonly_host(0, &p_zero, &c_zero, 1.0e-30, pinf, false);
         if(!r_cap.hit_gradual_restart && r_cap.hit_max_ts == 1) {
