@@ -2241,10 +2241,14 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
             if(!topo_chg_any) {
                 /* Fast O(nsamp) direct slot_hint path when no rearrange/decomp occurred. */
                 if(nsamp > 0 && dl_use_gpu()) {
-                    std::vector<int> q_idx((size_t)nsamp);
-                    for(int q = 0; q < nsamp; q++) {q_idx[(size_t)q] = sh.samples[(size_t)q].slot_hint;}
+                    std::vector<int> q_idx;
+                    bool q_ok = true;
+                    try {
+                        q_idx.resize((size_t)nsamp);
+                        for(int q = 0; q < nsamp; q++) {q_idx[(size_t)q] = sh.samples[(size_t)q].slot_hint;}
+                    } catch(...) {q_ok = false; q_idx.clear();}
                     const size_t need_b = (size_t)nsamp * (sizeof(int) + sizeof(DlGpuClosePod));
-                    if(gizmo_device_has_room(need_b, 0.25)) {
+                    if(q_ok && gizmo_device_has_room(need_b, 0.25)) {
                         GIZMO_GPU_ENSURE_ALL_FRESH();
                         const Kokkos::DefaultExecutionSpace ex{};
                         int *d_qi = (int *)gizmo_gpu_alloc_device((size_t)nsamp * sizeof(int), "ml_dl_qi");
@@ -2281,8 +2285,10 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
                 MPI_Comm_size(MPI_COMM_WORLD, &n_ranks);
                 int ok_l = 1;
                 std::vector<DlShKeyEntry> loc_keys, all_keys, uniq_keys;
-                std::vector<int> rcnt((size_t)n_ranks, 0), rdisp((size_t)n_ranks, 0);
+                std::vector<int> rcnt, rdisp;
                 try {
+                    rcnt.assign((size_t)n_ranks, 0);
+                    rdisp.assign((size_t)n_ranks, 0);
                     loc_keys.resize((size_t)nsamp);
                     for(int q = 0; q < nsamp; q++) {
                         const auto &k = sh.samples[(size_t)q].key;
@@ -2333,15 +2339,20 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
                         MPI_Allreduce(&ok_l, &ok_a, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
                         if(ok_a) {
                             const int n_act_c = (int)ActiveParticleList.size();
-                            if(n_act_c > 0 && dl_use_gpu() && dl_ensure_act_bufs(n_act_c)) {
+                            int census_ok_l = 1;
+                            if(n_act_c > 0 && dl_use_gpu()) {
                                 const size_t need_b = (size_t)n_uk * (sizeof(DlShKeyEntry) + 2u * sizeof(int));
-                                if(gizmo_device_has_room(need_b, 0.25)) {
+                                if(!dl_ensure_act_bufs(n_act_c) || !gizmo_device_has_room(need_b, 0.25)) {
+                                    census_ok_l = 0;
+                                } else {
                                     GIZMO_GPU_ENSURE_ALL_FRESH();
                                     const Kokkos::DefaultExecutionSpace ex{};
                                     DlShKeyEntry *d_uk = (DlShKeyEntry *)gizmo_gpu_alloc_device((size_t)n_uk * sizeof(DlShKeyEntry), "ml_dl_sh_uk");
                                     int *d_mc = (int *)gizmo_gpu_alloc_device((size_t)n_uk * sizeof(int), "ml_dl_sh_mc");
                                     int *d_ms = (int *)gizmo_gpu_alloc_device((size_t)n_uk * sizeof(int), "ml_dl_sh_ms");
-                                    if(d_uk && d_mc && d_ms) {
+                                    if(!d_uk || !d_mc || !d_ms) {
+                                        census_ok_l = 0;
+                                    } else {
                                         Kokkos::deep_copy(ex,
                                             Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_dl_ctx.d_act_buf, (size_t)n_act_c),
                                             Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(ActiveParticleList.data(), (size_t)n_act_c));
@@ -2391,85 +2402,92 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
                                     if(pos >= 0) {loc_mcnt[(size_t)pos]++; loc_mslot[(size_t)pos] = i;}
                                 }
                             }
-                            MPI_Allreduce(loc_mcnt.data(), glob_mcnt.data(), n_uk, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+                            int census_ok_all = 0;
+                            MPI_Allreduce(&census_ok_l, &census_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                            if(census_ok_all) {
+                                MPI_Allreduce(loc_mcnt.data(), glob_mcnt.data(), n_uk, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
 
-                            std::vector<int> hit_pos, hit_slot;
-                            std::vector<DlGpuClosePod> hit_pods;
-                            try {
-                                for(int pos = 0; pos < n_uk; pos++) {
-                                    if(loc_mcnt[(size_t)pos] == 1 && glob_mcnt[(size_t)pos] == 1 && loc_mslot[(size_t)pos] >= 0) {
-                                        hit_pos.push_back(pos);
-                                        hit_slot.push_back(loc_mslot[(size_t)pos]);
-                                    }
-                                }
-                                hit_pods.assign(hit_slot.size(), DlGpuClosePod{});
-                            } catch(...) {ok_l = 0; hit_pos.clear(); hit_slot.clear(); hit_pods.clear();}
-                            const int n_hits = (int)hit_slot.size();
-                            if(ok_l && n_hits > 0) {
-                                if(dl_use_gpu()) {
-                                    const size_t need_p = (size_t)n_hits * (sizeof(int) + sizeof(DlGpuClosePod));
-                                    if(gizmo_device_has_room(need_p, 0.25)) {
-                                        const Kokkos::DefaultExecutionSpace ex{};
-                                        int *d_hi = (int *)gizmo_gpu_alloc_device((size_t)n_hits * sizeof(int), "ml_dl_sh_hi");
-                                        DlGpuClosePod *d_hp = (DlGpuClosePod *)gizmo_gpu_alloc_device((size_t)n_hits * sizeof(DlGpuClosePod), "ml_dl_sh_hp");
-                                        if(d_hi && d_hp) {
-                                            Kokkos::deep_copy(ex,
-                                                Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_hi, (size_t)n_hits),
-                                                Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(hit_slot.data(), (size_t)n_hits));
-                                            const struct particle_data *kp = P;
-                                            const struct gas_cell_data *kc = CellP;
-                                            const int n_p = NumPart, n_g = N_gas;
-                                            Kokkos::parallel_for("ml_dl_sh_hit_pack_gpu", Kokkos::RangePolicy<>(ex, 0, n_hits),
-                                                KOKKOS_LAMBDA(const int h) {
-                                                    d_hp[h] = dl_pack_close_pod_one(d_hi[h], n_p, n_g, kp, kc);
-                                                });
-                                            Kokkos::deep_copy(ex,
-                                                Kokkos::View<DlGpuClosePod*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(hit_pods.data(), (size_t)n_hits),
-                                                Kokkos::View<const DlGpuClosePod*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_hp, (size_t)n_hits));
-                                            ex.fence("ml_dl_sh_hp_d2h");
+                                std::vector<int> hit_pos, hit_slot;
+                                std::vector<DlGpuClosePod> hit_pods;
+                                try {
+                                    for(int pos = 0; pos < n_uk; pos++) {
+                                        if(loc_mcnt[(size_t)pos] == 1 && glob_mcnt[(size_t)pos] == 1 && loc_mslot[(size_t)pos] >= 0) {
+                                            hit_pos.push_back(pos);
+                                            hit_slot.push_back(loc_mslot[(size_t)pos]);
                                         }
-                                        if(d_hi) {gizmo_gpu_free_device(d_hi);}
-                                        if(d_hp) {gizmo_gpu_free_device(d_hp);}
                                     }
-                                } else {
+                                    hit_pods.assign(hit_slot.size(), DlGpuClosePod{});
+                                } catch(...) {ok_l = 0; hit_pos.clear(); hit_slot.clear(); hit_pods.clear();}
+                                const int n_hits = (int)hit_slot.size();
+                                if(ok_l && n_hits > 0) {
+                                    if(dl_use_gpu()) {
+                                        const size_t need_p = (size_t)n_hits * (sizeof(int) + sizeof(DlGpuClosePod));
+                                        if(gizmo_device_has_room(need_p, 0.25)) {
+                                            const Kokkos::DefaultExecutionSpace ex{};
+                                            int *d_hi = (int *)gizmo_gpu_alloc_device((size_t)n_hits * sizeof(int), "ml_dl_sh_hi");
+                                            DlGpuClosePod *d_hp = (DlGpuClosePod *)gizmo_gpu_alloc_device((size_t)n_hits * sizeof(DlGpuClosePod), "ml_dl_sh_hp");
+                                            if(d_hi && d_hp) {
+                                                Kokkos::deep_copy(ex,
+                                                    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_hi, (size_t)n_hits),
+                                                    Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(hit_slot.data(), (size_t)n_hits));
+                                                const struct particle_data *kp = P;
+                                                const struct gas_cell_data *kc = CellP;
+                                                const int n_p = NumPart, n_g = N_gas;
+                                                Kokkos::parallel_for("ml_dl_sh_hit_pack_gpu", Kokkos::RangePolicy<>(ex, 0, n_hits),
+                                                    KOKKOS_LAMBDA(const int h) {
+                                                        d_hp[h] = dl_pack_close_pod_one(d_hi[h], n_p, n_g, kp, kc);
+                                                    });
+                                                Kokkos::deep_copy(ex,
+                                                    Kokkos::View<DlGpuClosePod*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(hit_pods.data(), (size_t)n_hits),
+                                                    Kokkos::View<const DlGpuClosePod*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_hp, (size_t)n_hits));
+                                                ex.fence("ml_dl_sh_hp_d2h");
+                                            }
+                                            if(d_hi) {gizmo_gpu_free_device(d_hi);}
+                                            if(d_hp) {gizmo_gpu_free_device(d_hp);}
+                                        }
+                                    } else {
+                                        for(int h = 0; h < n_hits; h++) {
+                                            hit_pods[(size_t)h] = dl_pack_close_pod_one(hit_slot[(size_t)h], NumPart, N_gas, P, CellP);
+                                        }
+                                    }
+                                }
+                                std::vector<int> s_cnt, s_disp, r_cnt, r_disp;
+                                std::vector<DlShRoutedPod> s_rp;
+                                try {
+                                    s_cnt.assign((size_t)n_ranks, 0);
+                                    s_disp.assign((size_t)n_ranks, 0);
+                                    r_cnt.assign((size_t)n_ranks, 0);
+                                    r_disp.assign((size_t)n_ranks, 0);
                                     for(int h = 0; h < n_hits; h++) {
-                                        hit_pods[(size_t)h] = dl_pack_close_pod_one(hit_slot[(size_t)h], NumPart, N_gas, P, CellP);
+                                        const int dst = uniq_keys[(size_t)hit_pos[(size_t)h]].src_rank;
+                                        if(dst >= 0 && dst < n_ranks) {s_cnt[(size_t)dst]++;}
                                     }
-                                }
-                            }
-                            std::vector<int> s_cnt((size_t)n_ranks, 0), s_disp((size_t)n_ranks, 0);
-                            std::vector<DlShRoutedPod> s_rp;
-                            try {
-                                for(int h = 0; h < n_hits; h++) {
-                                    const int dst = uniq_keys[(size_t)hit_pos[(size_t)h]].src_rank;
-                                    if(dst >= 0 && dst < n_ranks) {s_cnt[(size_t)dst]++;}
-                                }
-                                int stot = 0;
-                                for(int rk = 0; rk < n_ranks; rk++) {s_disp[(size_t)rk] = stot; stot += s_cnt[(size_t)rk];}
-                                s_rp.resize((size_t)stot);
-                                std::vector<int> cur = s_disp;
-                                for(int h = 0; h < n_hits; h++) {
-                                    const auto &uk = uniq_keys[(size_t)hit_pos[(size_t)h]];
-                                    if(uk.src_rank >= 0 && uk.src_rank < n_ranks) {
-                                        s_rp[(size_t)cur[(size_t)uk.src_rank]++] = {uk.src_q, hit_pods[(size_t)h]};
+                                    int stot = 0;
+                                    for(int rk = 0; rk < n_ranks; rk++) {s_disp[(size_t)rk] = stot; stot += s_cnt[(size_t)rk];}
+                                    s_rp.resize((size_t)stot);
+                                    std::vector<int> cur = s_disp;
+                                    for(int h = 0; h < n_hits; h++) {
+                                        const auto &uk = uniq_keys[(size_t)hit_pos[(size_t)h]];
+                                        if(uk.src_rank >= 0 && uk.src_rank < n_ranks) {
+                                            s_rp[(size_t)cur[(size_t)uk.src_rank]++] = {uk.src_q, hit_pods[(size_t)h]};
+                                        }
                                     }
-                                }
-                            } catch(...) {ok_l = 0;}
-                            MPI_Allreduce(&ok_l, &ok_a, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-                            if(ok_a) {
-                                std::vector<int> r_cnt((size_t)n_ranks, 0), r_disp((size_t)n_ranks, 0);
-                                MPI_Alltoall(s_cnt.data(), 1, MPI_INT, r_cnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
-                                int rtot = 0;
-                                for(int rk = 0; rk < n_ranks; rk++) {r_disp[(size_t)rk] = rtot; rtot += r_cnt[(size_t)rk];}
-                                std::vector<DlShRoutedPod> r_rp;
-                                try {r_rp.resize((size_t)rtot);} catch(...) {ok_l = 0;}
+                                } catch(...) {ok_l = 0;}
                                 MPI_Allreduce(&ok_l, &ok_a, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
                                 if(ok_a) {
-                                    dl_alltoallv_pod(s_rp.empty() ? nullptr : s_rp.data(), s_cnt.data(), s_disp.data(),
-                                                     r_rp.empty() ? nullptr : r_rp.data(), r_cnt.data(), r_disp.data(),
-                                                     sizeof(DlShRoutedPod), MPI_COMM_WORLD);
-                                    for(const auto &rp : r_rp) {
-                                        if(rp.src_q >= 0 && rp.src_q < nsamp) {cpods[(size_t)rp.src_q] = rp.pod;}
+                                    MPI_Alltoall(s_cnt.data(), 1, MPI_INT, r_cnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+                                    int rtot = 0;
+                                    for(int rk = 0; rk < n_ranks; rk++) {r_disp[(size_t)rk] = rtot; rtot += r_cnt[(size_t)rk];}
+                                    std::vector<DlShRoutedPod> r_rp;
+                                    try {r_rp.resize((size_t)rtot);} catch(...) {ok_l = 0;}
+                                    MPI_Allreduce(&ok_l, &ok_a, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                                    if(ok_a) {
+                                        dl_alltoallv_pod(s_rp.empty() ? nullptr : s_rp.data(), s_cnt.data(), s_disp.data(),
+                                                         r_rp.empty() ? nullptr : r_rp.data(), r_cnt.data(), r_disp.data(),
+                                                         sizeof(DlShRoutedPod), MPI_COMM_WORLD);
+                                        for(const auto &rp : r_rp) {
+                                            if(rp.src_q >= 0 && rp.src_q < nsamp) {cpods[(size_t)rp.src_q] = rp.pod;}
+                                        }
                                     }
                                 }
                             }
