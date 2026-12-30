@@ -63,8 +63,8 @@ constexpr uint64_t kWireMagicEof  = 0x4D4C53454F463030ULL;
 
 constexpr bool kExecIsDevice = !std::is_same<typename ExecSpace::memory_space, Kokkos::HostSpace>::value;
 
-/* Validation receipt copied once D2H from GPU VALIDATE stage (<= 704 bytes).
- * Compact first-failure fields support live owning-rank failure reporting until Pillar 1/2 sign-off. */
+/* Validation receipt copied once D2H from GPU VALIDATE stage; carries compact first-failure fields
+ * for rate-limited owning-rank failure logging. */
 struct ValidationReceipt {
     ml_schema::math::ValidationStatistics stats{};
     uint64_t cert_mask = 0;
@@ -79,6 +79,9 @@ struct ValidationReceipt {
     double   fail_lim     = 0.0;
     uint64_t stratum_hold_cnt[ML_SCHEMA_MAX_STRATA]{};
 };
+static_assert(sizeof(ValidationReceipt) <= 704, "ValidationReceipt must stay <= 704 bytes");
+
+static long long g_val_fail_log_cnt = 0;
 
 /* SplitTH receipt copied once D2H from GPU SPLIT_TH stage */
 struct SplitTHReceipt {
@@ -2574,12 +2577,17 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                     d_rcpt->fail_kind = 8u;
                     d_rcpt->fail_val  = static_cast<double>(max_st_cnt);
                     d_rcpt->fail_lim  = static_cast<double>(ML_SCHEMA_MIN_HOLDOUT_STRATUM);
-                } else if(!strata_comp_gate && d_rcpt->fail_kind == 0u) {
-                    if(tol_med > 0.0 && vs.median > tol_med) {
+                } else if(!strata_comp_gate) {
+                    /* Global-statistics mode: override any per-stratum k=7 note with the actual
+                     * global rejection criterion, mirroring pass's !(vs <= tol) for NaN safety. */
+                    if(tol_med > 0.0 && !(vs.median <= tol_med)) {
+                        d_rcpt->fail_stratum = 0u; d_rcpt->fail_comp = 0u;
                         d_rcpt->fail_kind = 10u; d_rcpt->fail_val = vs.median; d_rcpt->fail_lim = tol_med;
-                    } else if(tol_p95 > 0.0 && vs.p95 > tol_p95) {
+                    } else if(tol_p95 > 0.0 && !(vs.p95 <= tol_p95)) {
+                        d_rcpt->fail_stratum = 0u; d_rcpt->fail_comp = 0u;
                         d_rcpt->fail_kind = 11u; d_rcpt->fail_val = vs.p95; d_rcpt->fail_lim = tol_p95;
-                    } else if(tol_max > 0.0 && vs.maximum > tol_max) {
+                    } else if(tol_max > 0.0 && !(vs.maximum <= tol_max)) {
+                        d_rcpt->fail_stratum = 0u; d_rcpt->fail_comp = 0u;
                         d_rcpt->fail_kind = 12u; d_rcpt->fail_val = vs.maximum; d_rcpt->fail_lim = tol_max;
                     }
                 }
@@ -3762,6 +3770,7 @@ void reset_all_for_test(void)
     g_has_staged_v3        = false;
     g_v3_manifest_verified = false;
     g_stats = SchemaEngineStats{};
+    g_val_fail_log_cnt = 0;
     for(int w = 0; w < ML_SCHEMA_ATTR_WORDS; w++) {
         g_attr_local[w]     = 0;
         g_attr_snap_nh[w]   = 0;
@@ -4410,11 +4419,173 @@ void quarantine_recover_complete(void)
     }
 }
 
+static void abort_slot_attempt(SchemaSlotState &sl, bool count_freeze_fail)
+{
+    sl.dag_active = false;
+    sl.dag_stage  = -1;
+    sl.freeze_sub = FreezeSubstate::Idle;
+    sl.freeze_ev_pending = sl.split_ev_pending = sl.train_ev_pending = sl.val_ev_pending = sl.pub_ev_pending = false;
+    if(count_freeze_fail) {g_stats.freeze_attempts_fail++;}
+    maybe_advance_split_tick_after_attempt(sl);
+}
+
+static void finalize_freeze_adopt_host(SchemaSlotState &sl, const SchemaOpState &op)
+{
+    const ml_freeze::Completion comp = sl.active_backing->pin_completion(0);
+    sl.h_completion = comp;
+    const auto &exp_id = sl.freeze_submission.expected.identity;
+    const bool id_ok   = same_attempt_identity(comp.identity, exp_id);
+    const bool cnt_ok  = (comp.selected > 0ULL && comp.train > 0ULL && comp.holdout > 0ULL &&
+                          comp.train + comp.holdout == comp.selected &&
+                          comp.selected <= op.agreed_n_global_target);
+    const bool adopted = (id_ok && comp.sealed && comp.complete != 0u &&
+                          !comp.cancelled && comp.faults == 0u && cnt_ok);
+    if(!adopted) {
+        abort_slot_attempt(sl, true);
+        return;
+    }
+    sl.active_ab      = sl.freeze_dst_ab;
+    sl.active_ab_rows = comp.selected;
+    sl.active_ab_rule = sl.freeze_submission.expected.rule;
+    sl.freeze_sub     = FreezeSubstate::SplitTH;
+}
+
+static void finalize_freeze_split_host(SchemaSlotState &sl)
+{
+    const SplitTHReceipt rcpt = sl.active_backing->pin_split_rcpt(0);
+    sl.n_train = rcpt.n_train;
+    sl.n_hold  = rcpt.n_hold;
+    for(int s = 0; s < ML_SCHEMA_MAX_STRATA; s++) {
+        sl.stratum_train_cnt[s]   = rcpt.stratum_train_cnt[s];
+        sl.stratum_holdout_cnt[s] = rcpt.stratum_hold_cnt[s];
+    }
+    sl.freeze_sub = FreezeSubstate::Idle;
+    if(rcpt.bad_wt != 0u || !(rcpt.w_sum > 0.0) || !std::isfinite(rcpt.w_sum) ||
+       sl.n_train == 0ULL || sl.n_hold == 0ULL) {
+        abort_slot_attempt(sl, true);
+        return;
+    }
+    g_stats.freeze_attempts_ok++;
+    sl.dag_stage = ML_DAG_TRAIN_QUANTUM;
+}
+
+static void finalize_train_chunk_host(SchemaSlotState &sl)
+{
+    if(sl.active_backing->pin_train_fault(0) != 0u) {
+        abort_slot_attempt(sl, false);
+        return;
+    }
+    if(sl.train_steps_done >= sl.train_steps_total) {
+        sl.dag_stage = ML_DAG_VALIDATE;
+    }
+}
+
+static void finalize_validate_host(SchemaSlotState &sl)
+{
+    const ValidationReceipt vr = sl.active_backing->pin_val_rcpt(0);
+    for(int s = 0; s < ML_SCHEMA_MAX_STRATA; s++) {
+        sl.stratum_holdout_cnt[s] = vr.stratum_hold_cnt[s];
+        g_stats.strata_holdout[s] = static_cast<long long>(vr.stratum_hold_cnt[s]);
+    }
+    sl.certified_strata_mask = vr.cert_mask;
+    if(vr.ok != 0u) {
+        g_stats.val_attempts_pass++;
+        sl.dag_stage = ML_DAG_PUBLISH;
+    } else {
+        g_stats.val_attempts_fail++;
+        if(g_val_fail_log_cnt < 8) {
+            g_val_fail_log_cnt++;
+            const uint64_t n_hold_used = std::min<uint64_t>(sl.n_hold, sl.active_backing->layout.spec.holdout_rows);
+            std::printf("ML_ENGINE_SCHEMA val_fail: rank=%d op=%d slot=%d n_hold=%llu cm=0x%llx "
+                        "st=%u c=%u k=%u v=%.4g lim=%.4g med=%.4g p95=%.4g\n",
+                        g_my_rank, sl.op_id, sl.slot_id,
+                        static_cast<unsigned long long>(n_hold_used),
+                        static_cast<unsigned long long>(vr.cert_mask),
+                        vr.fail_stratum, vr.fail_comp, vr.fail_kind,
+                        vr.fail_val, vr.fail_lim, vr.stats.median, vr.stats.p95);
+            std::fflush(stdout);
+        }
+        abort_slot_attempt(sl, false);
+    }
+}
+
+static void finalize_publish_host(SchemaSlotState &sl, const SchemaOpState &op)
+{
+    const bool ok = publish_stage_finalize_host(sl, op);
+    sl.dag_active = false;
+    sl.dag_stage  = -1;
+    if(!ok) {g_stats.pub_rejected++;}
+    maybe_advance_split_tick_after_attempt(sl);
+}
+
 bool poll_inflight(bool bg_stream_idle)
 {
-    (void)bg_stream_idle;
     progress_transport_and_staging();
-    return false;
+    if(!bg_stream_idle) {return false;}
+    bool harvested = false;
+    for(size_t gs = 0; gs < g_slots.size(); gs++) {
+        SchemaSlotState &sl = g_slots[gs];
+        if(!sl.dag_active || sl.quarantined || !sl.active_backing) {continue;}
+        const SchemaOpState &op = g_ops[static_cast<size_t>(sl.op_id)];
+        if(op.deferred) {continue;}
+        if(sl.dag_stage == ML_DAG_FREEZE && sl.freeze_sub == FreezeSubstate::Adopt && sl.freeze_ev_pending) {
+            const int st = sl.freeze_ev.query();
+            if(st == GIZMO_GPU_EVENT_COMPLETE) {
+                sl.freeze_ev_pending = false;
+                finalize_freeze_adopt_host(sl, op);
+                harvested = true;
+            } else if(st == GIZMO_GPU_EVENT_ERROR) {
+                sl.freeze_ev_pending = false;
+                sl.quarantined = true;
+                harvested = true;
+            }
+        } else if(sl.dag_stage == ML_DAG_FREEZE && sl.freeze_sub == FreezeSubstate::SplitTH && sl.split_ev_pending) {
+            const int st = sl.freeze_ev.query();
+            if(st == GIZMO_GPU_EVENT_COMPLETE) {
+                sl.split_ev_pending = false;
+                finalize_freeze_split_host(sl);
+                harvested = true;
+            } else if(st == GIZMO_GPU_EVENT_ERROR) {
+                sl.split_ev_pending = false;
+                sl.quarantined = true;
+                harvested = true;
+            }
+        } else if(sl.dag_stage == ML_DAG_TRAIN_QUANTUM && sl.train_ev_pending) {
+            const int st = sl.dag_ev.query();
+            if(st == GIZMO_GPU_EVENT_COMPLETE) {
+                sl.train_ev_pending = false;
+                finalize_train_chunk_host(sl);
+                harvested = true;
+            } else if(st == GIZMO_GPU_EVENT_ERROR) {
+                sl.train_ev_pending = false;
+                sl.quarantined = true;
+                harvested = true;
+            }
+        } else if(sl.dag_stage == ML_DAG_VALIDATE && sl.val_ev_pending) {
+            const int st = sl.dag_ev.query();
+            if(st == GIZMO_GPU_EVENT_COMPLETE) {
+                sl.val_ev_pending = false;
+                finalize_validate_host(sl);
+                harvested = true;
+            } else if(st == GIZMO_GPU_EVENT_ERROR) {
+                sl.val_ev_pending = false;
+                sl.quarantined = true;
+                harvested = true;
+            }
+        } else if(sl.dag_stage == ML_DAG_PUBLISH && sl.pub_ev_pending) {
+            const int st = sl.pub_ev.query();
+            if(st == GIZMO_GPU_EVENT_COMPLETE) {
+                sl.pub_ev_pending = false;
+                finalize_publish_host(sl, op);
+                harvested = true;
+            } else if(st == GIZMO_GPU_EVENT_ERROR) {
+                sl.pub_ev_pending = false;
+                sl.quarantined = true;
+                harvested = true;
+            }
+        }
+    }
+    return harvested;
 }
 
 SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_ms, double q_hard_ms)
@@ -4552,12 +4723,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
     };
 
     auto abort_attempt = [&](bool count_freeze_fail) {
-        sl.dag_active = false;
-        sl.dag_stage  = -1;
-        sl.freeze_sub = FreezeSubstate::Idle;
-        sl.freeze_ev_pending = sl.split_ev_pending = sl.train_ev_pending = sl.val_ev_pending = sl.pub_ev_pending = false;
-        if(count_freeze_fail) {g_stats.freeze_attempts_fail++;}
-        maybe_advance_split_tick_after_attempt(sl);
+        abort_slot_attempt(sl, count_freeze_fail);
     };
 
     auto poll_ev = [&](GizmoGpuEvent &ev, int cur_stage) -> int {
@@ -4664,23 +4830,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
                 sl.freeze_ev_pending = false;
                 if(st == GIZMO_GPU_EVENT_ERROR) {return finish_return(true);}
             }
-            const ml_freeze::Completion comp = sl.active_backing->pin_completion(0);
-            sl.h_completion = comp;
-            const auto &exp_id = sl.freeze_submission.expected.identity;
-            const bool id_ok   = same_attempt_identity(comp.identity, exp_id);
-            const bool cnt_ok  = (comp.selected > 0ULL && comp.train > 0ULL && comp.holdout > 0ULL &&
-                                  comp.train + comp.holdout == comp.selected &&
-                                  comp.selected <= op.agreed_n_global_target);
-            const bool adopted = (id_ok && comp.sealed && comp.complete != 0u &&
-                                  !comp.cancelled && comp.faults == 0u && cnt_ok);
-            if(!adopted) {
-                abort_attempt(true);
-                return finish_return(true);
-            }
-            sl.active_ab      = sl.freeze_dst_ab;
-            sl.active_ab_rows = comp.selected;
-            sl.active_ab_rule = sl.freeze_submission.expected.rule;
-            sl.freeze_sub     = FreezeSubstate::SplitTH;
+            finalize_freeze_adopt_host(sl, op);
             return finish_return(true);
         }
         if(sl.freeze_sub == FreezeSubstate::SplitTH) {
@@ -4702,21 +4852,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
             sl.split_ev_pending = false;
             if(st == GIZMO_GPU_EVENT_ERROR) {return finish_return(true);}
 
-            const SplitTHReceipt rcpt = sl.active_backing->pin_split_rcpt(0);
-            sl.n_train = rcpt.n_train;
-            sl.n_hold  = rcpt.n_hold;
-            for(int s = 0; s < ML_SCHEMA_MAX_STRATA; s++) {
-                sl.stratum_train_cnt[s]   = rcpt.stratum_train_cnt[s];
-                sl.stratum_holdout_cnt[s] = rcpt.stratum_hold_cnt[s];
-            }
-            sl.freeze_sub = FreezeSubstate::Idle;
-            if(rcpt.bad_wt != 0u || !(rcpt.w_sum > 0.0) || !std::isfinite(rcpt.w_sum) ||
-               sl.n_train == 0ULL || sl.n_hold == 0ULL) {
-                abort_attempt(true);
-                return finish_return(true);
-            }
-            g_stats.freeze_attempts_ok++;
-            sl.dag_stage = ML_DAG_TRAIN_QUANTUM;
+            finalize_freeze_split_host(sl);
             return finish_return(true);
         }
     }
@@ -4727,12 +4863,8 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
             if(st == GIZMO_GPU_EVENT_NOT_READY) {return false;}
             sl.train_ev_pending = false;
             if(st == GIZMO_GPU_EVENT_ERROR) {return finish_return(true);}
-            if(sl.active_backing->pin_train_fault(0) != 0u) {
-                abort_attempt(false);
-                return finish_return(true);
-            }
-            if(sl.train_steps_done >= sl.train_steps_total) {
-                sl.dag_stage = ML_DAG_VALIDATE;
+            finalize_train_chunk_host(sl);
+            if(!sl.dag_active || sl.dag_stage != ML_DAG_TRAIN_QUANTUM) {
                 return finish_return(true);
             }
         }
@@ -4764,13 +4896,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
                 return finish_return(true);
             }
             sl.train_ev_pending = false;
-            if(sl.active_backing->pin_train_fault(0) != 0u) {
-                abort_attempt(false);
-                return finish_return(true);
-            }
-            if(sl.train_steps_done >= sl.train_steps_total) {
-                sl.dag_stage = ML_DAG_VALIDATE;
-            }
+            finalize_train_chunk_host(sl);
         }
         return finish_return(true);
     }
@@ -4795,29 +4921,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
         sl.val_ev_pending = false;
         if(st == GIZMO_GPU_EVENT_ERROR) {return finish_return(true);}
 
-        const ValidationReceipt vr = sl.active_backing->pin_val_rcpt(0);
-        for(int s = 0; s < ML_SCHEMA_MAX_STRATA; s++) {
-            sl.stratum_holdout_cnt[s] = vr.stratum_hold_cnt[s];
-            g_stats.strata_holdout[s] = static_cast<long long>(vr.stratum_hold_cnt[s]);
-        }
-        sl.certified_strata_mask = vr.cert_mask;
-        if(vr.ok != 0u) {
-            g_stats.val_attempts_pass++;
-            sl.dag_stage = ML_DAG_PUBLISH;
-        } else {
-            g_stats.val_attempts_fail++;
-            if(g_stats.val_attempts_fail <= 8) {
-                std::printf("ML_ENGINE_SCHEMA val_fail: rank=%d op=%d slot=%d n_hold=%llu cm=0x%llx "
-                            "st=%u c=%u k=%u v=%.4g lim=%.4g med=%.4g p95=%.4g\n",
-                            g_my_rank, sl.op_id, sl.slot_id,
-                            static_cast<unsigned long long>(sl.n_hold),
-                            static_cast<unsigned long long>(vr.cert_mask),
-                            vr.fail_stratum, vr.fail_comp, vr.fail_kind,
-                            vr.fail_val, vr.fail_lim, vr.stats.median, vr.stats.p95);
-                std::fflush(stdout);
-            }
-            abort_attempt(false);
-        }
+        finalize_validate_host(sl);
         return finish_return(true);
     }
 
@@ -4841,11 +4945,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
         sl.pub_ev_pending = false;
         if(st == GIZMO_GPU_EVENT_ERROR) {return finish_return(true);}
 
-        const bool ok = publish_stage_finalize_host(sl, op);
-        sl.dag_active = false;
-        sl.dag_stage  = -1;
-        if(!ok) {g_stats.pub_rejected++;}
-        maybe_advance_split_tick_after_attempt(sl);
+        finalize_publish_host(sl, op);
         return finish_return(true);
     }
     return false;

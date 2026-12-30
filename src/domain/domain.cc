@@ -961,8 +961,8 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     
     TreeReconstructFlag = 1;	/* ensures that new tree will be constructed */
 #ifdef ML_NEURAL_POTENTIAL
-    /* Pure-CPU domain decomposition window (strictly AFTER GPU view invalidation/tree retire/resize
-     * and BEFORE force_treeallocate so background GPU training never collides with CUDA teardown/alloc). */
+    /* Domain decomposition idle window (strictly AFTER GPU view invalidation/tree retire/resize
+     * and closed BEFORE gpu_domain_end_decomp() / gpu_domain_first_bad_type()). */
     ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_DOMAIN);
     ml_engine_idle_window_begin(ML_IDLE_PHASE_DOMAIN);
 #endif
@@ -1100,6 +1100,9 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     PRINT_STATUS(" ..domain decomposition done. (took %g sec)", timediff(t0, t1));
     domain_records_drop();
     domain_dest_forget();
+#ifdef ML_NEURAL_POTENTIAL
+    ml_engine_idle_window_end(ML_IDLE_PHASE_DOMAIN);
+#endif
     gpu_domain_end_decomp();   /* retain bounded device scratch across decompositions */
     cpu_charge(CPU_DOMAIN, measure_time());
 
@@ -1138,9 +1141,8 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
           {
 #ifdef ML_NEURAL_POTENTIAL
             /* Pure-CPU Peano-Hilbert ordering window (strictly AFTER gpu_domain_first_bad_type()
-             * and BEFORE force_treeallocate()): close the preceding domain_decompose() window
-             * and dispatch a fresh idle-GPU quantum across the host sort/reorder phase. */
-            ml_engine_idle_window_end(ML_IDLE_PHASE_DOMAIN);
+             * and BEFORE force_treeallocate()): dispatch a fresh idle-GPU quantum across the host
+             * sort/reorder phase (closed before force_treeallocate below). */
             ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_DOMAIN);
             ml_engine_idle_window_begin(ML_IDLE_PHASE_DOMAIN);
 #endif
@@ -1584,6 +1586,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     g_local_leaf_counts_valid = 0;
     domain_trim_sumcost_retained(/*allow_leaf_free=*/1);
     domain_dest_forget();
+#ifdef ML_NEURAL_POTENTIAL
+    ml_engine_idle_window_end(ML_IDLE_PHASE_DOMAIN);
+#endif
     gpu_domain_end_decomp();   /* retain bounded device scratch across repartitions */
 
     t1 = my_second();
@@ -1594,9 +1599,6 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
      * domain_exchange(); PersistentKey is private to domain.cc and recomputed from
      * domain_peano_key() at the start of every domain_Decomposition_light(). */
     Key = NULL; /* detach alias after exchange */
-#ifdef ML_NEURAL_POTENTIAL
-    ml_engine_idle_window_end(ML_IDLE_PHASE_DOMAIN);
-#endif
 
     force_treeallocate(domain_tree_maxnodes(), All.MaxPartExpandable, -1, (UseAllTimeBins == 0) ? force_tree_remembered_foreign_slots() : 0);   /* group finding gets none */
     gizmo_exit_bad_stop_if_requested("domain:treeallocate_light"); /* drain a tree-alloc UVM OOM (all-rank) before any tree use */

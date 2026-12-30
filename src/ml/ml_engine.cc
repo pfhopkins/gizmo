@@ -215,6 +215,7 @@ struct MlStageLatTracker {
     }
 };
 static MlStageLatTracker g_stage_host_lat[ML_DAG_N_STAGES];
+static MlStageLatTracker g_schema_host_lat[ML_DAG_N_STAGES];
 static MlStageLatTracker g_stage_gpu_lat[ML_DAG_N_STAGES];
 static uint64_t          g_dag_next_token = 1ULL;
 
@@ -421,21 +422,23 @@ static double ml_phase_p10_ms(int phase_id)
     return tmp[n / 10];
 }
 
+static inline double ml_phase_p10_frac(void)
+{
+    return g_bg_stream.low_priority_active ? 0.50 : 0.25;
+}
+
 static inline double ml_phase_max_cap_ms(int phase_id)
 {
-    /* Adaptive ceiling (always further clamped by 0.25 * measured p10 idle duration and halved
-     * immediately with exponential backoff on any real window overrun):
-     * - DOMAIN, COOLING, GHOST: 16.0 ms ceiling (matched to <= 32 schema steps per dispatch).
-     * - TREEBUILD: conservative 4.0 ms ceiling (brackets leaf-chain cleanup on bucketed builds).
+    /* Adaptive ceiling (always further clamped by ml_phase_p10_frac() * measured p10 idle duration
+     * and halved immediately with exponential backoff on any real window overrun):
+     * - DOMAIN, TREEBUILD, COOLING, GHOST: 16.0 ms ceiling (matched to <= 32 schema steps per
+     *   dispatch; TREEBUILD closes at let_pack.cc before device node unpack).
      * - TREEWAIT, NLR_WAIT: 2.0 ms ceiling for bimodal MPI wait loops so rare long waits cannot
      *   launch multi-millisecond quanta that overrun subsequent short waits.
      * - TIMESTEP/EXPLICIT: locked at 0.10 ms because helper call sites lack paired window ends. */
-    if(phase_id == ML_IDLE_PHASE_DOMAIN ||
+    if(phase_id == ML_IDLE_PHASE_DOMAIN || phase_id == ML_IDLE_PHASE_TREEBUILD ||
        phase_id == ML_IDLE_PHASE_COOLING || phase_id == ML_IDLE_PHASE_GHOST) {
         return 16.00;
-    }
-    if(phase_id == ML_IDLE_PHASE_TREEBUILD) {
-        return 4.00;
     }
     if(phase_id == ML_IDLE_PHASE_TREEWAIT || phase_id == ML_IDLE_PHASE_NLR_WAIT) {
         return 2.00;
@@ -450,7 +453,7 @@ static inline void ml_phase_step_cap_toward_p10(int phase_id, double max_cap, do
        eff_ceil <= 0.10 || g_phase_cap_ms[phase_id] >= eff_ceil) {
         return;
     }
-    const double p10_allow = std::min(eff_ceil, 0.25 * ml_phase_p10_ms(phase_id));
+    const double p10_allow = std::min(eff_ceil, ml_phase_p10_frac() * ml_phase_p10_ms(phase_id));
     if(p10_allow > g_phase_cap_ms[phase_id]) {
         const double grown = std::min(eff_ceil, std::max(0.25, growth_mult * g_phase_cap_ms[phase_id]));
         g_phase_cap_ms[phase_id] = std::min(grown, p10_allow);
@@ -755,6 +758,20 @@ void ml_engine_finalize(void)
                    g_stage_gpu_lat[k].max_ms, g_stage_gpu_lat[k].overruns_200us);
         }
         printf("\n");
+        bool any_sch_h = false;
+        for(int k = 0; k < ML_DAG_N_STAGES; k++) {
+            if(g_schema_host_lat[k].count > 0) {any_sch_h = true; break;}
+        }
+        if(any_sch_h) {
+            printf("ML_ENGINE schema_host_lat_rank0 (ms, p50/p95/max/ovr>0.2ms):");
+            for(int k = 0; k < ML_DAG_N_STAGES; k++) {
+                printf(" %s[%.3f/%.3f/%.3f/%lld]",
+                       kStageNames[k],
+                       g_schema_host_lat[k].quantile(0.50), g_schema_host_lat[k].quantile(0.95),
+                       g_schema_host_lat[k].max_ms, g_schema_host_lat[k].overruns_200us);
+            }
+            printf("\n");
+        }
         fflush(stdout);
     }
     /* Published-model leases granted to foreground consumers, per operator (summed over ranks above). */
@@ -879,7 +896,7 @@ void ml_engine_idle_window_end(int phase_id)
                     if(g_phase_overrun_cap_ms[phase_id] > 0.0) {
                         const double safe_ceil = std::max(0.10, 0.75 * g_phase_overrun_cap_ms[phase_id]);
                         ml_phase_step_cap_toward_p10(phase_id, max_cap, 1.50, safe_ceil);
-                        const double p10_allow = std::min(max_cap, 0.25 * ml_phase_p10_ms(phase_id));
+                        const double p10_allow = std::min(max_cap, ml_phase_p10_frac() * ml_phase_p10_ms(phase_id));
                         if(g_phase_dur_cnt[phase_id] >= 3 &&
                            dt_ms >= std::max(1.0, 4.0 * g_phase_overrun_cap_ms[phase_id]) &&
                            p10_allow > g_phase_overrun_cap_ms[phase_id]) {
@@ -4549,10 +4566,18 @@ static void ml_dag_finish_inflight_stage(void)
     }
 
     if(was_schema) {
-        if(gpu_ms > 0.0) {
+        if(gpu_ms > 0.0 && !(stage == ML_DAG_TRAIN_QUANTUM && n_steps_done <= 0)) {
             ml_schema_dag::report_quantum_latency_ms(gs, stage, n_steps_done, gpu_ms);
         }
-        (void)ml_schema_dag::poll_inflight(true);
+        const double th_harv = MPI_Wtime();
+        const bool harvested = ml_schema_dag::poll_inflight(true);
+        if(harvested && stage >= 0 && stage < ML_DAG_N_STAGES) {
+            g_schema_host_lat[stage].record((MPI_Wtime() - th_harv) * 1000.0);
+        }
+        if(ml_schema_dag::any_slot_quarantined()) {
+            ml_bg_stream_enter_quarantine(-1, stage);
+        }
+        ml_dag_recompute_has_work();
         return;
     }
 
@@ -4901,7 +4926,7 @@ void ml_engine_dag_reset(void)
     g_bg_stream_quarantined   = false;
     g_bg_quarantine_gslot     = -1;
     g_bg_quarantine_stage     = -1;
-    for(int k = 0; k < ML_DAG_N_STAGES; k++) {g_stage_host_lat[k].reset(); g_stage_gpu_lat[k].reset();}
+    for(int k = 0; k < ML_DAG_N_STAGES; k++) {g_stage_host_lat[k].reset(); g_schema_host_lat[k].reset(); g_stage_gpu_lat[k].reset();}
     for(int p = 0; p < ML_IDLE_N_PHASES; p++) {g_phase_dispatches[p] = 0; g_phase_completions[p] = 0;}
     g_dag_stats = {0, 0, 0, 0, 0, 0, 0, 0.02, 0.03};
     g_dag_inflight_had_init = false;
@@ -5024,6 +5049,7 @@ bool ml_engine_dag_poll(void)
             ml_bg_stream_enter_quarantine(-1, ML_DAG_PUBLISH);
             return false;
         }
+        if(progressed) {ml_dag_recompute_has_work();}
         return progressed;
     }
     if(g_dag_end_ev_created && g_dag_end_ev_recorded) {
@@ -5315,7 +5341,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     const double raw_avail_ms  = check_budget ? (phase_warm ? ml_phase_p10_ms(phase_id) : ml_phase_p25_ms(phase_id)) : 1.0e30;
     const double half_avail_ms = check_budget ? (0.50 * raw_avail_ms) : 1.0e30;
     const bool lp_preempt = g_bg_stream.low_priority_active;
-    const double avail_frac = lp_preempt ? 0.50 : 0.25;
+    const double avail_frac = ml_phase_p10_frac();
     const double hard_frac  = lp_preempt ? 0.65 : 0.35;
     const double phase_cap  = (phase_warm && phase_valid) ? std::max(ML_ENGINE_TARGET_QUANTUM_MS, g_phase_cap_ms[phase_id])
                                                           : ML_ENGINE_TARGET_QUANTUM_MS;
@@ -5471,7 +5497,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         }
         if(!ran) {return false;}
         if(disp_stage >= 0 && disp_stage < ML_DAG_N_STAGES) {
-            g_stage_host_lat[disp_stage].record((MPI_Wtime() - th0_s) * 1000.0);
+            g_schema_host_lat[disp_stage].record((MPI_Wtime() - th0_s) * 1000.0);
         }
         g_dag_stats.quanta_dispatched++;
         if(phase_id >= 0 && phase_id < ML_IDLE_N_PHASES) {
