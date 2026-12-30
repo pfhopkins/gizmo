@@ -62,6 +62,7 @@ struct DlSampleOpen {
     MlParticleKey key{};
     int           slot_hint = -1;
     int           ptype     = 0;
+    int           orig_bin  = 0;
     double        x0[3]     = {0.0, 0.0, 0.0};
     double        vh_kdk[3] = {0.0, 0.0, 0.0}; /* reconstructed KDK half-kick vel at b_cut */
     double        a0[3]     = {0.0, 0.0, 0.0};
@@ -88,7 +89,7 @@ struct DlAncCtx {
 
 struct DlGpuOpenPod {
     uint64_t id, id_child, id_gen;
-    int      slot_hint, ptype, valid, has_ev;
+    int      slot_hint, ptype, valid, has_ev, orig_bin;
     double   x0[3], v0[3], a0[3];
     double   h_len, dt_loc, cs0, divv0, u0, gk_loc;
     DlAncCtx anc;
@@ -215,6 +216,8 @@ struct DlJmpState {
     int       pend_hist[4 * ML_DL_HIST_BINS] = {0};
     int       pend_n         = 0;
     int       pend_ml_n      = 0;
+    int       pend_has_ml    = -1;
+    uint64_t  pend_gen       = 0ULL;
     std::vector<double> train_rows;
     int       train_n_rows   = 0;
 };
@@ -242,6 +245,8 @@ struct DlCtx {
     int       cur_jmp            = 0; /* largest contiguous certified prefix 1..cur_jmp */
     int       tot_wins_since_climb = 0;
     int       probe_cooldown     = 0;
+    int       last_empty_bc      = -1;
+    int64_t   last_empty_ti      = -1;
 
     /* Live super-step window state (at most one active window at a time) */
     bool      win_open           = false;
@@ -1091,18 +1096,24 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
     auto pick_best_bcut_for_jmp = [&](int j, bool req_cert, bool for_shadow) -> int {
         if(req_cert && !g_dl_ctx.jmps[j - 1].certified) {return -1;}
         int best_bc = -1;
-        long long best_nom = 0;
+        long long best_deep_nom = 0;
+        double best_work_rate = -1.0;
         const int bc_hi_lim = std::min(b_max_occ, TIMEBINS - 2);
         for(int bc = b_min_occ + 1; bc <= bc_hi_lim; bc++) {
             if(!TimeBinActive[bc]) {continue;}
-            const int b_lo_cand = std::max(1, bc - j);
+            const int b_lo_cand = bc - j;
+            /* Strict depth-j guarantee: bin (bc - j) MUST be occupied so j-level jumps are
+             * genuinely present in both shadow audits and live promotions (never shallow-only!). */
+            if(b_lo_cand < 1 || glob_tb[b_lo_cand] <= 0) {continue;}
             /* Active-bin synchrony invariant: EVERY occupied bin in [b_lo_cand, bc-1] MUST be active now! */
             bool sync_ok = true;
             long long nom = 0;
+            double work_saved = 0.0;
             for(int b = b_lo_cand; b < bc; b++) {
                 if(glob_tb[b] > 0) {
                     if(!TimeBinActive[b]) {sync_ok = false; break;}
                     nom += glob_tb[b];
+                    work_saved += (double)glob_tb[b] * (double)((1LL << (bc - b)) - 1LL);
                 }
             }
             if(!sync_ok || nom < 1LL) {continue;}
@@ -1112,14 +1123,23 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
             if(All.MaxSizeTimestep > 0.0 && dt_code > All.MaxSizeTimestep * (1.0 + 1.0e-9)) {continue;}
             if(dt_displacement > 0.0 && dt_code > dt_displacement * (1.0 + 1.0e-9)) {continue;}
             if(for_shadow) {
-                /* Shadow audits prefer the SMALLEST legal bc with >= ML_DL_MIN_CERT_N samples
-                 * (fastest turnaround so certification completes in 2..4 syncs instead of 70!). */
-                if(nom >= (long long)ML_DL_MIN_CERT_N) {return bc;}
-                if(nom > best_nom) {best_nom = nom; best_bc = bc;}
+                /* Shadow audits prefer the SMALLEST legal bc whose exact depth-j bin has
+                 * >= ML_DL_MIN_CERT_N samples (fast turnaround + true depth-j certification). */
+                const long long deep_n = glob_tb[b_lo_cand];
+                if(deep_n >= (long long)ML_DL_MIN_CERT_N) {return bc;}
+                if(deep_n > best_deep_nom) {best_deep_nom = deep_n; best_bc = bc;}
             } else {
-                /* Live windows pick the legal bc maximizing promotable particle count in [bc-j, bc-1]
-                 * (breaking ties toward higher bc for larger sync-step leverage). */
-                if(nom >= best_nom) {best_nom = nom; best_bc = bc;}
+                /* Skip a recently-vetoed empty bc (e.g. single ineligible sink at b_min_occ) for 4*dti. */
+                if(bc == g_dl_ctx.last_empty_bc && ti_now >= g_dl_ctx.last_empty_ti &&
+                   (ti_now - g_dl_ctx.last_empty_ti) < 4LL * dti) {continue;}
+                /* Priority 1: Directly collapse b_min_occ upward by the full certified j bins
+                 * (eliminates 2^j - 1 global sync points with minimum window duration!). */
+                if(b_lo_cand == b_min_occ) {return bc;}
+                /* Priority 2: Maximize skipped particle-steps per fine sync point locked
+                 * (prevents long coarse-bin windows from locking out fine syncs!). */
+                const int lock_shift = std::min(30, std::max(0, bc - b_min_occ));
+                const double work_rate = work_saved / (double)(1LL << lock_shift);
+                if(work_rate > best_work_rate) {best_work_rate = work_rate; best_bc = bc;}
             }
         }
         return best_bc;
@@ -1358,7 +1378,13 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
     MPI_Allreduce(&prep_ok_loc, &prep_ok_all, 1, MPI_INT,       MPI_LAND, MPI_COMM_WORLD);
 
     if(!prep_ok_all || glob_stats[0] < 1LL || !(glob_mom[2] >= 1.0)) {
-        if(glob_stats[1] > 0 && glob_stats[0] == 0) {g_dl_ctx.stat_tierb_vetoes++;}
+        if(glob_stats[1] > 0 && glob_stats[0] == 0) {
+            g_dl_ctx.stat_tierb_vetoes++;
+            if(want_live) {
+                g_dl_ctx.last_empty_bc = b_cut;
+                g_dl_ctx.last_empty_ti = ti_now;
+            }
+        }
         g_dl_ctx.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_clk).count();
         return false;
     }
@@ -1813,6 +1839,7 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
                                         ? (double)kp[i].KernelRadius : (double)ForceSoftening_KernelRadius_P(i, kp);
                         o.h_len = (hk > 1.0e-12) ? hk : 1.0e-12;
                         const int bi = (int)kp[i].TimeBin;
+                        o.orig_bin = bi;
                         const double dti_p = (bi > 0) ? ((double)(1LL << bi) * tb_int / cf_hub) : (tb_int / cf_hub);
                         o.dt_loc = (dti_p > 1.0e-30) ? dti_p : 1.0e-30;
                         o.gk_loc = o.dt_loc * gk_per_dt;
@@ -1857,6 +1884,7 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
                                 ? (double)P[i].KernelRadius : (double)ForceSoftening_KernelRadius(i);
                 o.h_len = (hk > 1.0e-12) ? hk : 1.0e-12;
                 const int bi = (int)P[i].TimeBin;
+                o.orig_bin = bi;
                 const double dti_p = (bi > 0) ? ((double)(1LL << bi) * tb_int / cf_hub) : (tb_int / cf_hub);
                 o.dt_loc = (dti_p > 1.0e-30) ? dti_p : 1.0e-30;
                 o.gk_loc = o.dt_loc * gk_per_dt;
@@ -1874,7 +1902,7 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
             if(!o.valid) {continue;}
             DlSampleOpen rec{};
             rec.key.id = o.id; rec.key.id_child = o.id_child; rec.key.id_gen = o.id_gen;
-            rec.slot_hint = o.slot_hint; rec.ptype = o.ptype;
+            rec.slot_hint = o.slot_hint; rec.ptype = o.ptype; rec.orig_bin = o.orig_bin;
             for(int d = 0; d < 3; d++) {
                 rec.x0[d]     = o.x0[d];
                 rec.a0[d]     = o.a0[d];
@@ -2212,16 +2240,26 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
     DlJmpState &js = g_dl_ctx.jmps[s_idx];
 
     std::vector<double> cpar;
+    uint64_t leased_gen = 0ULL;
     bool has_ml = false;
     if(g_dl_ctx.op_kin_id >= 0) {
         const int eng_slot = std::min(s_idx, ML_DL_OP_SLOTS - 1);
         MlModelLease lease{};
         if(ml_engine_acquire_lease(g_dl_ctx.op_kin_id, eng_slot, 0ULL, lease, /*host_sync_only=*/true)) {
+            leased_gen = lease.generation;
             cpar.assign(lease.arch.n_params, 0.0);
             has_ml = ml_engine_copy_leased_params_host(lease, cpar.data(), lease.arch.n_params);
             (void)ml_engine_release_lease_raw(lease, nullptr);
         }
     }
+    int has_ml_l = has_ml ? 1 : 0, has_ml_all = 0;
+    MPI_Allreduce(&has_ml_l, &has_ml_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    unsigned long long lg_min_l = (unsigned long long)leased_gen, lg_max_l = (unsigned long long)leased_gen;
+    unsigned long long lg_min_a = 0ULL, lg_max_a = 0ULL;
+    MPI_Allreduce(&lg_min_l, &lg_min_a, 1, MPI_UNSIGNED_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&lg_max_l, &lg_max_a, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    has_ml = (has_ml_all != 0 && lg_min_a == lg_max_a && lg_min_a > 0ULL);
+    const uint64_t uniform_gen = has_ml ? (uint64_t)lg_min_a : 0ULL;
 
     const int nsamp = (int)sh.samples.size();
     int loc_flags[2] = {(exact_end && nsamp > 0) ? 1 : 0, topo_chg ? 1 : 0};
@@ -2280,7 +2318,8 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
             } else {
                 /* Topology-invariant GPU/Host ID-keyed shadow close: survives rearrange, merge/split,
                  * and MPI domain decomposition by matching unique (ID, child, gen) keys against
-                 * ActiveParticleList (<= 512 samples/rank -> ~64 KB Allgather + O(N_act log K) search). */
+                 * ActiveParticleList (O(N_samp_tot) Allgather of <=512*NTask keys + O(N_act log K) search;
+                 * uniqueness census checks ActiveParticleList, which covers all genuine band members at ti_end). */
                 int n_ranks = 1;
                 MPI_Comm_size(MPI_COMM_WORLD, &n_ranks);
                 int ok_l = 1;
@@ -2515,10 +2554,6 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
 
                 const double ex_b = sqrt(rx*rx + ry*ry + rz*rz) / rec.h_len;
                 const double ev_b = sqrt(rvx*rvx + rvy*rvy + rvz*rvz) / sh.v_scale;
-                if(std::isfinite(ex_b) && std::isfinite(ev_b)) {
-                    loc_ex_b.push_back(ex_b);
-                    loc_ev_b.push_back(ev_b);
-                }
                 const double tgt[6] = {
                     (rx*rec.e1[0] + ry*rec.e1[1] + rz*rec.e1[2]) / rec.h_len,
                     (rx*rec.e2[0] + ry*rec.e2[1] + rz*rec.e2[2]) / rec.h_len,
@@ -2527,20 +2562,30 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
                     (rvx*rec.e2[0] + rvy*rec.e2[1] + rvz*rec.e2[2]) / sh.v_scale,
                     (rvx*rec.e3[0] + rvy*rec.e3[1] + rvz*rec.e3[2]) / sh.v_scale
                 };
-                if(has_ml) {
-                    double pred[ML_DL_KIN_OUT] = {0.0};
-                    dl_eval_mlp(cpar.data(), rec.feat, pred);
-                    const double dx0 = tgt[0] - pred[0] * ML_DL_TGT_SCALE;
-                    const double dx1 = tgt[1] - pred[1] * ML_DL_TGT_SCALE;
-                    const double dx2 = tgt[2] - pred[2] * ML_DL_TGT_SCALE;
-                    const double dv0 = tgt[3] - pred[3] * ML_DL_TGT_SCALE;
-                    const double dv1 = tgt[4] - pred[4] * ML_DL_TGT_SCALE;
-                    const double dv2 = tgt[5] - pred[5] * ML_DL_TGT_SCALE;
-                    const double ex_m = sqrt(dx0*dx0 + dx1*dx1 + dx2*dx2);
-                    const double ev_m = sqrt(dv0*dv0 + dv1*dv1 + dv2*dv2);
-                    if(std::isfinite(ex_m) && std::isfinite(ev_m)) {
-                        loc_ex_m.push_back(ex_m);
-                        loc_ev_m.push_back(ev_m);
+                /* Strict depth-j certification (Claude P1-1) & paired base/ML population (P2-1):
+                 * ONLY samples whose opening bin jumped the full depth sh.jmp enter pend_hist. */
+                const bool is_exact_depth = (rec.orig_bin == sh.b_cut - sh.jmp);
+                if(is_exact_depth && std::isfinite(ex_b) && std::isfinite(ev_b)) {
+                    if(has_ml) {
+                        double pred[ML_DL_KIN_OUT] = {0.0};
+                        dl_eval_mlp(cpar.data(), rec.feat, pred);
+                        const double dx0 = tgt[0] - pred[0] * ML_DL_TGT_SCALE;
+                        const double dx1 = tgt[1] - pred[1] * ML_DL_TGT_SCALE;
+                        const double dx2 = tgt[2] - pred[2] * ML_DL_TGT_SCALE;
+                        const double dv0 = tgt[3] - pred[3] * ML_DL_TGT_SCALE;
+                        const double dv1 = tgt[4] - pred[4] * ML_DL_TGT_SCALE;
+                        const double dv2 = tgt[5] - pred[5] * ML_DL_TGT_SCALE;
+                        const double ex_m = sqrt(dx0*dx0 + dx1*dx1 + dx2*dx2);
+                        const double ev_m = sqrt(dv0*dv0 + dv1*dv1 + dv2*dv2);
+                        if(std::isfinite(ex_m) && std::isfinite(ev_m)) {
+                            loc_ex_b.push_back(ex_b);
+                            loc_ev_b.push_back(ev_b);
+                            loc_ex_m.push_back(ex_m);
+                            loc_ev_m.push_back(ev_m);
+                        }
+                    } else {
+                        loc_ex_b.push_back(ex_b);
+                        loc_ev_b.push_back(ev_b);
                     }
                 }
                 bool fin_ok = true;
@@ -2557,7 +2602,14 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
     sh.samples.clear();
 
     /* Collectively merge rank-invariant global 64-bin log-spaced error histograms via MPI_SUM;
-     * accumulate across consecutive small-N shadow windows until js.pend_n >= ML_DL_MIN_CERT_N. */
+     * reset pending buffer on model generation or has_ml transitions so base & ML p95s always
+     * compare the exact same sample population from a single model generation. */
+    const int cur_has_ml_i = has_ml ? 1 : 0;
+    if(js.pend_n > 0 && (js.pend_has_ml != cur_has_ml_i || js.pend_gen != uniform_gen)) {
+        for(int b = 0; b < 4 * ML_DL_HIST_BINS; b++) {js.pend_hist[b] = 0;}
+        js.pend_n = 0;
+        js.pend_ml_n = 0;
+    }
     int loc_n[2] = {(int)loc_ex_b.size(), (int)loc_ex_m.size()};
     int glob_n[2] = {0, 0};
     MPI_Allreduce(loc_n, glob_n, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
@@ -2569,8 +2621,10 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
         for(double v : loc_ev_m) {dl_hist_add(loc_h + 3 * ML_DL_HIST_BINS, v);}
         MPI_Allreduce(loc_h, glob_h, 4 * ML_DL_HIST_BINS, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         for(int b = 0; b < 4 * ML_DL_HIST_BINS; b++) {js.pend_hist[b] += glob_h[b];}
-        js.pend_n    += glob_n[0];
-        js.pend_ml_n += glob_n[1];
+        js.pend_n      += glob_n[0];
+        js.pend_ml_n   += glob_n[1];
+        js.pend_has_ml  = cur_has_ml_i;
+        js.pend_gen     = uniform_gen;
     }
     if(js.pend_n >= ML_DL_MIN_CERT_N) {
         const double glob_p95[4] = {
@@ -2579,10 +2633,12 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
             dl_hist_quantile(js.pend_hist + 2 * ML_DL_HIST_BINS, 0.95),
             dl_hist_quantile(js.pend_hist + 3 * ML_DL_HIST_BINS, 0.95)
         };
-        const bool has_ml_cert = (js.pend_ml_n >= ML_DL_MIN_CERT_N);
+        const bool has_ml_cert = (js.pend_has_ml == 1 && js.pend_ml_n == js.pend_n);
         for(int b = 0; b < 4 * ML_DL_HIST_BINS; b++) {js.pend_hist[b] = 0;}
-        js.pend_n    = 0;
-        js.pend_ml_n = 0;
+        js.pend_n      = 0;
+        js.pend_ml_n   = 0;
+        js.pend_has_ml = -1;
+        js.pend_gen    = 0ULL;
 
         g_dl_ctx.stat_shadow_audits++;
         js.audit_wins++;
