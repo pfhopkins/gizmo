@@ -153,6 +153,10 @@ struct HydroForceSpec
      * Mode A already applies -> EpsilonAtomic (not bitwise). */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic;
     static constexpr bool modeb_allow_self_overlap       = true; /* j-writes (wakeup max, MFV dMass atomic-add) are write-only; self eval may overlap round-0 peer exchange */
+    /* Active snapshots read primitive/predicted/gradient fields, disjoint from
+     * pair-side j derivative/wakeup writes. This permits generic staging+pair
+     * fusion; active writeback MUST remain a separate ordered phase. */
+    static constexpr bool mode_a_stage_pair_inputs_stable = true;
     static constexpr int  modeb_omp_work_per_active      = 4;    /* symmetric gas walk + Riemann solver parallelizes from N >= 16 */
     static constexpr bool mode_b_sym_step_cache_consumer = true; /* read-only hit against GradientsSpec cache; runner invalidates on scope exit */
 
