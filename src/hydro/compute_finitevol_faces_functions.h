@@ -107,13 +107,16 @@ void compute_finitevol_faces(
     if((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.50) {wt_i = wt_j = face_area_weighted_volume(V_i, V_j, Particle_Size_i, Particle_Size_j);}
 #endif
 #else
-    /* nonlinear area-weighted disparity limiter for extreme cell-size contrasts (|ln(V_i/V_j)|/D > 1.25, i.e. L_max/L_min > ~3.49):
+    /* nonlinear area-weighted disparity limiter for cell-size contrasts |ln(V_i/V_j)|/D > 0.5 (V_max/V_min > ~4.5 in 3D, the ratio
+       from which the pre-f49c88412 faces were limited; at the earlier 1.25, i.e. ratios up to ~42, a small cell beside a few-to-40x
+       larger neighbours took faces dominated by the neighbours' volume terms, sum_j A_ij.dx_ij ~ 20 V_i where consistent faces give
+       2 D V_i, which drove a one-sided light jet cell (FIRE-3 m13h206, EXP-32..36) into an explicit-kick runaway):
        Lanson-Vila weights assume |grad h| << 1; for h_i >> h_j, linear-length weighting (V_i L_j + V_j L_i)/(L_i + L_j) still scales
        as L_i^(D-1) L_j so |A_ij| ~ wt/L_i ~ O(h_i h_j) >> O(h_j^2) in 3D. Weighting by A_k = L_k^(D-1) gives wt -> L_i L_j^(D-1),
        bounding |A_ij| to O(h_j^(D-1)) (= O(h_j^2) in 3D, identical to linear-length in 2D, exact in 1D) without collapsing to
        O(h_j^3/h_i) -> 0 as the old kernel-weighted form did. Limiting only the larger side keeps the smaller cell's weight at V_small,
        preserves exact antisymmetry (A_ji = -A_ij), and avoids any discontinuity at kernel.wk == 0 for mutual-kernel extreme contrasts. */
-    if(log(DMAX(V_i, V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.25) {
+    if(log(DMAX(V_i, V_j) / DMIN(V_i, V_j)) / NUMDIMS > 0.5) {
         double w_area = face_area_weighted_volume(V_i, V_j, Particle_Size_i, Particle_Size_j);
         if(V_i > V_j) { wt_i = w_area; } else { wt_j = w_area; }
     }
