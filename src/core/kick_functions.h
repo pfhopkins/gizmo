@@ -536,9 +536,6 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
 #endif
                 if(All.ComovingIntegrationOn) {cell[i].DtInternalEnergy -= 3 * (cell[i].Gamma - 1) * cell[i].InternalEnergyPred * All.cf_hubble_a;}
                 dEnt = cell[i].InternalEnergy + cell[i].DtInternalEnergy * dt_hydrokick;
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-                cell[i].dMass = cell[i].DtMass = 0;
-#endif
             }
 #endif
 
