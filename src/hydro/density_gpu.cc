@@ -7826,7 +7826,8 @@ int transport_level_gpu_needs(int n_cap, int *max_need, int *min_need, int load_
     return 1;
 }
 
-int transport_level_gpu_init_strides(int n_sub, int sentinel, int sweeps, int globally_uniform_stride)
+int transport_level_gpu_init_strides(int n_sub, int sentinel, int sweeps, int globally_uniform_stride,
+                                     int uniform_ghost_stride, uint64_t active_bin_mask)
 {
     const int rows = g_level_device.rows;
     const int64_t pairs = g_level_device.pairs;
@@ -7928,6 +7929,11 @@ int transport_level_gpu_init_strides(int n_sub, int sentinel, int sweeps, int gl
     uint64_t *strides = g_substep_level_stride;
     uint64_t *alternate = g_substep_level_stride_alt;
     const uint64_t stamp = g_level_device.stamp;
+    const int gbase = g_level_device.ghost_base;
+    const int n_part = NumPart;
+    const int ng_init = (uniform_ghost_stride > 0 && ghosts > 0) ? ghosts : 0;
+    const uint64_t tagged_uniform = stamp | (uint32_t)uniform_ghost_stride;
+    const struct particle_data *p = P;
     try {
         g_level_device.stride_pending = true;
         Kokkos::DefaultExecutionSpace exec;
@@ -7936,14 +7942,24 @@ int transport_level_gpu_init_strides(int n_sub, int sentinel, int sweeps, int gl
             Kokkos::deep_copy(exec, StampView(g_substep_level_stride, (size_t)g_substep_level_stride_cap), uint64_t(0));
             Kokkos::deep_copy(exec, StampView(g_substep_level_stride_alt, (size_t)g_substep_level_stride_cap), uint64_t(0));
         }
-        Kokkos::parallel_for("tsub_level_init_stride", Kokkos::RangePolicy<>(exec, 0, rows), KOKKOS_LAMBDA(int aa) {
-            const int n = need[aa];
-            int stride = sentinel;
-            if(n > 1) {
-                stride = 1;
-                while(2LL * stride * n <= n_sub) {stride <<= 1;}
+        Kokkos::parallel_for("tsub_level_init_stride", Kokkos::RangePolicy<>(exec, 0, rows + ng_init), KOKKOS_LAMBDA(int q) {
+            if(q < rows) {
+                const int n = need[q];
+                int stride = sentinel;
+                if(n > 1) {
+                    stride = 1;
+                    while(2LL * stride * n <= n_sub) {stride <<= 1;}
+                }
+                strides[active[q]] = alternate[active[q]] = stamp | (uint32_t)stride;
+            } else {
+                const int s = gbase + (q - rows);
+                if(s >= 0 && s < slots && s < n_part) {
+                    const int tb = p[s].TimeBin;
+                    const bool act = (p[s].Type == 0 && p[s].Mass > 0 && tb >= 0 && tb < TIMEBINS
+                                      && (((active_bin_mask >> tb) & 1ULL) != 0ULL));
+                    strides[s] = alternate[s] = act ? tagged_uniform : 0ULL;
+                }
             }
-            strides[active[aa]] = alternate[active[aa]] = stamp | (uint32_t)stride;
         });
     } catch(...) {return transport_level_gpu_error("transport level stride initialization failed");}
     return 1;
@@ -7951,35 +7967,48 @@ int transport_level_gpu_init_strides(int n_sub, int sentinel, int sweeps, int gl
 
 int transport_level_stride_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
-    if(rb != sizeof(int)
-       || !g_transport_level_gpu_active
-       || !g_substep_level_stride
-       || !g_substep_level_stride_alt
-       || g_level_device.slots <= 0
-       || gizmo_gpu_default_space_is_host() != 0) {
+    if(rb != sizeof(int) || gizmo_gpu_default_space_is_host() != 0) {
+        return 0;
+    }
+    /* Send-only ranks with zero local active gas rows have stride 0 on every local slot.
+     * Keep their stride pack on device instead of bouncing to host ensure_host_slot_map,
+     * while positive-row host-fallback ranks (gizmo_sym_num_active > 0) still return 0. */
+    const bool zero_row_send_only = (!g_transport_level_gpu_active && gizmo_sym_num_active == 0);
+    if(!zero_row_send_only
+       && (!g_transport_level_gpu_active
+           || !g_substep_level_stride
+           || !g_substep_level_stride_alt
+           || g_level_device.slots <= 0)) {
         return 0;
     }
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
-    const uint64_t *strides = g_substep_level_stride_cur == 0
-        ? g_substep_level_stride : g_substep_level_stride_alt;
-    const uint64_t stamp_hi = g_level_device.stamp >> 32;
-    const int span = g_level_device.slots;
     int *dst_arr = reinterpret_cast<int *>(d_buf);
     try {
         Kokkos::DefaultExecutionSpace exec;
-        Kokkos::parallel_for("tsub_stride_pack_dev", Kokkos::RangePolicy<>(exec, 0, n),
-            KOKKOS_LAMBDA(const int k) {
-                const int s = d_slots[k];
-                const uint64_t tagged = (s >= 0 && s < span) ? strides[s] : 0ULL;
-                dst_arr[k] = ((tagged >> 32) == stamp_hi) ? (int)(uint32_t)tagged : 0;
-            });
+        if(zero_row_send_only) {
+            Kokkos::parallel_for("tsub_stride_pack_zero_dev", Kokkos::RangePolicy<>(exec, 0, n),
+                KOKKOS_LAMBDA(const int k) {
+                    dst_arr[k] = 0;
+                });
+        } else {
+            const uint64_t *strides = g_substep_level_stride_cur == 0
+                ? g_substep_level_stride : g_substep_level_stride_alt;
+            const uint64_t stamp_hi = g_level_device.stamp >> 32;
+            const int span = g_level_device.slots;
+            Kokkos::parallel_for("tsub_stride_pack_dev", Kokkos::RangePolicy<>(exec, 0, n),
+                KOKKOS_LAMBDA(const int k) {
+                    const int s = d_slots[k];
+                    const uint64_t tagged = (s >= 0 && s < span) ? strides[s] : 0ULL;
+                    dst_arr[k] = ((tagged >> 32) == stamp_hi) ? (int)(uint32_t)tagged : 0;
+                });
+        }
         if(ghost_pack_fence_deferred()) {
             if(tsub_check_launch_error_unfenced("tsub_stride_pack_dev", n)) {return -1;}
             ghost_pack_note_deferred_launch(transport_subcycle_pack_finish_deferred, n);
         } else {
             exec.fence("tsub_stride_pack_dev_fence");
-            g_level_device.stride_pending = false;
+            if(!zero_row_send_only) {g_level_device.stride_pending = false;}
             ghost_plan_device_recv_fenced();
             if(gizmo_gpu_check_last_error("tsub_stride_pack_dev", n, 0)) {return -1;}
         }

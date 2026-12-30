@@ -2446,7 +2446,7 @@ GIZMO_GPU_FUNCTION double rt_update_driftkick_and_ir_kappa(int i, double dt_entr
 #endif
 #endif
 #ifdef RT_SOURCE_INJECTION
-void rt_source_injection(void);
+void rt_source_injection(bool poll_deferred_stop = false);
 #endif
 GIZMO_GPU_FUNCTION MyFloat dust_planck_mean_opacity(MyFloat Trad, MyFloat Tdust);
 

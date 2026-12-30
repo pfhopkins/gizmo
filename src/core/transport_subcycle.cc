@@ -91,7 +91,7 @@ extern int transport_level_gpu_begin(const int *, const int64_t *, const int *, 
 extern int transport_level_gpu_needs(int, int *, int *, int);
 extern int transport_level_gpu_copy_steps(double *, double *);
 extern int transport_level_gpu_copy_needs(int *);
-extern int transport_level_gpu_init_strides(int, int, int, int);
+extern int transport_level_gpu_init_strides(int, int, int, int, int = 0, uint64_t = 0ULL);
 static int g_tsub_tdt_precomputed_in_restore = 0;
 static double transport_level_own_step(int i, double dt_i);
 extern int transport_level_gpu_export_strides(const int *, int *, bool, bool, int *exported_rows = nullptr);
@@ -1569,7 +1569,7 @@ static int transport_substep_ghost_unpack_device(const int *d_slots, const char 
 #else
 static int transport_substep_generic_pack_device_guarded(const int *d_slots, char *d_buf, int n, size_t rb)
 {
-    if(g_substep_run_on_host || gizmo_sym_num_active <= 0) {return 0;}
+    if(g_substep_run_on_host) {return 0;}
     if(g_transport_substep_flush_failed || hydro_substep_dev_cache_is_cells_active()
        || transport_substep_kick_hbm_is_active()) {return 0;}
     return transport_substep_generic_ghost_pack_device(d_slots, d_buf, n, rb);
@@ -1578,7 +1578,7 @@ static int transport_substep_generic_unpack_device_guarded(const int *d_slots, c
                                                            size_t rb, const int *h_slots, int class_id)
 {
     if(n == -2) {transport_substep_async_drain("tsub_generic_unpack_host_fb"); return 1;}
-    if(g_substep_run_on_host || gizmo_sym_num_active <= 0) {return 0;}
+    if(g_substep_run_on_host) {return 0;}
     if(g_transport_substep_flush_failed) {return (n == 0) ? 0 : 1;}
     if(hydro_substep_dev_cache_is_cells_active() || transport_substep_kick_hbm_is_active()) {return 0;}
     return transport_substep_generic_ghost_unpack_device(d_slots, d_buf, n, rb, h_slots, class_id);
@@ -2930,12 +2930,27 @@ static void transport_level_assign(void)
     };
     const int uniform_stride_val = stride_from_need(need_max);
     const bool globally_uniform_stride = (uniform_stride_val == stride_from_need(need_min_global));
+    /* Strictly rank-uniform: when every active gas cell globally shares uniform_stride_val
+     * and the corridor is not an all-gas MG step, every imported ghost already carries
+     * fresh Type/Mass/TimeBin matching its owner, so ghost strides can be populated locally
+     * with zero P2P exchange. */
+    const bool uniform_local_ghosts = globally_uniform_stride
+        && !gizmo_hydro_corridor_mg_needs_all_gas() && NTask > 1 && (TIMEBINS <= 64);
+    uint64_t active_bin_mask = 0ULL;
+    if(uniform_local_ghosts) {
+        for(int b = 0; b < TIMEBINS && b < 64; ++b) {
+            if(TimeBinActive[b]) {active_bin_mask |= (1ULL << b);}
+        }
+    }
     g_level_ghost_begin = ghost_get_num_local();
     g_level_ghost_end = g_level_ghost_begin + ghost_get_num_ghosts();
     g_level_gpu_active_host = gpu_levels ? 1 : 0;
     g_level_host_ghosts_dirty.store(0, std::memory_order_relaxed);
     if(gpu_levels) {
-        if(!transport_level_gpu_init_strides(n_sub, sentinel, n_classes - 1, globally_uniform_stride ? 1 : 0)) {
+        if(!transport_level_gpu_init_strides(n_sub, sentinel, n_classes - 1,
+                                             globally_uniform_stride ? 1 : 0,
+                                             uniform_local_ghosts ? uniform_stride_val : 0,
+                                             active_bin_mask)) {
             int fb_ok = 1;
             try {need.resize((size_t)n_rows);}
             catch(const std::bad_alloc &) {fb_ok = 0; need.clear();}
@@ -2966,6 +2981,23 @@ static void transport_level_assign(void)
             if(nd > 1) {stride = 1; while(2LL * stride * nd <= n_sub) {stride <<= 1;}}
             g_level_slot_stride[gizmo_sym_active_indices[aa]] = stride;
         }
+        if(uniform_local_ghosts && g_level_ghost_end > g_level_ghost_begin) {
+            particle_arena::wait_host_ready(
+                particle_arena::fields(particle_arena::FG_GEOM)
+                | particle_arena::fields(particle_arena::FG_TIMEBIN),
+                "tsub_uniform_ghost_strides");
+            const int g_begin = g_level_ghost_begin;
+            const int g_end = std::min(g_level_ghost_end, std::min((int)g_level_slot_stride.size(), NumPart));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, g_end - g_begin))
+#endif
+            for(int s = g_begin; s < g_end; ++s) {
+                const int tb = P[s].TimeBin;
+                const bool act = (P[s].Type == 0 && P[s].Mass > 0 && tb >= 0 && tb < TIMEBINS
+                                  && (((active_bin_mask >> tb) & 1ULL) != 0ULL));
+                g_level_slot_stride[s] = act ? uniform_stride_val : 0;
+            }
+        }
     }
 
     /* 2:1 smoothing: a row's stride at most twice the smallest stride among its active neighbours, to convergence.
@@ -2978,7 +3010,7 @@ static void transport_level_assign(void)
         NULL, transport_level_stride_prepare_host_pack,
         transport_level_stride_pack_device, transport_level_stride_unpack_device
     };
-    int strides_ok = transport_level_ghost_send(&stride_record), converged = 0;
+    int strides_ok = uniform_local_ghosts ? 1 : transport_level_ghost_send(&stride_record), converged = 0;
     bool fused_min_done = false;
     bool uniform_host_sched = false;
     TransportLevelScheduleSummary dev_sched = {};

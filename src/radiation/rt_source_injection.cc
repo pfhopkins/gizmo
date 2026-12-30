@@ -169,8 +169,22 @@ static void rt_source_injection_apply_grain_rdi_boundary_fixup(void)
 
 
 /*! routine to do the top-level loop over particles, for the source injection (photons put into surrounding gas) */
-void rt_source_injection(void)
+void rt_source_injection(bool poll_deferred_stop)
 {
+#if defined(RT_INJECT_PHOTONS_DISCRETELY) && !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) \
+    && !(defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH))
+    if(!(RT_SOURCES & 1)) {
+        long long active_nongas_glob = -1;
+        if(sync_point_global_active_nongas_count(&active_nongas_glob) && active_nongas_glob == 0) {
+            /* Zero active non-gas globally and no gas self-source preloop work: skip host
+             * readiness, candidate scan, and MPI_Allreduce. When poll_deferred_stop is true,
+             * run.cc guarantees star_formation_parent_routine() runs immediately next and
+             * polls cooling's deferred stop in its mandatory count_vote Allreduce. */
+            cpu_charge(CPU_RTNONFLUXOPS, measure_time());
+            return;
+        }
+    }
+#endif
     PRINT_STATUS(" ..injecting radiation onto grid for RHD steps");
     rt_source_injection_initial_operations_preloop(); /* operations before the main loop */
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
@@ -237,12 +251,22 @@ void rt_source_injection(void)
     /* Collective-symmetry: every rank must enter the runner so MPI collectives
      * inside (ghost_exchange, Allreduce, ghost_writeback Alltoallv) stay in
      * lockstep on multi-rank runs. Short-circuit only when globally zero.
-     * Pack any_active_sink into the same Allreduce (zero extra collectives) so
-     * RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION builds can also use ONEWAY on steps
-     * without active sinks. */
-    int local_flags[2] = { (num_active > 0) ? 1 : 0, any_local_sink };
-    int global_flags[2] = { 0, 0 };
-    MPI_Allreduce(local_flags, global_flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+     * Pack any_active_sink and any deferred cooling controlled-stop flag into
+     * the same Allreduce (zero extra collectives) so RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+     * builds can also use ONEWAY on steps without active sinks and cooling stop-vote
+     * deferral drains before entering rt_source_injection_run_loop(). */
+    int local_flags[3] = {
+        (num_active > 0) ? 1 : 0,
+        any_local_sink,
+        (poll_deferred_stop && gizmo_controlled_stop_local_reason() != nullptr) ? 1 : 0
+    };
+    int global_flags[3] = { 0, 0, 0 };
+    MPI_Allreduce(local_flags, global_flags, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (global_flags[2]) {
+        gizmo_exit_bad_stop_if_requested("rt_source_injection:deferred_stop");
+        cpu_charge(CPU_RTNONFLUXOPS, measure_time());
+        return;
+    }
     if (global_flags[0]) {
         rt_source_injection_run_loop(active_src.data(), host_locals.data(), num_active, global_flags[1]);
     }

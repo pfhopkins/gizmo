@@ -1562,11 +1562,12 @@ void calculate_non_standard_physics(void)
 #if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING)
     cooling_parent_routine(); // top-level cooling and chemistry subroutine //
     /* Keep adjacent to cooling_parent_routine(): async cool_sc_scatter drains inside this poll.
-     * When star_formation_parent_routine() immediately follows with no intervening MPI phase or
-     * mass-balance checkpoint, defer the collective stop vote into SF's mandatory count Allreduce. */
+     * When star_formation_parent_routine() follows with no intervening MPI phase other than
+     * rt_source_injection() (which polls any deferred cooling stop in its mandatory flags Allreduce
+     * or returns immediately on globally zero active non-gas so SF polls it), defer the collective
+     * stop vote out of cooling. */
 #if defined(GALSF) \
     && !defined(COOL_DISK_BETA) && !defined(CBE_INTEGRATOR_COLLISIONS) && !defined(COOL_PLANET_HEATING) \
-    && !(defined(TRANSPORT_SUBCYCLE) && defined(RADTRANSFER) && defined(RT_SOURCE_INJECTION) && !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)) \
     && !(defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)) \
     && !defined(OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS)
     poll_cooling_stop_and_charge(true, /*defer_stop_poll_to_sf=*/true);
@@ -1601,7 +1602,14 @@ void calculate_non_standard_physics(void)
 #if !defined(RT_INJECT_PHOTONS_DISCRETELY)
         flag = Flag_FullStep;
 #endif
+#if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING) && defined(GALSF) \
+    && !defined(COOL_DISK_BETA) && !defined(CBE_INTEGRATOR_COLLISIONS) && !defined(COOL_PLANET_HEATING) \
+    && !(defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)) \
+    && !defined(OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS)
+        if(flag) {rt_source_injection(/*poll_deferred_stop=*/true);}
+#else
         if(flag) {rt_source_injection();}
+#endif
     }
 #if defined(GALSF) && !(defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)) && !defined(OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS)
     gizmo_stop_poll_local_drains();
@@ -2202,11 +2210,11 @@ void write_cpu_log(void)
   }
 
 #ifdef OTH_P0_SCOREBOARD
-  /* The CPU log closes the interval at the *next* sync point. Retain the
-     active count from the start of that interval and omit the startup sample. */
-  static long long previous_active, intervals = -1;
-  const long long step_active = previous_active;
-  previous_active = GlobNumForceUpdate;
+  /* write_cpu_log() closes the just-completed step at the top of the next iteration,
+     after GlobNumForceUpdate has already been updated for that step (matching Nactive
+     printed below). Omit only the startup sample (++intervals == 0). */
+  static long long intervals = -1;
+  const long long step_active = GlobNumForceUpdate;
   const bool report = ++intervals > 0 && intervals % 100 == 0;
   const bool report_split = report && oth_split_enabled;
   constexpr int hot = CPU_PARTS + 2, hot_dep = hot + 1, lease = hot_dep + 1;
