@@ -1494,6 +1494,141 @@ static int gx_pack_finish_deferred_after_fence(void)
     return 1;
 }
 
+static int gx_pack_hook_fence_safe(void)
+{
+    try {
+        gizmo_gpu_fence_device();
+        ghost_plan_device_recv_fenced();
+        return 1;
+    } catch(...) {
+        try { gizmo_gpu_fence_device(); }
+        catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "gx_pack_hook_fence_safe: recovery fence failed: %s", e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003, "gx_pack_hook_fence_safe: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        ghost_plan_device_recv_fenced();
+        if(gizmo_controlled_stop_local_reason() == nullptr) {
+            gizmo_request_controlled_stop(90009001, "gx_pack_hook_fence_safe: device fence failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
+}
+
+/* Invoke optional per-call forward pack-completion hook once after actual default-exec
+ * completion and BEFORE gx_pack_finish_deferred_after_fence(), MPI send, or unpack.
+ * Never retains rec.on_pack_fenced_ctx past this call. On RepackQueued, calls
+ * restage_and_fence() at most once before running the replay pack's deferred checker.
+ * Returns true if ready to proceed to send/unpack; false if caller must abort/stop. */
+template <typename RestageFn>
+static bool gx_invoke_pack_completion_hook(const struct ghost_compact_record &rec,
+                                           const int *d_slots, char *d_buf, int n, size_t rb,
+                                           RestageFn &&restage_and_fence)
+{
+    if(rec.on_pack_fenced == nullptr) {
+        return gx_pack_finish_deferred_after_fence() != 0
+            && gizmo_controlled_stop_local_reason() == nullptr;
+    }
+    const ghost_deferred_pack_finish_fn orig_fn = g_gx_deferred_pack_fn;
+    const int orig_n = g_gx_deferred_pack_n;
+    ghost_pack_completion_t outcome = ghost_pack_completion_t::Stopped;
+    try {
+        const GxPackFenceDeferScope defer_replay(true);
+        outcome = rec.on_pack_fenced(rec.on_pack_fenced_ctx, d_slots, d_buf, n, rb);
+    } catch(...) {
+        (void)gx_pack_hook_fence_safe();
+        (void)gx_pack_finish_deferred_after_fence();
+        if(orig_fn != nullptr) {
+            (void)orig_fn(orig_n);
+        }
+        if(gizmo_controlled_stop_local_reason() == nullptr) {
+            gizmo_request_controlled_stop(90009004,
+                "gx_invoke_pack_completion_hook: callback threw exception",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        return false;
+    }
+    if(outcome == ghost_pack_completion_t::Ready) {
+        if(g_gx_deferred_pack_fn != nullptr) {
+            /* Protocol violation: Ready must not queue an unfenced replay pack. */
+            (void)gx_pack_hook_fence_safe();
+            (void)gx_pack_finish_deferred_after_fence();
+            if(orig_fn != nullptr) {(void)orig_fn(orig_n);}
+            if(gizmo_controlled_stop_local_reason() == nullptr) {
+                gizmo_request_controlled_stop(90009004,
+                    "gx_invoke_pack_completion_hook: Ready callback queued unexpected deferred pack",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            return false;
+        }
+        g_gx_deferred_pack_fn = orig_fn;
+        g_gx_deferred_pack_n = orig_n;
+        if(gx_pack_finish_deferred_after_fence() == 0
+           || gizmo_controlled_stop_local_reason() != nullptr) {
+            if(gizmo_controlled_stop_local_reason() == nullptr) {
+                gizmo_request_controlled_stop(90009004,
+                    "gx_invoke_pack_completion_hook: pack reported device error",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            return false;
+        }
+        return true;
+    }
+    if(outcome == ghost_pack_completion_t::RepackQueued) {
+        if(!restage_and_fence()) {
+            (void)gx_pack_finish_deferred_after_fence();
+            if(orig_fn != nullptr) {(void)orig_fn(orig_n);}
+            if(gizmo_controlled_stop_local_reason() == nullptr) {
+                gizmo_request_controlled_stop(90009004,
+                    "gx_invoke_pack_completion_hook: restage after RepackQueued failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            return false;
+        }
+        if(g_gx_deferred_pack_fn == nullptr && orig_fn != nullptr) {
+            g_gx_deferred_pack_fn = orig_fn;
+            g_gx_deferred_pack_n = orig_n;
+        }
+        if(gx_pack_finish_deferred_after_fence() == 0
+           || gizmo_controlled_stop_local_reason() != nullptr) {
+            if(gizmo_controlled_stop_local_reason() == nullptr) {
+                gizmo_request_controlled_stop(90009004,
+                    "gx_invoke_pack_completion_hook: replay pack reported device error",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            return false;
+        }
+        return true;
+    }
+    if(g_gx_deferred_pack_fn != nullptr) {
+        (void)gx_pack_hook_fence_safe();
+        (void)gx_pack_finish_deferred_after_fence();
+    }
+    if(orig_fn != nullptr) {
+        (void)orig_fn(orig_n);
+    }
+    if(gizmo_controlled_stop_local_reason() == nullptr) {
+        gizmo_request_controlled_stop(90009004,
+            "gx_invoke_pack_completion_hook: caller requested controlled stop",
+            __FILE__, __LINE__, __FUNCTION__);
+    }
+    return false;
+}
+
+static bool gx_settle_pack_hook_host_boundary(const struct ghost_compact_record &rec, size_t rb)
+{
+    if(rec.on_pack_fenced == nullptr) {return true;}
+    if(!gx_pack_hook_fence_safe()) {return false;}
+    auto fence_only = []() -> bool {
+        return gx_pack_hook_fence_safe() != 0;
+    };
+    return gx_invoke_pack_completion_hook(rec, nullptr, nullptr, 0, rb, fence_only);
+}
+
 namespace {
 constexpr size_t gx_full_cell_off = sizeof(particle_data);
 constexpr size_t gx_full_home_off = sizeof(particle_data) + sizeof(gas_cell_data);
@@ -5321,7 +5456,12 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
     /* Fail-closed guards (production callers fall back to full cleanup+reimport).
        A non-NULL ghost_send_home_idx already implies an import happened with no
        cleanup since (cleanup NULLs it). */
-    if(NTask <= 1)               return GHOST_REFRESH_SKIP_SERIAL;
+    if(NTask <= 1) {
+        if(rec && rec->on_pack_fenced && gizmo_controlled_stop_local_reason() == NULL) {
+            (void)gx_settle_pack_hook_host_boundary(*rec, rec->bytes);
+        }
+        return GHOST_REFRESH_SKIP_SERIAL;
+    }
     if(NumPart_before_ghost >= 0) {
         (void)gx_materialize_send_slots();   /* existing host refresh guard votes on failure */
     }
@@ -5518,7 +5658,11 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
     }
 
     /* Prepare any deferred host-export state before the single collective below so a
-       stop raised during export rides the existing reduction with zero extra collectives. */
+       stop raised during export rides the existing reduction with zero extra collectives.
+       Settle on_pack_fenced even if rc != GHOST_REFRESH_OK so guard-failure returns never skip settlement. */
+    if(rec && rec->on_pack_fenced && gizmo_controlled_stop_local_reason() == NULL) {
+        (void)gx_settle_pack_hook_host_boundary(*rec, rec->bytes);
+    }
     if(rc == GHOST_REFRESH_OK && rec && rec->prepare_host_pack && gizmo_controlled_stop_local_reason() == NULL) {
         rec->prepare_host_pack();
     }
@@ -5532,7 +5676,7 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
         (rec && fits_one_round) ? 0 : 1,    /* [2]: any rank cannot take 1-round compact path */
         has_data,                           /* [3]: any rank has slots to send/recv */
         (rec && pred) ? 1 : 0,              /* [4]: any rank passed pred (detects mixed pred/!pred) */
-        (rec && rec->prepare_host_pack && gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0, /* [5]: host pack prep stopped */
+        (rec && (rec->prepare_host_pack || rec->on_pack_fenced) && gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0, /* [5]: host pack prep or completion hook stopped */
         can_unfilt_gpu_direct ? 0 : 1       /* [6]: any rank cannot take pre-allocated unfiltered GPU-direct path */
     };
     int flags_global[7] = {0, 0, 0, 0, 0, 0, 1};
@@ -7896,8 +8040,8 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
     const int n_recv_req = n_req;
     if(!local_aborted && gizmo_controlled_stop_local_reason() != nullptr) {local_aborted = true;}
     if(ns) {
+        const bool defer_pack = (stage_send_pin || hybrid_send_pin || rec.on_pack_fenced != nullptr);
         if(!local_aborted) {
-            const bool defer_pack = (stage_send_pin || hybrid_send_pin);
             int pack_rc = -1;
             bool pack_threw = false;
             try {
@@ -7936,49 +8080,58 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
                 local_aborted = true;
             }
         }
-        if(!local_aborted && (stage_send_pin || hybrid_send_pin)) {
-            bool d2h_ok = true;
-            try {
-                const GxPlanExec exec;
-                using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-                if(stage_send_pin) {
-                    Kokkos::deep_copy(exec,
-                        Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(wire.pin_send_buf, send_bytes),
-                        Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(wire.d_send_buf, send_bytes));
-                } else {
-                    gx_hybrid_copy_d2h(exec, wire.pin_xpmem_send, wire.d_send_buf, s_dir_send_runs);
-                }
-                exec.fence("gx_corridor_pin_send_ready");
-                ghost_plan_device_recv_fenced();
-                if(gx_pack_finish_deferred_after_fence() == 0
-                   || gizmo_controlled_stop_local_reason() != nullptr) {
-                    if(gizmo_controlled_stop_local_reason() == nullptr) {
-                        gizmo_request_controlled_stop(90009004,
-                            "corridor GPU-direct pack reported a device error",
+        if(!local_aborted && defer_pack) {
+            auto stage_and_fence = [&](bool allow_direct_fallback) -> bool {
+                try {
+                    const GxPlanExec exec;
+                    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                    if(stage_send_pin) {
+                        Kokkos::deep_copy(exec,
+                            Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(wire.pin_send_buf, send_bytes),
+                            Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(wire.d_send_buf, send_bytes));
+                        exec.fence("gx_corridor_pin_send_ready");
+                    } else if(hybrid_send_pin) {
+                        gx_hybrid_copy_d2h(exec, wire.pin_xpmem_send, wire.d_send_buf, s_dir_send_runs);
+                        exec.fence("gx_corridor_pin_send_ready");
+                    } else {
+                        exec.fence("gx_corridor_direct_send_ready");
+                    }
+                    ghost_plan_device_recv_fenced();
+                    return true;
+                } catch(...) {
+                    int fenced = 0;
+                    (void)gx_stride_fence_device_safe(fenced);
+                    if(!fenced) {
+                        gizmo_fatal_hard_exit_reviewed(90009003,
+                            "corridor pinned send staging recovery fence failed",
                             __FILE__, __LINE__, __FUNCTION__);
                     }
-                    local_aborted = true;
+                    if(allow_direct_fallback && (stage_send_pin || hybrid_send_pin)) {
+                        stage_send_pin = false;
+                        hybrid_send_pin = false;
+                        return true;
+                    }
+                    return false;
                 }
-            } catch(...) {
-                int fenced = 0;
-                (void)gx_stride_fence_device_safe(fenced);
-                if(!fenced) {
-                    gizmo_fatal_hard_exit_reviewed(90009003,
-                        "corridor pinned send staging recovery fence failed",
+            };
+            if(!stage_and_fence(rec.on_pack_fenced == nullptr)) {
+                (void)gx_pack_finish_deferred_after_fence();
+                if(gizmo_controlled_stop_local_reason() == nullptr) {
+                    gizmo_request_controlled_stop(90009004,
+                        "corridor GPU-direct pack failed during send staging",
                         __FILE__, __LINE__, __FUNCTION__);
                 }
-                if(gx_pack_finish_deferred_after_fence() == 0
-                   || gizmo_controlled_stop_local_reason() != nullptr) {
-                    if(gizmo_controlled_stop_local_reason() == nullptr) {
-                        gizmo_request_controlled_stop(90009004,
-                            "corridor GPU-direct pack failed during pinned send recovery",
-                            __FILE__, __LINE__, __FUNCTION__);
-                    }
-                    local_aborted = true;
+                local_aborted = true;
+            } else if(!gx_invoke_pack_completion_hook(
+                          rec, plan.d_send_flat[flat_idx], wire.d_send_buf, ns, rb,
+                          [&]() { return stage_and_fence(false); })) {
+                if(gizmo_controlled_stop_local_reason() == nullptr) {
+                    gizmo_request_controlled_stop(90009004,
+                        "corridor GPU-direct pack reported a device error",
+                        __FILE__, __LINE__, __FUNCTION__);
                 }
-                d2h_ok = false;
+                local_aborted = true;
             }
-            if(!d2h_ok) {stage_send_pin = false; hybrid_send_pin = false;}
         }
         static char abort_dummy = 0;
         const char *send_mpi = stage_send_pin ? wire.pin_send_buf : wire.d_send_buf;
@@ -7999,6 +8152,10 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
                 if(stage_send_pin || peer_pin) {g_gx_corridor_diag.refresh_host_send += (long long)count * rb;}
                 else {g_gx_corridor_diag.refresh_device_send += (long long)count * rb;}
             }
+        }
+    } else if(!local_aborted && rec.on_pack_fenced != nullptr) {
+        if(!gx_settle_pack_hook_host_boundary(rec, rb)) {
+            local_aborted = true;
         }
     }
     if(n_req) {
@@ -8070,7 +8227,11 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
     const bool native_corridor = &wire == &g_corridor_bufs && (rec->native_hydro || rec->device_direct);
     const bool host_corridor = native_corridor && gx_compact_hydro_host_transport(rec);
     if(native_corridor && !host_corridor && gizmo_mpi_gpu_direct_enabled()) {
-        return n_peers ? gx_corridor_run_direct(plan, wire, *rec, lo, hi, flat_idx, tag) : 1;
+        if(n_peers) {return gx_corridor_run_direct(plan, wire, *rec, lo, hi, flat_idx, tag);}
+        if(rec->on_pack_fenced != nullptr && gizmo_controlled_stop_local_reason() == nullptr) {
+            (void)gx_settle_pack_hook_host_boundary(*rec, rec->bytes);
+        }
+        return 1;
     }
     auto ensure_host_slot_map = [&](bool is_send) {
         if(!plan.device_maps) {return;}
@@ -8105,6 +8266,10 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
         }
     };
     if(n_peers == 0) {
+        if(rec->on_pack_fenced != nullptr && gizmo_controlled_stop_local_reason() == nullptr) {
+            if(!gx_settle_pack_hook_host_boundary(*rec, rec->bytes)) {return 1;}
+        }
+        if(gizmo_controlled_stop_local_reason() != nullptr) {return 1;}
         if(rec->unpack_batch && rec->unpack_batch(NULL, NULL, 0, rec->bytes)) {return 1;}
         ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
         return 1;
@@ -8341,12 +8506,21 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
         /* Post before the pack so peers can start transfers while this rank's
          * GPU is still producing its sends. Delay only for a live buffer reader. */
         post_receives();
+        bool pack_hook_done = false;
         if(use_dev_send) {
             if(stage_send_host && send_chunk_n < tot_send) {
+                /* Settle any pending caller dependency before chunked device pack. */
+                if(rec->on_pack_fenced != nullptr && !local_aborted) {
+                    pack_hook_done = true;
+                    if(!gx_settle_pack_hook_host_boundary(*rec, rb)) {
+                        use_dev_send = false;
+                        local_aborted = true;
+                    }
+                }
                 /* Chunk large host-staged packs through the bounded 64 MiB device staging buffer
                  * so multi-hundred-MB refreshes (e.g. pre_hydro_force on 24M+ cell runs) stay on
                  * GPU without extra HBM or CPU C2C strided reads of CellP[]. */
-                for(int off = 0; off < tot_send; ) {
+                for(int off = 0; !local_aborted && off < tot_send; ) {
                     const int cnt = (tot_send - off < send_chunk_n) ? (tot_send - off) : send_chunk_n;
                     const int pack_rc = rec->pack_device(plan.d_send_flat[flat_idx] + off, dev_send_buf, cnt, rb);
                     if(pack_rc < 0) {
@@ -8367,7 +8541,9 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                 /* Defensive guard: never launch a full-size pack into a chunk-sized device buffer. */
                 use_dev_send = false;
             } else {
-                const bool defer_pack_fence = (stage_send_host && (wire.send_pinned != 0)) || hybrid_send_pin;
+                const bool defer_pack_fence = (stage_send_host && (wire.send_pinned != 0))
+                                           || hybrid_send_pin
+                                           || (rec->on_pack_fenced != nullptr);
                 int pack_rc = -1;
                 bool pack_fenced_recover = false;
                 try {
@@ -8410,35 +8586,53 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                     hybrid_send_pin = false;
                     use_dev_send = false;
                 } else if(defer_pack_fence) {
-                    bool copy_ok = true;
-                    try {
-                        const GxPlanExec exec;
-                        using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-                        if(hybrid_send_pin) {
-                            gx_hybrid_copy_d2h(exec, wire.pin_xpmem_send, dev_send_buf, s_plan_send_runs);
-                        } else {
-                            Kokkos::deep_copy(exec,
-                                Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(sbuf, (size_t)tot_send * rb),
-                                Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(dev_send_buf, (size_t)tot_send * rb));
+                    auto plan_stage_and_fence = [&]() -> bool {
+                        try {
+                            const GxPlanExec exec;
+                            using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                            if(hybrid_send_pin) {
+                                gx_hybrid_copy_d2h(exec, wire.pin_xpmem_send, dev_send_buf, s_plan_send_runs);
+                                exec.fence("gx_plan_pin_send_ready");
+                                ghost_plan_device_recv_fenced();
+                            } else if(stage_send_host && wire.send_pinned != 0) {
+                                Kokkos::deep_copy(exec,
+                                    Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(sbuf, (size_t)tot_send * rb),
+                                    Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(dev_send_buf, (size_t)tot_send * rb));
+                                exec.fence("gx_plan_pin_send_ready");
+                                ghost_plan_device_recv_fenced();
+                            } else {
+                                exec.fence("gx_plan_dev_send_ready");
+                                ghost_plan_device_recv_fenced();
+                                if(stage_send_host) {
+                                    if(!gizmo_gpu_copy_from_device_staged(sbuf, dev_send_buf, (size_t)tot_send * rb)) {
+                                        return false;
+                                    }
+                                }
+                            }
+                            return true;
+                        } catch(...) {
+                            int fenced = 0;
+                            (void)gx_stride_fence_device_safe(fenced);
+                            if(!fenced) {
+                                gizmo_fatal_hard_exit_reviewed(90009003,
+                                    "gx_plan_run_impl: pinned send staging recovery fence failed",
+                                    __FILE__, __LINE__, __FUNCTION__);
+                            }
+                            return false;
                         }
-                        exec.fence("gx_plan_pin_send_ready");
-                        ghost_plan_device_recv_fenced();
-                        if(!gx_pack_finish_deferred_after_fence()) {copy_ok = false;}
-                    } catch(...) {
-                        int fenced = 0;
-                        (void)gx_stride_fence_device_safe(fenced);
-                        if(!fenced) {
-                            gizmo_fatal_hard_exit_reviewed(90009003,
-                                "gx_plan_run_impl: pinned send staging recovery fence failed",
-                                __FILE__, __LINE__, __FUNCTION__);
-                        }
+                    };
+                    bool copy_ok = plan_stage_and_fence();
+                    if(copy_ok) {
+                        pack_hook_done = true;
+                        copy_ok = gx_invoke_pack_completion_hook(
+                            *rec, plan.d_send_flat[flat_idx], dev_send_buf, tot_send, rb, plan_stage_and_fence);
+                    } else {
                         (void)gx_pack_finish_deferred_after_fence();
                         if(gizmo_controlled_stop_local_reason() == NULL) {
                             gizmo_request_controlled_stop(90009001,
                                 "gx_plan_run_impl: pinned send staging copy failed",
                                 __FILE__, __LINE__, __FUNCTION__);
                         }
-                        copy_ok = false;
                     }
                     if(!copy_ok) {
                         hybrid_send_pin = false;
@@ -8454,6 +8648,11 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
             }
         }
         if(gizmo_controlled_stop_local_reason() != NULL) {local_aborted = true;}
+        if(!local_aborted && !pack_hook_done && rec->on_pack_fenced != nullptr) {
+            if(!gx_settle_pack_hook_host_boundary(*rec, rb)) {
+                local_aborted = true;
+            }
+        }
 
         /* Host-pack fallback if !use_dev_send, then post all sends (0 bytes on local_aborted). */
         if(tot_send > 0) {
@@ -8667,6 +8866,11 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
             }
         }
         n_recv_req = n_req;
+        if(!local_aborted && rec->on_pack_fenced != nullptr) {
+            if(!gx_settle_pack_hook_host_boundary(*rec, rb)) {
+                local_aborted = true;
+            }
+        }
         if(tot_send > 0) {
             if(!local_aborted && rec->unpack_device) {
                 (void)rec->unpack_device(nullptr, nullptr, -2, rb, nullptr, -1);
@@ -11005,25 +11209,46 @@ static int gx_plan_async_pack_stage_fence_impl(GhostStridePlan &plan, GhostPlanB
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
     if(!pack_aborted && rec != nullptr && rec->pack_device != nullptr) {
         try {
-            GxPackFenceDeferScope defer_fence(true);
-            if(tot_send > 0) {
-                const int prc = rec->pack_device(d_send_slots, d_send_buf, tot_send, rb);
-                if(prc <= 0) {
-                    pack_aborted = 1;
-                    if(prc < 0 && gizmo_controlled_stop_local_reason() == NULL) {
-                        gizmo_request_controlled_stop(90009001,
-                            "ghost_exchange: async plan device pack failed",
-                            __FILE__, __LINE__, __FUNCTION__);
+            {
+                const GxPackFenceDeferScope defer_fence(true);
+                if(tot_send > 0) {
+                    const int prc = rec->pack_device(d_send_slots, d_send_buf, tot_send, rb);
+                    if(prc <= 0) {
+                        pack_aborted = 1;
+                        if(prc < 0 && gizmo_controlled_stop_local_reason() == NULL) {
+                            gizmo_request_controlled_stop(90009001,
+                                "ghost_exchange: async plan device pack failed",
+                                __FILE__, __LINE__, __FUNCTION__);
+                        }
+                    } else {
+                        (void)gx_plan_async_stage_send_enqueue_impl(plan, wire, expected_class, rb);
                     }
-                } else {
-                    (void)gx_plan_async_stage_send_enqueue_impl(plan, wire, expected_class, rb);
                 }
             }
             Kokkos::DefaultExecutionSpace exec;
             exec.fence("gx_plan_async_pack");
-            if(!gx_pack_finish_deferred_after_fence()
-               || gizmo_gpu_check_last_error("gx_plan_async_pack", tot_send, 0) != 0) {
-                pack_aborted = 1;
+            if(pack_aborted) {
+                (void)gx_pack_finish_deferred_after_fence();
+            } else {
+                auto async_restage = [&]() -> bool {
+                    try {
+                        if(tot_send > 0) {
+                            (void)gx_plan_async_stage_send_enqueue_impl(plan, wire, expected_class, rb);
+                        }
+                        exec.fence("gx_plan_async_repack");
+                        return true;
+                    } catch(...) {
+                        int fenced = 0;
+                        (void)gx_stride_fence_device_safe(fenced);
+                        return false;
+                    }
+                };
+                if(!gx_invoke_pack_completion_hook(
+                       *rec, tot_send > 0 ? d_send_slots : nullptr,
+                       tot_send > 0 ? d_send_buf : nullptr, tot_send, rb, async_restage)
+                   || gizmo_gpu_check_last_error("gx_plan_async_pack", tot_send, 0) != 0) {
+                    pack_aborted = 1;
+                }
             }
         } catch(...) {
             pack_aborted = 1;

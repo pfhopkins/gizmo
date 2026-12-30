@@ -854,6 +854,7 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label);   /* 
 extern "C" void  gizmo_gpu_place_shared(void *p, size_t nbytes, int placement, const char *what); /* preferred-location + other-side-accessed hint for managed buffers (0=none, 1=host, 2=device) */
 extern "C" void  gizmo_gpu_place_shared_device(void *p, size_t nbytes, const char *what);         /* device-preferred + host-mapped hint for managed buffers */
 extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label);   /* device-only memory */
+extern "C" size_t gizmo_gpu_device_reservation_bound(size_t nbytes); /* host-only allocator request bound */
 extern "C" void *gizmo_gpu_alloc_mpi_direct(size_t nbytes, const char *label); /* device wire memory outside HIP's async pool */
 extern "C" void  gizmo_gpu_free_mpi_direct(void *ptr);                        /* after MPI requests and device uses have drained */
 bool gizmo_gpu_grow_mpi_direct(char *&ptr, size_t &capacity, size_t need, const char *label);
@@ -1506,6 +1507,8 @@ int ghost_refresh_values(void);
    fields, for a caller that knows only those changed (the transport sub-steps). The
    record's pack copies a local cell's fields out (a zeroed record for a non-gas slot);
    unpack copies them into a ghost slot. */
+enum class ghost_pack_completion_t { Ready, RepackQueued, Stopped };
+
 struct ghost_compact_record {
     size_t bytes;                                   /* per ghost */
     void (*pack)(int index, char *dst);
@@ -1528,6 +1531,13 @@ struct ghost_compact_record {
     bool device_direct = false; /* Opt verified device-native transport records into gx_corridor_run_direct without hydro diag accounting. */
     bool pack_writes_home_tail = false; /* pack_device writes the piggyback [owner, 0] tail at offset bytes when rb >= bytes + sizeof(int). */
     uint32_t write_field_mask = 0; /* particle_arena::FieldMask written by host unpack() / unpack_batch() (0 = unspecified). */
+    /* Optional per-call forward pack-completion hook (caller-stack ctx, never retained past the call).
+     * Invoked once after default-exec pack/staging completion and before deferred pack finish / MPI send / unpack.
+     * On host-fallback / no-send / no-peer / serial paths, invoked with (ctx, nullptr, nullptr, 0, rb).
+     * Return Stopped without pre-setting a generic controlled stop so original device-error precedence wins. */
+    ghost_pack_completion_t (*on_pack_fenced)(void *ctx, const int *d_slots,
+                                              char *d_buf, int n, size_t rb) = nullptr;
+    void *on_pack_fenced_ctx = nullptr;
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
 int ghost_refresh_values_compact_restore(const struct ghost_compact_record *rec);

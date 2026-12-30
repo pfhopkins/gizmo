@@ -3572,6 +3572,20 @@ static int device_cache_class(size_t nbytes)
 static size_t device_cache_class_bytes(int c) {return DEVICE_CACHE_MIN_CLASS << c;}
 #endif
 
+/* Upper bound on the backend allocation request, including Kokkos tracking.
+ * Rounded-cache allocation can fall back to exact payload, which is smaller. */
+extern "C" size_t gizmo_gpu_device_reservation_bound(size_t nbytes)
+{
+    if(nbytes == 0) {return 0;}
+    size_t bytes = nbytes;
+#ifdef DEVICE_CACHE_ENABLED
+    const int c = device_cache_class(nbytes);
+    if(c >= 0) {bytes = device_cache_class_bytes(c);}
+#endif
+    const size_t overhead = sizeof(Kokkos::Impl::SharedAllocationHeader);
+    return bytes > SIZE_MAX - overhead ? SIZE_MAX : bytes + overhead;
+}
+
 static int trim_device_pools_if_idle(void)
 {
     int trimmed = particle_staging_pool_trim_if_idle();
