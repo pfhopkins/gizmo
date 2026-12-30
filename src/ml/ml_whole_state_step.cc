@@ -644,18 +644,20 @@ static inline bool ws_extract_features(int i, const particle_data *pp, const gas
     basis.u_scale = is_gas ? DMAX((double)cell[i].InternalEnergy, 1.0e-30) : 1.0;
     basis.b_scale = is_gas ? (sqrt(4.0 * M_PI * rho_i) * v_sig * (m_i / rho_i)) : 1.0;
 
-    /* Pack 32 strictly SO(3)-invariant, dimensionless inputs (zero code-unit features) */
+    /* Pack 32 strictly SO(3)-invariant, dimensionless inputs smoothly bounded to O(1)
+     * (zero code-unit features; avoids saturating Tanh hidden layers on large |log| magnitudes). */
+    auto bnd = [](double v) -> double {return tanh(0.1 * v);};
     int c = 0;
-    x_in[c++] = log(tau_step + 1.0e-12);
-    x_in[c++] = log(DMAX(M_jump, 1.0));
+    x_in[c++] = bnd(log(tau_step + 1.0e-12));
+    x_in[c++] = bnd(log(DMAX(M_jump, 1.0)));
     x_in[c++] = is_gas ? 1.0 : 0.0;
-    x_in[c++] = log(h_code / DMAX(h_med_type[tp], 1.0e-30) + 1.0e-6);
-    x_in[c++] = log(mag0 + 1.0e-6);
-    x_in[c++] = log(mag1 + 1.0e-6);
-    x_in[c++] = log(mag2 + 1.0e-6);
-    x_in[c++] = log(mag3 + 1.0e-6);
-    x_in[c++] = log(mag_ag + 1.0e-6);
-    x_in[c++] = log(mag_gp + 1.0e-6);
+    x_in[c++] = bnd(log(h_code / DMAX(h_med_type[tp], 1.0e-30) + 1.0e-6));
+    x_in[c++] = bnd(log(mag0 + 1.0e-6));
+    x_in[c++] = bnd(log(mag1 + 1.0e-6));
+    x_in[c++] = bnd(log(mag2 + 1.0e-6));
+    x_in[c++] = bnd(log(mag3 + 1.0e-6));
+    x_in[c++] = bnd(log(mag_ag + 1.0e-6));
+    x_in[c++] = bnd(log(mag_gp + 1.0e-6));
     for(int p = 0; p < WS_NVEC; ++p) {
         for(int q = p + 1; q < WS_NVEC; ++q) {
             x_in[c++] = basis.w[p][0]*basis.w[q][0] + basis.w[p][1]*basis.w[q][1] + basis.w[p][2]*basis.w[q][2];
@@ -667,10 +669,10 @@ static inline bool ws_extract_features(int i, const particle_data *pp, const gas
     for(int p = 0; p < WS_NVEC; ++p) {
         x_in[c++] = basis.w[p][0]*w_gp[0] + basis.w[p][1]*w_gp[1] + basis.w[p][2]*w_gp[2];
     }
-    x_in[c++] = is_gas ? log(cs / v_sig + 1.0e-6) : -13.8155;
-    x_in[c++] = is_gas ? log(vA / v_sig + 1.0e-6) : -13.8155;
-    x_in[c++] = is_gas ? ((double)pp[i].Particle_DivVel * a2inv * h_i / v_sig) : 0.0;
-    x_in[c++] = is_gas ? log(DMAX((double)cell[i].InternalEnergy, 1.0e-30) * inv_v2 + 1.0e-6) : 0.0;
+    x_in[c++] = is_gas ? bnd(log(cs / v_sig + 1.0e-6)) : bnd(-13.8155);
+    x_in[c++] = is_gas ? bnd(log(vA / v_sig + 1.0e-6)) : bnd(-13.8155);
+    x_in[c++] = is_gas ? bnd((double)pp[i].Particle_DivVel * a2inv * h_i / v_sig) : 0.0;
+    x_in[c++] = is_gas ? bnd(log(DMAX((double)cell[i].InternalEnergy, 1.0e-30) * inv_v2 + 1.0e-6)) : 0.0;
     double grho_mag = 0.0;
     if(is_gas) {
         const double gx = (double)cell[i].Gradients.Density[0];
@@ -678,8 +680,8 @@ static inline bool ws_extract_features(int i, const particle_data *pp, const gas
         const double gz = (double)cell[i].Gradients.Density[2];
         grho_mag = sqrt(gx*gx + gy*gy + gz*gz) * a3inv / a * h_i / rho_i;
     }
-    x_in[c++] = is_gas ? log(grho_mag + 1.0e-6) : -13.8155;
-    x_in[c++] = log(a);
+    x_in[c++] = is_gas ? bnd(log(grho_mag + 1.0e-6)) : bnd(-13.8155);
+    x_in[c++] = bnd(log(a));
     const double dloga_dimless = All.ComovingIntegrationOn ? ((double)dti_macro * All.Timebase_interval) : 0.0;
     x_in[c++] = dloga_dimless; /* dimensionless delta-ln(a) when comoving, 0 otherwise */
     x_in[c++] = (double)tp / 5.0;
@@ -1818,7 +1820,8 @@ static void ws_harvest_due_capture_slots(void)
         std::vector<WsEndpointRow>().swap(send_flat);
 
         const size_t n_recv = recv_flat.size();
-        const size_t stride = (size_t)(WS_IN_DIM + WS_OUT_DIM);
+        /* Match ml_schema::ShapeView::sample_stride = input + value_targets + 1 (trailing weight). */
+        const size_t stride = (size_t)(WS_IN_DIM + WS_OUT_DIM + 1);
         std::vector<uint8_t> row_ok(n_recv, 0);
         std::vector<double>  row_y(n_recv * WS_OUT_DIM, 0.0);
         std::vector<int>     row_st(n_recv, 0);
@@ -1853,6 +1856,7 @@ static void ws_harvest_due_capture_slots(void)
             const WsCapturedT0 &t0r = slot.rows[(size_t)er.origin_slot];
             for(int d = 0; d < WS_IN_DIM;  ++d) {vals.push_back(t0r.x_in[d]);}
             for(int c = 0; c < WS_OUT_DIM; ++c) {vals.push_back(row_y[idx * WS_OUT_DIM + c]);}
+            vals.push_back(1.0); /* trailing sample weight matching sample_stride */
             ml_schema_dag::SampleRowMeta m{};
             const uint64_t seq = g_wss.obs_seq++;
             m.observation = {1ULL, (uint64_t)ThisTask, seq};
@@ -2000,12 +2004,14 @@ void ml_whole_state_step_register(void)
     spec.topology_invariant    = 1;
     spec.priority              = 7.0;
     spec.holdout_fraction      = 0.20;
-    spec.learning_rate         = 0.004;
+    spec.learning_rate         = 0.010;
     spec.weight_decay          = 0.0;
     spec.grad_clip_norm        = 10.0;
     spec.huber_delta           = 0.50;
-    spec.gate_tol_med          = 0.03;
-    spec.gate_tol_p95          = 0.05;
+    /* Enable per-stratum componentwise certification (tol_med > 0 && tol_p95 <= 0)
+     * so set_slot_output_gates() enforces RMS/bias/max independently on every output. */
+    spec.gate_tol_med          = 0.04;
+    spec.gate_tol_p95          = 0.0;
     spec.gate_tol_max          = 0.25;
 
     g_wss.op_id = ml_schema_dag::register_schema_operator(spec, MPI_COMM_WORLD);
