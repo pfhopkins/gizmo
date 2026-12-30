@@ -51,6 +51,18 @@ constexpr int ML_DL_KIN_H         = 48;
 constexpr int ML_DL_KIN_OUT       = 6;
 constexpr int ML_DL_KIN_STRIDE    = ML_DL_KIN_IN + ML_DL_KIN_OUT + 1; /* 25 <= 32 */
 constexpr double ML_DL_TGT_SCALE  = 0.05;
+constexpr double ML_DL_RES_CLAMP  = 0.35;
+
+/* Shared host/device residual scaling and clamp used identically by certification and deployment. */
+KOKKOS_INLINE_FUNCTION
+static double dl_clamp_scaled_res(double raw)
+{
+    const double v = raw * ML_DL_TGT_SCALE;
+    if(!isfinite(v)) {return 0.0;}
+    if(v >  ML_DL_RES_CLAMP) {return  ML_DL_RES_CLAMP;}
+    if(v < -ML_DL_RES_CLAMP) {return -ML_DL_RES_CLAMP;}
+    return v;
+}
 
 /* Strict window-level holdout gates (p95 across all sampled particles in Omega(b_cut)) */
 constexpr double ML_DL_CERT_P95_X = 0.06;   /* <= 6% of smoothing/softening length */
@@ -651,10 +663,11 @@ static inline bool dl_ensure_mem_pods(size_t n_mem)
 static inline bool dl_ensure_srows(size_t n_rows)
 {
     if(n_rows == 0u) {return true;}
-    if(n_rows <= g_dl_ctx.d_srows_cap && g_dl_ctx.d_srows) {return true;}
-    const size_t cap = std::max<size_t>(n_rows, std::max<size_t>(1024u, g_dl_ctx.d_srows_cap * 2u));
-    if(!gizmo_device_has_room(cap * sizeof(DlSpliceRow), 0.25)) {return false;}
+    const bool need_shrink = (g_dl_ctx.d_srows_cap > 65536u && n_rows < g_dl_ctx.d_srows_cap / 4u);
+    if(!need_shrink && n_rows <= g_dl_ctx.d_srows_cap && g_dl_ctx.d_srows) {return true;}
+    const size_t cap = std::max<size_t>(n_rows, 1024u);
     if(g_dl_ctx.d_srows) {gizmo_gpu_free_device(g_dl_ctx.d_srows); g_dl_ctx.d_srows = nullptr; g_dl_ctx.d_srows_cap = 0u;}
+    if(!gizmo_device_has_room(cap * sizeof(DlSpliceRow), 0.25)) {return false;}
     g_dl_ctx.d_srows = (DlSpliceRow *)gizmo_gpu_alloc_device(cap * sizeof(DlSpliceRow), "ml_dl_s4a_srows");
     if(!g_dl_ctx.d_srows) {return false;}
     g_dl_ctx.d_srows_cap = cap;
@@ -1152,7 +1165,7 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
             const double dt_code = (double)dti * All.Timebase_interval;
             if(All.MaxSizeTimestep > 0.0 && dt_code > All.MaxSizeTimestep * (1.0 + 1.0e-9)) {continue;}
             if(dt_displacement > 0.0 && dt_code > dt_displacement * (1.0 + 1.0e-9)) {continue;}
-            /* Skip a recently-vetoed empty bc (e.g. all-sink-limited bin) for 4*dti in BOTH shadow & live modes! */
+            /* Skip a recently-vetoed empty bc for 4*dti in both shadow and live modes. */
             if(bc == g_dl_ctx.last_empty_bc && ti_now >= g_dl_ctx.last_empty_ti &&
                (ti_now - g_dl_ctx.last_empty_ti) < 4LL * dti) {continue;}
             if(for_shadow) {
@@ -1324,8 +1337,8 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                         } catch(...) {prep_ok_loc = 0; prom_rows.clear();}
                     }
                 } else {
-                    /* Shadow audit: sample exact depth-j bin (d_flag==2) FIRST up to ML_DL_SAMPLE_CAP
-                     * using persistent reusable d_sp_buf (zero per-window cudaMalloc/cudaFree!). */
+                    /* Sample exact depth-j bin (d_flag==2) first up to ML_DL_SAMPLE_CAP using
+                     * the persistent d_sp_buf buffer, then fill remaining slots from shallower bins. */
                     const int n_deep = (int)n_deep_loc;
                     const int n_shal = n_el - n_deep;
                     if(dl_ensure_sp_buf((size_t)ML_DL_SAMPLE_CAP)) {
@@ -1799,12 +1812,8 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
                         dl_eval_mlp(dpar, xin, pr);
                         double dx_loc[3], dv_loc[3];
                         for(int d = 0; d < 3; d++) {
-                            double sx = pr[d] * ML_DL_TGT_SCALE;
-                            double sv = pr[3 + d] * ML_DL_TGT_SCALE;
-                            if(!isfinite(sx)) {sx = 0.0;}
-                            if(!isfinite(sv)) {sv = 0.0;}
-                            if(sx >  0.35) {sx =  0.35;} else if(sx < -0.35) {sx = -0.35;}
-                            if(sv >  0.35) {sv =  0.35;} else if(sv < -0.35) {sv = -0.35;}
+                            const double sx = dl_clamp_scaled_res(pr[d]);
+                            const double sv = dl_clamp_scaled_res(pr[3 + d]);
                             dx_loc[d] = sx * h_len;
                             dv_loc[d] = sv * v_sc;
                         }
@@ -1847,8 +1856,8 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
                     dl_eval_mlp(h_par.data(), xin, pr);
                     double dx_loc[3], dv_loc[3];
                     for(int d = 0; d < 3; d++) {
-                        double sx = std::isfinite(pr[d]) ? std::max(-0.35, std::min(0.35, pr[d] * ML_DL_TGT_SCALE)) : 0.0;
-                        double sv = std::isfinite(pr[3+d]) ? std::max(-0.35, std::min(0.35, pr[3+d] * ML_DL_TGT_SCALE)) : 0.0;
+                        const double sx = dl_clamp_scaled_res(pr[d]);
+                        const double sv = dl_clamp_scaled_res(pr[3 + d]);
                         dx_loc[d] = sx * h_len; dv_loc[d] = sv * v_sc;
                     }
                     m.h_len = h_len;
@@ -2643,12 +2652,12 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
                     if(has_ml) {
                         double pred[ML_DL_KIN_OUT] = {0.0};
                         dl_eval_mlp(cpar.data(), rec.feat, pred);
-                        const double dx0 = tgt[0] - pred[0] * ML_DL_TGT_SCALE;
-                        const double dx1 = tgt[1] - pred[1] * ML_DL_TGT_SCALE;
-                        const double dx2 = tgt[2] - pred[2] * ML_DL_TGT_SCALE;
-                        const double dv0 = tgt[3] - pred[3] * ML_DL_TGT_SCALE;
-                        const double dv1 = tgt[4] - pred[4] * ML_DL_TGT_SCALE;
-                        const double dv2 = tgt[5] - pred[5] * ML_DL_TGT_SCALE;
+                        const double dx0 = tgt[0] - dl_clamp_scaled_res(pred[0]);
+                        const double dx1 = tgt[1] - dl_clamp_scaled_res(pred[1]);
+                        const double dx2 = tgt[2] - dl_clamp_scaled_res(pred[2]);
+                        const double dv0 = tgt[3] - dl_clamp_scaled_res(pred[3]);
+                        const double dv1 = tgt[4] - dl_clamp_scaled_res(pred[4]);
+                        const double dv2 = tgt[5] - dl_clamp_scaled_res(pred[5]);
                         loc_ex_m.push_back(sqrt(dx0*dx0 + dx1*dx1 + dx2*dx2));
                         loc_ev_m.push_back(sqrt(dv0*dv0 + dv1*dv1 + dv2*dv2));
                     }
@@ -2709,18 +2718,14 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
         js.audit_wins++;
         js.last_base_p95x = glob_p95[0];
         js.last_base_p95v = glob_p95[1];
-        /* Enable ML residual when uncorrected base stays within OOD bounds OR when the neural
-         * residual strictly passes certification with >=2x position improvement while base stays bounded. */
+        /* Enable ML residual only when uncorrected base stays within OOD bounds so mid-window
+         * woken members and base-only fallback paths remain within certified error limits. */
         const bool base_within_ood = (glob_p95[0] <= ML_DL_OOD_P95_X && glob_p95[1] <= ML_DL_OOD_P95_V);
-        const bool ml_strict_win   = (glob_p95[2] <= ML_DL_CERT_P95_X && glob_p95[3] <= ML_DL_CERT_P95_V &&
-                                      glob_p95[2] <= 0.5 * glob_p95[0] &&
-                                      glob_p95[0] <= 1.5 && glob_p95[1] <= 0.50);
-        if(has_ml_cert && (base_within_ood || ml_strict_win)) {
+        if(has_ml_cert && base_within_ood) {
             if(!js.last_had_ml) {js.audit_fail = 0; js.last_had_ml = 1;}
             js.last_ml_p95x = glob_p95[2];
             js.last_ml_p95v = glob_p95[3];
-            js.use_ml_res   = ml_strict_win ||
-                              ((glob_p95[2] < glob_p95[0] || glob_p95[3] < glob_p95[1]) &&
+            js.use_ml_res   = ((glob_p95[2] < glob_p95[0] || glob_p95[3] < glob_p95[1]) &&
                                glob_p95[2] <= glob_p95[0] * 1.05 && glob_p95[3] <= glob_p95[1] * 1.05);
         } else {
             js.use_ml_res = false;

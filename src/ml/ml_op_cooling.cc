@@ -1029,6 +1029,7 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                     double st_sq_ne[ML_COOL_STRATA_N] = {0.0};
                     double st_sum_ne[ML_COOL_STRATA_N] = {0.0};
                     double st_sq_dne[ML_COOL_STRATA_N] = {0.0};
+                    double st_sum_ne0[ML_COOL_STRATA_N] = {0.0};
                     double st_sq_hi[ML_COOL_STRATA_N] = {0.0};
                     double st_max_u[ML_COOL_STRATA_N] = {0.0};
                     int    st_nv[ML_COOL_STRATA_N] = {0};
@@ -1081,6 +1082,7 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                             st_sq_ne[sb]   += en * en;
                             st_sum_ne[sb]  += en;
                             st_sq_dne[sb]  += dne_t * dne_t;
+                            st_sum_ne0[sb] += fabs(rec[4] * as.box.half[4] + as.box.mid[4]);
                             st_sq_hi[sb]   += eh * eh;
                             if(fabs(e) > st_max_u[sb]) {st_max_u[sb] = fabs(e);}
                             st_nv[sb]++;
@@ -1198,10 +1200,11 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                             const double rne = sqrt(st_sq_ne[sb] * inv_n);
                             const double mne = fabs(st_sum_ne[sb] * inv_n);
                             const double rms_dne = sqrt(st_sq_dne[sb] * inv_n);
+                            const double ne_level = std::max(1.0e-4, st_sum_ne0[sb] * inv_n);
                             const double rhi = sqrt(st_sq_hi[sb] * inv_n);
                             const double ne_tol_base = as.box.hi_log_mode ? 0.015 : 0.06;
-                            const double ne_tol_st   = std::min(ne_tol_base, 0.25 * rms_dne + 0.0010);
-                            const double mne_tol_st  = std::min(0.0015, 0.05 * rms_dne + 0.0003);
+                            const double ne_tol_st   = std::min(ne_tol_base, 0.25 * rms_dne + 0.001 * ne_level);
+                            const double mne_tol_st  = std::min(0.0015, 0.05 * rms_dne + 0.0003 * ne_level);
                             const double hi_tol_st = as.box.hi_log_mode ? 0.080 : 0.05;
                             const bool dense_ok  = (st_nv[sb] >= min_st_n && slope_ok && ru <= ru_tol_st && mu <= mu_tol_st && rne <= ne_tol_st && mne <= mne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= 0.45);
                             const bool sparse_ok = (st_nv[sb] < min_st_n && slope_ok && ru <= ru_tol_st && mu <= mu_tol_st && rne <= ne_tol_st && mne <= mne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= ru_tol_st && rmse_val <= as.rmse_tol);

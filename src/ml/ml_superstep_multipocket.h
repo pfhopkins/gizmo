@@ -2283,8 +2283,8 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
         /* Try Mode 2 2nd-order MFM-HLLC Heun-KDK with substep-coupled Strang cooling at 1x, 2x, 4x
          * refinement (up to 4096 base / 16384 refined substeps, covering the entire admitted <=12-bin
          * window!). Never commit an unvalidated saturated Mode 3 predictor on recovery failure! */
-        const int mults[3] = {1, 2, 4};
-        for(int mi = 0; mi < 3; mi++) {
+        const int mults[4] = {1, 2, 4, 8};
+        for(int mi = 0; mi < 4; mi++) {
             double a_cand = 0.0;
             std::fill(cand_ne.begin(), cand_ne.end(), -1.0);
             if(ml_op_core_flow_propose_collective(
@@ -2302,8 +2302,6 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
                     prop_rec_ok = true;
                     break;
                 }
-            } else if(!has_cb) {
-                break;
             }
         }
     }
