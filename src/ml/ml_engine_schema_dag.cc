@@ -402,6 +402,7 @@ struct SchemaSlotState {
     uint64_t       pending_restart_cert_mask = 0;
     int            age_dispatches      = 0;
     int            cost_refusals       = 0;
+    bool           train_lat_measured  = false;
     double         est_stage_ms[4]     = {0.05, 0.08, 0.12, 0.05}; /* FREEZE, TRAIN(per-step), VALIDATE, PUBLISH */
     int            active_ab           = -1; /* -1 = none, 0 or 1 = current retained A/B buffer */
     uint64_t       active_ab_rows      = 0;
@@ -1280,10 +1281,12 @@ static void trigger_temporal_block_transition(SchemaSlotState &sl)
     }
     if(!retire_epoch_transport(sl)) {
         /* Defer mode switch until a retirement slot frees up so cur_epoch_tag advances cleanly */
+        g_transport_active       = true;
         sl.pending_tb_transition = true;
         return;
     }
     sl.pending_tb_transition = false;
+    g_transport_active       = true;
     sl.holdout_mode     = HoldoutMode::TemporalBlock;
     sl.sampling_epoch++;
     sl.rule_generation++;
@@ -1872,9 +1875,13 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
     const uint64_t n_params  = sv.parameters;
     const uint64_t tape_el   = sv.tape_elements;
     const uint64_t n_train   = sl.n_train;
+    const uint64_t batch_rows = std::min<uint64_t>(n_train, 256ULL);
     const uint64_t n_lanes   = std::min<uint64_t>(
         std::min<uint64_t>(bk.layout.spec.training_lanes, bk.layout.spec.gradient_lanes),
-        std::max<uint64_t>(1ULL, n_train));
+        std::max<uint64_t>(1ULL, batch_rows));
+    const size_t shmem_elems = static_cast<size_t>(2ULL * tape_el + 2ULL * mw);
+    const size_t shmem_bytes = shmem_elems * sizeof(double);
+    const bool use_shmem     = (kExecIsDevice && shmem_bytes <= 32768u);
     const double huber_delta = op.spec.huber_delta;
     const double grad_clip   = op.spec.grad_clip_norm;
     const double lr          = op.spec.learning_rate;
@@ -1919,18 +1926,32 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
 
     using TeamPol = Kokkos::TeamPolicy<ExecSpace>;
     using TeamMem = typename TeamPol::member_type;
+    const double batch_scale = static_cast<double>(n_train) / static_cast<double>(batch_rows);
+    const uint64_t thresh_nt = (0ULL - n_train) % n_train;
 
     for(int step = 0; step < n_steps; step++) {
-        /* 1. Team-parallel Forward + Backward into per-lane private gradient buffers (ZERO atomics!) */
-        Kokkos::parallel_for("ml_tr_fwd_bwd",
-            TeamPol(bg_exec, static_cast<int>(n_lanes), Kokkos::AUTO()),
-            KOKKOS_LAMBDA(const TeamMem &team) {
+        const uint64_t step_seed = 0x9E3779B97F4A7C15ULL ^ sv.hash ^
+                                   (sl.work_adam_step * 0xBF58476D1CE4E5B9ULL) ^
+                                   (static_cast<uint64_t>(sl.gslot + 1) * 0x94D049BB133111EBULL);
+
+        /* 1. Team-parallel with-replacement uniform mini-batch forward/backward (unbiased estimate
+         * of the full weighted gradient via full-dataset *d_wsum scaled by n_train / batch_rows). */
+        auto fwd_bwd_kernel = KOKKOS_LAMBDA(const TeamMem &team) {
                 const uint64_t lane = static_cast<uint64_t>(team.league_rank());
                 double *g_lane = d_lgrad + lane * n_params;
-                double *tape   = d_tape  + lane * tape_el;
-                double *pre    = d_pre   + lane * tape_el;
-                double *adj0   = d_adj   + lane * 2ULL * mw;
-                double *adj1   = adj0 + mw;
+                double *tape = nullptr, *pre = nullptr, *adj0 = nullptr;
+                if(use_shmem) {
+                    Kokkos::View<double*, typename ExecSpace::scratch_memory_space,
+                                 Kokkos::MemoryTraits<Kokkos::Unmanaged>> scr(team.team_scratch(0), shmem_elems);
+                    tape = scr.data();
+                    pre  = tape + tape_el;
+                    adj0 = pre  + tape_el;
+                } else {
+                    tape = d_tape + lane * tape_el;
+                    pre  = d_pre  + lane * tape_el;
+                    adj0 = d_adj  + lane * 2ULL * mw;
+                }
+                double *adj1 = adj0 + mw;
 
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_params),
                     [&](const uint64_t p) { g_lane[p] = 0.0; });
@@ -1941,11 +1962,25 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                     Kokkos::single(Kokkos::PerTeam(team), [&]() { Kokkos::atomic_exchange(d_fault, 1u); });
                     return;
                 }
+                const double inv_w_denom = batch_scale / w_sum;
 
-                for(uint64_t r = lane; r < n_train; r += n_lanes) {
+                for(uint64_t idx = lane; idx < batch_rows; idx += n_lanes) {
+                    uint64_t r = idx;
+                    if(batch_rows < n_train) {
+                        uint64_t st = step_seed ^ ((idx + 1ULL) * 0x9E3779B97F4A7C15ULL);
+                        uint64_t rnd = 0ULL;
+                        do {
+                            st += 0x9E3779B97F4A7C15ULL;
+                            uint64_t z = st;
+                            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                            rnd = z ^ (z >> 31);
+                        } while(rnd < thresh_nt);
+                        r = rnd % n_train;
+                    }
                     const double *row = d_train + r * stride;
                     const double *tgt = row + D_in;
-                    const double w_r  = row[stride - 1ULL] / w_sum;
+                    const double w_r  = row[stride - 1ULL] * inv_w_denom;
 
                     Kokkos::parallel_for(Kokkos::TeamThreadRange(team, D_in),
                         [&](const uint64_t i) { tape[i] = row[i]; });
@@ -2007,7 +2042,7 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                         });
                     team.team_barrier();
 
-                    /* Reverse through layers */
+                    /* Reverse through layers with flat 2D weight-gradient accumulation */
                     for(int64_t li = static_cast<int64_t>(nl) - 1; li >= 0; li--) {
                         const uint64_t l = static_cast<uint64_t>(li);
                         const ml_schema::Layer L = d_layers[l];
@@ -2026,9 +2061,16 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                 const double bz = ml_schema::math::reverse_activation_begin(act, adj_cur[o]);
                                 z_l[o] = bz; /* overwrite preactivation in-place with bar_z */
                                 gb[o] += bz;
-                                for(uint64_t i = 0; i < L.spec.input; i++) {
-                                    gW[o * L.spec.input + i] += ml_schema::math::reverse_weight_begin(bz, x_l[i]);
-                                }
+                            });
+                        team.team_barrier();
+
+                        const uint64_t l_in = L.spec.input;
+                        const uint64_t n_w  = L.spec.output * l_in;
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_w),
+                            [&](const uint64_t wi) {
+                                const uint64_t o = wi / l_in;
+                                const uint64_t i = wi % l_in;
+                                gW[wi] += ml_schema::math::reverse_weight_begin(z_l[o], x_l[i]);
                             });
                         team.team_barrier();
 
@@ -2048,7 +2090,16 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                         }
                     }
                 }
-            });
+            };
+        TeamPol tpol = TeamPol(bg_exec, static_cast<int>(n_lanes), Kokkos::AUTO());
+        if(use_shmem) {tpol.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));}
+        if(kExecIsDevice) {
+            const int tmax = std::max(1, tpol.team_size_max(fwd_bwd_kernel, Kokkos::ParallelForTag()));
+            const int want = (mw <= 64ULL) ? 64 : 128;
+            tpol = TeamPol(bg_exec, static_cast<int>(n_lanes), std::min(want, tmax));
+            if(use_shmem) {tpol.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));}
+        }
+        Kokkos::parallel_for("ml_tr_fwd_bwd", tpol, fwd_bwd_kernel);
 
         /* 2. Reduce lane_gradients -> partial_gradient */
         Kokkos::parallel_for("ml_tr_reduce_grad",
@@ -2186,11 +2237,21 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
     /* 1. GPU team-parallel holdout inference + per-sample relative error + per-stratum accumulators */
     using TeamPol = Kokkos::TeamPolicy<ExecSpace>;
     using TeamMem = typename TeamPol::member_type;
-    Kokkos::parallel_for("ml_val_eval",
-        TeamPol(bg_exec, static_cast<int>(n_inf_lanes), Kokkos::AUTO()),
-        KOKKOS_LAMBDA(const TeamMem &team) {
+    const size_t val_scr_elems = static_cast<size_t>(2ULL * mw);
+    const size_t val_scr_bytes = val_scr_elems * sizeof(double);
+    const bool val_use_shmem   = (kExecIsDevice && val_scr_bytes <= 32768u);
+    TeamPol vpol = TeamPol(bg_exec, static_cast<int>(n_inf_lanes), Kokkos::AUTO());
+    if(val_use_shmem) {vpol.set_scratch_size(0, Kokkos::PerTeam(val_scr_bytes));}
+    auto val_eval_kernel = KOKKOS_LAMBDA(const TeamMem &team) {
             const uint64_t lane = static_cast<uint64_t>(team.league_rank());
-            double *buf_a = d_inf_tape + lane * 2ULL * mw;
+            double *buf_a = nullptr;
+            if(val_use_shmem) {
+                Kokkos::View<double*, typename ExecSpace::scratch_memory_space,
+                             Kokkos::MemoryTraits<Kokkos::Unmanaged>> scr(team.team_scratch(0), val_scr_elems);
+                buf_a = scr.data();
+            } else {
+                buf_a = d_inf_tape + lane * 2ULL * mw;
+            }
             double *buf_b = buf_a + mw;
 
             for(uint64_t r = lane; r < n_hold; r += n_inf_lanes) {
@@ -2272,7 +2333,14 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                 });
                 team.team_barrier();
             }
-        });
+        };
+    if(kExecIsDevice) {
+        const int vmax = std::max(1, vpol.team_size_max(val_eval_kernel, Kokkos::ParallelForTag()));
+        const int want = (mw <= 64ULL) ? 64 : 128;
+        vpol = TeamPol(bg_exec, static_cast<int>(n_inf_lanes), std::min(want, vmax));
+        if(val_use_shmem) {vpol.set_scratch_size(0, Kokkos::PerTeam(val_scr_bytes));}
+    }
+    Kokkos::parallel_for("ml_val_eval", vpol, val_eval_kernel);
 
     /* 2. GPU error sanitization + GPU merge_rank_tile sort (d_sort_scr <-> d_errors) */
     Kokkos::parallel_for("ml_val_sanitize",
@@ -2476,6 +2544,7 @@ static bool upload_published_ring_slot_async(SchemaSlotState &sl, const SchemaOp
     if(!base) {return false;}
 
     /* Latch LOCAL resource ownership BEFORE writing pinned staging or enqueuing H2D */
+    g_transport_active      = true;
     sl.pub_h2d_local_busy   = true;
     sl.pub_h2d_local_ev_err = false;
     sl.pub_h2d_ev_valid     = false;
@@ -2633,8 +2702,8 @@ static void sender_answer_credit(const CreditMsg &cm, int owner_rank)
             ss.cap_bytes = ss.buf ? tot_bytes : 0;
         }
         if(ss.buf) {
-            /* Rows already carry their exact submission-time Horvitz-Thompson weights
-             * (n_remote/k_send * n_active_local/n_rows_submitted); send unchanged! */
+            /* Rows already carry their submission-time per-row sampling weights (n_active_local / n_rows);
+             * send unchanged across credits! */
             const uint64_t ctx32 = (sl.active_context_hash ^ (sl.active_context_hash >> 32)) & 0xFFFFFFFFULL;
             DataWireHeader hdr{kWireMagicData, cm.epoch_tag, cm.batch_seq,
                                (n_send & 0xFFFFFFFFULL) | (ctx32 << 32)};
@@ -2669,7 +2738,10 @@ static void owner_try_issue_credits(SchemaSlotState &sl, const SchemaOpState &op
 {
     if(!g_transport_active || g_sample_comm == MPI_COMM_NULL || g_credit_comm == MPI_COMM_NULL ||
        g_n_ranks <= 1 || sl.owner_rank != g_my_rank) {return;}
-    if(sl.quarantined) {return;}
+    const bool waiting_pre_seal = (sl.dag_active && sl.dag_stage == ML_DAG_FREEZE &&
+                                   sl.freeze_sub == FreezeSubstate::Begin);
+    if(sl.quarantined || sl.sealing || (sl.dag_active && !waiting_pre_seal)) {return;}
+    if(!sl.collecting_train && sl.stage[sl.fill_idx].reserved >= op.agreed_n_global_target) {return;}
     int free_p = -1;
     for(int p = 0; p < 2; p++) {
         if(!sl.recv_pool[p].in_use && !sl.recv_pool[p].h2d_busy) {free_p = p; break;}
@@ -3668,15 +3740,11 @@ bool submit_samples(int op_id, int slot_id,
                                           m_adj.data(), n_rows, /*source_kind=*/0, -1, ex);
     }
 
-    /* Non-owner sender: stamp exact submission-time Horvitz-Thompson weight ONCE per row
-     * using remote cohort factor (n_remote / k_send) * (n_active_local / n_rows_submitted),
-     * so rows drained across multiple credits retain unbiased weights without step mixing! */
-    const uint64_t n_remote = static_cast<uint64_t>(std::max(1, g_n_ranks - 1));
-    const uint64_t k_max    = std::max<uint64_t>(1ULL, op.agreed_n_global_target / 64ULL);
-    const uint64_t k_send   = std::min(n_remote, k_max);
-    const double ht_w = (static_cast<double>(n_remote) / static_cast<double>(k_send)) *
-                        (static_cast<double>(std::max<uint64_t>(1ULL, n_active_local)) /
-                         static_cast<double>(std::max<uint64_t>(1ULL, n_rows)));
+    /* Non-owner sender: stamp submission-time per-row sampling weight (n_active_local / n_rows)
+     * ONCE per row (matching owner rows identically because pending_send_* buffers rows across
+     * rotating credits without discarding unpicked ranks). */
+    const double ht_w = static_cast<double>(std::max<uint64_t>(1ULL, n_active_local)) /
+                        static_cast<double>(std::max<uint64_t>(1ULL, n_rows));
     std::vector<SampleRowMeta> m_adj(meta_host, meta_host + n_rows);
     for(auto &m : m_adj) {m.weight = ht_w;}
 
@@ -3706,9 +3774,9 @@ bool submit_samples(int op_id, int slot_id,
 
 bool has_transport_work(void)
 {
-    if(g_transport_retained_local || g_slots.empty()) {return false;}
-    /* O(1) fast return when no schema operator has submitted samples or active staging/transport work */
-    if(g_transport_active && g_transport_init && g_n_ranks > 1 && g_sample_comm != MPI_COMM_NULL) {
+    /* Strict O(1) fast return when no schema operator has submitted/activated async work */
+    if(!g_transport_active || g_transport_retained_local || g_slots.empty()) {return false;}
+    if(g_transport_init && g_n_ranks > 1 && g_sample_comm != MPI_COMM_NULL) {
         return true;
     }
     for(const auto &sl : g_slots) {
@@ -4180,14 +4248,16 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                     can = false;
                     if(++sl.cost_refusals >= 64) {
                         sl.est_stage_ms[ML_DAG_TRAIN_QUANTUM] = 0.05;
+                        sl.train_lat_measured = false;
                         sl.cost_refusals = 0;
                     }
                 } else {
-                    q_steps = std::min(rem, std::min(fit, 4));
+                    const int max_q = sl.train_lat_measured ? 16 : 1;
+                    q_steps = std::min(rem, std::min(fit, max_q));
                     est     = per_step * static_cast<double>(q_steps);
                 }
             } else {
-                q_steps = std::min(rem, 4);
+                q_steps = std::min(rem, 16);
                 est     = sl.est_stage_ms[ML_DAG_TRAIN_QUANTUM] * static_cast<double>(q_steps);
             }
         } else if(check_budget && est > q_hard_ms) {
@@ -4219,7 +4289,12 @@ void report_quantum_latency_ms(int gslot, int stage, int steps_done, double gpu_
     const double unit_ms = (stage == ML_DAG_TRAIN_QUANTUM && steps_done > 0)
                          ? (gpu_ms / static_cast<double>(steps_done))
                          : gpu_ms;
-    sl.est_stage_ms[stage] = 0.70 * sl.est_stage_ms[stage] + 0.30 * std::max(0.01, unit_ms);
+    if(stage == ML_DAG_TRAIN_QUANTUM && !sl.train_lat_measured) {
+        sl.est_stage_ms[stage] = std::max(0.01, unit_ms);
+        sl.train_lat_measured  = true;
+    } else {
+        sl.est_stage_ms[stage] = 0.70 * sl.est_stage_ms[stage] + 0.30 * std::max(0.01, unit_ms);
+    }
     sl.cost_refusals = 0;
 }
 
@@ -4315,10 +4390,11 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
 
     if(sl.dag_stage == ML_DAG_FREEZE) {
         if(sl.freeze_sub == FreezeSubstate::Begin) {
-            /* On multi-rank runs, give in-flight remote cohort replies a bounded non-blocking
-             * progress window before sealing so remote-rank samples join the frozen cohort! */
+            /* On multi-rank runs, give rotating remote cohort credits/replies a bounded non-blocking
+             * progress window before sealing until reserved reaches target or 16 polls elapse. */
             if(g_n_ranks > 1 && !sync_now &&
-               (sl.recv_pool[0].in_use || sl.recv_pool[1].in_use) &&
+               (sl.recv_pool[0].in_use || sl.recv_pool[1].in_use ||
+                sl.stage[sl.fill_idx].reserved < op.agreed_n_global_target) &&
                sl.freeze_wait_remote_polls < 16) {
                 sl.freeze_wait_remote_polls++;
                 progress_transport_and_staging();

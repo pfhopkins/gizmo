@@ -2355,7 +2355,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     const int owner_rank = ml_schema_dag::get_schema_slot_owner(g_cool_ctx.schema_op_id, target_schema_slot);
     int sub_ok = 0;
     if(ThisTask == owner_rank) {
-        const int total_steps = g_cool_ctx.published_sa ? 512 : 384;
+        const int total_steps = 512;
         if(ml_schema_dag::trigger_freeze_attempt(g_cool_ctx.schema_op_id, target_schema_slot,
                                                  total_steps, topo_epoch, /*warm_start=*/false,
                                                  static_cast<uint64_t>(req_tok))) {
