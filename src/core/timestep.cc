@@ -1599,10 +1599,12 @@ bool gizmo_timestep_policy_selfcheck_host(int *out_byte_exact, int *out_mono_ok,
            std::isinf(r_inf.dt_timeline) && r_inf.dt_timeline > 0.0) {
             inf_ctrl = 1;
         }
-        p_zero.GravAccel = {1.0, 0.0, 0.0};
+        /* Keep GravAccel=0 (dt=+inf before cap) so max_ts_override=1e-30 triggers hit_max_ts=1
+         * unconditionally regardless of All.ForceSoftening[Type] or All.cf_hubble_a. */
         const TimestepReadOnlyDiagResult r_cap =
-            gizmo_timestep_diag_readonly_host(0, &p_zero, &c_zero, pinf, 1.0e-30, false);
-        if(!r_cap.hit_gradual_restart && r_cap.hit_max_ts == 1) {
+            gizmo_timestep_diag_readonly_host(0, &p_zero, &c_zero, 1.0e-30, pinf, false);
+        if(!r_cap.hit_gradual_restart && r_cap.hit_max_ts == 1 &&
+           std::isfinite(r_cap.dt_phys) && r_cap.dt_phys > 0.0) {
             cap_ctrl = 1;
         }
     }
