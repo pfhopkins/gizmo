@@ -2597,7 +2597,8 @@ bool same_directory_roster(const NativeDirectoryRoster &a, const NativeDirectory
 {
     return a.entries == b.entries && a.count == b.count && a.source_identity == b.source_identity &&
         a.source_incarnation == b.source_incarnation && a.generation == b.generation &&
-        a.access_generation == b.access_generation && a.foreground_instance == b.foreground_instance;
+        a.access_generation == b.access_generation && a.foreground_instance == b.foreground_instance &&
+        same_row_binding(a.row_binding, b.row_binding);
 }
 bool same_directory_entry(const NativeDirectoryEntry &a, const NativeDirectoryEntry &b)
 {
@@ -2645,6 +2646,7 @@ struct DirectoryInitialize {
         constexpr uint64_t compiled = region_layout_fingerprint();
         if(!device_native_current(native) || !n.layout_epoch || !n.placement_epoch || !n.owner_epoch ||
            n.source_identity != image.source_identity || !n.schema || n.schema != image.schema ||
+           !valid_row_binding(image.row_binding) || !same_row_binding(n.row_binding, image.row_binding) ||
            n.layout_fingerprint != compiled || n.layout_fingerprint != image.layout_fingerprint ||
            n.particle_stride != sizeof(particle_data) || n.cell_stride != sizeof(gas_cell_data) ||
            (n.num_owned && !n.particles) || (n.cell_slots && !n.cells)) {status().faults = 1;}
@@ -2821,7 +2823,9 @@ DeviceRegionCode DeviceSelectedDirectory::build(DeviceExecutionRef ref, DeviceNa
     if(!directory_roster_span(roster) || !roster.generation || !roster.access_generation ||
        roster.source_identity != directory->authority.source_identity ||
        roster.source_incarnation != directory->authority.source_incarnation ||
-       roster.foreground_instance != directory->exec.impl_instance_id()) {return reject(DeviceRegionCode::Invalid);}
+       roster.foreground_instance != directory->exec.impl_instance_id() ||
+       !valid_row_binding(roster.row_binding) ||
+       !same_row_binding(roster.row_binding, current.expected.row_binding)) {return reject(DeviceRegionCode::Invalid);}
     for(size_t i = 0; i < roster.count; ++i) {
         const auto entry = roster.entries[i];
         bank.roster_copy(i) = entry;
@@ -2848,7 +2852,8 @@ DeviceRegionCode DeviceSelectedDirectory::build(DeviceExecutionRef ref, DeviceNa
         if(!same_directory_entry(bank.roster_copy(i), reread.entries[i])) {return reject(DeviceRegionCode::Stale);}
     }
     bank.expected = {bank.entries.data(), roster.count, ++generation_, roster.source_identity, roster.source_incarnation,
-        roster.generation, roster.access_generation, current.expected.schema, current.expected.layout_fingerprint, 1};
+        roster.generation, roster.access_generation, current.expected.schema, current.expected.layout_fingerprint, 1,
+        roster.row_binding};
     bank.escaped = false;
     directory->candidate = index; directory->failed_candidate = false;
     directory->work = DirectoryWork::Build; directory->inflight = true;

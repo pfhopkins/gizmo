@@ -789,6 +789,7 @@ struct DeviceDirectoryControl {
     uint64_t generation = 0, source_identity = 0, source_incarnation = 0;
     uint64_t roster_generation = 0, access_generation = 0, schema = 0, layout_fingerprint = 0;
     uint32_t flags = 0;
+    DeviceNativeRowBinding row_binding{};
 };
 struct DeviceDirectoryView {
     const DeviceDirectoryControl *control = nullptr;
@@ -821,6 +822,8 @@ struct NativeDirectoryRoster {
     size_t count = 0;
     uint64_t source_identity = 0, source_incarnation = 0, generation = 0;
     uint64_t access_generation = 0, foreground_instance = 0;
+    // Genuine native row continuity when this complete roster was retained.
+    DeviceNativeRowBinding row_binding{};
 };
 struct NativeDirectoryAuthority {
     void *context = nullptr;
@@ -848,7 +851,8 @@ GIZMO_ML_SELECTED_INLINE bool directory_view_current(const DeviceDirectoryView &
         a.roster_generation && a.roster_generation == b.roster_generation &&
         a.access_generation && a.access_generation == b.access_generation &&
         a.schema && a.schema == b.schema && a.layout_fingerprint &&
-        a.layout_fingerprint == b.layout_fingerprint;
+        a.layout_fingerprint == b.layout_fingerprint && valid_row_binding(b.row_binding) &&
+        same_row_binding(a.row_binding, b.row_binding);
 }
 GIZMO_ML_SELECTED_INLINE bool directory_entry_current(const DeviceDirectoryEntry &entry,
                                                       const DeviceDirectoryControl &directory)
@@ -894,7 +898,8 @@ GIZMO_ML_SELECTED_INLINE DeviceDirectoryResult directory_row_fence(
     const auto &d = view.expected;
     if(!device_native_current(current) || row >= current.expected.num_owned ||
        current.expected.source_identity != d.source_identity || current.expected.schema != d.schema ||
-       current.expected.layout_fingerprint != d.layout_fingerprint) {
+       current.expected.layout_fingerprint != d.layout_fingerprint ||
+       !same_row_binding(current.expected.row_binding, d.row_binding)) {
         return {{DeviceSelectedMatch::RequiresSource, size_t(-1)}, 0, 0, 0};
     }
     DeviceDirectoryResult out{{DeviceSelectedMatch::Nonmember, size_t(-1)}, 0, 0, 0};
