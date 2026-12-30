@@ -565,6 +565,13 @@ static GIZMO_GPU_FUNCTION void Riemann_solver_exact(struct Input_vec_Riemann Rie
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     /* if we got a valid solution, this solver returns face states: need to convert these to fluxes */
     convert_face_to_flux(Riemann_out, n_unit);
+#else
+    /* MFM: the samplers above set only P_M and S_M (the contact), so the fluxes must be built from them here, in the contact frame,
+       exactly as HLLC_Riemann_solver does. Otherwise the caller keeps the fluxes of the HLLC solve this replaces, which was rejected
+       for exceeding the pressure limiter, and applies that momentum and energy flux with this P_M/S_M. */
+    Riemann_out->Fluxes.rho = 0;
+    Riemann_out->Fluxes.v = Riemann_out->P_M * n_unit;
+    Riemann_out->Fluxes.p = Riemann_out->P_M * Riemann_out->S_M;
 #endif
 }
 
