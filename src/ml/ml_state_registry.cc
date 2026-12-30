@@ -2545,6 +2545,434 @@ DeviceSelectedSet::~DeviceSelectedSet()
     if(reclaim() != DeviceRegionCode::Ready) {std::terminate();}
 }
 
+namespace {
+using DirectoryEntries = RegionBuffer<DeviceDirectoryEntry>;
+using DirectoryStaging = Kokkos::View<DeviceDirectoryEntry *, GIZMO_KOKKOS_PINNED_HOST_SPACE>;
+using DirectoryRosterCopy = Kokkos::View<NativeDirectoryEntry *, Kokkos::HostSpace>;
+using DirectoryControl = Kokkos::View<DeviceDirectoryControl, RegionMemory>;
+using DirectoryStatus = Kokkos::View<DeviceDirectoryStatus, RegionMemory>;
+using DirectoryPinnedStatus = Kokkos::View<DeviceDirectoryStatus, GIZMO_KOKKOS_PINNED_HOST_SPACE>;
+enum class DirectoryWork { None, Build, Retire, Revoke };
+struct DirectoryBank {
+    DirectoryEntries entries;
+    DirectoryStaging staging;
+    DirectoryRosterCopy roster_copy;
+    DeviceSelectedLease *selections = nullptr;
+    NativeDirectoryRoster roster{};
+    DeviceDirectoryControl expected{};
+    size_t acquired = 0, readers = 0;
+    uint64_t ticket = 0;
+    bool escaped = false;
+    ~DirectoryBank() {delete[] selections;}
+};
+struct DirectoryImpl {
+    RegionExec exec;
+    NativeDirectoryAuthority authority{};
+    DirectoryBank banks[2];
+    DirectoryControl control;
+    DirectoryStatus status;
+    DirectoryPinnedStatus host_status;
+    DeviceDirectoryMemory bytes{};
+    DeviceDirectoryStatus last{};
+    GizmoGpuEvent completion;
+    int active = -1, candidate = -1;
+    DirectoryWork work = DirectoryWork::None;
+    bool inflight = false, failed_candidate = false, event_created = false;
+    explicit DirectoryImpl(const RegionExec &instance) : exec(instance) {}
+    ~DirectoryImpl() {if(event_created) {completion.destroy();}}
+    bool same_execution(DeviceExecutionRef ref) const
+    {const auto *instance = region_execution(ref); return instance && instance->impl_instance_id() == exec.impl_instance_id();}
+    bool readers() const {return banks[0].readers || banks[1].readers;}
+};
+bool directory_product(size_t a, size_t b, size_t &out)
+{if(a && b > size_t(-1)/a) {return false;} out = a*b; return true;}
+bool directory_add(size_t &a, size_t b)
+{if(b > size_t(-1)-a) {return false;} a += b; return true;}
+bool same_directory_authority(const NativeDirectoryAuthority &a, const NativeDirectoryAuthority &b)
+{
+    return a.context == b.context && a.source_identity == b.source_identity &&
+        a.source_incarnation == b.source_incarnation && a.retain == b.retain && a.read == b.read && a.release == b.release;
+}
+bool same_directory_roster(const NativeDirectoryRoster &a, const NativeDirectoryRoster &b)
+{
+    return a.entries == b.entries && a.count == b.count && a.source_identity == b.source_identity &&
+        a.source_incarnation == b.source_incarnation && a.generation == b.generation &&
+        a.access_generation == b.access_generation && a.foreground_instance == b.foreground_instance;
+}
+bool same_directory_entry(const NativeDirectoryEntry &a, const NativeDirectoryEntry &b)
+{
+    return a.transaction == b.transaction && a.selection == b.selection &&
+        a.selected_generation == b.selected_generation && a.capture_generation == b.capture_generation;
+}
+bool directory_roster_span(const NativeDirectoryRoster &roster)
+{
+    size_t bytes = 0;
+    if(!directory_product(roster.count, sizeof(NativeDirectoryEntry), bytes)) {return false;}
+    if(!bytes) {return true;}
+    const auto address = reinterpret_cast<uintptr_t>(roster.entries);
+    return address && !(address % alignof(NativeDirectoryEntry)) && bytes <= UINTPTR_MAX-address;
+}
+[[noreturn]] void directory_integrity_failure(const char *reason)
+{
+    // Same OWN-GPU mid-protocol integrity policy as region/SelectedSet work.
+    gizmo_fatal_hard_exit_reviewed(90009007, reason, __FILE__, __LINE__, __func__);
+    std::terminate();
+}
+void directory_drop_bank(DirectoryImpl &directory, int index)
+{
+    auto &bank = directory.banks[index];
+    if(bank.readers) {directory_integrity_failure("registry directory retirement still has readers");}
+    for(size_t i = 0; i < bank.acquired; ++i) {
+        if(bank.selections[i].release(directory.completion) != DeviceRegionCode::Ready) {
+            directory_integrity_failure("registry directory lost completed selected pin retirement");
+        }
+    }
+    bank.acquired = 0;
+    // Ticket keeps actual set objects alive until AFTER the independent pins.
+    if(bank.ticket) {directory.authority.release(directory.authority.context, bank.ticket);}
+    bank.ticket = 0; bank.roster = {}; bank.expected = {}; bank.escaped = false;
+}
+struct DirectoryInitialize {
+    DirectoryStatus status;
+    DeviceDirectoryControl image;
+    DeviceNativeView native;
+    bool preparation = false;
+    KOKKOS_INLINE_FUNCTION void operator()(size_t) const
+    {
+        status() = {image.generation, image.roster_generation, 0, image.count, false, false};
+        if(preparation) {return;}
+        const auto &n = native.expected;
+        constexpr uint64_t compiled = region_layout_fingerprint();
+        if(!device_native_current(native) || !n.layout_epoch || !n.placement_epoch || !n.owner_epoch ||
+           n.source_identity != image.source_identity || !n.schema || n.schema != image.schema ||
+           n.layout_fingerprint != compiled || n.layout_fingerprint != image.layout_fingerprint ||
+           n.particle_stride != sizeof(particle_data) || n.cell_stride != sizeof(gas_cell_data) ||
+           (n.num_owned && !n.particles) || (n.cell_slots && !n.cells)) {status().faults = 1;}
+    }
+};
+struct DirectoryValidate {
+    DirectoryStatus status;
+    DeviceDirectoryControl image;
+    KOKKOS_INLINE_FUNCTION void operator()(size_t i) const
+    {
+        if(i >= image.count) {return;}
+        const auto &entry = image.entries[i];
+        if(!directory_entry_current(entry, image)) {
+            Kokkos::atomic_fetch_or(&status().faults, uint64_t(2));
+        }
+    }
+};
+struct DirectoryFinish {
+    DirectoryControl control;
+    DirectoryStatus status;
+    DeviceDirectoryControl image;
+    DeviceNativeView native;
+    bool revoke = false, preparation = false;
+    KOKKOS_INLINE_FUNCTION void operator()(size_t) const
+    {
+        if(revoke || preparation) {
+            control() = {};
+            status() = {image.generation, image.roster_generation, 0, 0, true, false};
+            return;
+        }
+        if(!device_native_current(native)) {status().faults |= uint64_t(1);}
+        // Failed candidates do not overwrite the existing active publication.
+        if(!status().faults) {control() = image; status().published = true;}
+        status().complete = true;
+    }
+};
+DeviceRegionCode directory_completion(DirectoryImpl &directory)
+{
+    try {
+        Kokkos::deep_copy(directory.exec, directory.host_status, directory.status);
+        if(directory.completion.record(directory.exec)) {
+            directory_integrity_failure("registry directory own completion record failed");
+        }
+    } catch(...) {directory_integrity_failure("registry directory own status transfer failed");}
+    return DeviceRegionCode::Pending;
+}
+DeviceRegionCode directory_retire_candidate(DirectoryImpl &directory)
+{
+    const int index = directory.candidate;
+    if(index < 0 || !directory.failed_candidate) {return DeviceRegionCode::Ready;}
+    auto &bank = directory.banks[index];
+    if(bank.readers) {return DeviceRegionCode::Busy;}
+    if(!bank.escaped) {
+        directory_drop_bank(directory, index); directory.candidate = -1; directory.failed_candidate = false;
+        return DeviceRegionCode::Ready;
+    }
+    // BUILD predates escaped candidate consumers. Their observed last-access
+    // events precede this NEW own retirement event on the retained instance.
+    directory.work = DirectoryWork::Retire; directory.inflight = true;
+    if(directory.completion.record(directory.exec)) {
+        directory_integrity_failure("registry directory candidate retirement record failed");
+    }
+    return DeviceRegionCode::Pending;
+}
+} // namespace
+
+bool device_directory_memory(size_t capacity, DeviceDirectoryMemory &out)
+{
+    out = {};
+    DeviceDirectoryMemory bytes{}; bytes.capacity = capacity;
+    size_t roster_bytes = 0;
+    if(!directory_product(capacity, 2*sizeof(DeviceDirectoryEntry), bytes.entry_bytes) ||
+       !directory_product(capacity, 2*sizeof(DeviceSelectedLease), bytes.lease_bytes) ||
+       !directory_product(capacity, 2*sizeof(NativeDirectoryEntry), roster_bytes)) {return false;}
+    bytes.backend_bytes = bytes.entry_bytes;
+    bytes.pinned_bytes = bytes.entry_bytes;
+    bytes.host_control_bytes = sizeof(DirectoryImpl);
+    if(!directory_add(bytes.backend_bytes, sizeof(DeviceDirectoryControl)) ||
+       !directory_add(bytes.backend_bytes, sizeof(DeviceDirectoryStatus)) ||
+       !directory_add(bytes.pinned_bytes, sizeof(DeviceDirectoryStatus)) ||
+       !directory_add(bytes.host_control_bytes, bytes.lease_bytes) ||
+       !directory_add(bytes.host_control_bytes, roster_bytes)) {return false;}
+    // Requested element bytes only; allocator/event runtime overhead is extra.
+    out = bytes; return true;
+}
+DeviceDirectoryMemory DeviceSelectedDirectory::memory() const
+{
+    const auto *directory = static_cast<const DirectoryImpl *>(impl_);
+    return directory ? directory->bytes : DeviceDirectoryMemory{};
+}
+DeviceRegionCode DeviceSelectedDirectory::reserve(DeviceExecutionRef ref, NativeDirectoryAuthority authority, size_t capacity)
+{
+    auto *old = static_cast<DirectoryImpl *>(impl_);
+    if(old && (old->inflight || old->readers() || old->active >= 0 || old->candidate >= 0)) {return DeviceRegionCode::Busy;}
+    const auto *instance = region_execution(ref);
+    if(!instance || !Kokkos::is_initialized() || Kokkos::is_finalized() || !authority.source_identity ||
+       !authority.source_incarnation || !authority.retain || !authority.read || !authority.release) {
+        return DeviceRegionCode::Invalid;
+    }
+    if(old && old->same_execution(ref) && same_directory_authority(old->authority, authority) &&
+       capacity <= old->bytes.capacity) {return DeviceRegionCode::Ready;}
+    DeviceDirectoryMemory bytes{};
+    if(!device_directory_memory(capacity, bytes)) {return DeviceRegionCode::NeedsPreparation;}
+    size_t host = bytes.host_control_bytes, device = bytes.backend_bytes;
+    if(!directory_add(host, bytes.pinned_bytes)) {return DeviceRegionCode::NeedsPreparation;}
+    if constexpr(std::is_same_v<RegionMemory, Kokkos::HostSpace>) {
+        if(!directory_add(host, device)) {return DeviceRegionCode::NeedsPreparation;} device = 0;
+    }
+    if(!gizmo_tree_speculative_grow_fits(host, device)) {return DeviceRegionCode::NeedsPreparation;}
+    DirectoryImpl *next = nullptr;
+    bool submitted = false;
+    try {
+        next = new DirectoryImpl(*instance); next->authority = authority; next->bytes = bytes;
+        for(auto &bank : next->banks) {
+            bank.entries = DirectoryEntries(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mld_entries"), capacity);
+            bank.staging = DirectoryStaging(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mld_stage"), capacity);
+            bank.roster_copy = DirectoryRosterCopy(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mld_roster"), capacity);
+            bank.selections = new DeviceSelectedLease[capacity];
+        }
+        next->control = DirectoryControl(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mld_control"));
+        next->status = DirectoryStatus(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mld_status"));
+        next->host_status = DirectoryPinnedStatus(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mld_host"));
+        if(next->completion.create()) {delete next; return DeviceRegionCode::NeedsPreparation;}
+        next->event_created = true; submitted = true;
+        if(capacity) {
+            for(auto &bank : next->banks) {
+                bank.staging(0) = {};
+                Kokkos::deep_copy(next->exec,
+                    Kokkos::subview(bank.entries, std::make_pair(size_t(0), size_t(1))),
+                    Kokkos::subview(bank.staging, std::make_pair(size_t(0), size_t(1))));
+            }
+        }
+        Kokkos::parallel_for("mld_init", selected_range(next->exec, 1), DirectoryInitialize{next->status, {}, {}, true});
+        Kokkos::parallel_for("mld_check", selected_range(next->exec, 1), DirectoryValidate{next->status, {}});
+        Kokkos::parallel_for("mld_finish", selected_range(next->exec, 1), DirectoryFinish{next->control, next->status, {}, {}, false, true});
+        Kokkos::deep_copy(next->exec, next->host_status, next->status);
+        if(next->completion.record(next->exec)) {throw std::runtime_error("directory preparation event record failed");}
+        next->exec.fence("mld_prep");
+    } catch(...) {
+        if(next) {
+            if(submitted) {
+                try {next->exec.fence("mld_fail");}
+                catch(...) {directory_integrity_failure("registry directory private idle preparation could not drain");}
+            }
+            delete next;
+        }
+        return DeviceRegionCode::NeedsPreparation;
+    }
+    next->last.complete = true; impl_ = next; delete old;
+    return DeviceRegionCode::Ready;
+}
+DeviceRegionCode DeviceSelectedDirectory::build(DeviceExecutionRef ref, DeviceNativeView current)
+{
+    auto *directory = static_cast<DirectoryImpl *>(impl_);
+    if(!directory) {return DeviceRegionCode::NeedsPreparation;}
+    if(!directory->same_execution(ref)) {return DeviceRegionCode::Invalid;}
+    if(directory->inflight || directory->readers() || directory->candidate >= 0) {return DeviceRegionCode::Busy;}
+    if(generation_ == UINT64_MAX) {return DeviceRegionCode::Exhausted;}
+    if(!current.control || current.expected.source_identity != directory->authority.source_identity ||
+       !current.expected.schema || current.expected.layout_fingerprint != region_layout_fingerprint()) {return DeviceRegionCode::Invalid;}
+    const int index = directory->active == 0 ? 1 : 0;
+    auto &bank = directory->banks[index];
+    uint64_t ticket = 0;
+    auto code = directory->authority.retain(directory->authority.context, ticket);
+    if(code != DeviceRegionCode::Ready) {return code;} // non-Ready owns no ticket
+    if(!ticket) {return DeviceRegionCode::Invalid;}
+    bank.ticket = ticket;
+    auto reject = [&](DeviceRegionCode reason) {
+        directory_drop_bank(*directory, index); return reason;
+    };
+    if(!directory->authority.read(directory->authority.context, ticket, bank.roster)) {return reject(DeviceRegionCode::Stale);}
+    const auto &roster = bank.roster;
+    if(roster.count > directory->bytes.capacity) {return reject(DeviceRegionCode::NeedsPreparation);}
+    if(!directory_roster_span(roster) || !roster.generation || !roster.access_generation ||
+       roster.source_identity != directory->authority.source_identity ||
+       roster.source_incarnation != directory->authority.source_incarnation ||
+       roster.foreground_instance != directory->exec.impl_instance_id()) {return reject(DeviceRegionCode::Invalid);}
+    for(size_t i = 0; i < roster.count; ++i) {
+        const auto entry = roster.entries[i];
+        bank.roster_copy(i) = entry;
+        if(!entry.transaction || !entry.selection || !entry.selected_generation || !entry.capture_generation) {return reject(DeviceRegionCode::Invalid);}
+        for(size_t j = 0; j < i; ++j) {
+            const auto &prior = bank.roster_copy(j);
+            if(entry.transaction == prior.transaction || entry.selection == prior.selection) {return reject(DeviceRegionCode::Invalid);}
+        }
+        code = entry.selection->acquire(bank.selections[i]);
+        if(code != DeviceRegionCode::Ready) {return reject(code);}
+        ++bank.acquired;
+        const auto selected = bank.selections[i].view();
+        const auto &s = selected.expected;
+        if(!selected.control || s.flags != 1 || s.generation != entry.selected_generation ||
+           s.capture_generation != entry.capture_generation || !s.capture_native_valid ||
+           s.capture_native.schema != current.expected.schema ||
+           s.capture_native.layout_fingerprint != current.expected.layout_fingerprint) {return reject(DeviceRegionCode::Stale);}
+        bank.staging(i) = {entry.transaction, selected};
+    }
+    NativeDirectoryRoster reread{};
+    if(!directory->authority.read(directory->authority.context, ticket, reread) ||
+       !same_directory_roster(roster, reread)) {return reject(DeviceRegionCode::Stale);}
+    for(size_t i = 0; i < roster.count; ++i) {
+        if(!same_directory_entry(bank.roster_copy(i), reread.entries[i])) {return reject(DeviceRegionCode::Stale);}
+    }
+    bank.expected = {bank.entries.data(), roster.count, ++generation_, roster.source_identity, roster.source_incarnation,
+        roster.generation, roster.access_generation, current.expected.schema, current.expected.layout_fingerprint, 1};
+    bank.escaped = false;
+    directory->candidate = index; directory->failed_candidate = false;
+    directory->work = DirectoryWork::Build; directory->inflight = true;
+    directory->last = {generation_, roster.generation, 0, roster.count, false, false};
+    try {
+        if(roster.count) {
+            Kokkos::deep_copy(directory->exec,
+                Kokkos::subview(bank.entries, std::make_pair(size_t(0), roster.count)),
+                Kokkos::subview(bank.staging, std::make_pair(size_t(0), roster.count)));
+        }
+        Kokkos::parallel_for("mld_init", selected_range(directory->exec, 1), DirectoryInitialize{directory->status, bank.expected, current});
+        Kokkos::parallel_for("mld_check", selected_range(directory->exec, std::max(size_t(1), roster.count)), DirectoryValidate{directory->status, bank.expected});
+        Kokkos::parallel_for("mld_finish", selected_range(directory->exec, 1), DirectoryFinish{directory->control, directory->status, bank.expected, current});
+        return directory_completion(*directory);
+    } catch(...) {directory_integrity_failure("registry directory partial build enqueue failed");}
+}
+DeviceRegionCode DeviceSelectedDirectory::poll(DeviceDirectoryStatus &out)
+{
+    out = {};
+    auto *directory = static_cast<DirectoryImpl *>(impl_);
+    if(!directory) {return DeviceRegionCode::NeedsPreparation;}
+    if(directory->inflight) {
+        const int event = directory->completion.query();
+        if(event == GIZMO_GPU_EVENT_NOT_READY) {out = directory->last; return DeviceRegionCode::Pending;}
+        if(event != GIZMO_GPU_EVENT_COMPLETE) {directory_integrity_failure("registry directory own completion query failed");}
+        const auto work = directory->work;
+        directory->inflight = false; directory->work = DirectoryWork::None;
+        if(work == DirectoryWork::Retire) {
+            directory_drop_bank(*directory, directory->candidate);
+            directory->candidate = -1; directory->failed_candidate = false;
+        } else {
+            const auto status = directory->host_status();
+            const int index = work == DirectoryWork::Build ? directory->candidate : directory->active;
+            if(index < 0) {directory_integrity_failure("registry directory lost completion bank");}
+            const auto &expected = directory->banks[index].expected;
+            if(!status.complete || status.generation != expected.generation || status.roster_generation != expected.roster_generation ||
+               status.entries != (work == DirectoryWork::Build ? expected.count : 0) ||
+               (work == DirectoryWork::Build && status.published != !status.faults) ||
+               (work == DirectoryWork::Revoke && (status.faults || status.published))) {
+                directory_integrity_failure("registry directory own completion receipt mismatch");
+            }
+            directory->last = status;
+            if(work == DirectoryWork::Build && status.published) {
+                if(directory->active >= 0) {directory_drop_bank(*directory, directory->active);}
+                directory->active = index; directory->candidate = -1;
+            } else if(work == DirectoryWork::Build) {directory->failed_candidate = true;}
+            else {directory_drop_bank(*directory, index); directory->active = -1;}
+        }
+    }
+    if(directory->failed_candidate) {
+        const auto cleanup = directory_retire_candidate(*directory);
+        if(cleanup == DeviceRegionCode::Pending) {out = directory->last; return cleanup;}
+    }
+    out = directory->last;
+    return out.faults ? DeviceRegionCode::Invalid : DeviceRegionCode::Ready;
+}
+DeviceRegionCode DeviceSelectedDirectory::acquire(DeviceExecutionRef ref, DeviceDirectoryLease &lease)
+{
+    auto *directory = static_cast<DirectoryImpl *>(impl_);
+    if(!directory) {return DeviceRegionCode::NeedsPreparation;}
+    if(!directory->same_execution(ref)) {return DeviceRegionCode::Invalid;}
+    if(lease.directory_) {return DeviceRegionCode::Busy;}
+    const bool pending = directory->inflight && directory->work == DirectoryWork::Build;
+    if(directory->inflight && !pending) {return DeviceRegionCode::Busy;}
+    const int index = pending ? directory->candidate : directory->active;
+    if(index < 0) {return DeviceRegionCode::NeedsPreparation;}
+    auto &bank = directory->banks[index];
+    if(bank.readers == size_t(-1)) {return DeviceRegionCode::Exhausted;}
+    ++bank.readers; bank.escaped = true;
+    lease.directory_ = this; lease.bank_ = size_t(index); lease.generation_ = bank.expected.generation;
+    return DeviceRegionCode::Ready;
+}
+DeviceDirectoryView DeviceDirectoryLease::view() const
+{
+    const auto *directory = directory_ ? static_cast<const DirectoryImpl *>(directory_->impl_) : nullptr;
+    if(!directory || bank_ > 1) {return {};}
+    const auto &bank = directory->banks[bank_];
+    if(!bank.readers || generation_ != bank.expected.generation) {return {};}
+    return {directory->control.data(), bank.expected};
+}
+DeviceRegionCode DeviceDirectoryLease::release(const GizmoGpuEvent &completed)
+{
+    if(!directory_) {return DeviceRegionCode::Ready;}
+    auto *directory = static_cast<DirectoryImpl *>(directory_->impl_);
+    if(!directory || bank_ > 1) {return DeviceRegionCode::Invalid;}
+    auto &bank = directory->banks[bank_];
+    if(!bank.readers || generation_ != bank.expected.generation) {return DeviceRegionCode::Invalid;}
+    const int event = completed.query();
+    if(event == GIZMO_GPU_EVENT_NOT_READY) {return DeviceRegionCode::Pending;}
+    if(event != GIZMO_GPU_EVENT_COMPLETE) {return DeviceRegionCode::IntegrityFault;} // caller event can be retried
+    --bank.readers; directory_ = nullptr; generation_ = 0; bank_ = 0;
+    return DeviceRegionCode::Ready;
+}
+DeviceDirectoryLease::~DeviceDirectoryLease()
+{if(directory_) {std::terminate();}}
+DeviceRegionCode DeviceSelectedDirectory::release()
+{
+    auto *directory = static_cast<DirectoryImpl *>(impl_);
+    if(!directory) {return DeviceRegionCode::Ready;}
+    if(directory->readers()) {return DeviceRegionCode::Busy;}
+    if(directory->inflight) {return DeviceRegionCode::Pending;}
+    if(directory->failed_candidate) {
+        const auto cleanup = directory_retire_candidate(*directory);
+        if(cleanup != DeviceRegionCode::Ready) {return cleanup;}
+    }
+    if(directory->active < 0) {return DeviceRegionCode::Ready;}
+    directory->work = DirectoryWork::Revoke; directory->inflight = true;
+    try {
+        Kokkos::parallel_for("mld_close", selected_range(directory->exec, 1),
+            DirectoryFinish{directory->control, directory->status, directory->banks[directory->active].expected, {}, true});
+        return directory_completion(*directory);
+    } catch(...) {directory_integrity_failure("registry directory partial revoke enqueue failed");}
+}
+DeviceRegionCode DeviceSelectedDirectory::reclaim()
+{
+    auto *directory = static_cast<DirectoryImpl *>(impl_);
+    if(!directory) {return DeviceRegionCode::Ready;}
+    if(directory->inflight || directory->readers() || directory->active >= 0 || directory->candidate >= 0) {return DeviceRegionCode::Busy;}
+    if(!Kokkos::is_initialized() || Kokkos::is_finalized()) {return DeviceRegionCode::Invalid;}
+    delete directory; impl_ = nullptr; return DeviceRegionCode::Ready;
+}
+DeviceSelectedDirectory::~DeviceSelectedDirectory()
+{if(reclaim() != DeviceRegionCode::Ready) {std::terminate();}}
+
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
 bool self_test_all(MPI_Comm comm)
 {

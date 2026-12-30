@@ -734,7 +734,6 @@ GIZMO_ML_SELECTED_INLINE DeviceSelectedResult selected_row_fence(
 GIZMO_ML_SELECTED_INLINE DeviceSelectedResult selected_row_fence_phase_successor(
     const DeviceSelectedView &view, const DeviceNativeView &current, size_t row)
 {return selected_row_fence_impl(view, current, row, true);}
-#undef GIZMO_ML_SELECTED_INLINE
 class DeviceSelectedSet;
 class DeviceSelectedLease {
 public:
@@ -779,6 +778,203 @@ private:
     friend class DeviceSelectedLease;
 };
 bool device_selected_memory(size_t capacity, DeviceSelectedMemory &);
+
+struct DeviceDirectoryEntry {
+    uint64_t transaction = 0;
+    DeviceSelectedView selection{};
+};
+struct DeviceDirectoryControl {
+    const DeviceDirectoryEntry *entries = nullptr;
+    size_t count = 0;
+    uint64_t generation = 0, source_identity = 0, source_incarnation = 0;
+    uint64_t roster_generation = 0, access_generation = 0, schema = 0, layout_fingerprint = 0;
+    uint32_t flags = 0;
+};
+struct DeviceDirectoryView {
+    const DeviceDirectoryControl *control = nullptr;
+    DeviceDirectoryControl expected{};
+};
+struct DeviceDirectoryResult {
+    DeviceSelectedResult selection{};
+    uint64_t transaction = 0, selected_generation = 0, capture_generation = 0;
+};
+struct DeviceDirectoryStatus {
+    uint64_t generation = 0, roster_generation = 0, faults = 0;
+    size_t entries = 0;
+    bool complete = false, published = false;
+};
+struct DeviceDirectoryMemory {
+    size_t capacity = 0, entry_bytes = 0, lease_bytes = 0;
+    size_t backend_bytes = 0, pinned_bytes = 0, host_control_bytes = 0;
+};
+// A native producer retains the COMPLETE physical protection roster, including
+// proposing and retiring consumers. Its ticket owns this span and the set
+// objects through pin acquisition/release. It observes prior native LAST ACCESS
+// and excludes new accesses across capture/publication, not merely across a query.
+struct NativeDirectoryEntry {
+    uint64_t transaction = 0;
+    DeviceSelectedSet *selection = nullptr;
+    uint64_t selected_generation = 0, capture_generation = 0;
+};
+struct NativeDirectoryRoster {
+    const NativeDirectoryEntry *entries = nullptr;
+    size_t count = 0;
+    uint64_t source_identity = 0, source_incarnation = 0, generation = 0;
+    uint64_t access_generation = 0, foreground_instance = 0;
+};
+struct NativeDirectoryAuthority {
+    void *context = nullptr;
+    uint64_t source_identity = 0, source_incarnation = 0;
+    // Ready issues a nonzero retained ticket; every other result retains none.
+    DeviceRegionCode (*retain)(void *, uint64_t &ticket) noexcept = nullptr;
+    bool (*read)(void *, uint64_t ticket, NativeDirectoryRoster &) noexcept = nullptr;
+    // Nonfailing HOST-only snapshot retirement AFTER set pins are discharged.
+    // No wait/launch/collective, or dependency on a later directory/close. Actual
+    // native access admission is separate; source identities never recycle while
+    // retained evidence survives. No callback may replace surviving owner Tokens.
+    void (*release)(void *, uint64_t ticket) noexcept = nullptr;
+};
+static_assert(std::is_trivially_copyable<DeviceDirectoryEntry>::value &&
+    std::is_trivially_copyable<DeviceDirectoryControl>::value &&
+    std::is_trivially_copyable<DeviceDirectoryStatus>::value, "directory descriptors must be passive");
+GIZMO_ML_SELECTED_INLINE bool directory_view_current(const DeviceDirectoryView &view)
+{
+    if(!view.control) {return false;}
+    const auto &a = *view.control, &b = view.expected;
+    return a.flags == 1 && b.flags == 1 && a.generation && a.generation == b.generation &&
+        a.entries == b.entries && a.count == b.count && (!b.count || b.entries) &&
+        a.source_identity && a.source_identity == b.source_identity &&
+        a.source_incarnation && a.source_incarnation == b.source_incarnation &&
+        a.roster_generation && a.roster_generation == b.roster_generation &&
+        a.access_generation && a.access_generation == b.access_generation &&
+        a.schema && a.schema == b.schema && a.layout_fingerprint &&
+        a.layout_fingerprint == b.layout_fingerprint;
+}
+GIZMO_ML_SELECTED_INLINE bool directory_entry_current(const DeviceDirectoryEntry &entry,
+                                                      const DeviceDirectoryControl &directory)
+{
+    const auto &s = entry.selection.expected;
+    return entry.transaction && selected_view_current(entry.selection) && s.capture_native_valid &&
+        s.capture_generation && s.capture_native.schema == directory.schema &&
+        s.capture_native.layout_fingerprint == directory.layout_fingerprint;
+}
+GIZMO_ML_SELECTED_INLINE bool directory_add_match(const DeviceDirectoryEntry &entry,
+                                                DeviceSelectedResult result, DeviceDirectoryResult &out)
+{
+    if(result.match == DeviceSelectedMatch::Nonmember) {return true;}
+    if((result.match != DeviceSelectedMatch::Selected && result.match != DeviceSelectedMatch::StaleProtected) ||
+       out.selection.match != DeviceSelectedMatch::Nonmember) {
+        out = {{DeviceSelectedMatch::RequiresSource, size_t(-1)}, 0, 0, 0}; return false;
+    }
+    out = {result, entry.transaction, entry.selection.expected.generation,
+        entry.selection.expected.capture_generation};
+    return true;
+}
+// Logical overlap only. It never grants permission for a native row access.
+// Query work scales with the complete roster and actual bounded set probes.
+GIZMO_ML_SELECTED_INLINE DeviceDirectoryResult directory_token_overlap(
+    const DeviceDirectoryView &view, ml_owner::Token token)
+{
+    if(!token.incarnation || !token.serial || !directory_view_current(view)) {return {};}
+    DeviceDirectoryResult out{{DeviceSelectedMatch::Nonmember, size_t(-1)}, 0, 0, 0};
+    for(size_t i = 0; i < view.expected.count; ++i) {
+        const auto &entry = view.expected.entries[i];
+        if(!directory_entry_current(entry, view.expected)) {return {};}
+        if(!directory_add_match(entry, selected_token_overlap(entry.selection, token), out)) {return out;}
+    }
+    return out;
+}
+// Authenticate BEFORE any dependent read, write, RNG or atomic-batch effect.
+// Nonmember needs the COMPLETE current-owner roster. Foreign/ghost absence is
+// not implied. Native exclusion spans the entire actual access, not just probes.
+GIZMO_ML_SELECTED_INLINE DeviceDirectoryResult directory_row_fence(
+    const DeviceDirectoryView &view, const DeviceNativeView &current, size_t row)
+{
+    if(!directory_view_current(view)) {return {};}
+    const auto &d = view.expected;
+    if(!device_native_current(current) || row >= current.expected.num_owned ||
+       current.expected.source_identity != d.source_identity || current.expected.schema != d.schema ||
+       current.expected.layout_fingerprint != d.layout_fingerprint) {
+        return {{DeviceSelectedMatch::RequiresSource, size_t(-1)}, 0, 0, 0};
+    }
+    DeviceDirectoryResult out{{DeviceSelectedMatch::Nonmember, size_t(-1)}, 0, 0, 0};
+    DeviceOwnerClaim claim{};
+    bool have_claim = false;
+    for(size_t i = 0; i < d.count; ++i) {
+        const auto &entry = d.entries[i];
+        if(!directory_entry_current(entry, d)) {return {};}
+        auto result = selected_row_fence(entry.selection, current, row);
+        if(result.match == DeviceSelectedMatch::RequiresSource) {
+            result = selected_row_fence_phase_successor(entry.selection, current, row);
+        }
+        if(result.match == DeviceSelectedMatch::RequiresSource) {
+            // Access-only continuation through genuine CURRENT row authority.
+            // Unknown sparse claims are NOT absence. Movement/import must preserve
+            // enrolled Tokens and transfer protection to the actual current home.
+            if(!have_claim) {
+                if(!device_native_claim(current, row, claim)) {
+                    return {{DeviceSelectedMatch::RequiresSource, size_t(-1)}, 0, 0, 0};
+                }
+                have_claim = true;
+            }
+            result = selected_token_overlap(entry.selection, claim.token);
+            if(result.match == DeviceSelectedMatch::Selected) {
+                const auto &captured = entry.selection.expected.capture_claims[result.ordinal];
+                if(claim.handle != captured.handle || claim.version != captured.version) {
+                    result.match = DeviceSelectedMatch::StaleProtected;
+                }
+            }
+        }
+        if(!directory_add_match(entry, result, out)) {return out;}
+    }
+    return out;
+}
+#undef GIZMO_ML_SELECTED_INLINE
+
+class DeviceSelectedDirectory;
+class DeviceDirectoryLease {
+public:
+    DeviceDirectoryLease() = default;
+    ~DeviceDirectoryLease();
+    DeviceDirectoryLease(const DeviceDirectoryLease &) = delete;
+    DeviceDirectoryLease &operator=(const DeviceDirectoryLease &) = delete;
+    DeviceDirectoryView view() const;
+    DeviceRegionCode release(const GizmoGpuEvent &actual_last_access_completed);
+private:
+    DeviceSelectedDirectory *directory_ = nullptr;
+    uint64_t generation_ = 0;
+    size_t bank_ = 0;
+    friend class DeviceSelectedDirectory;
+};
+class DeviceSelectedDirectory {
+public:
+    DeviceSelectedDirectory() = default;
+    ~DeviceSelectedDirectory();
+    DeviceSelectedDirectory(const DeviceSelectedDirectory &) = delete;
+    DeviceSelectedDirectory &operator=(const DeviceSelectedDirectory &) = delete;
+    DeviceRegionCode reserve(DeviceExecutionRef, NativeDirectoryAuthority, size_t capacity);
+    template<class Exec> DeviceRegionCode reserve(const Exec &exec, NativeDirectoryAuthority authority, size_t capacity)
+    {return reserve(device_execution_ref(exec), authority, capacity);}
+    // Native roster ticket, not a caller-supplied list or completeness Boolean.
+    // Current native lease covers build completion; historical bytes never grant it.
+    DeviceRegionCode build(DeviceExecutionRef, DeviceNativeView current);
+    template<class Exec> DeviceRegionCode build(const Exec &exec, DeviceNativeView current)
+    {return build(device_execution_ref(exec), current);}
+    DeviceRegionCode poll(DeviceDirectoryStatus &);
+    // Pending-generation queries order on this SAME actual execution, without
+    // host polling first. Failed publication is recovery on device, never miss.
+    DeviceRegionCode acquire(DeviceExecutionRef, DeviceDirectoryLease &);
+    template<class Exec> DeviceRegionCode acquire(const Exec &exec, DeviceDirectoryLease &lease)
+    {return acquire(device_execution_ref(exec), lease);}
+    DeviceRegionCode release();
+    DeviceRegionCode reclaim();
+    DeviceDirectoryMemory memory() const;
+private:
+    void *impl_ = nullptr;
+    uint64_t generation_ = 0;
+    friend class DeviceDirectoryLease;
+};
+bool device_directory_memory(size_t capacity, DeviceDirectoryMemory &);
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
 bool self_test_all(MPI_Comm comm);
