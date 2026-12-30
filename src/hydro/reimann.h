@@ -535,9 +535,7 @@ static GIZMO_GPU_FUNCTION void Riemann_solver_exact(struct Input_vec_Riemann Rie
     {
         /* we're in a Vaccuum! */
         Riemann_out->P_M = Riemann_out->S_M = 0;
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-        Riemann_out->Fluxes.rho = Riemann_out->Fluxes.p = Riemann_out->Fluxes.v[0] = Riemann_out->Fluxes.v[1] = Riemann_out->Fluxes.v[2] = 0;
-#endif
+        Riemann_out->Fluxes.rho = Riemann_out->Fluxes.p = Riemann_out->Fluxes.v[0] = Riemann_out->Fluxes.v[1] = Riemann_out->Fluxes.v[2] = 0; /* no flux across a vacuum, for MFM as for MFV: never return the previous solve's fluxes */
         return;
     }
     /* the usual situation is here:: */
@@ -567,8 +565,8 @@ static GIZMO_GPU_FUNCTION void Riemann_solver_exact(struct Input_vec_Riemann Rie
     convert_face_to_flux(Riemann_out, n_unit);
 #else
     /* MFM: the samplers above set only P_M and S_M (the contact), so the fluxes must be built from them here, in the contact frame,
-       exactly as HLLC_Riemann_solver does. Otherwise the caller keeps the fluxes of the HLLC solve this replaces, which was rejected
-       for exceeding the pressure limiter, and applies that momentum and energy flux with this P_M/S_M. */
+       exactly as HLLC_Riemann_solver does. Otherwise the caller keeps the fluxes of the HLLC (or KT) solve this replaces, which was
+       rejected (pressure above the limiter, negative or NaN), and applies that momentum and energy flux with this P_M/S_M. */
     Riemann_out->Fluxes.rho = 0;
     Riemann_out->Fluxes.v = Riemann_out->P_M * n_unit;
     Riemann_out->Fluxes.p = Riemann_out->P_M * Riemann_out->S_M;
