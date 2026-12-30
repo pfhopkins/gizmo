@@ -124,6 +124,13 @@ struct SchemaArenaBacking {
     Kokkos::View<double*, ExecSpace>             dev_st_comp_se;
     Kokkos::View<double*, ExecSpace>             dev_st_comp_bias;
     Kokkos::View<double*, ExecSpace>             dev_st_comp_max;
+    Kokkos::View<double*, ExecSpace>             dev_st_comp_tgt2;
+    Kokkos::View<double*, ExecSpace>             dev_st_comp_lvl;
+    Kokkos::View<double*, ExecSpace>             dev_st_comp_x;
+    Kokkos::View<double*, ExecSpace>             dev_st_comp_x2;
+    Kokkos::View<double*, ExecSpace>             dev_st_comp_ex;
+    Kokkos::View<OutputGateSpec*, ExecSpace>     dev_out_gates;
+    Kokkos::View<OutputGateSpec*, PinnedSpace>   pin_out_gates;
     Kokkos::View<uint64_t*, ExecSpace>           dev_st_cnt;
     Kokkos::View<ValidationReceipt*, ExecSpace>  dev_val_rcpt;
     Kokkos::View<ValidationReceipt*, PinnedSpace> pin_val_rcpt;
@@ -184,6 +191,13 @@ struct SchemaArenaBacking {
         dev_st_comp_se          = Kokkos::View<double*, ExecSpace>();
         dev_st_comp_bias        = Kokkos::View<double*, ExecSpace>();
         dev_st_comp_max         = Kokkos::View<double*, ExecSpace>();
+        dev_st_comp_tgt2        = Kokkos::View<double*, ExecSpace>();
+        dev_st_comp_lvl         = Kokkos::View<double*, ExecSpace>();
+        dev_st_comp_x           = Kokkos::View<double*, ExecSpace>();
+        dev_st_comp_x2          = Kokkos::View<double*, ExecSpace>();
+        dev_st_comp_ex          = Kokkos::View<double*, ExecSpace>();
+        dev_out_gates           = Kokkos::View<OutputGateSpec*, ExecSpace>();
+        pin_out_gates           = Kokkos::View<OutputGateSpec*, PinnedSpace>();
         dev_st_cnt              = Kokkos::View<uint64_t*, ExecSpace>();
         dev_val_rcpt            = Kokkos::View<ValidationReceipt*, ExecSpace>();
         pin_val_rcpt            = Kokkos::View<ValidationReceipt*, PinnedSpace>();
@@ -381,11 +395,12 @@ struct SchemaSlotState {
     double      cum_offered_pop       = 0.0;
     bool        pending_tb_transition = false;
 
-    /* Per-stratum certification tracking */
-    uint64_t    stratum_holdout_cnt[ML_SCHEMA_MAX_STRATA]{};
-    uint64_t    stratum_train_cnt[ML_SCHEMA_MAX_STRATA]{};
-    uint32_t    stratum_uncert_streak[ML_SCHEMA_MAX_STRATA]{};
-    uint64_t    certified_strata_mask = 0;
+    /* Per-stratum certification tracking & optional per-output physical validation gates */
+    uint64_t                    stratum_holdout_cnt[ML_SCHEMA_MAX_STRATA]{};
+    uint64_t                    stratum_train_cnt[ML_SCHEMA_MAX_STRATA]{};
+    uint32_t                    stratum_uncert_streak[ML_SCHEMA_MAX_STRATA]{};
+    uint64_t                    certified_strata_mask = 0;
+    std::vector<OutputGateSpec> slot_out_gates;
 
     /* Multi-pass FREEZE -> TRAIN -> VALIDATE -> PUBLISH state inside Engine 1's ONE DAG */
     bool           dag_active          = false;
@@ -787,11 +802,18 @@ static bool allocate_slot_backing(SchemaSlotState &sl, const SchemaOpState &op, 
         nb->pin_train_fault  = Kokkos::View<uint32_t*, PinnedSpace>("ml_tr_pin_flt", 1);
         nb->dev_w_sum        = Kokkos::View<double*, ExecSpace>("ml_tr_dev_wsum", 1);
         nb->dev_st_err_sq    = Kokkos::View<double*, ExecSpace>("ml_val_st_sq", ML_SCHEMA_MAX_STRATA);
-        const size_t st_comp_sz = static_cast<size_t>(ML_SCHEMA_MAX_STRATA) *
-                                  static_cast<size_t>(std::max<uint64_t>(1ULL, sv.spec.output));
+        const size_t d_out_sz   = static_cast<size_t>(std::max<uint64_t>(1ULL, sv.spec.output));
+        const size_t st_comp_sz = static_cast<size_t>(ML_SCHEMA_MAX_STRATA) * d_out_sz;
         nb->dev_st_comp_se   = Kokkos::View<double*, ExecSpace>("ml_val_st_cse", st_comp_sz);
         nb->dev_st_comp_bias = Kokkos::View<double*, ExecSpace>("ml_val_st_cbias", st_comp_sz);
         nb->dev_st_comp_max  = Kokkos::View<double*, ExecSpace>("ml_val_st_cmax", st_comp_sz);
+        nb->dev_st_comp_tgt2 = Kokkos::View<double*, ExecSpace>("ml_val_st_ctgt2", st_comp_sz);
+        nb->dev_st_comp_lvl  = Kokkos::View<double*, ExecSpace>("ml_val_st_clvl", st_comp_sz);
+        nb->dev_st_comp_x    = Kokkos::View<double*, ExecSpace>("ml_val_st_cx", st_comp_sz);
+        nb->dev_st_comp_x2   = Kokkos::View<double*, ExecSpace>("ml_val_st_cx2", st_comp_sz);
+        nb->dev_st_comp_ex   = Kokkos::View<double*, ExecSpace>("ml_val_st_cex", st_comp_sz);
+        nb->dev_out_gates    = Kokkos::View<OutputGateSpec*, ExecSpace>("ml_val_dev_ogates", d_out_sz);
+        nb->pin_out_gates    = Kokkos::View<OutputGateSpec*, PinnedSpace>("ml_val_pin_ogates", d_out_sz);
         nb->dev_st_cnt       = Kokkos::View<uint64_t*, ExecSpace>("ml_val_st_cnt", ML_SCHEMA_MAX_STRATA);
         nb->dev_val_rcpt     = Kokkos::View<ValidationReceipt*, ExecSpace>("ml_val_dev_rcpt", 1);
         nb->pin_val_rcpt     = Kokkos::View<ValidationReceipt*, PinnedSpace>("ml_val_pin_rcpt", 1);
@@ -2203,6 +2225,11 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
     double *d_st_cse           = bk.dev_st_comp_se.data();
     double *d_st_cbias         = bk.dev_st_comp_bias.data();
     double *d_st_cmax          = bk.dev_st_comp_max.data();
+    double *d_st_ctgt2         = bk.dev_st_comp_tgt2.data();
+    double *d_st_clvl          = bk.dev_st_comp_lvl.data();
+    double *d_st_cx            = bk.dev_st_comp_x.data();
+    double *d_st_cx2           = bk.dev_st_comp_x2.data();
+    double *d_st_cex           = bk.dev_st_comp_ex.data();
     uint64_t *d_st_cnt         = bk.dev_st_cnt.data();
     ValidationReceipt *d_rcpt  = bk.dev_val_rcpt.data();
 
@@ -2217,6 +2244,29 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
     const double tol_p95       = op.spec.gate_tol_p95;
     const double tol_max       = op.spec.gate_tol_max;
 
+    /* Stage per-output physical validation gates asynchronously on bg_exec */
+    for(uint64_t o = 0; o < D_out; o++) {
+        OutputGateSpec g{};
+        if(o < sl.slot_out_gates.size()) {g = sl.slot_out_gates[o];}
+        if(!std::isfinite(g.scale) || g.scale <= 0.0) {g.scale = 1.0;}
+        if(!std::isfinite(g.asinh_s) || g.asinh_s < 0.0) {g.asinh_s = 0.0;}
+        if(!std::isfinite(g.tol_rms) || g.tol_rms <= 0.0) {g.tol_rms = tol_med;}
+        if(!std::isfinite(g.tol_rms_r) || g.tol_rms_r < 0.0) {g.tol_rms_r = 0.0;}
+        if(!std::isfinite(g.tol_rms_f) || g.tol_rms_f < 0.0) {g.tol_rms_f = 0.0;}
+        if(!std::isfinite(g.tol_bias) || g.tol_bias <= 0.0) {g.tol_bias = 0.50 * g.tol_rms;}
+        if(!std::isfinite(g.tol_bias_r) || g.tol_bias_r < 0.0) {g.tol_bias_r = 0.0;}
+        if(!std::isfinite(g.tol_bias_f) || g.tol_bias_f < 0.0) {g.tol_bias_f = 0.0;}
+        if(!std::isfinite(g.tol_max) || g.tol_max <= 0.0) {g.tol_max = tol_max;}
+        if(g.level_in_col >= static_cast<int32_t>(D_in)) {g.level_in_col = -1;}
+        if(!std::isfinite(g.level_min) || g.level_min <= 0.0) {g.level_min = 1.0e-4;}
+        if(g.slope_in_col >= static_cast<int32_t>(D_in)) {g.slope_in_col = -1;}
+        if(!std::isfinite(g.tol_slope) || g.tol_slope < 0.0) {g.tol_slope = 0.0;}
+        if(!std::isfinite(g.slope_min_var) || g.slope_min_var <= 0.0) {g.slope_min_var = 1.0e-4;}
+        bk.pin_out_gates(o) = g;
+    }
+    Kokkos::deep_copy(bg_exec, bk.dev_out_gates, bk.pin_out_gates);
+    const OutputGateSpec *d_out_gates = bk.dev_out_gates.data();
+
     Kokkos::parallel_for("ml_val_zero",
         Kokkos::RangePolicy<ExecSpace>(bg_exec, 0, ML_SCHEMA_MAX_STRATA),
         KOKKOS_LAMBDA(const int64_t s) {
@@ -2227,6 +2277,11 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                 d_st_cse[idx]   = 0.0;
                 d_st_cbias[idx] = 0.0;
                 d_st_cmax[idx]  = 0.0;
+                d_st_ctgt2[idx] = 0.0;
+                d_st_clvl[idx]  = 0.0;
+                d_st_cx[idx]    = 0.0;
+                d_st_cx2[idx]   = 0.0;
+                d_st_cex[idx]   = 0.0;
             }
             if(s == 0) {
                 *d_rcpt = ValidationReceipt{};
@@ -2320,13 +2375,33 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                             Kokkos::atomic_add(&d_st_sq[st], rel * rel);
                             Kokkos::atomic_fetch_add(&d_st_cnt[st], 1ULL);
                             for(uint64_t o = 0; o < D_out; o++) {
-                                const double d  = cur[o] - tgt[o];
+                                const OutputGateSpec g = d_out_gates[o];
+                                double yp_p = cur[o] * g.scale;
+                                double yt_p = tgt[o] * g.scale;
+                                if(g.asinh_s > 0.0) {
+                                    const double zp = (yp_p > 8.0) ? 8.0 : ((yp_p < -8.0) ? -8.0 : yp_p);
+                                    const double zt = (yt_p > 8.0) ? 8.0 : ((yt_p < -8.0) ? -8.0 : yt_p);
+                                    yp_p = g.asinh_s * ::sinh(zp);
+                                    yt_p = g.asinh_s * ::sinh(zt);
+                                }
+                                const double d  = yp_p - yt_p;
                                 const double ad = ::fabs(d);
                                 const size_t idx = static_cast<size_t>(st) * static_cast<size_t>(D_out) +
                                                    static_cast<size_t>(o);
                                 Kokkos::atomic_add(&d_st_cse[idx], d * d);
                                 Kokkos::atomic_add(&d_st_cbias[idx], d);
                                 Kokkos::atomic_max(&d_st_cmax[idx], ad);
+                                Kokkos::atomic_add(&d_st_ctgt2[idx], yt_p * yt_p);
+                                if(g.level_in_col >= 0) {
+                                    const double lvl = ::fabs(row[g.level_in_col] * g.level_in_half + g.level_in_mid);
+                                    Kokkos::atomic_add(&d_st_clvl[idx], lvl);
+                                }
+                                if(g.slope_in_col >= 0) {
+                                    const double xv = row[g.slope_in_col];
+                                    Kokkos::atomic_add(&d_st_cx[idx], xv);
+                                    Kokkos::atomic_add(&d_st_cx2[idx], xv * xv);
+                                    Kokkos::atomic_add(&d_st_cex[idx], d * xv);
+                                }
                             }
                         }
                     }
@@ -2391,13 +2466,40 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                         for(uint64_t o = 0; o < D_out; o++) {
                             const size_t idx = static_cast<size_t>(s) * static_cast<size_t>(D_out) +
                                                static_cast<size_t>(o);
-                            const double c_rms  = ::sqrt(d_st_cse[idx] / static_cast<double>(cnt));
-                            const double c_bias = ::fabs(d_st_cbias[idx] / static_cast<double>(cnt));
-                            const double c_max  = d_st_cmax[idx];
-                            if(c_rms > tol_med || c_bias > 0.50 * tol_med ||
-                               (tol_max > 0.0 && c_max > tol_max)) {
+                            const OutputGateSpec g = d_out_gates[o];
+                            const double inv_n   = 1.0 / static_cast<double>(cnt);
+                            const double c_rms   = ::sqrt(d_st_cse[idx] * inv_n);
+                            const double c_bias  = ::fabs(d_st_cbias[idx] * inv_n);
+                            const double c_max   = d_st_cmax[idx];
+                            const double c_trms  = ::sqrt(d_st_ctgt2[idx] * inv_n);
+                            const double mean_lv = (g.level_in_col >= 0)
+                                ? ((d_st_clvl[idx] * inv_n > g.level_min) ? (d_st_clvl[idx] * inv_n) : g.level_min)
+                                : 1.0;
+                            double eff_rms  = (g.tol_rms > 0.0) ? g.tol_rms : tol_med;
+                            if(g.tol_rms_r > 0.0) {
+                                const double rlim = g.tol_rms_r * c_trms + g.tol_rms_f * mean_lv;
+                                if(rlim < eff_rms) {eff_rms = rlim;}
+                            }
+                            double eff_bias = (g.tol_bias > 0.0) ? g.tol_bias : (0.50 * eff_rms);
+                            if(g.tol_bias_r > 0.0) {
+                                const double blim = g.tol_bias_r * c_trms + g.tol_bias_f * mean_lv;
+                                if(blim < eff_bias) {eff_bias = blim;}
+                            }
+                            const double eff_max = g.tol_max;
+                            if(c_rms > eff_rms || c_bias > eff_bias ||
+                               (eff_max > 0.0 && c_max > eff_max)) {
                                 st_ok = false;
                                 break;
+                            }
+                            if(g.slope_in_col >= 0 && g.tol_slope > 0.0) {
+                                const double mean_x  = d_st_cx[idx] * inv_n;
+                                const double var_x   = d_st_cx2[idx] * inv_n - mean_x * mean_x;
+                                const double cov_ex  = d_st_cex[idx] * inv_n - (d_st_cbias[idx] * inv_n) * mean_x;
+                                if(cnt < 2ULL || !(var_x > g.slope_min_var) ||
+                                   ::fabs(cov_ex / var_x) > g.tol_slope) {
+                                    st_ok = false;
+                                    break;
+                                }
                             }
                         }
                     } else {
@@ -3985,6 +4087,27 @@ void note_step_timebin(int highest_occupied_timebin, uint64_t cur_ti_current, do
  * ONE-DAG Multi-Pass FREEZE -> TRAIN -> VALIDATE -> PUBLISH Integration
  * ============================================================================ */
 
+void set_slot_output_gates(int op_id, int slot_id,
+                           const OutputGateSpec *gates,
+                           size_t n_out)
+{
+    if(op_id < 0 || op_id >= static_cast<int>(g_ops.size())) {return;}
+    const auto &op = g_ops[static_cast<size_t>(op_id)];
+    if(op.deferred || slot_id < 0 || slot_id >= op.n_slots) {return;}
+    SchemaSlotState &sl = g_slots[static_cast<size_t>(op.slot_base + slot_id)];
+    const size_t d_out = static_cast<size_t>(op.agreed_shape.view().spec.output);
+    const size_t n_use = gates ? std::min(d_out, n_out) : 0u;
+    OutputGateSpec def{};
+    def.scale    = 1.0;
+    def.tol_rms  = op.spec.gate_tol_med;
+    def.tol_bias = 0.50 * op.spec.gate_tol_med;
+    def.tol_max  = op.spec.gate_tol_max;
+    sl.slot_out_gates.assign(d_out, def);
+    for(size_t o = 0; o < n_use; o++) {
+        sl.slot_out_gates[o] = gates[o];
+    }
+}
+
 void set_slot_encoding_context(int op_id, int slot_id, uint64_t context_hash)
 {
     if(op_id < 0 || op_id >= static_cast<int>(g_ops.size()) || context_hash == 0ULL) {return;}
@@ -4252,12 +4375,13 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                         sl.cost_refusals = 0;
                     }
                 } else {
-                    const int max_q = sl.train_lat_measured ? 16 : 1;
+                    const int max_q = sl.train_lat_measured ? 32 : 1;
                     q_steps = std::min(rem, std::min(fit, max_q));
                     est     = per_step * static_cast<double>(q_steps);
                 }
             } else {
-                q_steps = std::min(rem, 16);
+                /* Unbudgeted / CPU-bounded EXPLICIT path keeps the 4-step bound (Law 2 CPU safety). */
+                q_steps = std::min(rem, 4);
                 est     = sl.est_stage_ms[ML_DAG_TRAIN_QUANTUM] * static_cast<double>(q_steps);
             }
         } else if(check_budget && est > q_hard_ms) {
@@ -4545,7 +4669,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
         }
         const int rem   = sl.train_steps_total - sl.train_steps_done;
         const int cap_s = (max_train_steps > 0) ? max_train_steps : 4;
-        const int chunk = std::min(rem, std::min(cap_s, 4));
+        const int chunk = std::min(rem, std::min(cap_s, 32));
         if(out_dispatched_steps) {*out_dispatched_steps = chunk;}
         if(!sl.active_warm_start && sl.train_steps_done == 0) {
             sl.keep_adam      = false;
@@ -5011,72 +5135,130 @@ bool eval_batch_device(const SchemaModelLease &lease,
     const double pad     = (ood_pad_frac > 0.0) ? ood_pad_frac : 0.0;
     const ExecSpace &ex  = fg_exec_space ? *static_cast<const ExecSpace *>(fg_exec_space) : ExecSpace();
 
-    /* Arbitrary-dimension scratch per query (2 * mw doubles, zero fixed ML_MAX_WIDTH cap!) */
-    Kokkos::View<double*, ExecSpace> d_scratch("ml_schema_eval_scratch",
-                                               static_cast<size_t>(n_queries * 2ULL * mw));
-    double *scr = d_scratch.data();
+    /* Team-parallel GPU/CPU batch inference using per-team on-chip shared memory (<= 32 KB,
+     * covering mw <= 2048 with ZERO HBM scratch allocation, ZERO per-thread local-memory
+     * reservation, and ZERO shared global scratch across streams). For extreme widths mw > 2048,
+     * allocate a compact stream-scoped fallback scratch (n_teams * 2 * mw, never shared across streams). */
+    using TeamPol = Kokkos::TeamPolicy<ExecSpace>;
+    using TeamMem = typename TeamPol::member_type;
+    const uint64_t n_teams = std::min<uint64_t>(n_queries, 2048ULL);
+    const size_t scr_elems = static_cast<size_t>(2ULL * mw);
+    const size_t scr_bytes = scr_elems * sizeof(double);
+    const bool use_shmem   = (kExecIsDevice && scr_bytes <= 32768u);
+    Kokkos::View<double*, ExecSpace> d_fallback_scr;
+    if(!use_shmem) {
+        try {
+            d_fallback_scr = Kokkos::View<double*, ExecSpace>(
+                Kokkos::view_alloc(ex, Kokkos::WithoutInitializing, "ml_schema_eval_fb_scr"),
+                static_cast<size_t>(n_teams * 2ULL * mw));
+        } catch(...) {
+            return false;
+        }
+    }
+    double *fb_scr = use_shmem ? nullptr : d_fallback_scr.data();
     const double *d_par   = lease.d_params;
     const double *d_aux   = lease.d_aux;
     const double *d_lo    = lease.d_lower;
     const double *d_hi    = lease.d_upper;
     const ml_schema::Layer *d_lay = lease.d_layers;
 
-    Kokkos::parallel_for("ml_schema_eval_batch",
-        Kokkos::RangePolicy<ExecSpace>(ex, 0, static_cast<int64_t>(n_queries)),
-        KOKKOS_LAMBDA(const int64_t q) {
-            const double *xin = d_inputs + static_cast<uint64_t>(q) * D_in;
-            double *yout      = d_outputs + static_cast<uint64_t>(q) * D_out;
-            double *buf_a     = scr + static_cast<uint64_t>(q) * 2ULL * mw;
-            double *buf_b     = buf_a + mw;
+    TeamPol epol(ex, static_cast<int>(n_teams), Kokkos::AUTO());
+    if(use_shmem) {epol.set_scratch_size(0, Kokkos::PerTeam(scr_bytes));}
+    auto eval_kernel = KOKKOS_LAMBDA(const TeamMem &team) {
+            const uint64_t lane = static_cast<uint64_t>(team.league_rank());
+            double *buf_a = nullptr;
+            if(use_shmem) {
+                Kokkos::View<double*, typename ExecSpace::scratch_memory_space,
+                             Kokkos::MemoryTraits<Kokkos::Unmanaged>> scr(team.team_scratch(0), scr_elems);
+                buf_a = scr.data();
+            } else {
+                buf_a = fb_scr + lane * 2ULL * mw;
+            }
+            double *buf_b = buf_a + mw;
 
-            bool ok = true;
-            for(uint64_t d = 0; d < D_in; d++) {
-                const double v = xin[d];
-                if(!(v == v) || fabs(v) > 1.0e100) {ok = false; break;}
-                if(d_lo && d_hi) {
-                    const double lo = d_lo[d], hi = d_hi[d];
-                    const double span = (hi > lo) ? (hi - lo) : 1.0;
-                    const double margin = pad * (span > 1.0e-12 ? span : 1.0);
-                    if(v < lo - margin || v > hi + margin) {ok = false; break;}
+            for(uint64_t q = lane; q < n_queries; q += n_teams) {
+                const double *xin = d_inputs + q * D_in;
+                double *yout      = d_outputs + q * D_out;
+
+                int ood_cnt = 0;
+                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, D_in),
+                    [&](const uint64_t d, int &loc_ood) {
+                        const double v = xin[d];
+                        bool d_ok = (v == v) && (fabs(v) <= 1.0e100);
+                        if(d_ok && d_lo && d_hi) {
+                            const double lo = d_lo[d], hi = d_hi[d];
+                            const double span = (hi > lo) ? (hi - lo) : 1.0;
+                            const double margin = pad * (span > 1.0e-12 ? span : 1.0);
+                            if(v < lo - margin || v > hi + margin) {d_ok = false;}
+                        }
+                        if(!d_ok) {loc_ood++;}
+                        buf_a[d] = d_ok ? v : 0.0;
+                    }, ood_cnt);
+                if(ood_cnt > 0) {
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, D_out),
+                        [&](const uint64_t o) { yout[o] = 0.0; });
+                    Kokkos::single(Kokkos::PerTeam(team), [&]() { d_ood_ok[q] = 0u; });
+                    team.team_barrier();
+                    continue;
                 }
-                buf_a[d] = v;
-            }
-            if(!ok) {
-                d_ood_ok[q] = 0u;
-                for(uint64_t o = 0; o < D_out; o++) {yout[o] = 0.0;}
-                return;
-            }
-            for(uint64_t l = 0; l < nl; l++) {
-                const ml_schema::Layer L = d_lay[l];
-                const ml_schema::math::Tile in_tile{0, L.spec.input};
-                if(L.spec.kind == ml_schema::LayerKind::Affine && d_aux) {
-                    ml_schema::math::affine_forward_tile(buf_a, d_aux + L.aux_offset,
-                                                         d_aux + L.aux_offset + L.spec.input,
-                                                         buf_b, in_tile);
-                } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
-                    ml_schema::math::fourier_forward_tile(buf_a, L.spec.input, buf_b,
-                                                          ml_schema::math::Tile{0, L.spec.output});
-                } else {
-                    const double *W = d_par + L.parameter_offset;
-                    const double *b = W + L.spec.output * L.spec.input;
-                    for(uint64_t o = 0; o < L.spec.output; o++) {
-                        double z = b[o];
-                        ml_schema::math::dense_forward_partial(W + o * L.spec.input, buf_a, in_tile, z);
-                        const auto act = ml_schema::math::activation_d012(L.spec.activation, z);
-                        buf_b[o] = (L.spec.kind == ml_schema::LayerKind::Residual)
-                                 ? ml_schema::math::dense_finalize(act, buf_a[o])
-                                 : ml_schema::math::dense_finalize(act);
+                team.team_barrier();
+
+                double *cur = buf_a;
+                double *nxt = buf_b;
+                for(uint64_t l = 0; l < nl; l++) {
+                    const ml_schema::Layer L = d_lay[l];
+                    const ml_schema::math::Tile in_tile{0ULL, L.spec.input};
+                    if(L.spec.kind == ml_schema::LayerKind::Affine && d_aux) {
+                        const double *mean = d_aux + L.aux_offset;
+                        const double *inv  = mean + L.spec.input;
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.input),
+                            [&](const uint64_t i) {
+                                nxt[i] = ml_schema::math::affine_d012(cur[i], mean[i], inv[i]).value;
+                            });
+                    } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
+                            [&](const uint64_t o) {
+                                const auto ff = ml_schema::math::fourier_feature(o, L.spec.input);
+                                nxt[o] = ff.identity ? cur[ff.input]
+                                                     : ml_schema::math::fourier_d012(cur[ff.input], ff.frequency, ff.cosine).value;
+                            });
+                    } else {
+                        const double *W = d_par + L.parameter_offset;
+                        const double *b = W + L.spec.output * L.spec.input;
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
+                            [&](const uint64_t o) {
+                                double z = b[o];
+                                ml_schema::math::dense_forward_partial(W + o * L.spec.input, cur, in_tile, z);
+                                const auto act = ml_schema::math::activation_d012(L.spec.activation, z);
+                                nxt[o] = (L.spec.kind == ml_schema::LayerKind::Residual)
+                                       ? ml_schema::math::dense_finalize(act, cur[o])
+                                       : ml_schema::math::dense_finalize(act);
+                            });
                     }
+                    team.team_barrier();
+                    double *tmp = cur; cur = nxt; nxt = tmp;
                 }
-                double *tmp = buf_a; buf_a = buf_b; buf_b = tmp;
+
+                int bad_out = 0;
+                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, D_out),
+                    [&](const uint64_t o, int &loc_bad) {
+                        const double v = cur[o];
+                        if(!(v == v) || fabs(v) > 1.0e100) {loc_bad++;}
+                    }, bad_out);
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, D_out),
+                    [&](const uint64_t o) { yout[o] = (bad_out == 0) ? cur[o] : 0.0; });
+                Kokkos::single(Kokkos::PerTeam(team), [&]() { d_ood_ok[q] = (bad_out == 0) ? 1u : 0u; });
+                team.team_barrier();
             }
-            for(uint64_t o = 0; o < D_out; o++) {
-                const double v = buf_a[o];
-                if(!(v == v) || fabs(v) > 1.0e100) {ok = false;}
-                yout[o] = ok ? v : 0.0;
-            }
-            d_ood_ok[q] = ok ? 1u : 0u;
-        });
+        };
+    if(kExecIsDevice) {
+        const int vmax = std::max(1, epol.team_size_max(eval_kernel, Kokkos::ParallelForTag()));
+        const int want = (mw <= 64ULL) ? 64 : 128;
+        epol = TeamPol(ex, static_cast<int>(n_teams), std::min(want, vmax));
+        if(use_shmem) {epol.set_scratch_size(0, Kokkos::PerTeam(scr_bytes));}
+    }
+    Kokkos::parallel_for("ml_schema_eval_batch", epol, eval_kernel);
+    if(!use_shmem && kExecIsDevice) {ex.fence("ml_schema_eval_fb_scr");}
     return true;
 }
 
@@ -5433,15 +5615,16 @@ void get_stats(SchemaEngineStats &out) {out = g_stats;}
 void print_summary_rank0(MPI_Comm comm)
 {
     if(g_ops.empty()) {return;}
-    long long loc[14] = {
+    long long loc[16] = {
         g_stats.arena_deferred, g_stats.retire_table_defers, g_stats.stage_drops,
         g_stats.send_drops, g_stats.digest_mismatch, g_stats.strata_uncert_gt_n,
         g_stats.freeze_passes_run, g_stats.freeze_attempts_ok, g_stats.freeze_attempts_fail,
-        g_stats.train_steps_done, g_stats.pub_committed, g_stats.split_tick_advances,
+        g_stats.train_steps_done, g_stats.val_attempts_pass, g_stats.val_attempts_fail,
+        g_stats.pub_committed, g_stats.split_tick_advances,
         g_stats.remote_rows_ingested, g_stats.context_mismatch_drops
     };
-    long long glob[14] = {0};
-    MPI_Reduce(loc, glob, 14, MPI_LONG_LONG, MPI_SUM, 0, comm);
+    long long glob[16] = {0};
+    MPI_Reduce(loc, glob, 16, MPI_LONG_LONG, MPI_SUM, 0, comm);
     int rank = 0;
     MPI_Comm_rank(comm, &rank);
     if(rank == 0) {
@@ -5449,11 +5632,11 @@ void print_summary_rank0(MPI_Comm comm)
             "ML_ENGINE_SCHEMA summary: shape_ladder_level=%d host_pinned_ranks=%d "
             "arena_deferred=%lld retire_table_defers=%lld stage_drops=%lld send_drops=%lld "
             "digest_mismatch=%lld strata_uncert_gt_n=%lld holdout_mode=%u "
-            "freeze(passes=%lld ok=%lld fail=%lld) train_steps=%lld pub_committed=%lld split_adv=%lld "
-            "remote_rows=%lld ctx_drops=%lld\n",
+            "freeze(passes=%lld ok=%lld fail=%lld) train_steps=%lld val(ok=%lld fail=%lld) "
+            "pub_committed=%lld split_adv=%lld remote_rows=%lld ctx_drops=%lld\n",
             g_stats.shape_ladder_level, g_stats.host_pinned_ranks,
             glob[0], glob[1], glob[2], glob[3], glob[4], glob[5], g_stats.holdout_mode,
-            glob[6], glob[7], glob[8], glob[9], glob[10], glob[11], glob[12], glob[13]);
+            glob[6], glob[7], glob[8], glob[9], glob[10], glob[11], glob[12], glob[13], glob[14], glob[15]);
         std::fflush(stdout);
     }
 }

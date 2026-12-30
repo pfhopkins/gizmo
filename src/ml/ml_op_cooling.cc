@@ -1060,7 +1060,141 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
             if(!is_shadow) {pub_flag = 0;}
             return -1;
         }
-        const uint16_t mask16 = static_cast<uint16_t>(cert_mask & 0xFFFFu);
+        uint16_t mask16 = static_cast<uint16_t>(cert_mask & 0xFFFFu);
+        /* Enforce aux relative-error (<= 0.08) and joint energy-residual (<= 0.03, n_joint >= 4)
+         * checks on strictly lineage-disjoint held-out rows whenever aux or coupled energy
+         * reservoirs are present, matching cool_poll_certify_slot_impl()'s full holdout criteria. */
+        if(mask16 != 0u && (as.val_n_aux > 0 || as.box.has_eres_bound != 0)) {
+            ml_schema_dag::SchemaModelLease sl_chk{};
+            const bool leased = ml_schema_dag::acquire_lease(as.schema_op_id, as.schema_slot_id, sl_chk);
+            int chk_ok = leased ? 1 : 0;
+            const int n_aux_chk = (as.val_n_aux > 0 && as.val_n_aux <= (int)as.pending_aux_descs.size())
+                                ? as.val_n_aux : 0;
+            const size_t d_in_c  = leased ? static_cast<size_t>(sl_chk.shape.spec.input)  : 0u;
+            const size_t d_out_c = leased ? static_cast<size_t>(sl_chk.shape.spec.output) : 0u;
+            const size_t n_q = (leased && d_in_c > 0u) ? (as.val_recs.size() / d_in_c) : 0u;
+            std::vector<double> aux_st_rse((size_t)std::max(1, n_aux_chk) * ML_COOL_STRATA_N, 0.0);
+            std::vector<long long> aux_st_nr((size_t)std::max(1, n_aux_chk) * ML_COOL_STRATA_N, 0LL);
+            std::vector<double> aux_tot_rse((size_t)std::max(1, n_aux_chk), 0.0);
+            std::vector<long long> aux_tot_nr((size_t)std::max(1, n_aux_chk), 0LL);
+            std::vector<long long> aux_tot_nv((size_t)std::max(1, n_aux_chk), 0LL);
+            double st_jmax_loc[ML_COOL_STRATA_N] = {0.0};
+            long long st_jnv_loc[ML_COOL_STRATA_N] = {0LL};
+            long long n_jva_loc = 0LL, n_eval_loc = 0LL;
+            if(leased && n_q > 0u) {
+                std::vector<double> h_out(n_q * d_out_c, 0.0);
+                std::vector<uint8_t> h_ood(n_q, 0u);
+                if(!cool_eval_schema_host(sl_chk, as.val_recs.data(), h_out.data(), h_ood.data(),
+                                          static_cast<uint64_t>(n_q), 0.25)) {
+                    chk_ok = 0;
+                } else {
+                    const bool chk_j = (as.box.has_eres_bound != 0 && as.val_eres_recs.size() == n_q * 7u);
+                    const bool chk_a = (n_aux_chk > 0 && as.val_aux_raw.size() == n_q * 3u * (size_t)n_aux_chk);
+                    for(size_t q = 0; q < n_q; q++) {
+                        if(h_ood[q] == 0u) {continue;}
+                        n_eval_loc++;
+                        const double *xin_q = &as.val_recs[q * d_in_c];
+                        const double *yo_q  = &h_out[q * d_out_c];
+                        const int sb = cool_strata_bin(xin_q[0], xin_q[1]);
+                        double eres_pred_sum = 0.0;
+                        if(chk_a) {
+                            const double *ar = &as.val_aux_raw[q * 3u * (size_t)n_aux_chk];
+                            for(int a = 0; a < n_aux_chk; a++) {
+                                if(ar[2 * n_aux_chk + a] < 0.5) {continue;}
+                                aux_tot_nv[(size_t)a] += 1LL;
+                                const auto &gd = as.pending_aux_descs[(size_t)a];
+                                const double v0 = ar[a], v1_t = ar[n_aux_chk + a];
+                                const double v1_raw = cool_decode_aux_nn(gd, v0, yo_q[ML_COOL_OUT_DIM + a]);
+                                const double v1_p   = std::max(gd.lo_bound, std::min(gd.hi_bound, v1_raw));
+                                if(gd.is_energy_res) {eres_pred_sum += v1_p;}
+                                const double rel_floor = 1.0e-6 * std::max(1.0e-12, gd.scale);
+                                if(fabs(v1_t) > rel_floor) {
+                                    const double re = (v1_p - v1_t) / fabs(v1_t);
+                                    const double re2 = std::isfinite(re) ? (re * re) : 100.0;
+                                    aux_st_rse[(size_t)a * ML_COOL_STRATA_N + (size_t)sb] += re2;
+                                    aux_st_nr[(size_t)a * ML_COOL_STRATA_N + (size_t)sb]  += 1LL;
+                                    aux_tot_rse[(size_t)a] += re2;
+                                    aux_tot_nr[(size_t)a]  += 1LL;
+                                }
+                            }
+                        }
+                        if(chk_j) {
+                            const double *er = &as.val_eres_recs[q * 7u];
+                            const double m_q = er[0], u0_q = er[1], duh_q = er[2], u1_true = er[3];
+                            const double ep_pre = er[4], ep_post = er[5];
+                            const double dxi_p = cool_decode_dxi(yo_q[0], as.box);
+                            if(m_q > 0.0 && std::isfinite(dxi_p)) {
+                                const double u_post_q = std::max(as.box.u_min, u0_q + duh_q);
+                                const double u1_pred  = cool_xi_to_u(cool_u_to_xi(u_post_q, as.box.u_min) + dxi_p, as.box.u_min);
+                                const double dE_pred  = m_q * (u1_pred - u0_q - duh_q) + (eres_pred_sum - ep_pre);
+                                const double dE_true  = m_q * (u1_true - u0_q - duh_q) + (ep_post - ep_pre);
+                                const double E_scale  = m_q * (u0_q + u1_true) + fabs(ep_pre) + fabs(ep_post);
+                                if(E_scale > 1.0e-30) {
+                                    const double jrel = fabs(dE_pred - dE_true) / E_scale;
+                                    if(!std::isfinite(jrel)) {chk_ok = 0; break;}
+                                    if(jrel > st_jmax_loc[sb]) {st_jmax_loc[sb] = jrel;}
+                                    st_jnv_loc[sb]++;
+                                    n_jva_loc++;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if(leased) {(void)ml_schema_dag::release_lease(sl_chk, nullptr);}
+            int chk_all = 0;
+            MPI_Allreduce(&chk_ok, &chk_all, 1, MPI_INT, MPI_LAND, comm);
+            if(!chk_all) {
+                mask16 = 0u;
+            } else {
+                uint16_t extra_mask = 0xFFFFu;
+                long long n_eval_all = 0LL;
+                MPI_Allreduce(&n_eval_loc, &n_eval_all, 1, MPI_LONG_LONG, MPI_SUM, comm);
+                if(n_eval_all < 1LL) {
+                    extra_mask = 0u;
+                } else if(n_aux_chk > 0) {
+                    std::vector<double> g_st_rse(aux_st_rse.size(), 0.0), g_tot_rse(aux_tot_rse.size(), 0.0);
+                    std::vector<long long> g_st_nr(aux_st_nr.size(), 0LL), g_tot_nr(aux_tot_nr.size(), 0LL);
+                    std::vector<long long> g_tot_nv(aux_tot_nv.size(), 0LL);
+                    MPI_Allreduce(aux_st_rse.data(), g_st_rse.data(), (int)aux_st_rse.size(), MPI_DOUBLE, MPI_SUM, comm);
+                    MPI_Allreduce(aux_st_nr.data(),  g_st_nr.data(),  (int)aux_st_nr.size(),  MPI_LONG_LONG, MPI_SUM, comm);
+                    MPI_Allreduce(aux_tot_rse.data(), g_tot_rse.data(), (int)aux_tot_rse.size(), MPI_DOUBLE, MPI_SUM, comm);
+                    MPI_Allreduce(aux_tot_nr.data(),  g_tot_nr.data(),  (int)aux_tot_nr.size(),  MPI_LONG_LONG, MPI_SUM, comm);
+                    MPI_Allreduce(aux_tot_nv.data(),  g_tot_nv.data(),  (int)aux_tot_nv.size(),  MPI_LONG_LONG, MPI_SUM, comm);
+                    for(int a = 0; a < n_aux_chk; a++) {
+                        const double grr = (g_tot_nr[(size_t)a] > 0) ? sqrt(g_tot_rse[(size_t)a] / (double)g_tot_nr[(size_t)a]) : 0.0;
+                        const bool gpass = (g_tot_nv[(size_t)a] >= 1LL) && std::isfinite(grr) && grr <= 0.08;
+                        for(int sb = 0; sb < ML_COOL_STRATA_N; sb++) {
+                            const size_t idx = (size_t)a * ML_COOL_STRATA_N + (size_t)sb;
+                            if(g_st_nr[idx] >= 2) {
+                                const double srr = sqrt(g_st_rse[idx] / (double)g_st_nr[idx]);
+                                if(!std::isfinite(srr) || srr > 0.08) {extra_mask &= (uint16_t)~(1u << sb);}
+                            } else if(!gpass) {
+                                extra_mask &= (uint16_t)~(1u << sb);
+                            }
+                        }
+                    }
+                }
+                if(as.box.has_eres_bound != 0) {
+                    double st_jmax_g[ML_COOL_STRATA_N] = {0.0};
+                    long long st_jnv_g[ML_COOL_STRATA_N] = {0LL};
+                    long long n_jva_g = 0LL;
+                    MPI_Allreduce(st_jmax_loc, st_jmax_g, ML_COOL_STRATA_N, MPI_DOUBLE, MPI_MAX, comm);
+                    MPI_Allreduce(st_jnv_loc,  st_jnv_g,  ML_COOL_STRATA_N, MPI_LONG_LONG, MPI_SUM, comm);
+                    MPI_Allreduce(&n_jva_loc,  &n_jva_g,  1, MPI_LONG_LONG, MPI_SUM, comm);
+                    if(n_jva_g < 4) {
+                        extra_mask = 0u;
+                    } else {
+                        for(int sb = 0; sb < ML_COOL_STRATA_N; sb++) {
+                            if(st_jnv_g[sb] > 0 && (!std::isfinite(st_jmax_g[sb]) || st_jmax_g[sb] > 0.03)) {
+                                extra_mask &= (uint16_t)~(1u << sb);
+                            }
+                        }
+                    }
+                }
+                mask16 &= extra_mask;
+            }
+        }
         if(mask16 == 0u) {
             cool_cancel_async_slot(slot_id);
             if(!is_shadow) {pub_flag = 0;}
@@ -1090,6 +1224,9 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
         as.is_schema              = 0;
         as.req_tok                = 0LL;
         as.val_n_aux              = 0;
+        as.val_recs.clear();
+        as.val_aux_raw.clear();
+        as.val_eres_recs.clear();
         as.pending_aux_active     = 0;
         as.pending_aux_has_chimes = 0;
         return 1;
@@ -2214,6 +2351,9 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
 
     std::vector<double> loc_vals;
     std::vector<ml_schema_dag::SampleRowMeta> loc_meta;
+    std::vector<double> hold_aux_in, hold_aux_raw, hold_eres_recs;
+    const bool capture_extra_hold = (n_aux > 0 || box.has_eres_bound != 0);
+    size_t n_extra_hold = 0u;
     int pack_loc = 1;
     try {
         loc_vals.reserve(g_cool_ctx.live_cap_samples.size() * static_cast<size_t>(stride));
@@ -2280,6 +2420,48 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
             row[(size_t)(d_in + 2)] = dlhi / box.y_scale[2];
             row[(size_t)(d_in + d_out)] = 1.0; /* canonical weight column */
 
+            /* Hold out 1/8 of lineages strictly disjoint from training for aux relative-error
+             * and joint energy-residual verification when aux or coupled energy reservoirs exist. */
+            const bool is_extra_hold_lin = capture_extra_hold &&
+                (((r.lineage_id * 0x9E3779B97F4A7C15ULL) >> 61) == 0ULL);
+            if(is_extra_hold_lin) {
+                if(n_extra_hold < 128u) {
+                    hold_aux_in.insert(hold_aux_in.end(), row.begin(), row.begin() + static_cast<ptrdiff_t>(d_in));
+                    double ep_pre = 0.0, ep_post = 0.0;
+                    if(n_aux > 0) {
+                        const size_t base = hold_aux_raw.size();
+                        hold_aux_raw.resize(base + 3u * (size_t)n_aux, 0.0);
+                        for(int a = 0; a < n_aux; a++) {
+                            const int ji = g2l[(size_t)a];
+                            if(ji >= 0 && (size_t)ji < r.aux_pre.size() && (size_t)ji < r.aux_post.size()) {
+                                const size_t j = (size_t)ji;
+                                const bool has_v = (j < r.aux_valid.size()) ? (r.aux_valid[j] != 0u) : true;
+                                if(has_v && std::isfinite(r.aux_pre[j]) && std::isfinite(r.aux_post[j])) {
+                                    hold_aux_raw[base + (size_t)a]               = r.aux_pre[j];
+                                    hold_aux_raw[base + (size_t)(n_aux + a)]     = r.aux_post[j];
+                                    hold_aux_raw[base + (size_t)(2 * n_aux + a)] = 1.0;
+                                    if(glob_aux[(size_t)a].is_energy_res) {
+                                        ep_pre  += r.aux_pre[j];
+                                        ep_post += r.aux_post[j];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if(box.has_eres_bound != 0) {
+                        hold_eres_recs.push_back(r.mass);
+                        hold_eres_recs.push_back(r.u0);
+                        hold_eres_recs.push_back(r.duh);
+                        hold_eres_recs.push_back(r.u1);
+                        hold_eres_recs.push_back(ep_pre);
+                        hold_eres_recs.push_back(ep_post);
+                        hold_eres_recs.push_back(0.0);
+                    }
+                    n_extra_hold++;
+                }
+                continue; /* strictly disjoint from training/schema pool */
+            }
+
             loc_vals.insert(loc_vals.end(), row.begin(), row.end());
             ml_schema_dag::SampleRowMeta meta{};
             const uint64_t seq = g_cool_ctx.schema_obs_seq++;
@@ -2342,6 +2524,59 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     }
     if(frame_hash == 0ULL) {frame_hash = 1ULL;}
     ml_schema_dag::set_slot_encoding_context(g_cool_ctx.schema_op_id, target_schema_slot, frame_hash);
+    /* Configure per-stratum decoded physical validation gates matching or tightening
+     * cool_poll_certify_slot_impl() (per-stratum decoded dxi/dNe/dlogHI RMS, |mean bias|, max |err|,
+     * energy-input regression slope_ok, target-RMS scaling, and baseline Ne level; aux & padded
+     * outputs preserve the rmse_tol/0.5*rmse_tol/0.35 schema gate, and aux relative-error plus
+     * joint energy-residual checks execute in cool_poll_certify_slot_impl() on held-out lineages). */
+    {
+        const size_t n_out = static_cast<size_t>(d_out);
+        ml_schema_dag::OutputGateSpec def_g{};
+        def_g.scale    = 1.0;
+        def_g.tol_rms  = rmse_tol;
+        def_g.tol_bias = 0.50 * rmse_tol;
+        def_g.tol_max  = 0.35;
+        std::vector<ml_schema_dag::OutputGateSpec> ogates(n_out, def_g);
+        if(n_out >= 1u) {
+            /* Output 0: exact decoded dxi = cool_decode_dxi(y0, box) + energy-input slope_ok */
+            ogates[0].scale         = (box.y_scale[0] > 0.0) ? box.y_scale[0] : 1.0;
+            ogates[0].asinh_s       = (box.dxi_asinh_scale > 0.0) ? box.dxi_asinh_scale : 0.0;
+            ogates[0].tol_rms       = rmse_tol;
+            ogates[0].tol_rms_r     = 0.25;
+            ogates[0].tol_rms_f     = 0.0025;
+            ogates[0].tol_bias      = 0.003;
+            ogates[0].tol_bias_r    = 0.05;
+            ogates[0].tol_bias_f    = 0.0005;
+            ogates[0].tol_max       = 0.35;
+            ogates[0].slope_in_col  = 1; /* x_norm_xi */
+            ogates[0].tol_slope     = 0.004;
+            ogates[0].slope_min_var = 1.0e-4;
+        }
+        if(n_out >= 2u) {
+            /* Output 1: exact physical dNe with per-stratum rms_dne & mean |ne0| baseline */
+            ogates[1].scale         = (box.y_scale[1] > 0.0) ? box.y_scale[1] : 1.0;
+            ogates[1].tol_rms       = 0.015;
+            ogates[1].tol_rms_r     = 0.25;
+            ogates[1].tol_rms_f     = 0.001;
+            ogates[1].tol_bias      = 0.0015;
+            ogates[1].tol_bias_r    = 0.05;
+            ogates[1].tol_bias_f    = 0.0003;
+            ogates[1].tol_max       = 0.15;
+            ogates[1].level_in_col  = 4; /* xraw[4] = ne0 */
+            ogates[1].level_in_half = box.half[4];
+            ogates[1].level_in_mid  = box.mid[4];
+            ogates[1].level_min     = 1.0e-4;
+        }
+        if(n_out >= 3u) {
+            /* Output 2: exact physical dlogHI */
+            ogates[2].scale    = (box.y_scale[2] > 0.0) ? box.y_scale[2] : 1.0;
+            ogates[2].tol_rms  = 0.080;
+            ogates[2].tol_bias = 0.020;
+            ogates[2].tol_max  = 0.35;
+        }
+        ml_schema_dag::set_slot_output_gates(g_cool_ctx.schema_op_id, target_schema_slot,
+                                             ogates.data(), n_out);
+    }
 
     if(!loc_meta.empty()) {
         (void)ml_schema_dag::submit_samples(g_cool_ctx.schema_op_id, target_schema_slot,
@@ -2382,6 +2617,9 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     as.rmse_tol               = rmse_tol;
     as.box                    = box;
     as.val_n_aux              = n_aux;
+    as.val_recs.swap(hold_aux_in);
+    as.val_aux_raw.swap(hold_aux_raw);
+    as.val_eres_recs.swap(hold_eres_recs);
     as.pending_aux_active     = (n_aux > 0) ? 1 : 0;
     as.pending_aux_has_chimes = 0;
     for(const auto &d : glob_aux) {if(d.is_chimes) {as.pending_aux_has_chimes = 1; break;}}

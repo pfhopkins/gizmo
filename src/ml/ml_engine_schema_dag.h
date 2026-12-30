@@ -318,8 +318,37 @@ struct SchemaDispatchCandidate {
     double est_ms       = 0.0;
 };
 
+/* Per-output physical validation gate descriptor for strata_comp_gate:
+ *   - Decodes pred & tgt via (asinh_s > 0) ? asinh_s * sinh(clamp(v*scale,-8,8)) : v*scale
+ *   - Computes per-stratum physical RMS, |mean bias|, max |err|, target RMS (c_tgt_rms),
+ *     and optional baseline input-level mean (mean_lvl when level_in_col >= 0, else 1.0)
+ *   - Checks c_rms <= eff_rms, c_bias <= eff_bias, and (tol_max <= 0 || c_max <= tol_max),
+ *     where eff_rms  = (tol_rms_r  > 0) ? min(tol_rms,  tol_rms_r *c_tgt_rms + tol_rms_f *mean_lvl) : tol_rms
+ *           eff_bias = (tol_bias_r > 0) ? min(tol_bias, tol_bias_r*c_tgt_rms + tol_bias_f*mean_lvl) : tol_bias */
+struct OutputGateSpec {
+    double  scale          = 1.0;
+    double  asinh_s        = 0.0;
+    double  tol_rms        = 0.0;
+    double  tol_rms_r      = 0.0;
+    double  tol_rms_f      = 0.0;
+    double  tol_bias       = 0.0;
+    double  tol_bias_r     = 0.0;
+    double  tol_bias_f     = 0.0;
+    double  tol_max        = 0.0;
+    int32_t level_in_col   = -1;
+    double  level_in_half  = 0.0;
+    double  level_in_mid   = 0.0;
+    double  level_min      = 1.0e-4;
+    int32_t slope_in_col   = -1;
+    double  tol_slope      = 0.0;
+    double  slope_min_var  = 1.0e-4;
+};
+
 /* ---- ONE-DAG Integration Hooks (called from ml_engine.cc's DAG scheduler) ---- */
 void set_slot_encoding_context(int op_id, int slot_id, uint64_t context_hash);
+void set_slot_output_gates(int op_id, int slot_id,
+                           const OutputGateSpec *gates,
+                           size_t n_out);
 bool trigger_freeze_attempt(int op_id, int slot_id, int total_train_steps,
                             uint64_t topology_epoch, bool warm_start,
                             uint64_t custom_req_tok = 0ULL);
