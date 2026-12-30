@@ -1924,6 +1924,10 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
     /* Deterministic GPU Xavier initialization on cold start (zero host init loop!) */
     if(sl.work_adam_step == 0 && !sl.keep_adam) {
         const uint64_t seed_base = 0x9E3779B97F4A7C15ULL ^ sv.hash ^ static_cast<uint64_t>(sl.gslot + 1);
+        uint64_t last_param_l = nl;
+        for(uint64_t l = 0; l < nl; l++) {
+            if(sv.layers.data[l].parameters > 0) {last_param_l = l;}
+        }
         Kokkos::parallel_for("ml_tr_xavier",
             Kokkos::RangePolicy<ExecSpace>(bg_exec, 0, static_cast<int64_t>(n_params)),
             KOKKOS_LAMBDA(const int64_t pi) {
@@ -1935,10 +1939,11 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                     if(p >= L.parameter_offset && p < L.parameter_offset + L.parameters) {
                         const uint64_t rel = p - L.parameter_offset;
                         const uint64_t n_w = L.spec.output * L.spec.input;
-                        /* Zero-initialize the final linear output layer (exact residual-identity
-                         * starting point): prevents initial random spikes from saturating Huber /
-                         * grad_clip and keeps unused zero-padded outputs gradient-free. */
-                        const bool zero_out_head = (l + 1ULL == nl) &&
+                        /* Zero-initialize the last parameterized linear output layer (exact
+                         * residual-identity start, safe even for Affine-tailed schemas): prevents
+                         * initial random spikes from saturating Huber / grad_clip and keeps
+                         * unused zero-padded outputs gradient-free. */
+                        const bool zero_out_head = (l == last_param_l) &&
                                                    (L.spec.activation == ml_schema::Activation::Linear);
                         if(rel < n_w && !zero_out_head) {
                             uint64_t x = seed_base + (p + 1ULL) * 0xBF58476D1CE4E5B9ULL;
@@ -2179,9 +2184,11 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
             });
 
         /* 4. GPU Optimizer step (Adam / Momentum / RMSprop) with cosine LR annealing over
-         *    train_steps_total (lr -> 0.02 * lr) — commits ONLY if finite! */
+         *    train_steps_total (lr -> 0.02 * lr, hitting exact endpoint on final step) — commits ONLY if finite! */
         const int tot_s = std::max(1, sl.train_steps_total);
-        const double prog = std::min(1.0, static_cast<double>(sl.train_steps_done + step) / static_cast<double>(tot_s));
+        const double prog = (tot_s > 1)
+                          ? std::min(1.0, static_cast<double>(sl.train_steps_done + step) / static_cast<double>(tot_s - 1))
+                          : 1.0;
         const double lr_step = (tot_s > 1)
                              ? (lr * (0.02 + 0.98 * 0.5 * (1.0 + std::cos(3.14159265358979323846 * prog))))
                              : lr;
@@ -4255,7 +4262,7 @@ bool trigger_freeze_attempt(int op_id, int slot_id, int total_train_steps,
     sl.freeze_sub         = FreezeSubstate::Begin;
     sl.active_request_tok = tok;
     sl.active_topology_ep = topology_epoch;
-    sl.active_warm_start  = warm_start;
+    sl.active_warm_start        = warm_start;
     sl.train_steps_total        = std::max(1, total_train_steps);
     sl.train_steps_done         = 0;
     sl.freeze_wait_remote_polls = 0;
@@ -4626,7 +4633,7 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                         sl.cost_refusals = 0;
                     }
                 } else {
-                    const int max_q = sl.train_lat_measured ? 32 : 1;
+                    const int max_q = sl.train_lat_measured ? 8 : 1;
                     q_steps = std::min(rem, std::min(fit, max_q));
                     est     = per_step * static_cast<double>(q_steps);
                 }
@@ -4761,7 +4768,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
     if(sl.dag_stage == ML_DAG_FREEZE) {
         if(sl.freeze_sub == FreezeSubstate::Begin) {
             /* On multi-rank runs, give rotating remote cohort credits/replies a bounded non-blocking
-             * progress window before sealing until reserved reaches target or 16 polls elapse. */
+             * progress window before sealing until reserved reaches target or 4 polls elapse. */
             if(g_n_ranks > 1 && !sync_now &&
                (sl.recv_pool[0].in_use || sl.recv_pool[1].in_use ||
                 sl.stage[sl.fill_idx].reserved < op.agreed_n_global_target) &&
