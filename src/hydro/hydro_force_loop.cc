@@ -1509,7 +1509,7 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
     && !defined(HYDRO_EXPLICIT_SWEPT_VOLUME) \
     && !defined(HYDRO_EXACT_FACE_CLOSURE) \
     && !(defined(RADTRANSFER) && defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)) \
-    && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 6)) \
+    && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION == 6) || (HYDRO_FIX_MESH_MOTION == 8))) \
     && !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
 #define HYDRO_CORRIDOR_COMPACT_PRE_HYDRO_REFRESH
 struct pre_hydro_force_ghost_payload {

@@ -149,6 +149,20 @@ struct GasGraddata_in_
 };
 
 
+#ifdef HYDRO_QUADRATIC_VELOCITY_GRADIENT
+/* Kernel-weighted quadratic least-squares fit of the velocity around cell i over its own kernel neighbours:
+   v_j - v_i = g.x + (1/2) x.H.x with x = (x_j - x_i)/(h_i/2). The unknowns are the NUMDIMS first derivatives and the
+   NUMDIMS(NUMDIMS+1)/2 second derivatives; only the first derivatives are kept. A holds the upper triangle of the
+   symmetric normal matrix sum_j W_ij phi phi^T (geometry only), b the right-hand sides sum_j W_ij phi (v_j - v_i). */
+#define QUADGRAD_NQ (NUMDIMS + (NUMDIMS * (NUMDIMS + 1)) / 2)
+#define QUADGRAD_NA ((QUADGRAD_NQ * (QUADGRAD_NQ + 1)) / 2)
+struct quadratic_gradient_sums
+{
+    MyDouble A[QUADGRAD_NA];
+    MyDouble b[3][QUADGRAD_NQ];
+};
+#endif
+
 /* output struct: data accumulated across neighbor pairs */
 struct GasGraddata_out_
 {
@@ -170,8 +184,11 @@ struct GasGraddata_out_
     MyDouble dm1[3][3];
     MyDouble dm2[6][3];
 #endif
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6)
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==6)||(HYDRO_FIX_MESH_MOTION==8))
     Vec3<MyFloat> GlassAcc;
+#endif
+#ifdef HYDRO_QUADRATIC_VELOCITY_GRADIENT
+    struct quadratic_gradient_sums QuadGrad;
 #endif
 #ifdef HYDRO_SPH
     MyFloat alpha_limiter;
@@ -379,6 +396,57 @@ double gradient_pair_weight(const struct kernel_GasGrad *kernel, int sph_gradien
     if(sph_gradients_flag_i && kernel->r > 0) {wk_for_grad = -kernel->dwk_i/kernel->r * mass_j;}
     return wk_for_grad;
 }
+
+#ifdef HYDRO_QUADRATIC_VELOCITY_GRADIENT
+/* one neighbour's contribution to the quadratic fit of cell i (called for r < h_i only). dv = v_j - v_i, kernel->dp = x_i - x_j */
+KOKKOS_INLINE_FUNCTION
+void quadratic_gradient_pair_accumulate(struct quadratic_gradient_sums &S, const struct kernel_GasGrad *kernel, const Vec3<MyDouble> &dv)
+{
+    const double hs_inv = 2.0 / kernel->h_i;
+    double phi[QUADGRAD_NQ];
+    int n = 0;
+    for(int a = 0; a < NUMDIMS; a++) {phi[n++] = -kernel->dp[a] * hs_inv;}
+    for(int a = 0; a < NUMDIMS; a++) {for(int e = a; e < NUMDIMS; e++) {phi[n++] = ((a == e) ? 0.5 : 1.0) * phi[a] * phi[e];}}
+    int m = 0;
+    for(int a = 0; a < QUADGRAD_NQ; a++)
+    {
+        const double w_phi = kernel->wk_i * phi[a];
+        for(int e = a; e < QUADGRAD_NQ; e++) {S.A[m++] += w_phi * phi[e];}
+        for(int c = 0; c < 3; c++) {S.b[c][a] += w_phi * dv[c];}
+    }
+}
+
+/* solve the normal equations of the quadratic fit (Jacobi-scaled Cholesky) and return the first derivatives, grad[c][k] = d v_c / d x_k.
+   Returns 0 and leaves grad untouched if the stencil cannot support the fit (too few or degenerate neighbours): the caller then keeps
+   the standard matrix gradient. */
+#define QUADGRAD_MIN_PIVOT 1.0e-6
+KOKKOS_INLINE_FUNCTION
+int quadratic_gradient_solve(const struct quadratic_gradient_sums &S, double h_i, double grad[3][3])
+{
+    double M[QUADGRAD_NQ][QUADGRAD_NQ], d[QUADGRAD_NQ], y[QUADGRAD_NQ], sol[3][NUMDIMS];
+    int m = 0;
+    for(int a = 0; a < QUADGRAD_NQ; a++) {for(int e = a; e < QUADGRAD_NQ; e++) {M[a][e] = M[e][a] = S.A[m++];}}
+    for(int a = 0; a < QUADGRAD_NQ; a++) {if(!(M[a][a] > 0)) {return 0;} d[a] = 1.0 / sqrt(M[a][a]);}
+    for(int a = 0; a < QUADGRAD_NQ; a++) {for(int e = 0; e < QUADGRAD_NQ; e++) {M[a][e] *= d[a] * d[e];}}
+    for(int a = 0; a < QUADGRAD_NQ; a++)
+    {
+        for(int e = 0; e <= a; e++)
+        {
+            double s = M[a][e];
+            for(int k = 0; k < e; k++) {s -= M[a][k] * M[e][k];}
+            if(e == a) {if(!(s > QUADGRAD_MIN_PIVOT)) {return 0;} M[a][a] = sqrt(s);} else {M[a][e] = s / M[e][e];}
+        }
+    }
+    for(int c = 0; c < 3; c++)
+    {
+        for(int a = 0; a < QUADGRAD_NQ; a++) {double s = d[a] * S.b[c][a]; for(int k = 0; k < a; k++) {s -= M[a][k] * y[k];} y[a] = s / M[a][a];}
+        for(int a = QUADGRAD_NQ - 1; a >= 0; a--) {double s = y[a]; for(int k = a + 1; k < QUADGRAD_NQ; k++) {s -= M[k][a] * y[k];} y[a] = s / M[a][a];}
+        for(int k = 0; k < NUMDIMS; k++) {sol[c][k] = y[k] * d[k] * (2.0 / h_i); if(!isfinite(sol[c][k])) {return 0;}}
+    }
+    for(int c = 0; c < 3; c++) {for(int k = 0; k < 3; k++) {grad[c][k] = (k < NUMDIMS) ? sol[c][k] : 0.0;}}
+    return 1;
+}
+#endif
 
 /* Pair geometry shared by the gradient passes. First: whether j enters at all, and the
    separation dp = x_i - x_j (box-wrapped), r2 = |dp|^2 and h_j. */
@@ -680,7 +748,7 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
     }
 #endif
 
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6)
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==6)||(HYDRO_FIX_MESH_MOTION==8))
     if(kernel->r > 0) {for(int k=0;k<3;k++) { out->GlassAcc[k] += kernel->dp[k] / (kernel->r*kernel->r*kernel->r); }} /* the self-pair (r = 0) is admitted under HYDRO_SPH and KERNEL_CRK_FACES */
 #endif
 
@@ -794,6 +862,9 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
         volatile int solid_target = solid_material_is_elastic(local->CompositionType); /* volatile: runtime gates in device code */
         volatile int solid_neighbour = solid_material_is_elastic(CellP[j].CompositionType);
         if(solid_target && !solid_neighbour) {out->GasNeighbours += 1;}
+#endif
+#ifdef HYDRO_QUADRATIC_VELOCITY_GRADIENT
+        quadratic_gradient_pair_accumulate(out->QuadGrad, kernel, dv);
 #endif
         for(int k=0;k<3;k++)
         {

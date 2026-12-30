@@ -73,7 +73,8 @@
  && !defined(RT_FREEFREE) && !(defined(RADTRANSFER) && defined(GALSF_FB_FIRE_RT_LONGRANGE)) \
  && !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) \
  && !defined(SPH_TP12_ARTIFICIAL_RESISTIVITY) \
- && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 6)) \
+ && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION == 6) || (HYDRO_FIX_MESH_MOTION == 8))) \
+ && !defined(HYDRO_QUADRATIC_VELOCITY_GRADIENT) \
  && !defined(RT_GENERIC_USER_FREQ) \
  && !(defined(RADTRANSFER) && !defined(RT_INFRARED) && defined(COOL_LOW_TEMPERATURES) && !defined(SINGLE_STAR_SINK_DYNAMICS))
 #define GIZMO_GRADIENTS_GPU_PIPELINE 1
@@ -109,8 +110,11 @@ struct temporary_data_topass
     MyDouble dm1[3][3];
     MyDouble dm2[6][3];
 #endif
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6)
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==6)||(HYDRO_FIX_MESH_MOTION==8))
     Vec3<MyFloat> GlassAcc;
+#endif
+#ifdef HYDRO_QUADRATIC_VELOCITY_GRADIENT
+    struct quadratic_gradient_sums QuadGrad;
 #endif
 #ifdef MHD_CONSTRAINED_GRADIENT
     MyDouble FaceDotB;
@@ -748,8 +752,12 @@ struct GradientsSpec
             for(int kx = 0; kx < 3; kx++) { MERGE_ADD(dm2[k][kx]); }
         }
 #endif
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6)
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==6)||(HYDRO_FIX_MESH_MOTION==8))
         for(int j = 0; j < 3; j++) { MERGE_ADD(GlassAcc[j]); }
+#endif
+#ifdef HYDRO_QUADRATIC_VELOCITY_GRADIENT
+        for(int j = 0; j < QUADGRAD_NA; j++) { MERGE_ADD(QuadGrad.A[j]); }
+        for(int j = 0; j < 3; j++) { for(int kq = 0; kq < QUADGRAD_NQ; kq++) { MERGE_ADD(QuadGrad.b[j][kq]); } }
 #endif
 #ifdef HYDRO_SPH
 #ifdef MAGNETIC

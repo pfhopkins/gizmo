@@ -777,7 +777,7 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
             if(mode == 1)
             {
                 cell[i].VelPred = pp[i].Vel;
-#if defined(PMGRID) && defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 5 || HYDRO_FIX_MESH_MOTION == 6)
+#if defined(PMGRID) && defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 5 || HYDRO_FIX_MESH_MOTION == 6 || HYDRO_FIX_MESH_MOTION == 8)
                 /* On interior sync points of a longer PM step, pp[i].Vel carries the PM midpoint half-kick,
                    whereas VelPred is the instantaneous velocity at All.Ti_Current (which drift_particle_impl
                    advances by GravPM * dt_pm from now). Shifting VelPred from the PM midpoint to Ti_Current

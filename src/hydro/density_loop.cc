@@ -762,7 +762,7 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
 
     if (kp[i].Type == 0) {
         kc[i].Density = (MyFloat)accum.Rho;
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||((HYDRO_FIX_MESH_MOTION==6)||(HYDRO_FIX_MESH_MOTION==8)))
         kc[i].ParticleVel[0] = (MyFloat)accum.ParticleVel[0];
         kc[i].ParticleVel[1] = (MyFloat)accum.ParticleVel[1];
         kc[i].ParticleVel[2] = (MyFloat)accum.ParticleVel[2];
@@ -914,7 +914,7 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
     if (kp[i].Type == 0 && kp[i].Mass > 0) {
         if (kc[i].Density > 0) {
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME)
-  #if ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
+  #if ((HYDRO_FIX_MESH_MOTION==5)||((HYDRO_FIX_MESH_MOTION==6)||(HYDRO_FIX_MESH_MOTION==8)))
             {
     #if defined(HYDRO_UNSMOOTHED_MESH_VEL)
                 const double eps_pvel = 0.0;
@@ -1627,7 +1627,7 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
         if (P[i].Type == 0) {
             /* Type==0 scatters: CellP[i].* fields. */
             CellP[i].Density = (MyFloat)accum.Rho;
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||((HYDRO_FIX_MESH_MOTION==6)||(HYDRO_FIX_MESH_MOTION==8)))
             CellP[i].ParticleVel[0] = (MyFloat)accum.ParticleVel[0];
             CellP[i].ParticleVel[1] = (MyFloat)accum.ParticleVel[1];
             CellP[i].ParticleVel[2] = (MyFloat)accum.ParticleVel[2];
@@ -1795,7 +1795,7 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME)
   #if (HYDRO_FIX_MESH_MOTION==4)
                 set_mesh_motion(i);
-  #elif ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
+  #elif ((HYDRO_FIX_MESH_MOTION==5)||((HYDRO_FIX_MESH_MOTION==6)||(HYDRO_FIX_MESH_MOTION==8)))
                 {
     #if defined(HYDRO_UNSMOOTHED_MESH_VEL)
                     const double eps_pvel = 0.0;
