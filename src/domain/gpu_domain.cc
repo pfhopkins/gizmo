@@ -2929,12 +2929,15 @@ int gpu_domain_filter_active_gas(const int *cand, int n_cand, int *gas_out, int 
 struct DdWakeupPair {
     int g;
     int w;
+    int home_idx;
 };
 
-int gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g, int **out_w, int *out_count)
+int gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g, int **out_w, int *out_count,
+                                     const int *d_home_idx, int **out_home)
 {
     if(!out_g || !out_w || !out_count) {return 0;}
     *out_g = NULL; *out_w = NULL; *out_count = 0;
+    if(out_home) {*out_home = NULL;}
     if(num_ghosts <= 0) {return 1;}
     if(!gizmo_particle_storage_device_reads_in_place()
        || gizmo_gpu_default_space_is_host()
@@ -2955,6 +2958,7 @@ int gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g,
     const struct particle_data *pp = P;
     const int nl = num_local;
     const int cap = init_cap;
+    const int *d_hi = (out_home && d_home_idx) ? d_home_idx : nullptr;
     int h_cnt = 0;
     try {
         Kokkos::DefaultExecutionSpace ex;
@@ -2968,6 +2972,7 @@ int gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g,
                     if(slot < cap) {
                         d_pairs[slot].g = g;
                         d_pairs[slot].w = w;
+                        d_pairs[slot].home_idx = d_hi ? d_hi[g] : -1;
                     }
                 }
             });
@@ -2997,6 +3002,7 @@ int gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g,
                         if(slot < cap2) {
                             d_pairs[slot].g = g;
                             d_pairs[slot].w = w;
+                            d_pairs[slot].home_idx = d_hi ? d_hi[g] : -1;
                         }
                     }
                 });
@@ -3008,17 +3014,20 @@ int gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g,
     struct DdWakeupPair *h_pairs = (struct DdWakeupPair *) malloc(pair_bytes);
     int *h_g = h_pairs ? (int *) malloc((size_t) h_cnt * sizeof(int)) : NULL;
     int *h_w = h_g     ? (int *) malloc((size_t) h_cnt * sizeof(int)) : NULL;
-    if(!h_w) {free(h_w); free(h_g); free(h_pairs); return 0;}
+    int *h_home = (h_w && d_hi) ? (int *) malloc((size_t) h_cnt * sizeof(int)) : NULL;
+    if(!h_w || (d_hi && !h_home)) {free(h_home); free(h_w); free(h_g); free(h_pairs); return 0;}
     if(!gizmo_gpu_copy_from_device_staged(h_pairs, d_pairs, pair_bytes)) {
-        free(h_w); free(h_g); free(h_pairs);
+        free(h_home); free(h_w); free(h_g); free(h_pairs);
         return 0;
     }
     for(int k = 0; k < h_cnt; k++) {
         h_g[k] = h_pairs[k].g;
         h_w[k] = h_pairs[k].w;
+        if(h_home) {h_home[k] = h_pairs[k].home_idx;}
     }
     free(h_pairs);
     *out_g = h_g; *out_w = h_w; *out_count = h_cnt;
+    if(out_home) {*out_home = h_home;}
     return 1;
 }
 

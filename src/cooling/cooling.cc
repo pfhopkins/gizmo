@@ -10235,6 +10235,23 @@ static int transport_substep_kick_build_exp_lookup(const int *cell_idx_map, int 
     }
 }
 
+static bool transport_substep_kick_ensure_host_exp(int need_cap)
+{
+    if(need_cap <= 0) {return true;}
+    if(g_kick_host_exp_buf && g_kick_host_exp_cap >= need_cap) {return true;}
+    if(g_kick_host_exp_buf) {
+        if(g_kick_host_exp_pinned) {gizmo_gpu_free_pinned_host(g_kick_host_exp_buf);}
+        else                       {free(g_kick_host_exp_buf);}
+        g_kick_host_exp_buf = nullptr; g_kick_host_exp_pinned = 0; g_kick_host_exp_cap = 0;
+    }
+    const size_t exp_buf_bytes = (size_t)need_cap * sizeof(struct transport_substep_kick_ghost_export);
+    g_kick_host_exp_buf = (struct transport_substep_kick_ghost_export *) gizmo_gpu_alloc_pinned_host(exp_buf_bytes, "tsub_kick_host_exp");
+    if(g_kick_host_exp_buf) {g_kick_host_exp_pinned = 1; g_kick_host_exp_cap = need_cap; return true;}
+    g_kick_host_exp_buf = (struct transport_substep_kick_ghost_export *) malloc(exp_buf_bytes);
+    if(g_kick_host_exp_buf) {g_kick_host_exp_cap = need_cap; return true;}
+    return false;
+}
+
 int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_cell_data *CellP_host,
                                        const int *active_indices, int n_rows_all, [[maybe_unused]] unsigned wire_classes,
                                        [[maybe_unused]] const struct transport_level_rows *levels_opt)
@@ -11010,20 +11027,14 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         return 0;
     }
 
-    if(n_exp > 0 && (!g_kick_host_exp_buf || g_kick_host_exp_cap < n_exp)) {
-        if(g_kick_host_exp_buf) {
-            if(g_kick_host_exp_pinned) {gizmo_gpu_free_pinned_host(g_kick_host_exp_buf);}
-            else                       {free(g_kick_host_exp_buf);}
-            g_kick_host_exp_buf = nullptr; g_kick_host_exp_pinned = 0; g_kick_host_exp_cap = 0;
-        }
-        g_kick_host_exp_buf = (struct transport_substep_kick_ghost_export *) gizmo_gpu_alloc_pinned_host(exp_buf_bytes, "tsub_kick_host_exp");
-        if(g_kick_host_exp_buf) {g_kick_host_exp_pinned = 1; g_kick_host_exp_cap = n_exp;}
-        else {
-            g_kick_host_exp_buf = (struct transport_substep_kick_ghost_export *) malloc(exp_buf_bytes);
-            if(g_kick_host_exp_buf) {g_kick_host_exp_cap = n_exp;}
-        }
-    }
-    if(n_exp > 0 && !g_kick_host_exp_buf) {
+    const bool defer_host_exp_alloc = in_place_gpu
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+        && (ghost_refresh_stride_plan_gpu_direct_ready() != 0)
+#else
+        && false
+#endif
+        ;
+    if(n_exp > 0 && !defer_host_exp_alloc && !transport_substep_kick_ensure_host_exp(n_exp)) {
         transport_substep_kick_hbm_device_release();
         return 0;
     }
@@ -13229,6 +13240,12 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
         if(g_kick_exp_dev_dirty_hi > dl_count) {dl_count = g_kick_exp_dev_dirty_hi;}
         g_kick_exp_dl_pending = 0;
         g_kick_exp_dev_dirty_hi = 0;
+        if(!transport_substep_kick_ensure_host_exp(dl_count)) {
+            gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_run: host export staging allocation failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            transport_substep_kick_hbm_device_release(/*already_fenced=*/0);
+            return 1;
+        }
         int warn_h[2] = {0, 0};
         int dl_err = 0;
         if(g_kick_host_exp_pinned) {
@@ -13460,7 +13477,8 @@ void transport_substep_kick_hbm_ensure_host_export(void)
     g_kick_exp_dl_pending = 0;
     g_kick_exp_dev_dirty_hi = 0;
     g_kick_warn_async_pending = 0;
-    if(!g_kick_host_exp_buf || !g_kick_dev_exp_buf || dl_count > g_kick_host_exp_cap || dl_count > g_kick_dev_exp_cap) {
+    if(!g_kick_dev_exp_buf || dl_count > g_kick_dev_exp_cap
+       || !transport_substep_kick_ensure_host_exp(dl_count)) {
         gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_ensure_host_export: export staging buffer unavailable",
                                       __FILE__, __LINE__, __FUNCTION__);
         transport_substep_kick_hbm_device_release(/*already_fenced=*/0);

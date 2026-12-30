@@ -151,7 +151,7 @@ struct HydroReverseCallState {
 
 struct HydroReverseBuffers {
     HydroReverseBuffer<unsigned int> seen;
-    HydroReverseBuffer<int> touched, counter, owner, motion_rows, bad_flag;
+    HydroReverseBuffer<int> touched, counter, owner, bad_flag;
     HydroReverseBuffer<int> compact[hydro_reverse_callbacks];
     HydroReverseBuffer<HydroReversePeer> peers;
     HydroReverseBuffer<uint64_t> order;
@@ -761,7 +761,6 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
         wire.pin_run_off[n_motion] = nr;
         hydro_reverse_require(n_motion >= 1 && n_motion <= nr, "hydro reverse motion count is invalid");
 
-        hydro_reverse_reserve(wire.motion_rows, n_motion, "hydro_reverse_motion");
         constexpr bool pin_bad_dev_ok =
             Kokkos::SpaceAccessibility<HydroReverseExec, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
         int *d_bad = nullptr;
@@ -774,7 +773,6 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
             Kokkos::deep_copy(exec, wire.bad_flag, 0);
             d_bad = wire.bad_flag.data();
         }
-        int *d_motion = wire.motion_rows.data();
         const HydroReverseRecord *pin_recs = wire.pin_recv_rec.data();
         const int *pin_owners = wire.pin_motion_rows.data();
         const int *pin_off = wire.pin_run_off.data();
@@ -787,7 +785,6 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
         Kokkos::parallel_for("hydro_reverse_commit_small", Kokkos::RangePolicy<>(exec, 0, n_motion),
             KOKKOS_LAMBDA(int u) {
                 const int owner = pin_owners[u];
-                d_motion[u] = owner;
                 if(owner_p[owner].Type != 0) {
                     if constexpr (pin_bad_dev_ok) {*d_bad = 1;}
                     else {Kokkos::atomic_store(d_bad, 1);}
@@ -822,19 +819,13 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
             Kokkos::deep_copy(exec, Kokkos::subview(wire.pin_bad_flag, std::make_pair(size_t(0), size_t(1))),
                               HydroReverseSlice<int>(d_bad, 1));
         }
-        gpu_step_sidx_raise_motion_device(d_motion, n_motion);
-        bool bounds_drained = false;
-        const bool raised = gpu_step_raise_tree_bounds(d_motion, n_motion, true, bounds_drained);
-        if(!bounds_drained) {exec.fence("hydro reverse owner commit complete");}
-        gpu_sidx_drain_async_motion(/*already_fenced=*/true);
+        /* hydro_reverse_commit_small only mutates wakeup / dMass / Dyield (never Pos/Vel/Mass/
+         * KernelRadius/Ti_current); process_wakeups() raises tree bounds/sidx after waking.
+         * Fence once before checking pin_bad_flag and releasing/reusing pinned/stage buffers. */
+        exec.fence("hydro reverse owner commit complete");
         hydro_reverse_require(gizmo_gpu_check_last_error("hydro_reverse_commit_small", n_motion, 0) == 0,
                               "hydro reverse small owner commit failed");
         hydro_reverse_require(wire.pin_bad_flag[0] == 0, "hydro reverse invalid owner type");
-        if(!raised) {
-            OTH_HOST_ACQ_IF(true);
-            OTH_HOT_DEP_IF(true);
-            gravity_note_motion_bound(wire.pin_motion_rows.data(), n_motion);
-        }
         if(received_wakeups) {NeedToWakeupParticles_local = 1;}
         if(staged_rounds) {wire.stage_recv = {};}
         finish_diag();
@@ -917,15 +908,8 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
         Kokkos::sort(exec, HydroReverseSlice<uint64_t>(keys, nr));
     }
 
-    // The first lane of each sorted owner run marks once, so a receive-sized
-    // list is sufficient and no owner-sized generation array needs clearing.
-    hydro_reverse_reserve(wire.motion_rows, nr, "hydro_reverse_motion");
-    const bool one_owner = nr == 1;
-    if(!one_owner) {
-        hydro_reverse_reserve(wire.counter, 1, "hydro_reverse_counter");
-        Kokkos::deep_copy(exec, wire.counter, 0);
-    }
-    const GxMotionTargetSet motion{nullptr, wire.motion_rows.data(), wire.counter.data(), nr, 0};
+    /* hydro_reverse_commit only mutates wakeup / dMass / Dyield (never Pos/Vel/Mass/
+     * KernelRadius/Ti_current); process_wakeups() raises tree bounds/sidx after waking. */
     auto commit = particle_arena::device_begin(0, hydro_reverse_fields(), "hydro_reverse_commit");
     auto *owner_p = commit.p;
     [[maybe_unused]] auto *owner_cell = commit.cell;
@@ -953,38 +937,11 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
             owner_p[owner].wakeup = wake;
             wakeup_sidecar_mark_device(wakeups, owner);
         }
-        if(one_owner) {motion.list[0] = owner;}
-        else {gx_motion_target_mark(motion, owner, true);}
     });
     particle_arena::device_end(commit);
+    exec.fence("hydro reverse owner commit complete");
     hydro_reverse_require(gizmo_gpu_check_last_error("hydro_reverse_commit", nr, 0) == 0,
                           "hydro reverse owner commit launch failed");
-    int n_motion = one_owner ? 1 : 0;
-    if(!one_owner) {
-        const auto count_view = HydroReverseSlice<int>(wire.counter.data(), 1);
-        Kokkos::deep_copy(exec, HydroReverseHost<int>(&n_motion, 1), count_view);
-        exec.fence("hydro reverse motion count ready");
-    }
-    hydro_reverse_require(n_motion >= 1 && n_motion <= nr, "hydro reverse motion count is invalid");
-    if(n_motion) {
-        gpu_step_sidx_raise_motion_device(motion.list, n_motion);
-        bool bounds_drained = false;
-        const bool raised = gpu_step_raise_tree_bounds(motion.list, n_motion, true, bounds_drained);
-        // Both device bounds consumers use the default execution space. For a
-        // known count its fence also drains the owner commit. Early returns
-        // still need a drain before host fallback or reuse of receive storage.
-        if(one_owner && !bounds_drained) {exec.fence("hydro reverse owner commit complete");}
-        gpu_sidx_drain_async_motion(/*already_fenced=*/bounds_drained || one_owner);
-        if(!raised) {
-            std::vector<int> owners(n_motion);
-            hydro_reverse_require(gizmo_gpu_copy_from_device_staged(owners.data(), motion.list,
-                                                                    (size_t)n_motion * sizeof(int)),
-                                  "hydro reverse could not raise compatibility tree bounds");
-            OTH_HOST_ACQ_IF(true);
-            OTH_HOT_DEP_IF(true);
-            gravity_note_motion_bound(owners.data(), n_motion);
-        }
-    }
     if(received_wakeups) {NeedToWakeupParticles_local = 1;}
     if(staged_rounds) {wire.stage_recv = {};}
     finish_diag();
@@ -1646,12 +1603,13 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
     const int num_local  = ghost_get_num_local();
 
     /* Extract the same sparse payload on the backend that ran the fluxes when host is requested. */
-    int *nz_g = nullptr, *nz_w = nullptr;
+    int *nz_g = nullptr, *nz_w = nullptr, *nz_home = nullptr;
     int n_nz = 0;
     wk.host_nz_g.clear();
     wk.host_nz_w.clear();
     if (!skip_local_scan && num_ghosts > 0) {
-        if (scan_on_host || !gpu_domain_extract_ghost_wakeups(num_local, num_ghosts, &nz_g, &nz_w, &n_nz)) {
+        const int *d_home_idx = ghost_get_home_index_device();
+        if (scan_on_host || !gpu_domain_extract_ghost_wakeups(num_local, num_ghosts, &nz_g, &nz_w, &n_nz, d_home_idx, &nz_home)) {
             hydro_substep_wakeup_zero_drain_if_pending();
             for (int g = 0; g < num_ghosts; g++) {
                 const int w = P[num_local + g].wakeup;
@@ -1662,13 +1620,15 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
             }
             nz_g = wk.host_nz_g.data();
             nz_w = wk.host_nz_w.data();
+            nz_home = nullptr;
             n_nz = (int) wk.host_nz_g.size();
         }
     }
     auto free_nz = [&]() {
         if (nz_g && nz_g != wk.host_nz_g.data()) { free(nz_g); }
         if (nz_w && nz_w != wk.host_nz_w.data()) { free(nz_w); }
-        nz_g = nullptr; nz_w = nullptr;
+        if (nz_home) { free(nz_home); }
+        nz_g = nullptr; nz_w = nullptr; nz_home = nullptr;
     };
 
     const int *wb_peers = nullptr, *fwd_send_cnt = nullptr, *fwd_recv_cnt = nullptr;
@@ -1725,22 +1685,48 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
         }
         int *home_index = nullptr;
         if (n_nz > 0) {
-            int *home_rank = ghost_get_home_rank();
-            home_index = ghost_get_home_index();
-            if (!home_rank || !home_index) {
+            const int *recv_disp = ghost_get_wb_recv_disp();
+            if (!nz_home) {
+                home_index = ghost_get_home_index();
+                if (!home_index) {
+                    free_nz();
+                    gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup writeback: owner index map unavailable",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
+            }
+            int *home_rank = recv_disp ? nullptr : ghost_get_home_rank();
+            if (!recv_disp && !home_rank) {
                 free_nz();
-                gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup writeback: owner rank/index map unavailable",
+                gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup writeback: owner rank map unavailable",
                                               __FILE__, __LINE__, __FUNCTION__);
             }
+            auto find_owner_peer_slot = [&](int g) -> int {
+                if (recv_disp) {
+                    /* Forward receive slots are strictly contiguous in ascending peer rank order. */
+                    int lo = 0, hi = n_wb_peers - 1;
+                    while (lo <= hi) {
+                        const int mid = lo + ((hi - lo) >> 1);
+                        const int rank = wb_peers[mid];
+                        const int cnt = fwd_recv_cnt[rank];
+                        const int start = recv_disp[rank];
+                        if (g < start) { hi = mid - 1; }
+                        else if (g >= start + cnt) { lo = mid + 1; }
+                        else { return (rank != ThisTask && cnt > 0) ? mid : -1; }
+                    }
+                    return -1;
+                }
+                const int r = home_rank[g];
+                if (r == ThisTask || r < 0 || r >= NTask) { return -1; }
+                return find_peer_slot(r);
+            };
             for (int k = 0; k < n_nz; k++) {
                 const int g = nz_g[k];
-                const int r = home_rank[g];
-                if (r == ThisTask || r < 0 || r >= NTask) continue;
-                const int p = find_peer_slot(r);
+                const int p = find_owner_peer_slot(g);
                 if (p >= 0) {
                     const int slot_in_peer = wk.p_send_cnt[(size_t)p]++;
+                    const int owner_idx = nz_home ? nz_home[k] : home_index[g];
                     if (slot_in_peer < kWakeupInlineCap) {
-                        wk.send_env[(size_t)p].recs[slot_in_peer] = {home_index[g], nz_w[k]};
+                        wk.send_env[(size_t)p].recs[slot_in_peer] = {owner_idx, nz_w[k]};
                     } else {
                         wk.nz_peer[(size_t)k] = p;
                     }
@@ -1802,7 +1788,8 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
                 const int p = wk.nz_peer[(size_t)k];
                 if (p < 0) continue;
                 const int dst = wk.cur[(size_t)p]++;
-                wk.sbuf[(size_t)dst] = {home_index[nz_g[k]], nz_w[k]};
+                const int owner_idx = nz_home ? nz_home[k] : home_index[nz_g[k]];
+                wk.sbuf[(size_t)dst] = {owner_idx, nz_w[k]};
             }
         }
         free_nz();
@@ -1897,8 +1884,8 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
     local_records_sent = (long long) total_send;
     std::vector<WakeupWire> sbuf((size_t)total_send), rbuf((size_t)total_recv);
     if (total_send > 0) {
-        int *dense_home_index = ghost_get_home_index();
-        if (!dense_home_index) {
+        int *dense_home_index = nz_home ? nullptr : ghost_get_home_index();
+        if (!nz_home && !dense_home_index) {
             free_nz();
             gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup writeback (dense): owner index map unavailable",
                                           __FILE__, __LINE__, __FUNCTION__);
@@ -1907,7 +1894,8 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
         for (int k = 0; k < n_nz; k++) {
             const int r = dense_home_rank[nz_g[k]];
             if (r != ThisTask && r >= 0 && r < NTask) {
-                sbuf[(size_t)(cur[(size_t)r]++)] = {dense_home_index[nz_g[k]], nz_w[k]};
+                const int owner_idx = nz_home ? nz_home[k] : dense_home_index[nz_g[k]];
+                sbuf[(size_t)(cur[(size_t)r]++)] = {owner_idx, nz_w[k]};
             }
         }
     }

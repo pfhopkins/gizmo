@@ -6682,6 +6682,7 @@ static int gx_mpi_buffers_trim_if_idle(bool shutdown)
     for(GxMpiBuffers *pool : {&g_forward_mpi_bufs, &g_forward_coherent_bufs, static_cast<GxMpiBuffers *>(&g_stride_bufs),
                               static_cast<GxMpiBuffers *>(&g_corridor_bufs)}) {
         if(pool == &g_stride_bufs && (g_stride_plan.async_prepared || g_stride_plan.async_pending)) {continue;}
+        if(pool == &g_corridor_bufs && (g_corridor_plan.async_prepared || g_corridor_plan.async_pending)) {continue;}
         trimmed |= (pool->d_send_slots || pool->d_recv_slots);
         /* GTL may cache HIP IPC mappings after MPI and local readers complete. */
         if(shutdown || pool == &g_forward_coherent_bufs) {
@@ -9524,15 +9525,20 @@ int ghost_corridor_plan_build(size_t max_rec_bytes,
     return 1;
 }
 
+static bool gx_corridor_range_bounds(int range_id, int &lo_out, int &hi_out)
+{
+    if(range_id == GHOST_CORRIDOR_ACTIVE_GAS)        {lo_out = 0; hi_out = 0; return true;}
+    if(range_id == GHOST_CORRIDOR_ALL_GAS)           {lo_out = 0; hi_out = 1; return true;}
+    if(range_id == GHOST_CORRIDOR_ALL_GHOSTS)        {lo_out = 0; hi_out = 2; return true;}
+    if(range_id == GHOST_CORRIDOR_INACTIVE_GAS)      {lo_out = 1; hi_out = 1; return true;}
+    return false;
+}
+
 int ghost_corridor_plan_run(const struct ghost_compact_record *rec, int range_id)
 {
     if(!ghost_corridor_plan_is_valid()) {return 0;}
     int lo = 0, hi = 2;
-    if(range_id == GHOST_CORRIDOR_ACTIVE_GAS)        {lo = 0; hi = 0;}
-    else if(range_id == GHOST_CORRIDOR_ALL_GAS)      {lo = 0; hi = 1;}
-    else if(range_id == GHOST_CORRIDOR_ALL_GHOSTS)   {lo = 0; hi = 2;}
-    else if(range_id == GHOST_CORRIDOR_INACTIVE_GAS) {lo = 1; hi = 1;}
-    else {return 0;}
+    if(!gx_corridor_range_bounds(range_id, lo, hi)) {return 0;}
     return gx_plan_run_impl(g_corridor_plan, g_corridor_bufs, rec, lo, hi, range_id, 27464);
 }
 
@@ -10253,252 +10259,269 @@ bool ghost_refresh_stride_plan_kick_send(int max_class, int export_count, GhostS
     return true;
 }
 
-int ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
-                                                 const int **d_send_slots_out, char **d_send_buf_out,
-                                                 int *tot_send_out)
+static int gx_plan_async_prepare_send_impl(GhostStridePlan &plan, GhostPlanBuffers &wire,
+                                           int lo, int hi, int c_idx, int tag_base, size_t rb,
+                                           bool record_tsub_diag,
+                                           const int **d_send_slots_out, char **d_send_buf_out,
+                                           int *tot_send_out)
 {
-    auto decline = [&]() -> int {g_tsub_diag_async_decline++; return 0;};
+    auto decline = [&]() -> int {if(record_tsub_diag) {g_tsub_diag_async_decline++;} return 0;};
     if(d_send_slots_out) {*d_send_slots_out = nullptr;}
     if(d_send_buf_out)   {*d_send_buf_out   = nullptr;}
     if(tot_send_out)     {*tot_send_out     = 0;}
-    if(!g_stride_plan.valid || g_stride_plan.async_prepared || g_stride_plan.async_pending || rb == 0 || rb > g_stride_plan.max_rec_bytes
-       || g_stride_plan.epoch != g_ghost_provenance_epoch
+    if(!plan.valid || plan.async_prepared || plan.async_pending || rb == 0 || rb > plan.max_rec_bytes
+       || plan.epoch != g_ghost_provenance_epoch
+       || plan.layout.generation != particle_arena::layout_stamp().generation
+       || plan.built_ti != All.Ti_Current
        || g_ghost_pool_current_ti != All.Ti_Current
        || gizmo_mpi_gpu_direct_enabled() == 0
        || gizmo_controlled_stop_local_reason() != NULL) {
         return decline();
     }
-    const int n_peers = (int)g_stride_plan.peers.size();
+    const int n_peers = (int)plan.peers.size();
     if(n_peers <= 0) {return decline();}
-    const int c_idx = (max_class < 0) ? 0 : ((max_class >= g_stride_plan.n_classes) ? (g_stride_plan.n_classes - 1) : max_class);
-    if(!g_stride_plan.flat_built[c_idx] || !g_stride_plan.dev_flat_built[c_idx]) {return decline();}
-    const int tot_send = g_stride_plan.send_peer_off[c_idx][(size_t)n_peers];
-    const int tot_recv = g_stride_plan.recv_peer_off[c_idx][(size_t)n_peers];
-    if(tot_send > 0 && (!g_stride_bufs.d_send_buf || g_stride_bufs.d_send_cap < (size_t)tot_send * rb
-                        || !g_stride_plan.d_send_flat[c_idx])) {
+    if(!plan.flat_built[c_idx]) {
+        if(!gx_plan_build_host_flat_range(plan, c_idx, lo, hi)) {return decline();}
+    }
+    const auto &soff = plan.send_peer_off[c_idx];
+    const auto &roff = plan.recv_peer_off[c_idx];
+    const int tot_send = soff[(size_t)n_peers];
+    const int tot_recv = roff[(size_t)n_peers];
+    if(!plan.dev_flat_built[c_idx]) {
+        const int *sflat = plan.send_flat[c_idx].empty() ? nullptr : plan.send_flat[c_idx].data();
+        const int *rflat = plan.recv_flat[c_idx].empty() ? nullptr : plan.recv_flat[c_idx].data();
+        if(!gx_plan_ensure_dev_flat(plan, c_idx, sflat, tot_send, rflat, tot_recv)) {return decline();}
+    }
+    if(tot_send > 0 && (!wire.d_send_buf || wire.d_send_cap < (size_t)tot_send * rb)) {
+        if(!gx_plan_grow_wire(wire, wire.d_send_buf, wire.d_send_cap,
+                              (size_t)tot_send * rb, "gx_plan_async_dev_sbuf")) {
+            return decline();
+        }
+    }
+    if(tot_send > 0 && (!wire.d_send_buf || wire.d_send_cap < (size_t)tot_send * rb
+                        || !plan.d_send_flat[c_idx])) {
         return decline();
     }
     int recv_slot_idx = -1;
-    if(tot_recv > 0 && (!gx_plan_recv_acquire(g_stride_bufs, (size_t)tot_recv * rb, recv_slot_idx,
-                                              "gx_stride_dev_rbuf")
-                        || !g_stride_plan.d_recv_flat[c_idx])) {
+    if(tot_recv > 0 && (!gx_plan_recv_acquire(wire, (size_t)tot_recv * rb, recv_slot_idx,
+                                              "gx_plan_async_dev_rbuf")
+                        || !plan.d_recv_flat[c_idx])) {
         return decline();
     }
-    char *recv_buf = (tot_recv > 0) ? g_stride_bufs.recv[recv_slot_idx].buf : nullptr;
+    char *recv_buf = (tot_recv > 0) ? wire.recv[recv_slot_idx].buf : nullptr;
     char *const recv_mpi_buf = recv_buf;
-    if(d_send_slots_out) {*d_send_slots_out = g_stride_plan.d_send_flat[c_idx];}
-    if(d_send_buf_out)   {*d_send_buf_out   = g_stride_bufs.d_send_buf;}
+    if(d_send_slots_out) {*d_send_slots_out = plan.d_send_flat[c_idx];}
+    if(d_send_buf_out)   {*d_send_buf_out   = wire.d_send_buf;}
     if(tot_send_out)     {*tot_send_out     = tot_send;}
 
-    g_stride_plan.async_send_pin_alloc = 0;
-    g_stride_plan.async_send_pin_ready = 0;
-    g_stride_plan.async_recv_hybrid = 0;
-    g_stride_plan.async_recv_pin_buf = nullptr;
-    g_stride_plan.async_send_pin_bytes = 0;
-    g_stride_plan.async_send_runs.clear();
-    g_stride_plan.async_recv_runs.clear();
-    const auto &soff = g_stride_plan.send_peer_off[c_idx];
-    const auto &roff = g_stride_plan.recv_peer_off[c_idx];
+    plan.async_send_pin_alloc = 0;
+    plan.async_send_pin_ready = 0;
+    plan.async_recv_hybrid = 0;
+    plan.async_recv_pin_buf = nullptr;
+    plan.async_send_pin_bytes = 0;
+    plan.async_send_runs.clear();
+    plan.async_recv_runs.clear();
+    const size_t xpmem_cap = gx_wire_xpmem_cap(wire);
     if(gizmo_use_intranode_xpmem_pin()) {
         if(tot_send > 0) {
             try {
-                g_stride_plan.async_send_pin_off.assign((size_t)n_peers, -1);
+                plan.async_send_pin_off.assign((size_t)n_peers, -1);
                 int pin_slots = 0;
                 for(int p = 0; p < n_peers; ++p) {
                     const int ns = soff[(size_t)p + 1] - soff[(size_t)p];
-                    if(ns <= 0 || !gizmo_peer_is_same_node(g_stride_plan.peers[(size_t)p].peer)) {continue;}
-                    g_stride_plan.async_send_pin_off[(size_t)p] = pin_slots;
-                    gx_hybrid_append_run(g_stride_plan.async_send_runs, (size_t)soff[(size_t)p] * rb,
+                    if(ns <= 0 || !gizmo_peer_is_same_node(plan.peers[(size_t)p].peer)) {continue;}
+                    plan.async_send_pin_off[(size_t)p] = pin_slots;
+                    gx_hybrid_append_run(plan.async_send_runs, (size_t)soff[(size_t)p] * rb,
                                          (size_t)pin_slots * rb, (size_t)ns * rb);
                     pin_slots += ns;
                 }
                 const size_t sb = (size_t)pin_slots * rb;
-                if(sb > 0 && sb <= GX_PLAN_STRIDE_XPMEM_CAP_BYTES
-                   && gx_ensure_pin_fixed(g_stride_bufs.pin_xpmem_send, g_stride_bufs.pin_xpmem_send_cap,
-                                          sb, GX_PLAN_STRIDE_XPMEM_CAP_BYTES, "gx_stride_xpmem_send") != 0) {
-                    g_stride_plan.async_send_pin_alloc = 1;
-                    g_stride_plan.async_send_pin_bytes = sb;
+                if(sb > 0 && sb <= xpmem_cap
+                   && gx_ensure_pin_fixed(wire.pin_xpmem_send, wire.pin_xpmem_send_cap,
+                                          sb, xpmem_cap, "gx_plan_xpmem_send") != 0) {
+                    plan.async_send_pin_alloc = 1;
+                    plan.async_send_pin_bytes = sb;
                 }
-            } catch(...) {g_stride_plan.async_send_pin_alloc = 0;}
+            } catch(...) {plan.async_send_pin_alloc = 0;}
         }
         if(tot_recv > 0 && recv_slot_idx >= 0) {
             try {
-                g_stride_plan.async_recv_pin_off.assign((size_t)n_peers, -1);
+                plan.async_recv_pin_off.assign((size_t)n_peers, -1);
                 int pin_slots = 0;
                 for(int p = 0; p < n_peers; ++p) {
                     const int nr = roff[(size_t)p + 1] - roff[(size_t)p];
-                    if(nr <= 0 || !gizmo_peer_is_same_node(g_stride_plan.peers[(size_t)p].peer)) {continue;}
-                    g_stride_plan.async_recv_pin_off[(size_t)p] = pin_slots;
-                    gx_hybrid_append_run(g_stride_plan.async_recv_runs, (size_t)roff[(size_t)p] * rb,
+                    if(nr <= 0 || !gizmo_peer_is_same_node(plan.peers[(size_t)p].peer)) {continue;}
+                    plan.async_recv_pin_off[(size_t)p] = pin_slots;
+                    gx_hybrid_append_run(plan.async_recv_runs, (size_t)roff[(size_t)p] * rb,
                                          (size_t)pin_slots * rb, (size_t)nr * rb);
                     pin_slots += nr;
                 }
                 const size_t rbytes = (size_t)pin_slots * rb;
-                if(rbytes > 0 && rbytes <= GX_PLAN_STRIDE_XPMEM_CAP_BYTES
-                   && gx_ensure_pin_fixed(g_stride_bufs.recv[recv_slot_idx].pin_xpmem_buf,
-                                          g_stride_bufs.recv[recv_slot_idx].pin_xpmem_cap,
-                                          rbytes, GX_PLAN_STRIDE_XPMEM_CAP_BYTES,
-                                          "gx_stride_xpmem_recv") != 0) {
-                    g_stride_plan.async_recv_hybrid = 1;
-                    g_stride_plan.async_recv_pin_buf = g_stride_bufs.recv[recv_slot_idx].pin_xpmem_buf;
+                if(rbytes > 0 && rbytes <= xpmem_cap
+                   && gx_ensure_pin_fixed(wire.recv[recv_slot_idx].pin_xpmem_buf,
+                                          wire.recv[recv_slot_idx].pin_xpmem_cap,
+                                          rbytes, xpmem_cap,
+                                          "gx_plan_xpmem_recv") != 0) {
+                    plan.async_recv_hybrid = 1;
+                    plan.async_recv_pin_buf = wire.recv[recv_slot_idx].pin_xpmem_buf;
                 }
-            } catch(...) {g_stride_plan.async_recv_hybrid = 0; g_stride_plan.async_recv_pin_buf = nullptr;}
+            } catch(...) {plan.async_recv_hybrid = 0; plan.async_recv_pin_buf = nullptr;}
         }
     }
 
-    const int tag = 27400 + (int)(g_stride_bufs.seq++ & 63u);
-    MPI_Request *reqs = g_stride_bufs.reqs.data();
+    const int tag = tag_base + (int)(wire.seq++ & 63u);
+    MPI_Request *reqs = wire.reqs.data();
     int n_req = 0;
     for(int p = 0; p < n_peers; p++) {
         const int nr = roff[(size_t)p + 1] - roff[(size_t)p];
         if(nr > 0) {
-            char *dst = (g_stride_plan.async_recv_hybrid && g_stride_plan.async_recv_pin_off[(size_t)p] >= 0)
-                ? (g_stride_plan.async_recv_pin_buf + (size_t)g_stride_plan.async_recv_pin_off[(size_t)p] * rb)
+            char *dst = (plan.async_recv_hybrid && plan.async_recv_pin_off[(size_t)p] >= 0)
+                ? (plan.async_recv_pin_buf + (size_t)plan.async_recv_pin_off[(size_t)p] * rb)
                 : (recv_mpi_buf + (size_t)roff[(size_t)p] * rb);
             MPI_Irecv(dst, (int)((size_t)nr * rb), MPI_BYTE,
-                      g_stride_plan.peers[(size_t)p].peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
+                      plan.peers[(size_t)p].peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
         }
     }
-    g_stride_plan.async_c_idx = c_idx;
-    g_stride_plan.async_tag = tag;
-    g_stride_plan.async_rb = rb;
-    g_stride_plan.async_recv_buf = recv_buf;
-    g_stride_plan.async_recv_slot = recv_slot_idx;
-    g_stride_plan.async_tot_recv = tot_recv;
-    g_stride_plan.async_n_recv_req = n_req;
-    g_stride_plan.async_prepared = 1;
+    plan.async_c_idx = c_idx;
+    plan.async_tag = tag;
+    plan.async_rb = rb;
+    plan.async_recv_buf = recv_buf;
+    plan.async_recv_slot = recv_slot_idx;
+    plan.async_tot_recv = tot_recv;
+    plan.async_n_recv_req = n_req;
+    plan.async_prepared = 1;
     return 1;
 }
 
-int ghost_refresh_stride_plan_async_stage_send_enqueue(int max_class, size_t rb)
+static int gx_plan_async_stage_send_enqueue_impl(GhostStridePlan &plan, GhostPlanBuffers &wire,
+                                                 int expected_class, size_t rb)
 {
-    if(!g_stride_plan.async_prepared || g_stride_plan.async_pending
-       || !g_stride_plan.async_send_pin_alloc || g_stride_plan.async_send_runs.empty()
-       || !g_stride_bufs.pin_xpmem_send || !g_stride_bufs.d_send_buf) {
+    if(!plan.async_prepared || plan.async_pending
+       || !plan.async_send_pin_alloc || plan.async_send_runs.empty()
+       || !wire.pin_xpmem_send || !wire.d_send_buf) {
         return 0;
     }
-    const int expected_class = IMAX(0, IMIN(max_class, g_stride_plan.n_classes - 1));
-    if(expected_class != g_stride_plan.async_c_idx || rb != g_stride_plan.async_rb) {
+    if(expected_class != plan.async_c_idx || rb != plan.async_rb) {
         return 0;
     }
     try {
-        gx_hybrid_copy_d2h(Kokkos::DefaultExecutionSpace(), g_stride_bufs.pin_xpmem_send,
-                           g_stride_bufs.d_send_buf, g_stride_plan.async_send_runs);
-        g_stride_plan.async_send_pin_ready = 1;
+        gx_hybrid_copy_d2h(Kokkos::DefaultExecutionSpace(), wire.pin_xpmem_send,
+                           wire.d_send_buf, plan.async_send_runs);
+        plan.async_send_pin_ready = 1;
         return 1;
     } catch(...) {
-        g_stride_plan.async_send_pin_ready = 0;
+        plan.async_send_pin_ready = 0;
         return 0;
     }
 }
 
-int ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_aborted)
+static int gx_plan_begin_async_impl(GhostStridePlan &plan, GhostPlanBuffers &wire,
+                                    int expected_class, size_t rb, int local_aborted,
+                                    bool record_tsub_diag)
 {
     const double post_t0 = my_second();
-    if(!g_stride_plan.async_prepared) {return 0;}
-    g_stride_plan.async_prepared = 0;
-    const int c_idx = g_stride_plan.async_c_idx;
-    const int tag = g_stride_plan.async_tag;
-    const size_t record_bytes = g_stride_plan.async_rb;
-    const int expected_class = IMAX(0, IMIN(max_class, g_stride_plan.n_classes - 1));
+    if(!plan.async_prepared) {return 0;}
+    plan.async_prepared = 0;
+    const int c_idx = plan.async_c_idx;
+    const int tag = plan.async_tag;
+    const size_t record_bytes = plan.async_rb;
     if(expected_class != c_idx || rb != record_bytes) {
         gizmo_request_controlled_stop(90009004, "transport ghost send did not match preposted receives",
                                       __FILE__, __LINE__, __FUNCTION__);
         local_aborted = 1;
     }
-    const bool use_send_pin = (!local_aborted && g_stride_plan.async_send_pin_ready
-                               && g_stride_bufs.pin_xpmem_send != nullptr);
-    const size_t send_pin_bytes = use_send_pin ? g_stride_plan.async_send_pin_bytes : 0;
-    g_stride_plan.async_send_pin_ready = 0;
-    g_stride_plan.async_send_pin_alloc = 0;
+    const bool use_send_pin = (!local_aborted && plan.async_send_pin_ready
+                               && wire.pin_xpmem_send != nullptr);
+    const size_t send_pin_bytes = use_send_pin ? plan.async_send_pin_bytes : 0;
+    plan.async_send_pin_ready = 0;
+    plan.async_send_pin_alloc = 0;
     /* The producer fences its default execution stream before handing the
      * packed sends to MPI. That also retires the previous unpack. */
     if(!local_aborted) {ghost_plan_device_recv_fenced();}
-    const int n_peers = (int)g_stride_plan.peers.size();
-    const auto &soff = g_stride_plan.send_peer_off[c_idx];
+    const int n_peers = (int)plan.peers.size();
+    const auto &soff = plan.send_peer_off[c_idx];
     const int tot_send = soff[(size_t)n_peers];
-    MPI_Request *reqs = g_stride_bufs.reqs.data();
-    int n_req = g_stride_plan.async_n_recv_req;
+    MPI_Request *reqs = wire.reqs.data();
+    int n_req = plan.async_n_recv_req;
     if(tot_send > 0) {
         static char abort_dummy_byte = 0;
         for(int p = 0; p < n_peers; p++) {
             const int ns = soff[(size_t)p + 1] - soff[(size_t)p];
             if(ns > 0) {
                 const int nbytes = local_aborted ? 0 : (int)((size_t)ns * record_bytes);
-                const bool peer_pin = (use_send_pin && g_stride_plan.async_send_pin_off[(size_t)p] >= 0);
+                const bool peer_pin = (use_send_pin && plan.async_send_pin_off[(size_t)p] >= 0);
                 void *const send_ptr = local_aborted
                     ? (void *)&abort_dummy_byte
-                    : (peer_pin ? (void *)(g_stride_bufs.pin_xpmem_send + (size_t)g_stride_plan.async_send_pin_off[(size_t)p] * record_bytes)
-                                : (void *)(g_stride_bufs.d_send_buf + (size_t)soff[(size_t)p] * record_bytes));
+                    : (peer_pin ? (void *)(wire.pin_xpmem_send + (size_t)plan.async_send_pin_off[(size_t)p] * record_bytes)
+                                : (void *)(wire.d_send_buf + (size_t)soff[(size_t)p] * record_bytes));
                 MPI_Isend(send_ptr, nbytes, MPI_BYTE,
-                          g_stride_plan.peers[(size_t)p].peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
+                          plan.peers[(size_t)p].peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
             }
         }
     }
-    g_stride_plan.async_pending       = 1;
-    g_stride_plan.async_n_req         = n_req;
-    g_stride_plan.async_local_aborted = local_aborted ? 1 : 0;
-    g_stride_plan.async_testall_complete = 0;
-    g_tsub_diag_async_ok++;
-    g_tsub_diag_async_send_bytes += (unsigned long long)((size_t)tot_send * record_bytes);
-    g_tsub_diag_async_xpmem_bytes += (unsigned long long)send_pin_bytes;
-    g_tsub_diag_async_post_s += timediff(post_t0, my_second());
+    plan.async_pending       = 1;
+    plan.async_n_req         = n_req;
+    plan.async_local_aborted = local_aborted ? 1 : 0;
+    plan.async_testall_complete = 0;
+    if(record_tsub_diag) {
+        g_tsub_diag_async_ok++;
+        g_tsub_diag_async_send_bytes += (unsigned long long)((size_t)tot_send * record_bytes);
+        g_tsub_diag_async_xpmem_bytes += (unsigned long long)send_pin_bytes;
+        g_tsub_diag_async_post_s += timediff(post_t0, my_second());
+    }
     return 1;
 }
 
-void ghost_refresh_stride_plan_progress_async(void)
+static void gx_plan_progress_async_impl(GhostStridePlan &plan, GhostPlanBuffers &wire)
 {
-    if(!g_stride_plan.async_pending || g_stride_plan.async_n_req <= 0
-       || g_stride_plan.async_testall_complete) {return;}
+    if(!plan.async_pending || plan.async_n_req <= 0
+       || plan.async_testall_complete) {return;}
     int flag = 0;
-    MPI_Testall(g_stride_plan.async_n_req, g_stride_bufs.reqs.data(), &flag,
-                g_stride_bufs.statuses.data());
-    if(flag) {g_stride_plan.async_testall_complete = 1;}
+    MPI_Testall(plan.async_n_req, wire.reqs.data(), &flag,
+                wire.statuses.data());
+    if(flag) {plan.async_testall_complete = 1;}
 }
 
-int ghost_refresh_stride_plan_has_pending_async(void)
+static int gx_plan_finish_async_impl(GhostStridePlan &plan, GhostPlanBuffers &wire,
+                                     const struct ghost_compact_record *rec,
+                                     bool record_tsub_diag)
 {
-    return g_stride_plan.async_prepared || g_stride_plan.async_pending;
-}
-
-int ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *rec)
-{
-    if(g_stride_plan.async_prepared) {
-        (void)ghost_refresh_stride_plan_begin_async(g_stride_plan.async_c_idx, g_stride_plan.async_rb, 1);
+    if(plan.async_prepared) {
+        (void)gx_plan_begin_async_impl(plan, wire, plan.async_c_idx, plan.async_rb, 1, record_tsub_diag);
     }
-    if(!g_stride_plan.async_pending) {return 0;}
+    if(!plan.async_pending) {return 0;}
     const GxMpiBufferUse wire_use;
-    const int c_idx          = g_stride_plan.async_c_idx;
-    const size_t rb          = g_stride_plan.async_rb;
-    const int n_req          = g_stride_plan.async_n_req;
-    const int n_recv_req     = g_stride_plan.async_n_recv_req;
-    const int tot_recv       = g_stride_plan.async_tot_recv;
-    const int testall_complete = g_stride_plan.async_testall_complete;
-    char *const recv_buf     = g_stride_plan.async_recv_buf;
-    const int recv_slot_idx  = g_stride_plan.async_recv_slot;
-    const bool recv_hybrid   = (g_stride_plan.async_recv_hybrid != 0);
-    char *const recv_pin_buf = g_stride_plan.async_recv_pin_buf;
-    const bool local_aborted = (g_stride_plan.async_local_aborted != 0)
+    const int c_idx          = plan.async_c_idx;
+    const size_t rb          = plan.async_rb;
+    const int n_req          = plan.async_n_req;
+    const int n_recv_req     = plan.async_n_recv_req;
+    const int tot_recv       = plan.async_tot_recv;
+    const int testall_complete = plan.async_testall_complete;
+    char *const recv_buf     = plan.async_recv_buf;
+    const int recv_slot_idx  = plan.async_recv_slot;
+    const bool recv_hybrid   = (plan.async_recv_hybrid != 0);
+    char *const recv_pin_buf = plan.async_recv_pin_buf;
+    const bool local_aborted = (plan.async_local_aborted != 0)
                             || (gizmo_controlled_stop_local_reason() != NULL);
-    g_stride_plan.async_pending       = 0;
-    g_stride_plan.async_n_req         = 0;
-    g_stride_plan.async_n_recv_req    = 0;
-    g_stride_plan.async_tot_recv      = 0;
-    g_stride_plan.async_recv_slot     = -1;
-    g_stride_plan.async_recv_hybrid   = 0;
-    g_stride_plan.async_recv_pin_buf  = nullptr;
-    g_stride_plan.async_local_aborted = 0;
-    g_stride_plan.async_testall_complete = 0;
+    plan.async_pending       = 0;
+    plan.async_n_req         = 0;
+    plan.async_n_recv_req    = 0;
+    plan.async_tot_recv      = 0;
+    plan.async_recv_slot     = -1;
+    plan.async_recv_hybrid   = 0;
+    plan.async_recv_pin_buf  = nullptr;
+    plan.async_local_aborted = 0;
+    plan.async_testall_complete = 0;
 
-    MPI_Request *reqs     = g_stride_bufs.reqs.data();
-    MPI_Status  *statuses = g_stride_bufs.statuses.data();
+    MPI_Request *reqs     = wire.reqs.data();
+    MPI_Status  *statuses = wire.statuses.data();
     const double waitall_t0 = my_second();
     if(n_req > 0 && !testall_complete) {MPI_Waitall(n_req, reqs, statuses);}
-    g_tsub_diag_waitall_s += timediff(waitall_t0, my_second());
+    if(record_tsub_diag) {g_tsub_diag_waitall_s += timediff(waitall_t0, my_second());}
     const double unpack_t0 = my_second();
-    auto finish_unpack_diag = [&]() {g_tsub_diag_unpack_s += timediff(unpack_t0, my_second());};
+    auto finish_unpack_diag = [&]() {if(record_tsub_diag) {g_tsub_diag_unpack_s += timediff(unpack_t0, my_second());}};
     bool peer_aborted = false;
-    const auto &roff = g_stride_plan.recv_peer_off[c_idx];
+    const auto &roff = plan.recv_peer_off[c_idx];
     for(size_t p = 0, r = 0; p + 1 < roff.size() && r < (size_t)n_recv_req; p++) {
         const int nr = roff[p + 1] - roff[p];
         if(nr == 0) {continue;}
@@ -10508,78 +10531,100 @@ int ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *re
     }
     if(local_aborted || peer_aborted) {
         if(peer_aborted && gizmo_controlled_stop_local_reason() == NULL) {
-            gizmo_request_controlled_stop(90009004, "ghost_refresh_stride_plan_finish_async: peer aborted transport exchange",
+            gizmo_request_controlled_stop(90009004, "gx_plan_finish_async: peer aborted transport exchange",
                                           __FILE__, __LINE__, __FUNCTION__);
         }
         finish_unpack_diag();
         return 1;
     }
     if(!rec || tot_recv <= 0) {finish_unpack_diag(); return 1;}
-    if(recv_hybrid && recv_pin_buf && !g_stride_plan.async_recv_runs.empty()) {
+    if(recv_hybrid && recv_pin_buf && !plan.async_recv_runs.empty()) {
         try {
             gx_hybrid_copy_h2d(Kokkos::DefaultExecutionSpace(), recv_buf, recv_pin_buf,
-                               g_stride_plan.async_recv_runs);
+                               plan.async_recv_runs);
         } catch(...) {
             int fenced = 0;
             (void)gx_stride_fence_device_safe(fenced);
             if(!fenced) {
                 gizmo_fatal_hard_exit_reviewed(90009003,
-                    "ghost_refresh_stride_plan_finish_async: pinned receive H2D recovery fence failed",
+                    "gx_plan_finish_async: pinned receive H2D recovery fence failed",
                     __FILE__, __LINE__, __FUNCTION__);
             }
             if(gizmo_controlled_stop_local_reason() == NULL) {
                 gizmo_request_controlled_stop(90009001,
-                    "ghost_refresh_stride_plan_finish_async: pinned receive H2D staging failed",
+                    "gx_plan_finish_async: pinned receive H2D staging failed",
                     __FILE__, __LINE__, __FUNCTION__);
             }
             finish_unpack_diag();
             return 1;
         }
     }
-    const int *rflat = g_stride_plan.recv_flat[c_idx].empty() ? nullptr : g_stride_plan.recv_flat[c_idx].data();
+    const int *rflat = plan.recv_flat[c_idx].empty() ? nullptr : plan.recv_flat[c_idx].data();
     if(rec->unpack_device
-       && rec->unpack_device(g_stride_plan.d_recv_flat[c_idx], recv_buf,
+       && rec->unpack_device(plan.d_recv_flat[c_idx], recv_buf,
                              tot_recv, rb, rflat, c_idx)) {
-        if(!gx_plan_recv_slot_record(g_stride_bufs, recv_slot_idx)) {finish_unpack_diag(); return 1;}
+        if(!gx_plan_recv_slot_record(wire, recv_slot_idx)) {
+            if(gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(90009004, "gx_plan_finish_async: recv slot record failed after device unpack",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+            finish_unpack_diag();
+            return 0;
+        }
         finish_unpack_diag();
         return 1;
     }
     if(recv_hybrid && recv_slot_idx >= 0) {
-        if(!gx_plan_recv_slot_record(g_stride_bufs, recv_slot_idx)) {finish_unpack_diag(); return 1;}
+        if(!gx_plan_recv_slot_record(wire, recv_slot_idx)) {
+            if(gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(90009004, "gx_plan_finish_async: recv slot record failed on hybrid fallback",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+            finish_unpack_diag();
+            return 0;
+        }
     }
     /* Device unpack declined after MPI_Waitall landed into d_recv_buf: stage D2H safely. */
     const size_t recv_bytes = (size_t)tot_recv * rb;
-    if(g_stride_plan.device_maps) {
-        if((!g_stride_bufs.recv_buf || g_stride_bufs.recv_cap < recv_bytes)
-           && !gx_stride_ensure_buf(g_stride_bufs.recv_buf, g_stride_bufs.recv_cap, g_stride_bufs.recv_pinned,
-                                    recv_bytes, "gx_stride_async_fb_recv")) {
-            gizmo_request_controlled_stop(90009004, "ghost_refresh_stride_plan_finish_async: host recv fallback alloc failed",
+    if(plan.device_maps || !wire.recv_buf || wire.recv_cap < recv_bytes) {
+        if((!wire.recv_buf || wire.recv_cap < recv_bytes)
+           && !gx_stride_ensure_buf(wire.recv_buf, wire.recv_cap, wire.recv_pinned,
+                                    recv_bytes, "gx_plan_async_fb_recv")) {
+            gizmo_request_controlled_stop(90009004, "gx_plan_finish_async: host recv fallback alloc failed",
                                           __FILE__, __LINE__, __FUNCTION__);
             finish_unpack_diag();
-            return 1;
+            return 0;
         }
-        if((int)g_stride_plan.recv_flat[c_idx].size() != tot_recv) {
+        if((int)plan.recv_flat[c_idx].size() != tot_recv) {
             try {
-                g_stride_plan.recv_flat[c_idx].resize((size_t)tot_recv);
+                plan.recv_flat[c_idx].resize((size_t)tot_recv);
                 if(tot_recv > 0 && !gizmo_gpu_copy_from_device_staged(
-                       g_stride_plan.recv_flat[c_idx].data(), g_stride_plan.d_recv_flat[c_idx],
+                       plan.recv_flat[c_idx].data(), plan.d_recv_flat[c_idx],
                        (size_t)tot_recv * sizeof(int))) {
+                    if(gizmo_controlled_stop_local_reason() == NULL) {
+                        gizmo_request_controlled_stop(90009004, "gx_plan_finish_async: host rflat fallback D2H failed",
+                                                      __FILE__, __LINE__, __FUNCTION__);
+                    }
                     finish_unpack_diag();
-                    return 1;
+                    return 0;
                 }
             } catch(const std::bad_alloc &) {
-                gizmo_request_controlled_stop(90009004, "ghost_refresh_stride_plan_finish_async: host rflat fallback alloc failed",
+                gizmo_request_controlled_stop(90009004, "gx_plan_finish_async: host rflat fallback alloc failed",
                                               __FILE__, __LINE__, __FUNCTION__);
                 finish_unpack_diag();
-                return 1;
+                return 0;
             }
         }
-        rflat = g_stride_plan.recv_flat[c_idx].data();
+        rflat = plan.recv_flat[c_idx].data();
     }
-    char *rbuf = g_stride_bufs.recv_buf;
+    char *rbuf = wire.recv_buf;
     if(!gizmo_gpu_copy_from_device_staged(rbuf, recv_buf, recv_bytes)) {
+        if(gizmo_controlled_stop_local_reason() == NULL) {
+            gizmo_request_controlled_stop(90009004, "gx_plan_finish_async: host recv fallback D2H failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
         finish_unpack_diag();
-        return 1;
+        return 0;
     }
     if(rec->unpack_batch && rec->unpack_batch(rflat, rbuf, tot_recv, rb)) {
         if(tot_recv > 0 && rec->write_field_mask) {particle_arena::note_host_write(rec->write_field_mask);}
@@ -10594,6 +10639,80 @@ int ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *re
     ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
     finish_unpack_diag();
     return 1;
+}
+
+int ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
+                                                 const int **d_send_slots_out, char **d_send_buf_out,
+                                                 int *tot_send_out)
+{
+    const int c_idx = (max_class < 0) ? 0 : ((max_class >= g_stride_plan.n_classes) ? (g_stride_plan.n_classes - 1) : max_class);
+    return gx_plan_async_prepare_send_impl(g_stride_plan, g_stride_bufs, 0, c_idx, c_idx, 27400, rb,
+                                           /*record_tsub_diag=*/true,
+                                           d_send_slots_out, d_send_buf_out, tot_send_out);
+}
+
+int ghost_refresh_stride_plan_async_stage_send_enqueue(int max_class, size_t rb)
+{
+    const int expected_class = IMAX(0, IMIN(max_class, g_stride_plan.n_classes - 1));
+    return gx_plan_async_stage_send_enqueue_impl(g_stride_plan, g_stride_bufs, expected_class, rb);
+}
+
+int ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_aborted)
+{
+    const int expected_class = IMAX(0, IMIN(max_class, g_stride_plan.n_classes - 1));
+    return gx_plan_begin_async_impl(g_stride_plan, g_stride_bufs, expected_class, rb, local_aborted,
+                                    /*record_tsub_diag=*/true);
+}
+
+void ghost_refresh_stride_plan_progress_async(void)
+{
+    gx_plan_progress_async_impl(g_stride_plan, g_stride_bufs);
+}
+
+int ghost_refresh_stride_plan_has_pending_async(void)
+{
+    return g_stride_plan.async_prepared || g_stride_plan.async_pending;
+}
+
+int ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *rec)
+{
+    return gx_plan_finish_async_impl(g_stride_plan, g_stride_bufs, rec, /*record_tsub_diag=*/true);
+}
+
+int ghost_corridor_plan_async_prepare_send(int range_id, size_t rb,
+                                           const int **d_send_slots_out, char **d_send_buf_out,
+                                           int *tot_send_out)
+{
+    int lo = 0, hi = 2;
+    if(!gx_corridor_range_bounds(range_id, lo, hi)) {
+        if(d_send_slots_out) {*d_send_slots_out = nullptr;}
+        if(d_send_buf_out)   {*d_send_buf_out   = nullptr;}
+        if(tot_send_out)     {*tot_send_out     = 0;}
+        return 0;
+    }
+    return gx_plan_async_prepare_send_impl(g_corridor_plan, g_corridor_bufs, lo, hi, range_id, 27464, rb,
+                                           /*record_tsub_diag=*/true,
+                                           d_send_slots_out, d_send_buf_out, tot_send_out);
+}
+
+int ghost_corridor_plan_async_stage_send_enqueue(int range_id, size_t rb)
+{
+    int lo = 0, hi = 2;
+    if(!gx_corridor_range_bounds(range_id, lo, hi)) {return 0;}
+    return gx_plan_async_stage_send_enqueue_impl(g_corridor_plan, g_corridor_bufs, range_id, rb);
+}
+
+int ghost_corridor_plan_begin_async(int range_id, size_t rb, int local_aborted)
+{
+    int lo = 0, hi = 2;
+    if(!gx_corridor_range_bounds(range_id, lo, hi)) {return 0;}
+    return gx_plan_begin_async_impl(g_corridor_plan, g_corridor_bufs, range_id, rb, local_aborted,
+                                    /*record_tsub_diag=*/true);
+}
+
+int ghost_corridor_plan_finish_async(const struct ghost_compact_record *rec)
+{
+    return gx_plan_finish_async_impl(g_corridor_plan, g_corridor_bufs, rec, /*record_tsub_diag=*/true);
 }
 
 void ghost_refresh_stride_plan_print_diag(unsigned long long topo_calls,

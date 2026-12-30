@@ -1388,7 +1388,8 @@ int  gpu_domain_rearrange_scan_dead(int n, int ngas, int *first_bad_out,
 int  gpu_domain_rearrange_gather_dead(int first_bad, int n, struct GpuDeadMeta *meta_out,
                                       int max_meta, int *n_meta_out);
 int  gpu_domain_filter_active_gas(const int *cand, int n_cand, int *gas_out, int *n_gas_out, bool *all_gas_eligible);
-int  gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g, int **out_w, int *out_count);
+int  gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g, int **out_w, int *out_count,
+                                      const int *d_home_idx = nullptr, int **out_home = nullptr);
 int  gpu_domain_apply_home_wakeups(const int *home_idx, const int *val, int n);
 int  gpu_domain_move_range(int dst_start, int src_start, int n, bool direct = false);                     /* P[dst_start+i] = P[src_start+i], ranges disjoint */
 int  gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char *keep_out);
@@ -1584,6 +1585,12 @@ int  ghost_corridor_plan_can_restore_now(size_t rec_bytes, int require_inactive_
 int  ghost_corridor_plan_run(const struct ghost_compact_record *rec, int range_id);
 int  ghost_corridor_plan_run_restore(const struct ghost_compact_record *rec, int range_id,
                                      int pool_intact = 0);
+int  ghost_corridor_plan_async_prepare_send(int range_id, size_t rb,
+                                            const int **d_send_slots_out, char **d_send_buf_out,
+                                            int *tot_send_out);
+int  ghost_corridor_plan_async_stage_send_enqueue(int range_id, size_t rb);
+int  ghost_corridor_plan_begin_async(int range_id, size_t rb, int local_aborted);
+int  ghost_corridor_plan_finish_async(const struct ghost_compact_record *rec);
 int  ghost_pack_fence_deferred(void);
 typedef int (*ghost_deferred_pack_finish_fn)(int n);
 void ghost_pack_note_deferred_launch(ghost_deferred_pack_finish_fn finish_fn, int n);

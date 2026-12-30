@@ -31,7 +31,7 @@
 extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
                                int, int *, int, int64_t *, int *, int64_t, void *, int, double *,
                                struct transport_substep_pair_geom *, int64_t, struct transport_level_rows,
-                               int, int);
+                               int, int, bool (*)(void *) = nullptr, void * = nullptr);
 extern int  hydro_substep_default_space_is_host(void);
 extern void hydro_substep_dev_cache_acquire(int, int, long long, int, int64_t, int, const int *, const int64_t *, const int *, int *, int64_t, size_t);
 extern int  hydro_substep_dev_cache_can_run_first_compact(int, int64_t);
@@ -3634,6 +3634,48 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     }
     if(transport_subcycle_last_round(transport_sub)) {hydro_transport_gradients_release();}
     cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());   /* part of the sub-step's flux evaluation */
+
+    /* RAII-guarded async gradient completion: under the compile-time gate below (matching
+     * hydro_pair_types.h:884-911 where transport_gradient_ghost_fields carries ONLY
+     * CosmicRayDiffusionCoeff, and hydro_functions.h:548-573 where SkipCrFlux=true skips all
+     * CR reads in HydroPairRowsGeomTeam / HydroPairRows<true,true>), overlap gradient MPI with
+     * substep-0 face-geometry evaluation on GPU and guarantee exactly-once drain on every exit. */
+    struct AsyncGradOverlap {
+        const struct ghost_compact_record *rec = nullptr;
+        bool active = false;
+        bool use_stride = false;
+        bool finished = false;
+        bool ok = true;
+        double wait_wall_s = 0.0;
+
+        bool finish() {
+            if(!active || finished) {return ok;}
+            finished = true;
+            active = false;
+            const double t0 = my_second();
+            {
+                OTH_SPLIT_SCOPE(OTH_TSUB);
+                const int fin_ok = use_stride
+                    ? ghost_refresh_stride_plan_finish_async(rec)
+                    : ghost_corridor_plan_finish_async(rec);
+                if(!fin_ok) {
+                    g_transport_substep_flush_failed = 1;
+                    ok = false;
+                }
+            }
+            wait_wall_s += timediff(t0, my_second());
+            if(gizmo_controlled_stop_local_reason() != NULL) {
+                g_transport_substep_flush_failed = 1;
+                ok = false;
+            }
+            return ok;
+        }
+        ~AsyncGradOverlap() { (void)finish(); }
+    } async_grad;
+    auto async_grad_cb = [](void *ctx) -> bool {
+        return static_cast<AsyncGradOverlap *>(ctx)->finish();
+    };
+
     if(NTask > 1 && gizmo_sym_any_active_global) {   /* the same on every rank: the refresh is collective */
         static struct ghost_compact_record gradient_record = {
             transport_gradient_ghost_record_bytes(),
@@ -3646,6 +3688,96 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             false, false, false, transport_gradient_write_mask()
         };
         if(gradient_record.bytes > 0) {
+            bool grad_async_started = false;
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) \
+    && !defined(RT_SOLVER_EXPLICIT) && !(defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)) \
+    && !defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_M1_SECONDORDER) \
+    && !defined(CBE_INTEGRATOR_RADIATION) && (N_CR_PARTICLE_BINS >= 4) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) \
+    && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+            if(transport_sub == 0 && !g_transport_substep_flush_failed && !g_substep_run_on_host
+               && !g_substep_ghosts_compact_only && !gizmo_gpu_is_host_backend()
+               && !hydro_substep_default_space_is_host()
+               && gizmo_particle_storage_device_reads_in_place()
+               && gizmo_mpi_gpu_direct_enabled()
+               && g_substep_geom_active && g_substep_geom != nullptr && n_rows_now > 0
+               && transport_subcycle_prefix_pairs(n_rows_now) <= g_substep_geom_pairs
+               && gradient_record.pack_device(nullptr, nullptr, 0, gradient_record.bytes) != 0
+               && gradient_record.unpack_device(nullptr, nullptr, 0, gradient_record.bytes, nullptr, -1) != 0) {
+                const bool use_stride = (g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch);
+                const bool use_corridor = !use_stride && ghost_corridor_plan_is_valid();
+                if(use_stride || use_corridor) {
+                    const int plan_key = use_stride
+                        ? refresh.gradient_class
+                        : (g_tsub_inactive_grads_certified ? GHOST_CORRIDOR_ACTIVE_GAS : GHOST_CORRIDOR_ALL_GAS);
+                    const int *d_send_slots = nullptr;
+                    char *d_send_buf = nullptr;
+                    int tot_send = 0;
+                    const int prep_ok = use_stride
+                        ? ghost_refresh_stride_plan_async_prepare_send(plan_key, gradient_record.bytes,
+                                                                       &d_send_slots, &d_send_buf, &tot_send)
+                        : ghost_corridor_plan_async_prepare_send(plan_key, gradient_record.bytes,
+                                                                 &d_send_slots, &d_send_buf, &tot_send);
+                    if(prep_ok) {
+                        int pack_aborted = 0;
+                        try {
+                            if(tot_send > 0) {
+                                const int prc = gradient_record.pack_device(d_send_slots, d_send_buf,
+                                                                            tot_send, gradient_record.bytes);
+                                if(prc <= 0) {
+                                    pack_aborted = 1;
+                                    if(prc < 0 && gizmo_controlled_stop_local_reason() == NULL) {
+                                        gizmo_request_controlled_stop(90009001,
+                                            "transport_subcycle: async gradient device pack failed",
+                                            __FILE__, __LINE__, __FUNCTION__);
+                                    }
+                                } else {
+                                    if(use_stride) {
+                                        (void)ghost_refresh_stride_plan_async_stage_send_enqueue(plan_key, gradient_record.bytes);
+                                    } else {
+                                        (void)ghost_corridor_plan_async_stage_send_enqueue(plan_key, gradient_record.bytes);
+                                    }
+                                }
+                            }
+                            Kokkos::DefaultExecutionSpace exec;
+                            exec.fence("tsub_grad_async_pack");
+                            if(gizmo_gpu_check_last_error("tsub_grad_async_pack", tot_send, 0) != 0) {
+                                pack_aborted = 1;
+                            }
+                        } catch(...) {
+                            pack_aborted = 1;
+                            try { Kokkos::fence("tsub_grad_async_pack_rec"); }
+                            catch(...) {
+                                gizmo_fatal_hard_exit_reviewed(90009003,
+                                    "transport_subcycle: async gradient pack recovery fence failed",
+                                    __FILE__, __LINE__, __FUNCTION__);
+                            }
+                            if(gizmo_controlled_stop_local_reason() == NULL) {
+                                gizmo_request_controlled_stop(90009001,
+                                    "transport_subcycle: async gradient pack exception",
+                                    __FILE__, __LINE__, __FUNCTION__);
+                            }
+                        }
+                        if(gizmo_controlled_stop_local_reason() != NULL) {pack_aborted = 1;}
+                        if(use_stride) {
+                            (void)ghost_refresh_stride_plan_begin_async(plan_key, gradient_record.bytes, pack_aborted);
+                        } else {
+                            (void)ghost_corridor_plan_begin_async(plan_key, gradient_record.bytes, pack_aborted);
+                        }
+                        async_grad.rec = &gradient_record;
+                        async_grad.active = true;
+                        async_grad.use_stride = use_stride;
+                        async_grad.finished = false;
+                        async_grad.ok = (pack_aborted == 0);
+                        if(pack_aborted) {
+                            g_transport_substep_flush_failed = 1;
+                            (void)async_grad.finish();
+                        }
+                        grad_async_started = true;
+                    }
+                }
+            }
+#endif
+            if(!grad_async_started) {
             OTH_SPLIT_SCOPE(OTH_TSUB);
             int grad_refreshed = GHOST_REFRESH_OK;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
@@ -3681,6 +3813,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
                 transport_substep_rebuild_topology();   /* re-imports whole cells, refreshed gradients with them */
                 later_ok = 0;
+            }
             }
         }
     }
@@ -3888,6 +4021,14 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         }
         if(!g_transport_substep_flush_failed && !queued_with_kick && n_rows_now > 0) {
             const double t_tsub_eval0 = my_second();
+            bool (*eval_after_geom_cb)(void *) = nullptr;
+            void *eval_after_geom_ctx = nullptr;
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+            if(async_grad.active) {
+                eval_after_geom_cb = +async_grad_cb;
+                eval_after_geom_ctx = (void *)&async_grad;
+            }
+#endif
             hydro_evaluate_gpu(P, CellP, NumPart,
                                gizmo_sym_active_indices, n_rows_now,
                                gizmo_sym_csr_offsets(),
@@ -3896,11 +4037,22 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                                (void *)hydro_out, substep_mode, g_substep_vsig,
                                g_substep_geom_active ? g_substep_geom : NULL,
                                g_substep_geom_active ? g_substep_geom_pairs : 0,
-                               levels_now, direct_substep_out, g_substep_run_on_host);
-            gizmo_particle_storage_note_consumer_time(g_substep_run_on_host ? 0 : 1, timediff(t_tsub_eval0, my_second()));
+                               levels_now, direct_substep_out, g_substep_run_on_host,
+                               eval_after_geom_cb, eval_after_geom_ctx);
+            const double eval_wall_s = timediff(t_tsub_eval0, my_second());
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+            const double gpu_eval_s = (eval_wall_s > async_grad.wait_wall_s) ? (eval_wall_s - async_grad.wait_wall_s) : 0.0;
+#else
+            const double gpu_eval_s = eval_wall_s;
+#endif
+            gizmo_particle_storage_note_consumer_time(g_substep_run_on_host ? 0 : 1, gpu_eval_s);
             transport_mark_hbm_mirror_dirty_rows(n_rows_now);
             if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
         }
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+        /* Guarantee completion on every path (e.g. n_rows_now==0, early return, skip, or error). */
+        if(async_grad.active) {(void)async_grad.finish();}
+#endif
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
             hydro_substep_wakeup_zero_drain_if_pending();
             if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
@@ -4000,7 +4152,15 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         transport_level_clear_strides();
 #endif
     }
-    cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());
+    const double flux_dt = measure_time();
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+    const double grad_wait_s = (async_grad.wait_wall_s > 0.0)
+        ? ((async_grad.wait_wall_s < flux_dt) ? async_grad.wait_wall_s : flux_dt) : 0.0;
+    if(grad_wait_s > 0.0) {cpu_charge(CPU_TRANSPORT_GHOST, grad_wait_s);}
+    cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, flux_dt - grad_wait_s);
+#else
+    cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, flux_dt);
+#endif
 }
 
 
