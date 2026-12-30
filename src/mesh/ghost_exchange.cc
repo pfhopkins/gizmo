@@ -57,8 +57,6 @@
 #include "ghost_writeback.h"     /* ghost_get_num_local (bounded fine-tree walk) */
 #include "ghost_exchange_spec.h"
 #include "../hydro/hydro_corridor.h"
-#include "../gravity/gpu_topology_finalize.h" /* gpu_tree_node_arrays_on_device */
-#include "../gravity/gpu_gravity_tree.h"      /* gpu_gravity_tree_host_aos_stale */
 #include "mode_b_local_walker.h"
 
 extern int gizmo_gpu_stream_event_record_on_exec(void *ev_ptr, const Kokkos::DefaultExecutionSpace &space);
@@ -3534,12 +3532,7 @@ static void gx_walk_export_discover(
     const bool vol_probe_armed = allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY && source_reach_map_can_build_now();
     const bool srm_gpu_ready = walk_alloc_ok && (search_mode == NGB_SEARCH_SYMMETRIC)
         && source_reach_map_is_valid_for_gpu_sender(supply_mask, walker_j_reach_scale);
-    const bool srm_discrete_sym_ok = discrete_hbm_sender && symmetric_gpu_receiver && n_local_queries > 0
-        && NTopleaves > 0 && NTopleaves <= 262144
-        && (gpu_tree_node_arrays_on_device() || gpu_gravity_tree_host_aos_stale())
-        && srm_gpu_ready;
-    const bool srm_work_ok = walk_alloc_ok && (gx_sender_admit_discrete_hbm_sym(n_local_queries, supply_mask, walker_j_reach_scale)
-                                               || srm_discrete_sym_ok);
+    const bool srm_work_ok = walk_alloc_ok && gx_sender_admit_discrete_hbm_sym(n_local_queries, supply_mask, walker_j_reach_scale);
     const bool flat_sym_ok = walk_alloc_ok && !vol_probe_armed && (search_mode == NGB_SEARCH_SYMMETRIC)
         && gx_sender_admit_flat_sym(n_local_queries);
     const bool try_gpu_sender = walk_alloc_ok && map_ptr && probe_budget <= 0.0 &&
@@ -4471,10 +4464,8 @@ static bool gx_symmetric_device_query_ready(const ghost_exchange_spec_t &spec, i
     if(!gx_discrete_query_storage() || spec.request_type_mask != GHOST_TYPE_0
        || spec.search_mode != NGB_SEARCH_SYMMETRIC) {return false;}
     const double reach = spec.j_radius_scale * spec.safety_factor;
-    const bool srm_valid = source_reach_map_is_valid_for_gpu_sender(spec.supply_type_mask, reach);
-    const bool srm_discrete_ok = srm_valid && active_count > 0 && NTopleaves > 0 && NTopleaves <= 262144
-        && (gpu_tree_node_arrays_on_device() || gpu_gravity_tree_host_aos_stale());
-    return (srm_valid && (gx_sender_admit_discrete_hbm_sym(active_count, spec.supply_type_mask, reach) || srm_discrete_ok))
+    return (source_reach_map_is_valid_for_gpu_sender(spec.supply_type_mask, reach)
+            && gx_sender_admit_discrete_hbm_sym(active_count, spec.supply_type_mask, reach))
         || (!source_reach_map_can_build_now()
             && gx_sender_admit_flat_sym(active_count));
 }
