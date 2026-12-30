@@ -7826,17 +7826,18 @@ int transport_level_gpu_needs(int n_cap, int *max_need, int *min_need, int load_
     return 1;
 }
 
-int transport_level_gpu_init_strides(int n_sub, int sentinel, int sweeps)
+int transport_level_gpu_init_strides(int n_sub, int sentinel, int sweeps, int globally_uniform_stride)
 {
     const int rows = g_level_device.rows;
     const int64_t pairs = g_level_device.pairs;
     const int slots = g_level_device.slots;
     const int ghosts = g_level_device.ghosts;
     if(rows <= 0 || slots <= 0 || !g_level_device.active || !g_level_device.need) {return 0;}
-    /* W77 gate proved tiny n_sub>1 steps (rows<256) pay more in GPU smoothing/scan launch
-     * latency than host smoothing (+3.29s M13 tsub_topo), while n_sub==1 tiny steps win big
-     * from have_dev_csr in transport_level_gpu_begin (-8,268 fences). Decline cleanly here. */
-    if(rows < 256) {return 0;}
+    /* W77 gate proved tiny n_sub>1 non-uniform steps (rows<256) pay more in GPU smoothing/scan
+     * launch latency than host smoothing (+3.29s M13 tsub_topo). When globally_uniform_stride
+     * holds, 2:1 smoothing never runs at all (1 init kernel only), so warm slabs can stay on
+     * device and eliminate LevelHost host_acq + 3 D2H fences without any O(slots) cold touch. */
+    if(rows < 256 && !globally_uniform_stride) {return 0;}
     /* Preserve O(N_active) tiny-step discipline: never allocate or zero two O(slots)
      * stamp slabs on a tiny n_sub>1 step; decline cleanly to host smoothing instead. */
     if(rows < 2048 && pairs < 262144

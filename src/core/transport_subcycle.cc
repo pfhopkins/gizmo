@@ -91,7 +91,7 @@ extern int transport_level_gpu_begin(const int *, const int64_t *, const int *, 
 extern int transport_level_gpu_needs(int, int *, int *, int);
 extern int transport_level_gpu_copy_steps(double *, double *);
 extern int transport_level_gpu_copy_needs(int *);
-extern int transport_level_gpu_init_strides(int, int, int);
+extern int transport_level_gpu_init_strides(int, int, int, int);
 static int g_tsub_tdt_precomputed_in_restore = 0;
 static double transport_level_own_step(int i, double dt_i);
 extern int transport_level_gpu_export_strides(const int *, int *, bool, bool, int *exported_rows = nullptr);
@@ -2923,12 +2923,19 @@ static void transport_level_assign(void)
         std::copy_n(gizmo_sym_active_indices, n_rows, g_level_touched_rows.data());
         touched_rows_ready = true;
     }
+    auto stride_from_need = [sentinel, n_sub](int nd) -> int {
+        int s = sentinel;
+        if(nd > 1) {s = 1; while(2LL * s * nd <= n_sub) {s <<= 1;}}
+        return s;
+    };
+    const int uniform_stride_val = stride_from_need(need_max);
+    const bool globally_uniform_stride = (uniform_stride_val == stride_from_need(need_min_global));
     g_level_ghost_begin = ghost_get_num_local();
     g_level_ghost_end = g_level_ghost_begin + ghost_get_num_ghosts();
     g_level_gpu_active_host = gpu_levels ? 1 : 0;
     g_level_host_ghosts_dirty.store(0, std::memory_order_relaxed);
     if(gpu_levels) {
-        if(!transport_level_gpu_init_strides(n_sub, sentinel, n_classes - 1)) {
+        if(!transport_level_gpu_init_strides(n_sub, sentinel, n_classes - 1, globally_uniform_stride ? 1 : 0)) {
             int fb_ok = 1;
             try {need.resize((size_t)n_rows);}
             catch(const std::bad_alloc &) {fb_ok = 0; need.clear();}
@@ -2971,13 +2978,6 @@ static void transport_level_assign(void)
         NULL, transport_level_stride_prepare_host_pack,
         transport_level_stride_pack_device, transport_level_stride_unpack_device
     };
-    auto stride_from_need = [sentinel, n_sub](int nd) -> int {
-        int s = sentinel;
-        if(nd > 1) {s = 1; while(2LL * s * nd <= n_sub) {s <<= 1;}}
-        return s;
-    };
-    const int uniform_stride_val = stride_from_need(need_max);
-    const bool globally_uniform_stride = (uniform_stride_val == stride_from_need(need_min_global));
     int strides_ok = transport_level_ghost_send(&stride_record), converged = 0;
     bool fused_min_done = false;
     bool uniform_host_sched = false;
@@ -3682,7 +3682,9 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                     ok = false;
                 }
             }
-            wait_wall_s += timediff(t0, my_second());
+            const double dt_wait = timediff(t0, my_second());
+            wait_wall_s += dt_wait;
+            if(dt_wait > 0.0) {cpu_charge_child(CPU_TRANSPORT_GHOST, dt_wait);}
             if(gizmo_controlled_stop_local_reason() != NULL) {
                 g_transport_substep_flush_failed = 1;
                 ok = false;
@@ -4145,14 +4147,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
     }
     const double flux_dt = measure_time();
-#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
-    const double grad_wait_s = (async_grad.wait_wall_s > 0.0)
-        ? ((async_grad.wait_wall_s < flux_dt) ? async_grad.wait_wall_s : flux_dt) : 0.0;
-    if(grad_wait_s > 0.0) {cpu_charge(CPU_TRANSPORT_GHOST, grad_wait_s);}
-    cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, flux_dt - grad_wait_s);
-#else
     cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, flux_dt);
-#endif
 }
 
 

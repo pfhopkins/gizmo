@@ -3133,7 +3133,8 @@ struct DeviceWakeSummary {
     int append_cursor[TIMEBINS];
 };
 
-DeviceWakeSummary *wake_summary = nullptr;
+DeviceWakeSummary *wake_summary_dev = nullptr;
+DeviceWakeSummary *wake_summary_pin = nullptr;
 
 #ifdef GIZMO_STEP_DEVICE_WAKE_SUPPORTED
 static void invalidate_wake_membership()
@@ -3324,7 +3325,8 @@ void step_release_wakeups()
     wake_pending.release();
     wake_block_counts.release();
     std::vector<int>().swap(woken_host_ids);
-    if(wake_summary) {gizmo_gpu_free_shared(wake_summary); wake_summary = nullptr;}
+    if(wake_summary_dev) {gizmo_gpu_free_device(wake_summary_dev); wake_summary_dev = nullptr;}
+    if(wake_summary_pin) {gizmo_gpu_free_pinned_host(wake_summary_pin); wake_summary_pin = nullptr;}
 }
 
 #ifdef GIZMO_STEP_DEVICE_WAKE_SUPPORTED
@@ -3399,15 +3401,16 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
         try {woken_host_ids.resize(max_moved);}
         catch(const std::bad_alloc &) {return false;}
     }
-    if(!wake_summary) {wake_summary = static_cast<DeviceWakeSummary *>(gizmo_gpu_alloc_shared(sizeof(DeviceWakeSummary), "step_wake_summary"));}
-    if(!wake_summary) {return false;}
-    auto *summary = wake_summary;
-    *summary = {};
-    summary->bins.load_totals();
+    if(!wake_summary_dev) {wake_summary_dev = static_cast<DeviceWakeSummary *>(gizmo_gpu_alloc_device(sizeof(DeviceWakeSummary), "step_wake_summary_dev"));}
+    if(!wake_summary_pin) {wake_summary_pin = static_cast<DeviceWakeSummary *>(gizmo_gpu_alloc_pinned_host(sizeof(DeviceWakeSummary), "step_wake_summary_pin"));}
+    if(!wake_summary_dev || !wake_summary_pin) {return false;}
+    *wake_summary_pin = {};
+    wake_summary_pin->bins.load_totals();
     const int available_pages = bin_free_count;
     const bool admit_append = !host_bins && available_pages >= std::min(max_moved, wake_append_limit);
     const int shadow_bound = std::min(max_moved, wake_append_limit);
-    if(admit_append) {std::copy_n(bin_sizes, TIMEBINS, summary->append_old);}
+    if(admit_append) {std::copy_n(bin_sizes, TIMEBINS, wake_summary_pin->append_old);}
+    auto *summary = wake_summary_dev;
     const int *free_pages = bin_free_pages;
     const integertime now = All.Ti_Current;
     const int nlocal = NumPart;
@@ -3423,6 +3426,11 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
     const Kokkos::DefaultExecutionSpace wake_exec;
     const bool small_wake_fused = (blocks_count <= 32 && !gizmo_gpu_default_space_is_host());
     try {
+        Kokkos::deep_copy(wake_exec,
+            Kokkos::View<char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                reinterpret_cast<char *>(wake_summary_dev), sizeof(DeviceWakeSummary)),
+            Kokkos::View<const char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                reinterpret_cast<const char *>(wake_summary_pin), sizeof(DeviceWakeSummary)));
         if(small_wake_fused) {
             if(blocks_count > 1) {
                 /* Stream-ordered 1-launch snapshot + insertion sort + pending zero (eliminates Kokkos::sort
@@ -3659,6 +3667,11 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
             }
         }
         shadow_enqueued = host_walk_shadow_enqueue_device_indices(output, shadow_bound, &summary->moved_count);
+        Kokkos::deep_copy(wake_exec,
+            Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                reinterpret_cast<char *>(wake_summary_pin), sizeof(DeviceWakeSummary)),
+            Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                reinterpret_cast<const char *>(wake_summary_dev), sizeof(DeviceWakeSummary)));
         OTH_CONTROL_SITE(WakeCommitFence);
         Kokkos::DefaultExecutionSpace().fence("step_wake_commit");
         if(gizmo_gpu_check_last_error("step_wake_commit", blocks_count)) {
@@ -3676,6 +3689,7 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
         return true;
     }
     device_end(phase);
+    summary = wake_summary_pin;
     int moved_count = 0;
     for(int b = 0; b < TIMEBINS; ++b) {moved_count += summary->incoming[b];}
     const bool receipt_valid = summary->appended_pages != wake_append_invalid && summary->moved_count == moved_count;
