@@ -267,6 +267,10 @@ struct DlCtx {
     std::vector<int32_t>         slot_to_win_mem; /* O(1) slot -> win_members index (-1 = not member) */
     DlLiveMemberPod             *d_mem_pods       = nullptr;
     size_t                       d_mem_pods_cap   = 0u;
+    DlSpliceRow                 *d_srows          = nullptr;
+    size_t                       d_srows_cap      = 0u;
+    int                         *d_sp_buf         = nullptr;
+    size_t                       d_sp_buf_cap     = 0u;
     int                         *d_act_buf        = nullptr;
     int                         *d_nb_buf         = nullptr;
     size_t                       d_act_buf_cap    = 0u;
@@ -641,6 +645,32 @@ static inline bool dl_ensure_mem_pods(size_t n_mem)
     g_dl_ctx.d_mem_pods = (DlLiveMemberPod *)gizmo_gpu_alloc_device(cap * sizeof(DlLiveMemberPod), "ml_dl_mpods");
     if(!g_dl_ctx.d_mem_pods) {return false;}
     g_dl_ctx.d_mem_pods_cap = cap;
+    return true;
+}
+
+static inline bool dl_ensure_srows(size_t n_rows)
+{
+    if(n_rows == 0u) {return true;}
+    if(n_rows <= g_dl_ctx.d_srows_cap && g_dl_ctx.d_srows) {return true;}
+    const size_t cap = std::max<size_t>(n_rows, std::max<size_t>(1024u, g_dl_ctx.d_srows_cap * 2u));
+    if(!gizmo_device_has_room(cap * sizeof(DlSpliceRow), 0.25)) {return false;}
+    if(g_dl_ctx.d_srows) {gizmo_gpu_free_device(g_dl_ctx.d_srows); g_dl_ctx.d_srows = nullptr; g_dl_ctx.d_srows_cap = 0u;}
+    g_dl_ctx.d_srows = (DlSpliceRow *)gizmo_gpu_alloc_device(cap * sizeof(DlSpliceRow), "ml_dl_s4a_srows");
+    if(!g_dl_ctx.d_srows) {return false;}
+    g_dl_ctx.d_srows_cap = cap;
+    return true;
+}
+
+static inline bool dl_ensure_sp_buf(size_t n_cap)
+{
+    if(n_cap == 0u) {return true;}
+    if(n_cap <= g_dl_ctx.d_sp_buf_cap && g_dl_ctx.d_sp_buf) {return true;}
+    const size_t cap = std::max<size_t>(n_cap, (size_t)ML_DL_SAMPLE_CAP);
+    if(!gizmo_device_has_room(cap * sizeof(int), 0.25)) {return false;}
+    if(g_dl_ctx.d_sp_buf) {gizmo_gpu_free_device(g_dl_ctx.d_sp_buf); g_dl_ctx.d_sp_buf = nullptr; g_dl_ctx.d_sp_buf_cap = 0u;}
+    g_dl_ctx.d_sp_buf = (int *)gizmo_gpu_alloc_device(cap * sizeof(int), "ml_dl_s4a_sp");
+    if(!g_dl_ctx.d_sp_buf) {return false;}
+    g_dl_ctx.d_sp_buf_cap = cap;
     return true;
 }
 
@@ -1122,6 +1152,9 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
             const double dt_code = (double)dti * All.Timebase_interval;
             if(All.MaxSizeTimestep > 0.0 && dt_code > All.MaxSizeTimestep * (1.0 + 1.0e-9)) {continue;}
             if(dt_displacement > 0.0 && dt_code > dt_displacement * (1.0 + 1.0e-9)) {continue;}
+            /* Skip a recently-vetoed empty bc (e.g. all-sink-limited bin) for 4*dti in BOTH shadow & live modes! */
+            if(bc == g_dl_ctx.last_empty_bc && ti_now >= g_dl_ctx.last_empty_ti &&
+               (ti_now - g_dl_ctx.last_empty_ti) < 4LL * dti) {continue;}
             if(for_shadow) {
                 /* Shadow audits prefer the SMALLEST legal bc whose exact depth-j bin has
                  * >= ML_DL_MIN_CERT_N samples (fast turnaround + true depth-j certification). */
@@ -1129,9 +1162,6 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                 if(deep_n >= (long long)ML_DL_MIN_CERT_N) {out.bc = bc; out.is_p1 = true; out.score = (double)deep_n; return out;}
                 if(deep_n > best_deep_nom) {best_deep_nom = deep_n; out.bc = bc; out.score = (double)deep_n;}
             } else {
-                /* Skip a recently-vetoed empty bc (e.g. single ineligible sink at b_min_occ) for 4*dti. */
-                if(bc == g_dl_ctx.last_empty_bc && ti_now >= g_dl_ctx.last_empty_ti &&
-                   (ti_now - g_dl_ctx.last_empty_ti) < 4LL * dti) {continue;}
                 /* Priority 1: Directly promote b_min_occ upward by the full certified j bins
                  * (removes the finest sync points when every band member is eligible, with minimum window duration). */
                 if(b_lo_cand == b_min_occ) {out.bc = bc; out.is_p1 = true; out.score = work_saved; return out;}
@@ -1222,9 +1252,10 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
             const int bc_cur = b_cut;
             const int bl_cur = b_lo_band;
             const int bt_hi  = b_targ_hi;
+            long long n_deep_loc = 0;
             Kokkos::parallel_reduce("ml_dl_s4a_elig_gpu", Kokkos::RangePolicy<>(ex, 0, n_act_eff),
                 KOKKOS_LAMBDA(const int k, long long &nel, long long &nlt, long long &nebt, long long &ntbt,
-                              double &sv2, double &sh, double &scnt) {
+                              long long &ndeep, double &sv2, double &sh, double &scnt) {
                     const int i = da[k];
                     d_flag[k] = 0;
                     if(i < 0 || i >= n_p) {return;}
@@ -1236,8 +1267,10 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                     const double dt_bc = get_physical_timestep_from_timebin(bc_cur, i, const_cast<struct particle_data *>(kp));
                     if(!(dt_bc > 0.0) || !isfinite(du[k]) || !(dt_bc <= du[k])) {return;}
                     if(dl_particle_has_tierb_event_dev(i, n_p, n_g, dt_bc, sfr_to_code, kp, kc)) {return;}
-                    d_flag[k] = (b == bl_cur) ? 2 : 1;
+                    const bool is_deep = (b == bl_cur);
+                    d_flag[k] = is_deep ? 2 : 1;
                     nel++;
+                    if(is_deep) {ndeep++;}
                     if(in_bt) {nebt++;}
                     const double vx = (double)kp[i].Vel[0], vy = (double)kp[i].Vel[1], vz = (double)kp[i].Vel[2];
                     const double hi = (double)ForceSoftening_KernelRadius_P(i, kp);
@@ -1246,69 +1279,57 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                     scnt += 1.0;
                 }, Kokkos::Sum<long long>(loc_stats[0]), Kokkos::Sum<long long>(loc_stats[1]),
                    Kokkos::Sum<long long>(loc_stats[2]), Kokkos::Sum<long long>(loc_stats[3]),
+                   Kokkos::Sum<long long>(n_deep_loc),
                    Kokkos::Sum<double>(loc_mom[0]), Kokkos::Sum<double>(loc_mom[1]), Kokkos::Sum<double>(loc_mom[2]));
             ex.fence("ml_dl_s4a_elig_done");
 
             const int n_el = (int)loc_stats[0];
             if(n_el > 0) {
                 if(want_live) {
-                    const size_t sb = (size_t)n_el * sizeof(DlSpliceRow);
-                    if(!gizmo_device_has_room(sb, 0.25)) {
+                    if(!dl_ensure_srows((size_t)n_el)) {
                         prep_ok_loc = 0;
                     } else {
-                        DlSpliceRow *d_rows = (DlSpliceRow *)gizmo_gpu_alloc_device(sb, "ml_dl_s4a_srows");
-                        if(!d_rows) {
-                            prep_ok_loc = 0;
-                        } else {
-                            int n_comp = 0;
-                            Kokkos::parallel_scan("ml_dl_s4a_pack_gpu", Kokkos::RangePolicy<>(ex, 0, n_act_eff),
-                                KOKKOS_LAMBDA(const int k, int &upd, const bool final_pass) {
-                                    const int fl = (d_flag[k] != 0) ? 1 : 0;
-                                    if(final_pass && fl != 0) {
-                                        const int i = da[k];
-                                        DlSpliceRow r{};
-                                        r.id = (uint64_t)kp[i].ID;
-                                        r.id_child = (uint64_t)kp[i].ID_child_number;
-                                        r.id_gen = (uint64_t)kp[i].ID_generation;
-                                        r.idx = i;
-                                        r.binold = (int)kp[i].TimeBin;
-                                        r.ptype = (int)kp[i].Type;
-                                        r.mass = (double)kp[i].Mass;
-                                        r.sfr = 0.0; r.sink_mass = 0.0; r.sink_mdot = 0.0;
+                        DlSpliceRow *d_rows = g_dl_ctx.d_srows;
+                        int n_comp = 0;
+                        Kokkos::parallel_scan("ml_dl_s4a_pack_gpu", Kokkos::RangePolicy<>(ex, 0, n_act_eff),
+                            KOKKOS_LAMBDA(const int k, int &upd, const bool final_pass) {
+                                const int fl = (d_flag[k] != 0) ? 1 : 0;
+                                if(final_pass && fl != 0) {
+                                    const int i = da[k];
+                                    DlSpliceRow r{};
+                                    r.id = (uint64_t)kp[i].ID;
+                                    r.id_child = (uint64_t)kp[i].ID_child_number;
+                                    r.id_gen = (uint64_t)kp[i].ID_generation;
+                                    r.idx = i;
+                                    r.binold = (int)kp[i].TimeBin;
+                                    r.ptype = (int)kp[i].Type;
+                                    r.mass = (double)kp[i].Mass;
+                                    r.sfr = 0.0; r.sink_mass = 0.0; r.sink_mdot = 0.0;
 #ifdef GALSF
-                                        if(kp[i].Type == 0 && i < n_g) {r.sfr = (double)kc[i].Sfr;}
+                                    if(kp[i].Type == 0 && i < n_g) {r.sfr = (double)kc[i].Sfr;}
 #endif
 #ifdef SINK_PARTICLES
-                                        if(kp[i].Type == 5) {r.sink_mass = (double)kp[i].Sink_Mass; r.sink_mdot = (double)kp[i].Sink_Mdot;}
+                                    if(kp[i].Type == 5) {r.sink_mass = (double)kp[i].Sink_Mass; r.sink_mdot = (double)kp[i].Sink_Mdot;}
 #endif
-                                        d_rows[upd] = r;
-                                    }
-                                    upd += fl;
-                                }, n_comp);
-                            try {
-                                prom_rows.resize((size_t)n_comp);
-                                Kokkos::deep_copy(ex,
-                                    Kokkos::View<DlSpliceRow*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(prom_rows.data(), (size_t)n_comp),
-                                    Kokkos::View<const DlSpliceRow*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_rows, (size_t)n_comp));
-                                ex.fence("ml_dl_s4a_pack_d2h");
-                            } catch(...) {prep_ok_loc = 0; prom_rows.clear();}
-                            gizmo_gpu_free_device(d_rows);
-                        }
+                                    d_rows[upd] = r;
+                                }
+                                upd += fl;
+                            }, n_comp);
+                        try {
+                            prom_rows.resize((size_t)n_comp);
+                            Kokkos::deep_copy(ex,
+                                Kokkos::View<DlSpliceRow*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(prom_rows.data(), (size_t)n_comp),
+                                Kokkos::View<const DlSpliceRow*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_rows, (size_t)n_comp));
+                            ex.fence("ml_dl_s4a_pack_d2h");
+                        } catch(...) {prep_ok_loc = 0; prom_rows.clear();}
                     }
                 } else {
                     /* Shadow audit: sample exact depth-j bin (d_flag==2) FIRST up to ML_DL_SAMPLE_CAP
-                     * so sparse deep bins always certify promptly, then fill remaining slots from shallower bins. */
-                    int n_deep = 0, n_shal = 0;
-                    Kokkos::parallel_reduce("ml_dl_s4a_sh_cnt", Kokkos::RangePolicy<>(ex, 0, n_act_eff),
-                        KOKKOS_LAMBDA(const int k, int &nd, int &ns) {
-                            const int fl = d_flag[k];
-                            if(fl == 2) {nd++;}
-                            else if(fl == 1) {ns++;}
-                        }, Kokkos::Sum<int>(n_deep), Kokkos::Sum<int>(n_shal));
-                    const size_t sp_bytes = (size_t)ML_DL_SAMPLE_CAP * sizeof(int);
-                    int *d_sp = gizmo_device_has_room(sp_bytes, 0.25)
-                              ? (int *)gizmo_gpu_alloc_device(sp_bytes, "ml_dl_s4a_sp") : nullptr;
-                    if(d_sp) {
+                     * using persistent reusable d_sp_buf (zero per-window cudaMalloc/cudaFree!). */
+                    const int n_deep = (int)n_deep_loc;
+                    const int n_shal = n_el - n_deep;
+                    if(dl_ensure_sp_buf((size_t)ML_DL_SAMPLE_CAP)) {
+                        int *d_sp = g_dl_ctx.d_sp_buf;
                         int n_got_d = 0;
                         if(n_deep > 0) {
                             const int st_d = std::max(1, (n_deep + ML_DL_SAMPLE_CAP - 1) / ML_DL_SAMPLE_CAP);
@@ -1352,7 +1373,6 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                                 ex.fence("ml_dl_s4a_sh_d2h");
                             } catch(...) {shadow_elig_idx.clear();}
                         }
-                        gizmo_gpu_free_device(d_sp);
                     }
                 }
             }
@@ -1436,10 +1456,8 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
     if(!prep_ok_all || glob_stats[0] < 1LL || !(glob_mom[2] >= 1.0)) {
         if(glob_stats[1] > 0 && glob_stats[0] == 0) {
             g_dl_ctx.stat_tierb_vetoes++;
-            if(want_live) {
-                g_dl_ctx.last_empty_bc = b_cut;
-                g_dl_ctx.last_empty_ti = ti_now;
-            }
+            g_dl_ctx.last_empty_bc = b_cut;
+            g_dl_ctx.last_empty_ti = ti_now;
         }
         g_dl_ctx.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_clk).count();
         return false;
@@ -2616,8 +2634,8 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
                     (rvx*rec.e3[0] + rvy*rec.e3[1] + rvz*rec.e3[2]) / sh.v_scale
                 };
                 /* Only samples whose opening bin is exactly b_cut - jmp enter the certification
-                 * histograms; base and ML errors are recorded as pairs (nonfinite ML outputs map
-                 * to the worst histogram bin rather than censoring finite baseline samples). */
+                 * histograms; base and ML errors are recorded as pairs (dl_hist_add maps nonfinite
+                 * values to the worst histogram bin without censoring finite baseline samples). */
                 const bool is_exact_depth = (rec.orig_bin == sh.b_cut - sh.jmp);
                 if(is_exact_depth && std::isfinite(ex_b) && std::isfinite(ev_b)) {
                     loc_ex_b.push_back(ex_b);
@@ -2631,10 +2649,8 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
                         const double dv0 = tgt[3] - pred[3] * ML_DL_TGT_SCALE;
                         const double dv1 = tgt[4] - pred[4] * ML_DL_TGT_SCALE;
                         const double dv2 = tgt[5] - pred[5] * ML_DL_TGT_SCALE;
-                        const double ex_m = sqrt(dx0*dx0 + dx1*dx1 + dx2*dx2);
-                        const double ev_m = sqrt(dv0*dv0 + dv1*dv1 + dv2*dv2);
-                        loc_ex_m.push_back(std::isfinite(ex_m) ? ex_m : 10.0);
-                        loc_ev_m.push_back(std::isfinite(ev_m) ? ev_m : 10.0);
+                        loc_ex_m.push_back(sqrt(dx0*dx0 + dx1*dx1 + dx2*dx2));
+                        loc_ev_m.push_back(sqrt(dv0*dv0 + dv1*dv1 + dv2*dv2));
                     }
                 }
                 bool fin_ok = true;
@@ -2693,14 +2709,18 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
         js.audit_wins++;
         js.last_base_p95x = glob_p95[0];
         js.last_base_p95v = glob_p95[1];
-        /* Only enable ML residual when uncorrected base error ALSO stays within OOD fallback bounds
-         * (so any mid-window woken member never carries an uncertified blowup). */
+        /* Enable ML residual when uncorrected base stays within OOD bounds OR when the neural
+         * residual strictly passes certification with >=2x position improvement while base stays bounded. */
         const bool base_within_ood = (glob_p95[0] <= ML_DL_OOD_P95_X && glob_p95[1] <= ML_DL_OOD_P95_V);
-        if(has_ml_cert && base_within_ood) {
+        const bool ml_strict_win   = (glob_p95[2] <= ML_DL_CERT_P95_X && glob_p95[3] <= ML_DL_CERT_P95_V &&
+                                      glob_p95[2] <= 0.5 * glob_p95[0] &&
+                                      glob_p95[0] <= 1.5 && glob_p95[1] <= 0.50);
+        if(has_ml_cert && (base_within_ood || ml_strict_win)) {
             if(!js.last_had_ml) {js.audit_fail = 0; js.last_had_ml = 1;}
             js.last_ml_p95x = glob_p95[2];
             js.last_ml_p95v = glob_p95[3];
-            js.use_ml_res   = ((glob_p95[2] < glob_p95[0] || glob_p95[3] < glob_p95[1]) &&
+            js.use_ml_res   = ml_strict_win ||
+                              ((glob_p95[2] < glob_p95[0] || glob_p95[3] < glob_p95[1]) &&
                                glob_p95[2] <= glob_p95[0] * 1.05 && glob_p95[3] <= glob_p95[1] * 1.05);
         } else {
             js.use_ml_res = false;
@@ -2793,6 +2813,8 @@ static inline void ml_dist_live_finalize_and_report(void)
 {
     if(!g_dl_ctx.inited) {return;}
     if(g_dl_ctx.d_mem_pods)   {gizmo_gpu_free_device(g_dl_ctx.d_mem_pods);   g_dl_ctx.d_mem_pods   = nullptr; g_dl_ctx.d_mem_pods_cap   = 0u;}
+    if(g_dl_ctx.d_srows)      {gizmo_gpu_free_device(g_dl_ctx.d_srows);      g_dl_ctx.d_srows      = nullptr; g_dl_ctx.d_srows_cap      = 0u;}
+    if(g_dl_ctx.d_sp_buf)     {gizmo_gpu_free_device(g_dl_ctx.d_sp_buf);     g_dl_ctx.d_sp_buf     = nullptr; g_dl_ctx.d_sp_buf_cap     = 0u;}
     if(g_dl_ctx.d_act_buf)    {gizmo_gpu_free_device(g_dl_ctx.d_act_buf);    g_dl_ctx.d_act_buf    = nullptr;}
     if(g_dl_ctx.d_nb_buf)     {gizmo_gpu_free_device(g_dl_ctx.d_nb_buf);     g_dl_ctx.d_nb_buf     = nullptr; g_dl_ctx.d_act_buf_cap    = 0u;}
     if(g_dl_ctx.d_mlp_params) {gizmo_gpu_free_device(g_dl_ctx.d_mlp_params); g_dl_ctx.d_mlp_params = nullptr; g_dl_ctx.d_mlp_params_cap = 0u;}

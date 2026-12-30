@@ -1027,6 +1027,8 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                     double st_sq_x1[ML_COOL_STRATA_N] = {0.0};
                     double st_sum_ex1[ML_COOL_STRATA_N] = {0.0};
                     double st_sq_ne[ML_COOL_STRATA_N] = {0.0};
+                    double st_sum_ne[ML_COOL_STRATA_N] = {0.0};
+                    double st_sq_dne[ML_COOL_STRATA_N] = {0.0};
                     double st_sq_hi[ML_COOL_STRATA_N] = {0.0};
                     double st_max_u[ML_COOL_STRATA_N] = {0.0};
                     int    st_nv[ML_COOL_STRATA_N] = {0};
@@ -1059,6 +1061,7 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                         const double dxi_t = cool_decode_dxi(rec[ML_COOL_TOT_IN + 0], as.box);
                         const double dxi_p = cool_decode_dxi(yo[0], as.box);
                         const double e  = dxi_p - dxi_t;
+                        const double dne_t = rec[ML_COOL_TOT_IN + 1] * ys1;
                         const double en = (yo[1] - rec[ML_COOL_TOT_IN + 1]) * ys1;
                         const double eh = (yo[2] - rec[ML_COOL_TOT_IN + 2]) * ys2;
                         if(std::isfinite(e) && std::isfinite(en) && std::isfinite(eh)) {
@@ -1076,6 +1079,8 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                             st_sq_x1[sb]   += rec[1] * rec[1];
                             st_sum_ex1[sb] += e * rec[1];
                             st_sq_ne[sb]   += en * en;
+                            st_sum_ne[sb]  += en;
+                            st_sq_dne[sb]  += dne_t * dne_t;
                             st_sq_hi[sb]   += eh * eh;
                             if(fabs(e) > st_max_u[sb]) {st_max_u[sb] = fabs(e);}
                             st_nv[sb]++;
@@ -1191,11 +1196,15 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                             const double ru_tol_st = std::min(as.rmse_tol, 0.25 * rms_dxi + 0.0025);
                             const double mu_tol_st = std::min(0.003, 0.05 * rms_dxi + 0.0005);
                             const double rne = sqrt(st_sq_ne[sb] * inv_n);
+                            const double mne = fabs(st_sum_ne[sb] * inv_n);
+                            const double rms_dne = sqrt(st_sq_dne[sb] * inv_n);
                             const double rhi = sqrt(st_sq_hi[sb] * inv_n);
-                            const double ne_tol_st = as.box.hi_log_mode ? 0.015 : 0.06;
+                            const double ne_tol_base = as.box.hi_log_mode ? 0.015 : 0.06;
+                            const double ne_tol_st   = std::min(ne_tol_base, 0.25 * rms_dne + 0.0010);
+                            const double mne_tol_st  = std::min(0.0015, 0.05 * rms_dne + 0.0003);
                             const double hi_tol_st = as.box.hi_log_mode ? 0.080 : 0.05;
-                            const bool dense_ok  = (st_nv[sb] >= min_st_n && slope_ok && ru <= ru_tol_st && mu <= mu_tol_st && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= 0.45);
-                            const bool sparse_ok = (st_nv[sb] < min_st_n && slope_ok && ru <= ru_tol_st && mu <= mu_tol_st && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= ru_tol_st && rmse_val <= as.rmse_tol);
+                            const bool dense_ok  = (st_nv[sb] >= min_st_n && slope_ok && ru <= ru_tol_st && mu <= mu_tol_st && rne <= ne_tol_st && mne <= mne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= 0.45);
+                            const bool sparse_ok = (st_nv[sb] < min_st_n && slope_ok && ru <= ru_tol_st && mu <= mu_tol_st && rne <= ne_tol_st && mne <= mne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= ru_tol_st && rmse_val <= as.rmse_tol);
                             if(dense_ok || sparse_ok) {
                                 cert_mask |= (uint16_t)(1u << sb);
                                 n_cert_strata++;
@@ -2051,7 +2060,6 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     if(ThisTask == 0) {
         double xmin[ML_COOL_IN_DIM], xmax[ML_COOL_IN_DIM];
         double ysq[ML_COOL_OUT_DIM] = {0.0, 0.0, 0.0};
-        double ysq_dxi_raw = 0.0;
         for(int d = 0; d < ML_COOL_IN_DIM; d++) {xmin[d] = 1.0e30; xmax[d] = -1.0e30;}
         for(int s = 0; s < n_samples; s++) {
             const double *rec = &all_s[(size_t)s * (size_t)ML_COOL_REC_STRIDE];
@@ -2061,7 +2069,6 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
             }
             const double v_raw0 = rec[ML_COOL_TOT_IN + 0];
             if(std::isfinite(v_raw0)) {
-                ysq_dxi_raw += v_raw0 * v_raw0;
                 const double v_enc0 = (box.dxi_asinh_scale > 0.0) ? asinh(v_raw0 / box.dxi_asinh_scale) : v_raw0;
                 if(std::isfinite(v_enc0)) {ysq[0] += v_enc0 * v_enc0;}
             }
@@ -2070,15 +2077,14 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                 if(std::isfinite(v)) {ysq[q] += v * v;}
             }
         }
-        /* Empirical RMS standardization for asinh-compressed dxi, with species scales floored
-         * proportionally to raw rms_dxi so species heads neither starve nor dominate dxi gradients. */
+        /* Empirical RMS standardization per head (independent 1e-3 floor on species heads so large
+         * dxi swings do not crush dNe/dHI gradients in near-equilibrium ionized gas). */
         const double rms_u_enc = std::max(1.0e-4, sqrt(ysq[0] / (double)std::max(1, n_samples)));
-        const double rms_u_raw = std::max(1.0e-4, sqrt(ysq_dxi_raw / (double)std::max(1, n_samples)));
         const double rms_ne    = std::max(1.0e-4, sqrt(ysq[1] / (double)std::max(1, n_samples)));
         const double rms_hi    = std::max(1.0e-4, sqrt(ysq[2] / (double)std::max(1, n_samples)));
         box.y_scale[0] = rms_u_enc;
-        box.y_scale[1] = std::max(rms_ne, 0.25 * rms_u_raw);
-        box.y_scale[2] = std::max(rms_hi, 1.00 * rms_u_raw);
+        box.y_scale[1] = std::max(rms_ne, 1.0e-3);
+        box.y_scale[2] = std::max(rms_hi, 1.0e-3);
         for(int d = 0; d < ML_COOL_IN_DIM; d++) {
             box.mid[d]  = 0.5 * (xmin[d] + xmax[d]);
             box.half[d] = std::max(0.25, 0.5 * (xmax[d] - xmin[d]));
