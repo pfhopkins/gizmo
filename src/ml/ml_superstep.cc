@@ -1269,7 +1269,9 @@ void ss_record_carried_dp_indices(const std::vector<int> &indices)
 static inline bool ss_coreflow_eligible(void)
 {
 #if !defined(GIZMO_ML_STANDALONE_TEST) && (NUMDIMS == 3)
-    if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
+    /* Under MLSuperstepMode==1, ml_dist_flow_live owns distributed selective hierarchy promotion
+     * cleanly without legacy multipocket rollback aborts; retain legacy core-flow multipocket for modes 2..3. */
+    if(g_ss_ctx.mode >= 2 && g_ss_ctx.mode <= 3 &&
        g_ss_ctx.pot_kind == 0 && (All.ComovingIntegrationOn == 0 || All.Time > 0.0)) {
         ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
         cf_s41.comoving          = (All.ComovingIntegrationOn != 0);
@@ -18043,7 +18045,7 @@ void ml_superstep_s4a_record_census(int n_steps, bool on_device,
                                     const double *d_uncov, const uint8_t *d_uid,
                                     const double *h_uncov, const uint8_t *h_uid)
 {
-#ifndef GIZMO_ML_STANDALONE_TEST
+#if !defined(GIZMO_ML_STANDALONE_TEST) && defined(ML_S4A_CENSUS_HISTOGRAM)
     if(g_ss_ctx.mode != 1 || n_steps <= 0) {return;}
     g_s4a_census.n_steps_rec++;
     const double tb_int = All.Timebase_interval;

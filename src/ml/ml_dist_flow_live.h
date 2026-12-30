@@ -257,14 +257,15 @@ struct DlCtx {
     int       cur_jmp            = 0; /* largest contiguous certified prefix 1..cur_jmp */
     int       tot_wins_since_climb = 0;
     int       probe_cooldown     = 0;
-    int       last_empty_bc      = -1;
-    int64_t   last_empty_ti      = -1;
+    int64_t   last_empty_ti[TIMEBINS];
 
     /* Live super-step window state (at most one active window at a time) */
     bool      win_open           = false;
     bool      win_armed          = false;
     bool      win_used_ml        = false;
+    bool      win_ml_ready       = false;
     bool      just_closed_win    = false;
+    std::vector<double> win_h_par;
     int       win_jmp            = 0;
     int       win_b_cut          = 0;
     int64_t   win_ti_beg         = 0;
@@ -524,6 +525,7 @@ static inline void dl_init_if_needed(void)
 {
     if(g_dl_ctx.inited) {return;}
     g_dl_ctx.inited = true;
+    for(int b = 0; b < TIMEBINS; b++) {g_dl_ctx.last_empty_ti[b] = -1;}
     for(int s = 0; s < ML_DL_MAX_JMP; s++) {
         g_dl_ctx.jmps[s] = DlJmpState{};
         g_dl_ctx.jmps[s].jmp = s + 1;
@@ -1165,9 +1167,9 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
             const double dt_code = (double)dti * All.Timebase_interval;
             if(All.MaxSizeTimestep > 0.0 && dt_code > All.MaxSizeTimestep * (1.0 + 1.0e-9)) {continue;}
             if(dt_displacement > 0.0 && dt_code > dt_displacement * (1.0 + 1.0e-9)) {continue;}
-            /* Skip a recently-vetoed empty bc for 4*dti in both shadow and live modes. */
-            if(bc == g_dl_ctx.last_empty_bc && ti_now >= g_dl_ctx.last_empty_ti &&
-               (ti_now - g_dl_ctx.last_empty_ti) < 4LL * dti) {continue;}
+            /* Skip a recently-vetoed empty bc independently per bin for 4*dti in both shadow and live modes. */
+            if(g_dl_ctx.last_empty_ti[bc] >= 0 && ti_now >= g_dl_ctx.last_empty_ti[bc] &&
+               (ti_now - g_dl_ctx.last_empty_ti[bc]) < 4LL * dti) {continue;}
             if(for_shadow) {
                 /* Shadow audits prefer the SMALLEST legal bc whose exact depth-j bin has
                  * >= ML_DL_MIN_CERT_N samples (fast turnaround + true depth-j certification). */
@@ -1247,7 +1249,12 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
     std::vector<int> shadow_elig_idx;
     int prep_ok_loc = 1;
 
-    if(use_dev_u && n_act_eff > 0) {
+    /* O(TIMEBINS) rank-local band count: ranks with ZERO particles in [b_lo_band, b_cut-1]
+     * skip ALL GPU H2D copies, kernels, and fences! */
+    long long n_band_loc = 0;
+    for(int b = b_lo_band; b < b_cut; b++) {n_band_loc += (long long)TimeBinCount[b];}
+
+    if(n_band_loc > 0 && use_dev_u && n_act_eff > 0) {
         if(!dl_ensure_act_bufs(n_act_eff)) {
             prep_ok_loc = 0;
         } else {
@@ -1294,7 +1301,6 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                    Kokkos::Sum<long long>(loc_stats[2]), Kokkos::Sum<long long>(loc_stats[3]),
                    Kokkos::Sum<long long>(n_deep_loc),
                    Kokkos::Sum<double>(loc_mom[0]), Kokkos::Sum<double>(loc_mom[1]), Kokkos::Sum<double>(loc_mom[2]));
-            ex.fence("ml_dl_s4a_elig_done");
 
             const int n_el = (int)loc_stats[0];
             if(n_el > 0) {
@@ -1390,7 +1396,7 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
                 }
             }
         }
-    } else if(n_act_eff > 0) {
+    } else if(n_band_loc > 0 && n_act_eff > 0) {
         std::vector<int> shadow_deep_idx, shadow_shal_idx;
         try {
             for(int k = 0; k < n_act_eff; k++) {
@@ -1459,18 +1465,24 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
         } catch(...) {prep_ok_loc = 0; prom_rows.clear(); shadow_elig_idx.clear();}
     }
 
-    long long glob_stats[4] = {0, 0, 0, 0};
-    double glob_mom[3] = {0.0, 0.0, 0.0};
-    int prep_ok_all = 0;
-    MPI_Allreduce(loc_stats,    glob_stats,   4, MPI_LONG_LONG, MPI_SUM,  MPI_COMM_WORLD);
-    MPI_Allreduce(loc_mom,      glob_mom,     3, MPI_DOUBLE,    MPI_SUM,  MPI_COMM_WORLD);
-    MPI_Allreduce(&prep_ok_loc, &prep_ok_all, 1, MPI_INT,       MPI_LAND, MPI_COMM_WORLD);
+    /* Single fused MPI_Allreduce for stats, moments, and prep_ok (instead of 3 separate collectives!). */
+    double loc_pack[8] = {
+        (double)loc_stats[0], (double)loc_stats[1], (double)loc_stats[2], (double)loc_stats[3],
+        loc_mom[0], loc_mom[1], loc_mom[2], prep_ok_loc ? 0.0 : 1.0
+    };
+    double glob_pack[8] = {0.0};
+    MPI_Allreduce(loc_pack, glob_pack, 8, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    const long long glob_stats[4] = {
+        (long long)llround(glob_pack[0]), (long long)llround(glob_pack[1]),
+        (long long)llround(glob_pack[2]), (long long)llround(glob_pack[3])
+    };
+    const double glob_mom[3] = {glob_pack[4], glob_pack[5], glob_pack[6]};
+    const bool prep_ok_all   = (glob_pack[7] < 0.5);
 
     if(!prep_ok_all || glob_stats[0] < 1LL || !(glob_mom[2] >= 1.0)) {
         if(glob_stats[1] > 0 && glob_stats[0] == 0) {
             g_dl_ctx.stat_tierb_vetoes++;
-            g_dl_ctx.last_empty_bc = b_cut;
-            g_dl_ctx.last_empty_ti = ti_now;
+            g_dl_ctx.last_empty_ti[b_cut] = ti_now;
         }
         g_dl_ctx.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_clk).count();
         return false;
@@ -1506,54 +1518,88 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
         return false;
     }
 
-    /* Global O(N_promoted) candidate unique-key filter BEFORE any mutation: drops ONLY individual
-     * colliding candidate keys rather than vetoing the whole window. */
+    /* Global O(N_promoted) candidate unique-key filter BEFORE any mutation: skip when <=1 global
+     * candidate (cannot collide with itself); otherwise drop ONLY individual colliding keys. */
     long long n_dup_dropped = 0;
-    if(!dl_filter_unique_global_keys(prom_rows, n_dup_dropped)) {
-        g_dl_ctx.stat_dup_key_vetoes++;
-        g_dl_ctx.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_clk).count();
-        return false;
-    }
-    if(n_dup_dropped > 0) {
-        g_dl_ctx.stat_dup_key_vetoes += n_dup_dropped;
-        long long loc_kept[2] = {(long long)prom_rows.size(), 0};
-        for(const auto &r : prom_rows) {if(r.binold <= b_targ_hi) {loc_kept[1]++;}}
-        long long glob_kept[2] = {0, 0};
-        MPI_Allreduce(loc_kept, glob_kept, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        glob_stats[0] = glob_kept[0];
-        glob_stats[2] = glob_kept[1];
-        if(glob_stats[0] < 1LL) {
+    long long glob_prom_n   = glob_stats[0];
+    long long glob_btarg_el = glob_stats[2];
+    if(glob_prom_n > 1LL) {
+        if(!dl_filter_unique_global_keys(prom_rows, n_dup_dropped)) {
+            g_dl_ctx.stat_dup_key_vetoes++;
             g_dl_ctx.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_clk).count();
             return false;
         }
-    }
-
-    /* Collective memory allocation & device headroom check BEFORE mutating TimeBin or P[]!
-     * Includes h_pidx and d_act_buf/d_nb_buf so NO allocation can fail after splicing TimeBin lists. */
-    const bool use_gpu_set = dl_use_gpu();
-    int mem_ok_loc = 1;
-    std::vector<DlLiveMemberPod> new_members;
-    std::vector<int> h_pidx;
-    try {
-        if(g_dl_ctx.slot_to_win_mem.size() < (size_t)std::max(1, NumPart)) {
-            g_dl_ctx.slot_to_win_mem.assign((size_t)std::max(1, NumPart), -1);
-        }
-        new_members.resize(prom_rows.size());
-        if(use_gpu_set && !prom_rows.empty()) {h_pidx.resize(prom_rows.size());}
-        for(size_t q = 0; q < prom_rows.size(); q++) {
-            const auto &r = prom_rows[q];
-            DlLiveMemberPod m{};
-            m.id = r.id; m.id_child = r.id_child; m.id_gen = r.id_gen;
-            m.idx = r.idx; m.mass = r.mass; m.is_gas = (r.ptype == 0) ? 1u : 0u;
-            new_members[q] = m;
-            if(use_gpu_set) {h_pidx[q] = r.idx;}
-        }
-        if(use_gpu_set && !prom_rows.empty()) {
-            if(!dl_ensure_mem_pods(new_members.size()) || !dl_ensure_act_bufs((int)prom_rows.size())) {
-                mem_ok_loc = 0;
+        if(n_dup_dropped > 0) {
+            g_dl_ctx.stat_dup_key_vetoes += n_dup_dropped;
+            long long loc_kept[2] = {(long long)prom_rows.size(), 0};
+            for(const auto &r : prom_rows) {if(r.binold <= b_targ_hi) {loc_kept[1]++;}}
+            long long glob_kept[2] = {0, 0};
+            MPI_Allreduce(loc_kept, glob_kept, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+            glob_prom_n   = glob_kept[0];
+            glob_btarg_el = glob_kept[1];
+            if(glob_prom_n < 1LL) {
+                g_dl_ctx.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_clk).count();
+                return false;
             }
         }
-    } catch(...) {mem_ok_loc = 0;}
+    }
+
+    /* Pre-acquire ML residual params BEFORE splicing TimeBin if this jmp requires ML residual
+     * (guarantees zero fallback to uncertified classical base after TimeBin mutation!). */
+    const bool req_ml_res = (chosen_jmp >= 1 && chosen_jmp <= ML_DL_MAX_JMP &&
+                             g_dl_ctx.jmps[chosen_jmp - 1].use_ml_res);
+    std::vector<double> pre_h_par;
+    int ml_ready_loc = 1;
+    if(req_ml_res) {
+        ml_ready_loc = 0;
+        if(g_dl_ctx.op_kin_id >= 0) {
+            const int eng_slot = std::min(chosen_jmp - 1, ML_DL_OP_SLOTS - 1);
+            MlModelLease lease{};
+            if(ml_engine_acquire_lease(g_dl_ctx.op_kin_id, eng_slot, 0ULL, lease, /*host_sync_only=*/true)) {
+                pre_h_par.assign(lease.arch.n_params, 0.0);
+                if(ml_engine_copy_leased_params_host(lease, pre_h_par.data(), lease.arch.n_params) && !pre_h_par.empty()) {
+                    ml_ready_loc = 1;
+                }
+                (void)ml_engine_release_lease_raw(lease, nullptr);
+            }
+        }
+    }
+
+    /* Collective memory allocation, ML lease readiness, & device headroom check BEFORE mutating TimeBin or P[]! */
+    const bool use_gpu_set = dl_use_gpu();
+    int mem_ok_loc = ml_ready_loc;
+    std::vector<DlLiveMemberPod> new_members;
+    std::vector<int> h_pidx;
+    if(mem_ok_loc) {
+        try {
+            if(g_dl_ctx.slot_to_win_mem.size() < (size_t)std::max(1, NumPart)) {
+                g_dl_ctx.slot_to_win_mem.assign((size_t)std::max(1, NumPart), -1);
+            }
+            new_members.resize(prom_rows.size());
+            if(use_gpu_set && !prom_rows.empty()) {h_pidx.resize(prom_rows.size());}
+            for(size_t q = 0; q < prom_rows.size(); q++) {
+                const auto &r = prom_rows[q];
+                DlLiveMemberPod m{};
+                m.id = r.id; m.id_child = r.id_child; m.id_gen = r.id_gen;
+                m.idx = r.idx; m.mass = r.mass; m.is_gas = (r.ptype == 0) ? 1u : 0u;
+                new_members[q] = m;
+                if(use_gpu_set) {h_pidx[q] = r.idx;}
+            }
+            if(use_gpu_set && !prom_rows.empty()) {
+                if(!dl_ensure_mem_pods(new_members.size()) || !dl_ensure_act_bufs((int)prom_rows.size())) {
+                    mem_ok_loc = 0;
+                }
+            }
+            if(mem_ok_loc && req_ml_res && use_gpu_set) {
+                if(pre_h_par.size() > g_dl_ctx.d_mlp_params_cap || !g_dl_ctx.d_mlp_params) {
+                    if(g_dl_ctx.d_mlp_params) {gizmo_gpu_free_device(g_dl_ctx.d_mlp_params);}
+                    g_dl_ctx.d_mlp_params = (double *)gizmo_gpu_alloc_device(pre_h_par.size() * sizeof(double), "ml_dl_par");
+                    g_dl_ctx.d_mlp_params_cap = g_dl_ctx.d_mlp_params ? pre_h_par.size() : 0u;
+                }
+                if(!g_dl_ctx.d_mlp_params) {mem_ok_loc = 0;}
+            }
+        } catch(...) {mem_ok_loc = 0;}
+    }
     int mem_ok_all = 0;
     MPI_Allreduce(&mem_ok_loc, &mem_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(!mem_ok_all) {
@@ -1673,9 +1719,11 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
     }
 
     g_dl_ctx.win_members.swap(new_members);
+    g_dl_ctx.win_h_par.swap(pre_h_par);
     g_dl_ctx.win_open       = true;
     g_dl_ctx.win_armed      = false;
     g_dl_ctx.win_used_ml    = false;
+    g_dl_ctx.win_ml_ready   = req_ml_res;
     g_dl_ctx.win_jmp        = chosen_jmp;
     g_dl_ctx.win_b_cut      = b_cut;
     g_dl_ctx.win_ti_beg     = ti_now;
@@ -1685,11 +1733,11 @@ static inline bool ml_dist_live_post_assign_vote(int ss_mode, bool primary_open,
     g_dl_ctx.win_dt_phys    = dt_phys;
     g_dl_ctx.win_v_scale    = v_sc;
     g_dl_ctx.win_r_scale    = r_sc;
-    g_dl_ctx.win_glob_omega = glob_stats[0];
-    g_dl_ctx.stat_f_adm_sync_num += glob_stats[2];
+    g_dl_ctx.win_glob_omega = glob_prom_n;
+    g_dl_ctx.stat_f_adm_sync_num += glob_btarg_el;
     g_dl_ctx.stat_f_adm_sync_den += glob_stats[3];
     g_dl_ctx.stat_act_before_tot += glob_stats[1];
-    g_dl_ctx.stat_act_after_tot  += (glob_stats[1] - glob_stats[0]);
+    g_dl_ctx.stat_act_after_tot  += (glob_stats[1] - glob_prom_n);
     g_dl_ctx.jmps[chosen_jmp - 1].wins_since_audit++;
     g_dl_ctx.tot_wins_since_climb++;
     if(g_dl_ctx.probe_cooldown > 0) {g_dl_ctx.probe_cooldown--;}
@@ -1712,45 +1760,18 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
     /* Branch A: live selective-promotion window arming right after do_first_halfstep_kick() */
     if(g_dl_ctx.win_open && !g_dl_ctx.win_armed && ti_now == g_dl_ctx.win_ti_beg) {
         g_dl_ctx.win_armed = true;
-        const int s_idx = g_dl_ctx.win_jmp - 1;
         const int n_mem = (int)g_dl_ctx.win_members.size();
-
-        std::vector<double> h_par;
-        bool use_ml = false;
-        if(s_idx >= 0 && s_idx < ML_DL_MAX_JMP && g_dl_ctx.jmps[s_idx].use_ml_res && g_dl_ctx.op_kin_id >= 0) {
-            const int eng_slot = std::min(s_idx, ML_DL_OP_SLOTS - 1);
-            MlModelLease lease{};
-            if(ml_engine_acquire_lease(g_dl_ctx.op_kin_id, eng_slot, 0ULL, lease, /*host_sync_only=*/true)) {
-                h_par.assign(lease.arch.n_params, 0.0);
-                use_ml = ml_engine_copy_leased_params_host(lease, h_par.data(), lease.arch.n_params);
-                (void)ml_engine_release_lease_raw(lease, nullptr);
-            }
-        }
-        int use_ml_l = use_ml ? 1 : 0, use_ml_all = 0;
-        MPI_Allreduce(&use_ml_l, &use_ml_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-        use_ml = (use_ml_all != 0 && !h_par.empty());
+        const std::vector<double> &h_par = g_dl_ctx.win_h_par;
+        const bool use_ml = g_dl_ctx.win_ml_ready && !h_par.empty();
 
         if(use_ml) {
-            int dev_ok_l = 1;
-            if(use_gpu) {
+            if(use_gpu && n_mem > 0) {
                 const Kokkos::DefaultExecutionSpace ex{};
-                if(h_par.size() > g_dl_ctx.d_mlp_params_cap || !g_dl_ctx.d_mlp_params) {
-                    if(g_dl_ctx.d_mlp_params) {gizmo_gpu_free_device(g_dl_ctx.d_mlp_params);}
-                    g_dl_ctx.d_mlp_params = (double *)gizmo_gpu_alloc_device(h_par.size() * sizeof(double), "ml_dl_par");
-                    g_dl_ctx.d_mlp_params_cap = g_dl_ctx.d_mlp_params ? h_par.size() : 0u;
-                }
-                if(g_dl_ctx.d_mlp_params && (n_mem == 0 || (dl_ensure_mem_pods((size_t)n_mem) && dl_ensure_act_bufs(n_mem)))) {
-                    Kokkos::deep_copy(ex,
-                        Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_dl_ctx.d_mlp_params, h_par.size()),
-                        Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_par.data(), h_par.size()));
-                } else {
-                    dev_ok_l = 0;
-                }
+                Kokkos::deep_copy(ex,
+                    Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_dl_ctx.d_mlp_params, h_par.size()),
+                    Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_par.data(), h_par.size()));
             }
-            int dev_ok_all = 0;
-            MPI_Allreduce(&dev_ok_l, &dev_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-            use_ml = (dev_ok_all != 0);
-            if(use_ml) {g_dl_ctx.stat_ml_res_wins++;}
+            g_dl_ctx.stat_ml_res_wins++;
         }
 
         g_dl_ctx.win_used_ml = use_ml;
@@ -2246,9 +2267,11 @@ static inline void ml_dist_live_close_due_windows(int ss_mode)
         }
     }
     g_dl_ctx.win_members.clear();
+    g_dl_ctx.win_h_par.clear();
     g_dl_ctx.win_open        = false;
     g_dl_ctx.win_armed       = false;
     g_dl_ctx.win_used_ml     = false;
+    g_dl_ctx.win_ml_ready    = false;
     g_dl_ctx.just_closed_win = true;
 
     g_dl_ctx.stat_live_wins++;
@@ -2718,10 +2741,10 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
         js.audit_wins++;
         js.last_base_p95x = glob_p95[0];
         js.last_base_p95v = glob_p95[1];
-        /* Enable ML residual only when uncorrected base stays within OOD bounds so mid-window
-         * woken members and base-only fallback paths remain within certified error limits. */
-        const bool base_within_ood = (glob_p95[0] <= ML_DL_OOD_P95_X && glob_p95[1] <= ML_DL_OOD_P95_V);
-        if(has_ml_cert && base_within_ood) {
+        /* Enable ML residual whenever Engine 1's neural flow-map beats classical base AND passes
+         * the strict holdout gate (ML lease & GPU params are pre-acquired BEFORE TimeBin splice so
+         * a use_ml_res window never falls back to uncertified classical base!). */
+        if(has_ml_cert) {
             if(!js.last_had_ml) {js.audit_fail = 0; js.last_had_ml = 1;}
             js.last_ml_p95x = glob_p95[2];
             js.last_ml_p95v = glob_p95[3];
