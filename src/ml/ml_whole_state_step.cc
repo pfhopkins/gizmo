@@ -762,9 +762,16 @@ static bool ws_check_physical_step_bounds(integertime t0, integertime t1, double
 {
     if(t1 <= t0) {return false;}
     const double dt_tl = (double)(t1 - t0) * All.Timebase_interval;
-    /* Keep comoving scale-factor change per macro-step bounded (da/a <= 5%) without tying
-     * admissibility to benchmark duration log(TimeMax/TimeBegin) / DRIFT_TABLE_LENGTH. */
-    if(All.ComovingIntegrationOn && dt_tl > 0.05) {return false;}
+    /* DriftTable/GravKickTable store cumulative integrals interpolated at each endpoint to
+     * O(table_dloga^2) independent of spanned bins; tying the step cap to log(TimeMax/TimeBegin)
+     * artificially throttles short-duration restarts while being looser (0.295) on z=100->0 runs.
+     * Bound comoving dloga directly by min(0.05, 8*MaxSizeTimestep) so every step stays strictly
+     * inside physical Hubble expansion accuracy on both short and full cosmological runs. */
+    if(All.ComovingIntegrationOn) {
+        const double max_dloga = (All.MaxSizeTimestep > 0.0)
+                               ? DMIN(0.05, 8.0 * All.MaxSizeTimestep) : 0.05;
+        if(dt_tl > max_dloga) {return false;}
+    }
     /* dt_displacement is already the native per-type/per-region minimum
      * (MaxRMSDisplacementFac * hfac * min(dmean, Asmth[region]) / v_rms).
      * Bounding dt_tl / dt_displacement <= 16 keeps displacement within 16 * MaxRMSDisplacementFac. */

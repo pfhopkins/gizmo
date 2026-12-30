@@ -494,8 +494,13 @@ void find_timesteps(void)
         }
     }
 #endif
+    /* Only bypass compute_raw_step() on macro-active steps when no compiled physics module
+     * relies on per-particle side-effect mutations inside TimestepProductionWritePolicy. */
     const bool ws_macro_fast =
-#ifdef ML_NEURAL_POTENTIAL
+#if defined(ML_NEURAL_POTENTIAL) && !defined(TRANSPORT_SUBCYCLE) && \
+    !defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && !defined(SUPER_TIMESTEP_DIFFUSION) && \
+    !defined(SPECIAL_POINT_MOTION) && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && \
+    !(SINGLE_STAR_TIMESTEPPING > 0)
         ml_whole_state_is_macro_active();
 #else
         false;
