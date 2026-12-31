@@ -2054,6 +2054,8 @@ static void *ngl_alloc_device(size_t bytes, const char *label)
 
 static constexpr size_t NGL_CSR_RETAIN_CAP = 256ULL * 1024 * 1024;
 static constexpr int64_t NGL_CHAIN_SPARE_CAP_PAIRS = (128LL * 1024 * 1024) / (int64_t)sizeof(int);
+/* Smaller cap for slice-single path so <=10k/medium steps never demand 128 MiB trim_spare. */
+static constexpr int64_t NGL_SLICE_CHAIN_SPARE_CAP_PAIRS = (32LL * 1024 * 1024) / (int64_t)sizeof(int);
 static gpu_neighbor_list_t g_ngl_idle_csr{};
 static void *g_ngl_idle_csr_event = nullptr;
 static bool  g_ngl_idle_csr_needs_sync = false;
@@ -11486,27 +11488,9 @@ static bool ngl_complete_drift_trim(gpu_neighbor_list_t *gnl, const NglCompletio
                         } else {
                             auto &pool = g_ngl_scratch_pool;
                             const bool reuse_trim = recycle_csr && pool.trim_spare_cap >= new_total;
-                            int64_t new_capacity = reuse_trim ? pool.trim_spare_cap : new_total;
+                            const int64_t new_capacity = reuse_trim ? pool.trim_spare_cap : new_total;
                             if(!reuse_trim) {
-                                int64_t target_cap = new_total;
-                                if(recycle_csr) {
-                                    gpu_neighbor_list_t row_only = *gnl;
-                                    row_only.neighbors = nullptr;
-                                    const size_t row_bytes = gpu_ngb_list_storage_bytes(row_only);
-                                    const int64_t retain_pairs = row_bytes < NGL_CSR_RETAIN_CAP
-                                        ? (int64_t)((NGL_CSR_RETAIN_CAP - row_bytes) / sizeof(int)) : 0;
-                                    const int64_t padded = std::min(retain_pairs, old_total + old_total / 4);
-                                    if(padded > new_total && gizmo_device_has_room((size_t)padded * sizeof(int), 0.25)) {
-                                        target_cap = padded;
-                                    }
-                                }
-                                new_ngb_guard.ptr = (int *)ngl_alloc_device((size_t)target_cap * sizeof(int), "ngl_pairs_trimmed");
-                                if(new_ngb_guard.ptr) {
-                                    new_capacity = target_cap;
-                                } else if(target_cap != new_total) {
-                                    new_ngb_guard.ptr = (int *)ngl_alloc_device((size_t)new_total * sizeof(int), "ngl_pairs_trimmed");
-                                    new_capacity = new_total;
-                                }
+                                new_ngb_guard.ptr = (int *) ngl_alloc_device((size_t)new_total * sizeof(int), "ngl_pairs_trimmed");
                             }
                             if(!reuse_trim && !new_ngb_guard.ptr && pool.trim_keep) {
                                 /* Release optional keep mask (already idle after ngb_trim_scan_gpu)
@@ -11516,7 +11500,6 @@ static bool ngl_complete_drift_trim(gpu_neighbor_list_t *gnl, const NglCompletio
                                 g_ngl_scratch_pool.trim_keep_cap = 0;
                                 d_keep_mask = nullptr;
                                 new_ngb_guard.ptr = (int *) ngl_alloc_device((size_t)new_total * sizeof(int), "ngl_pairs_trimmed");
-                                new_capacity = new_total;
                             }
                             int *new_ngb = reuse_trim ? pool.trim_spare : new_ngb_guard.ptr;
                             if(new_ngb) {
@@ -13257,7 +13240,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                     if(use_slice_single) {
                         const bool need_drift_sl = !pool_current;
                         const bool need_trim_sl  = !own_frame.exact;
-                        constexpr int64_t kSliceChainCapPairs = NGL_CHAIN_SPARE_CAP_PAIRS;
+                        constexpr int64_t kSliceChainCapPairs = NGL_SLICE_CHAIN_SPARE_CAP_PAIRS;
                         auto &pool = g_ngl_scratch_pool;
                         const size_t na_p1 = (size_t)num_active + 1u;
                         const int64_t chain_pcap = (gnl->neighbors && gnl->pair_capacity >= 64)
