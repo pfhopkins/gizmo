@@ -1002,9 +1002,11 @@ static void grad_dev_pool_free_all_unfenced(void)
     g_grad_dev_pool.cap_zm     = 0;
 }
 
+static bool grad_yield_prepared_resources();
+
 extern "C" int gradients_dev_pool_trim_if_idle(void)
 {
-    if(g_grad_dev_pool.in_use > 0) { return 0; }
+    if(g_grad_dev_pool.in_use > 0 && !grad_yield_prepared_resources()) {return 0;}
     const int had_any = (g_grad_dev_pool.d_passer != nullptr
                       || g_grad_dev_pool.d_in != nullptr
                       || g_grad_dev_pool.d_out != nullptr
@@ -1076,6 +1078,7 @@ struct GradDevPoolLease {
 
 struct CorridorGradGateState {
     bool valid = false;
+    bool resources_prepared = false;
     bool in_place = false;
     const nlr_external_csr *csr = nullptr;
     int n_act = 0;
@@ -1090,6 +1093,7 @@ static CorridorGradGateState g_corridor_grad_gate;
 
 void hydro_gradient_corridor_release_gate(void)
 {
+    g_corridor_grad_gate.resources_prepared = false;
     g_corridor_grad_gate.valid = false;
     g_corridor_grad_gate.csr = nullptr;
     g_corridor_grad_gate.n_act = 0;
@@ -1100,20 +1104,117 @@ void hydro_gradient_corridor_release_gate(void)
     g_corridor_grad_gate.lease.release();
 }
 
+static bool grad_yield_prepared_resources()
+{
+    if(!g_corridor_grad_gate.resources_prepared || g_corridor_grad_gate.valid
+       || !g_corridor_grad_gate.lease.held || g_grad_dev_pool.in_use != 1) {return false;}
+    hydro_gradient_corridor_release_gate();
+    return true;
+}
+
+void hydro_gradient_corridor_release_prepared_resources(void)
+{
+    if(g_corridor_grad_gate.resources_prepared && !g_corridor_grad_gate.valid) {hydro_gradient_corridor_release_gate();}
+}
+
+struct GradPoolRequired {
+    size_t passer = 0, in = 0, out = 0, cg = 0, act = 0;
+    size_t small_in = 0, small_out = 0, total = 0;
+};
+
+static bool grad_bytes_add(size_t &total, size_t bytes)
+{
+    if(bytes > size_t(-1) - total) {return false;}
+    total += bytes;
+    return true;
+}
+
+static bool grad_pool_required(int n_act, bool in_place, GradPoolRequired &r)
+{
+    r = {};
+    if(n_act <= 0) {return false;}
+    const size_t n = (size_t)n_act;
+    const auto size_for = [n](size_t item, size_t &bytes) {
+        if(item > size_t(-1) / n) {return false;}
+        bytes = n * item;
+        return true;
+    };
+    if(!size_for(sizeof(struct temporary_data_topass), r.passer)
+       || (in_place && !size_for(sizeof(int), r.act))
+       || (!in_place && (!size_for(sizeof(GradCompactIn), r.in)
+                        || !size_for(sizeof(GradCompactOut), r.out)))) {return false;}
+#ifdef MHD_CONSTRAINED_GRADIENT
+    if(!in_place && NUMBER_OF_GRADIENT_ITERATIONS > 1
+       && !size_for(sizeof(GradCgSync), r.cg)) {return false;}
+#endif
+#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
+    if(in_place && n_act < GIZMO_GRAD_SMALL_FUSED_MAX_ROWS) {
+        r.small_in = (size_t)GIZMO_GRAD_SMALL_FUSED_MAX_ROWS * sizeof(GradientsSpec::ActiveData);
+        r.small_out = (size_t)GIZMO_GRAD_SMALL_FUSED_MAX_ROWS * sizeof(struct GasGraddata_out_);
+    }
+#endif
+    return grad_bytes_add(r.total, r.passer) && grad_bytes_add(r.total, r.in)
+        && grad_bytes_add(r.total, r.out) && grad_bytes_add(r.total, r.cg)
+        && grad_bytes_add(r.total, r.act);
+}
+
+static bool grad_pool_covers(const GradPoolRequired &r, bool small)
+{
+    return g_grad_dev_pool.d_passer && g_grad_dev_pool.cap_passer >= r.passer
+        && (!r.in || (g_grad_dev_pool.d_in && g_grad_dev_pool.cap_in >= r.in))
+        && (!r.out || (g_grad_dev_pool.d_out && g_grad_dev_pool.cap_out >= r.out))
+#ifdef MHD_CONSTRAINED_GRADIENT
+        && (!r.cg || (g_grad_dev_pool.d_cg_sync && g_grad_dev_pool.cap_cg_sync >= r.cg))
+#endif
+        && (!r.act || (g_grad_dev_pool.d_act && g_grad_dev_pool.cap_act >= r.act))
+#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
+        && (!small || (r.small_in && r.small_out && g_grad_dev_pool.d_small_in
+            && g_grad_dev_pool.d_small_out && g_grad_dev_pool.cap_small_in >= r.small_in
+            && g_grad_dev_pool.cap_small_out >= r.small_out))
+#else
+        && !small
+#endif
+        ;
+}
+
+#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
+static bool grad_pool_retained_bound(size_t &bytes)
+{
+    bytes = 0;
+    const auto add = [&bytes](const void *ptr, size_t request) {
+        if(!ptr) {return true;}
+        if(!request) {return false;}
+        const size_t bound = gizmo_gpu_device_reservation_bound(request);
+        return bound >= request && grad_bytes_add(bytes, bound);
+    };
+    if(g_grad_dev_pool.cap_zm > size_t(-1) / sizeof(int)) {return false;}
+    const size_t zm = g_grad_dev_pool.cap_zm * sizeof(int);
+    return add(g_grad_dev_pool.d_passer, g_grad_dev_pool.cap_passer)
+        && add(g_grad_dev_pool.d_in, g_grad_dev_pool.cap_in)
+        && add(g_grad_dev_pool.d_out, g_grad_dev_pool.cap_out)
+#ifdef MHD_CONSTRAINED_GRADIENT
+        && add(g_grad_dev_pool.d_cg_sync, g_grad_dev_pool.cap_cg_sync)
+#endif
+#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
+        && add(g_grad_dev_pool.d_small_in, g_grad_dev_pool.cap_small_in)
+        && add(g_grad_dev_pool.d_small_out, g_grad_dev_pool.cap_small_out)
+#endif
+        && add(g_grad_dev_pool.d_act, g_grad_dev_pool.cap_act)
+        && add(g_grad_dev_pool.d_zm_act, zm) && add(g_grad_dev_pool.d_zm_out, zm)
+        && add(g_grad_dev_pool.d_zm_cnt, sizeof(int));
+}
+
+#endif
+
 static bool grad_dev_pool_acquire(int n_act, bool in_place, size_t d_accums_est, GradDevPoolLease &lease)
 {
     if(n_act <= 0) { return false; }
-    const size_t need_passer = (size_t)n_act * sizeof(struct temporary_data_topass);
-    const size_t need_in     = in_place ? 0 : (size_t)n_act * sizeof(GradCompactIn);
-    const size_t need_out    = in_place ? 0 : (size_t)n_act * sizeof(GradCompactOut);
-#ifdef MHD_CONSTRAINED_GRADIENT
-    const size_t need_cg     = (!in_place && NUMBER_OF_GRADIENT_ITERATIONS > 1) ? (size_t)n_act * sizeof(GradCgSync) : 0;
-#else
-    const size_t need_cg     = 0;
-#endif
-    const size_t need_act    = in_place ? (size_t)n_act * sizeof(int) : 0;
-
-    const size_t total_need  = need_passer + need_in + need_out + need_cg + need_act;
+    GradPoolRequired required;
+    if(!grad_pool_required(n_act, in_place, required)) {return false;}
+    const size_t need_passer = required.passer, need_in = required.in, need_out = required.out;
+    [[maybe_unused]] const size_t need_cg = required.cg;
+    const size_t need_act = required.act;
+    const size_t total_need = required.total;
     if(total_need > GIZMO_GRAD_DEV_POOL_MAX_BYTES) { return false; }
 
     /* Hold the lease BEFORE computing grow_delta and querying gizmo_device_has_room()
@@ -1170,8 +1271,8 @@ static bool grad_dev_pool_acquire(int n_act, bool in_place, size_t d_accums_est,
      * ordered_small_rows gradients; failure simply declines small_fused cleanly. */
     if(in_place && n_act < GIZMO_GRAD_SMALL_FUSED_MAX_ROWS
        && (g_grad_dev_pool.d_small_in == nullptr || g_grad_dev_pool.d_small_out == nullptr)) {
-        const size_t need_sin  = (size_t)GIZMO_GRAD_SMALL_FUSED_MAX_ROWS * sizeof(GradientsSpec::ActiveData);
-        const size_t need_sout = (size_t)GIZMO_GRAD_SMALL_FUSED_MAX_ROWS * sizeof(struct GasGraddata_out_);
+        const size_t need_sin = required.small_in;
+        const size_t need_sout = required.small_out;
         if(gizmo_device_has_room(need_sin + need_sout, 0.55)) {
             if(!g_grad_dev_pool.d_small_in) {
                 void *p = gizmo_gpu_alloc_device(need_sin, "grad_dev_small_in");
@@ -1682,6 +1783,11 @@ void hydro_gradient_corridor_publish_gate(const int gate_out[5], unsigned long l
     (void)gate_out; (void)pool_epoch;
 }
 void hydro_gradient_corridor_release_gate(void) {}
+bool hydro_gradient_corridor_prepare_resources(int n, size_t *bytes)
+{
+    (void)n; if(bytes) {*bytes = 0;} return false;
+}
+void hydro_gradient_corridor_release_prepared_resources(void) {}
 
 #endif /* GIZMO_GRADIENTS_GPU_PIPELINE */
 
@@ -2027,23 +2133,225 @@ static int mhd_cg_iter_ghost_unpack_device_async(const int *d_slots, const char 
 #if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
 static bool grad_csr_small_ok(const nlr_external_csr *csr, int n_act)
 {
-    if(n_act == 0) { return true; }
-    return (csr != nullptr
-        && csr->device != nullptr
-        && !csr->device->host_only_empty_offsets
-        && csr->device->offsets != nullptr
-        && (csr->device->total_pairs == 0 || csr->device->neighbors != nullptr)
-        && csr->device->total_pairs <= (int64_t)INT_MAX
-        && csr->device->num_active == n_act
+    if(n_act == 0) {return true;}
+    if(n_act < 0 || !csr || !csr->device) {return false;}
+    const auto *list = csr->device;
+    if(list->num_active != n_act || !list->offsets || list->host_only_empty_offsets) {return false;}
+    bool count_admitted = false;
+    if(gpu_ngb_has_pending(list)) {
+        const auto &pending = list->pending_device;
+        count_admitted = gpu_ngb_queued_metadata_valid(list)
+            && pending.capacity <= (int64_t)INT_MAX;
+    } else if(list->host_count_ready) {
+        count_admitted = list->total_pairs >= 0 && list->total_pairs <= (int64_t)INT_MAX
+            && (list->total_pairs == 0 || list->neighbors);
+    } else if(gpu_ngb_resident_count_valid(list)) {
+        count_admitted = list->pair_capacity > 0 && list->pair_capacity <= (int64_t)INT_MAX;
+    }
+    return count_admitted
         && csr->search_mode == GradientsSpec::search_mode
         && csr->type_mask == GradientsSpec::neighbor_type_mask
         && csr->neighbor_radius_scale == 1.0
         && csr->radius_policy == GradientsSpec::radius_policy
-        && (NTask == 1 || (ghost_pool_is_live() && csr->pool_epoch == ghost_provenance_epoch())));
+        && (NTask == 1 || (ghost_pool_is_live() && csr->pool_epoch == ghost_provenance_epoch()));
 }
 #endif
 
 #if GIZMO_GRADIENTS_GPU_PIPELINE
+/* Value-owned launch inputs; storage remains owned by the enclosing gradient call. */
+#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
+struct GradSmallInitArgs {
+    const int *d_act;
+    struct temporary_data_topass *d_passer;
+    struct particle_data *phase_p;
+    struct gas_cell_data *phase_cell;
+    GradientsSpec::ActiveData *d_small_in;
+    struct GasGraddata_out_ *d_small_out;
+    GradientsSpec::DeviceContext dctx;
+    NlrCommonScalars cs;
+    const int64_t *d_offsets;
+    const int *d_neighbors;
+    int row_count;
+    gpu_ngb_pending_device_view_t producer_dependency{};
+};
+
+#if defined(KOKKOS_ENABLE_HIP)
+static constexpr int kSmallTeamWidth = 64;
+using GradSmallTeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 2>>;
+template <class TeamMember, int kSmallTeamWidth>
+struct GradSmallInitTeamKernel : GradSmallInitArgs {
+    KOKKOS_INLINE_FUNCTION
+    void operator()(const TeamMember &team) const
+    {
+        if(!producer_dependency.allows_work()) {return;}
+        const int aa   = team.league_rank();
+        const int lane = team.team_rank();
+        const int i    = d_act[aa];
+        GradientsSpec::ActiveData &active = d_small_in[aa];
+        struct GasGraddata_out_   &accum  = d_small_out[aa];
+        if(lane == 0) {
+            grad_zero_row_in_place_impl(d_passer[aa], phase_p, phase_cell, i, 0.0);
+            GradientsSpec::load_active_into(active, dctx, aa, i, (double)phase_p[i].KernelRadius, cs);
+        }
+        team.team_barrier();
+        const int64_t start = d_offsets[aa];
+        const int64_t end   = d_offsets[aa + 1];
+        const int row_len   = (end > start) ? (int)(end - start) : 0;
+        if(row_len > 0) {
+            GradientsSpec::template reduce_row<true>(active, dctx, d_neighbors + start, row_len,
+                                                     accum, lane, kSmallTeamWidth);
+            if(lane == 0) {
+                grad_apply_wb_row_impl(d_passer[aa], accum, phase_p, phase_cell, i, nullptr, nullptr, aa, 1, 0);
+            }
+        }
+    }
+};
+#else
+struct GradSmallInitRangeKernel : GradSmallInitArgs {
+    KOKKOS_INLINE_FUNCTION
+    void operator()(const int aa) const
+    {
+        if(!producer_dependency.allows_work()) {return;}
+        const int i = d_act[aa];
+        grad_zero_row_in_place_impl(d_passer[aa], phase_p, phase_cell, i, 0.0);
+        GradientsSpec::ActiveData &active = d_small_in[aa];
+        struct GasGraddata_out_   &accum  = d_small_out[aa];
+        GradientsSpec::zero_accum(accum);
+        GradientsSpec::load_active_into(active, dctx, aa, i, (double)phase_p[i].KernelRadius, cs);
+        NoScatter scatter{};
+        IdentitySidecar id{};
+        const int64_t start = d_offsets[aa];
+        const int64_t end   = d_offsets[aa + 1];
+        for(int64_t nn = start; nn < end; ++nn) {
+            const int j = d_neighbors[nn];
+            const auto nb = GradientsSpec::load_neighbor(dctx, j, id, active);
+            GradientsSpec::pair_kernel(active, nb, accum, scatter, cs);
+        }
+        grad_apply_wb_row_impl(d_passer[aa], accum, phase_p, phase_cell, i, nullptr, nullptr, aa, 1, 0);
+    }
+};
+#endif
+
+static bool grad_small_init_resources_ok()
+{
+#if defined(KOKKOS_ENABLE_HIP)
+    static int admitted = -1;
+    if(admitted < 0) {
+        try {
+            const GradSmallTeamPolicy policy(1, kSmallTeamWidth);
+            const GradSmallInitTeamKernel<GradSmallTeamPolicy::member_type, kSmallTeamWidth> probe{GradSmallInitArgs{}};
+            admitted = policy.team_size_max(probe, Kokkos::ParallelForTag()) >= kSmallTeamWidth;
+        } catch(...) {admitted = 0;}
+    }
+    return admitted != 0;
+#else
+    return true; // RangePolicy selects its launch shape for the actual functor.
+#endif
+}
+#endif
+
+bool hydro_gradient_corridor_prepare_resources(int num_active, size_t *retained_bytes)
+{
+    if(retained_bytes) {*retained_bytes = 0;}
+#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
+#ifdef MHD_CONSTRAINED_GRADIENT
+    constexpr bool has_forward_boundary = NUMBER_OF_GRADIENT_ITERATIONS > 1;
+#else
+    constexpr bool has_forward_boundary = false;
+#endif
+    /* Called after import: any repaired row has at most NumPart entries. */
+    if(!has_forward_boundary || NTask <= 1 || !gizmo_sym_all_active_gas_eligible
+       || NumPart <= 0 || num_active > INT_MAX / NumPart
+       || !retained_bytes || num_active <= 0 || num_active >= GIZMO_GRAD_SMALL_FUSED_MAX_ROWS
+       || gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent()
+       || !gizmo_particle_storage_device_reads_in_place() || gizmo_controlled_stop_local_reason()
+       || g_grad_dev_pool.in_use != 0 || g_corridor_grad_gate.valid
+       || g_corridor_grad_gate.lease.held || g_corridor_grad_gate.resources_prepared) {return false;}
+    GradPoolRequired required;
+    size_t budget = 0, retained = 0;
+    if(!grad_pool_required(num_active, true, required)
+       || !grad_pool_covers(required, true) || !grad_small_init_resources_ok()
+       || !gpu_ngb_queued_consumer_budget(num_active, &budget)
+       || !grad_pool_retained_bound(retained) || retained > budget) {return false;}
+    g_grad_dev_pool.in_use++;
+    g_corridor_grad_gate.lease.held = true;
+    g_corridor_grad_gate.resources_prepared = true;
+    g_corridor_grad_gate.in_place = true;
+    g_corridor_grad_gate.n_act = num_active;
+    g_corridor_grad_gate.step = All.NumCurrentTiStep;
+    g_corridor_grad_gate.ti = All.Ti_Current;
+    *retained_bytes = retained;
+    return true;
+#else
+    (void)num_active;
+    return false;
+#endif
+}
+
+#ifdef MHD_CONSTRAINED_GRADIENT
+struct GradNonfinalCgArgs {
+    const int *d_act;
+    struct temporary_data_topass *d_passer;
+    GradCompactIn *d_in;
+    GradCompactOut *d_out;
+    GradCgSync *d_cg_sync;
+    struct particle_data *phase_p;
+    struct gas_cell_data *phase_cell;
+    int ip;
+    int need_cg_sync;
+    int row_count;
+    gpu_ngb_pending_device_view_t producer_dependency{};
+};
+
+struct GradNonfinalCgKernel : GradNonfinalCgArgs {
+    KOKKOS_INLINE_FUNCTION
+    void operator()(const int aa) const
+    {
+        if(!producer_dependency.allows_work()) {return;}
+        const int i = ip ? d_act[aa] : 0;
+        const double mass_i = ip ? (double)phase_p[i].Mass : (double)d_in[aa].Mass;
+        const double h_i    = ip ? (double)phase_p[i].KernelRadius : (double)d_in[aa].KernelRadius;
+        const double drk_i  = ip ? (double)phase_p[i].DrkernNgbFactor : (double)d_in[aa].DrkernNgbFactor;
+        const double psize  = ip ? phase_p[i].Get_Particle_Size() : d_in[aa].ParticleSize;
+        const double rho_i  = ip ? (double)phase_cell[i].Density : (double)d_in[aa].Density;
+        const double P_i    = ip ? (double)phase_cell[i].Pressure : (double)d_in[aa].Pressure;
+        const double cnum_i = ip ? (double)phase_cell[i].ConditionNumber : (double)d_in[aa].ConditionNumber;
+        const SymmetricTensor2<MyDouble> &nv_t_i = ip ? phase_cell[i].NV_T : d_in[aa].NV_T;
+        const Vec3<MyDouble> BPred_i = ip ? phase_cell[i].BPred : d_in[aa].BPred;
+        const double divB_i = ip ? (double)phase_cell[i].divB : (double)d_in[aa].divB;
+        const Vec3<MyFloat> Face_Area_i = ip ? phase_cell[i].Face_Area : d_out[aa].Face_Area;
+
+        Mat3<MyDouble> gB{};
+        Vec3<MyDouble> gPhi{};
+        int flag_cg = 1;
+        gradient_mhd_cg_apply_cell_impl(mass_i, h_i, drk_i, psize, rho_i, P_i, cnum_i,
+                                        nv_t_i, BPred_i, divB_i, Face_Area_i, d_passer[aa],
+                                        gB, gPhi, flag_cg);
+        if(ip) {
+            phase_cell[i].FlagForConstrainedGradients = flag_cg;
+            phase_cell[i].Gradients.B = gB;
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+            phase_cell[i].Gradients.Phi = gPhi;
+#endif
+        } else {
+            d_out[aa].FlagForConstrainedGradients = flag_cg;
+            d_out[aa].Gradients.B = gB;
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+            d_out[aa].Gradients.Phi = gPhi;
+#endif
+            if(need_cg_sync) {
+                d_cg_sync[aa].FlagForConstrainedGradients = flag_cg;
+                for(int k = 0; k < 3; k++) { d_cg_sync[aa].GradB[k] = gB[k]; }
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+                d_cg_sync[aa].GradPhi = gPhi;
+#endif
+            }
+        }
+        (void)gPhi;
+    }
+};
+#endif
+
 static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_csr_init,
                                              int n_act, bool in_place,
                                              GradDevPoolLease & /*lease*/,
@@ -2308,6 +2616,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
 
     for(int grad_iter = 0; grad_iter < NUMBER_OF_GRADIENT_ITERATIONS; grad_iter++) {
         aux.grad_iter = grad_iter;
+        [[maybe_unused]] gpu_ngb_pending_device_view_t iteration_dependency{};
 
 #if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
         if(all_small_fused) {
@@ -2319,6 +2628,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                     gizmo_request_controlled_stop(7712, "hydro_gradient_calc_gpu_pipeline: small fused CSR unavailable",
                                                   __FILE__, __LINE__, __FUNCTION__);
                 } else {
+                    iteration_dependency = corridor_csr->device->pending_device;
                     const int64_t *d_offsets   = corridor_csr->device->offsets;
                     const int     *d_neighbors = corridor_csr->device->neighbors;
                     GradientsSpec::ActiveData *d_small_in  = g_grad_dev_pool.d_small_in;
@@ -2338,33 +2648,12 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                     try {
                         const Kokkos::DefaultExecutionSpace exec;
 #if defined(KOKKOS_ENABLE_HIP)
-                        constexpr int kSmallTeamWidth = 64;
-                        using GradSmallTeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 2>>;
                         const GradSmallTeamPolicy small_policy(exec, n_act, kSmallTeamWidth);
                         if(grad_iter == 0) {
+                            const GradSmallInitArgs first = {d_act, d_passer, phase_p, phase_cell, d_small_in, d_small_out,
+                                                             dctx, cs, d_offsets, d_neighbors, n_act, iteration_dependency};
                             Kokkos::parallel_for("grad_gpu_small_init_pairs_wb", small_policy,
-                                                 KOKKOS_LAMBDA(const GradSmallTeamPolicy::member_type &team) {
-                                const int aa   = team.league_rank();
-                                const int lane = team.team_rank();
-                                const int i    = d_act[aa];
-                                GradientsSpec::ActiveData &active = d_small_in[aa];
-                                struct GasGraddata_out_   &accum  = d_small_out[aa];
-                                if(lane == 0) {
-                                    grad_zero_row_in_place_impl(d_passer[aa], phase_p, phase_cell, i, 0.0);
-                                    GradientsSpec::load_active_into(active, dctx, aa, i, (double)phase_p[i].KernelRadius, cs);
-                                }
-                                team.team_barrier();
-                                const int64_t start = d_offsets[aa];
-                                const int64_t end   = d_offsets[aa + 1];
-                                const int row_len   = (end > start) ? (int)(end - start) : 0;
-                                if(row_len > 0) {
-                                    GradientsSpec::template reduce_row<true>(active, dctx, d_neighbors + start, row_len,
-                                                                             accum, lane, kSmallTeamWidth);
-                                    if(lane == 0) {
-                                        grad_apply_wb_row_impl(d_passer[aa], accum, phase_p, phase_cell, i, nullptr, nullptr, aa, 1, 0);
-                                    }
-                                }
-                            });
+                                                 GradSmallInitTeamKernel<GradSmallTeamPolicy::member_type, kSmallTeamWidth>{first});
                             cg_fence_deferred = true;
                             if(gizmo_gpu_check_launch_error("grad_gpu_small_init_pairs_wb", n_act)) {
                                 gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: small fused kernel launch failed",
@@ -2427,25 +2716,10 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
 #else /* !KOKKOS_ENABLE_HIP */
                         using GradSmallPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>;
                         if(grad_iter == 0) {
+                            const GradSmallInitArgs first = {d_act, d_passer, phase_p, phase_cell, d_small_in, d_small_out,
+                                                             dctx, cs, d_offsets, d_neighbors, n_act, iteration_dependency};
                             Kokkos::parallel_for("grad_gpu_small_init_pairs_wb", GradSmallPolicy(exec, 0, n_act),
-                                                 KOKKOS_LAMBDA(const int aa) {
-                                const int i = d_act[aa];
-                                grad_zero_row_in_place_impl(d_passer[aa], phase_p, phase_cell, i, 0.0);
-                                GradientsSpec::ActiveData &active = d_small_in[aa];
-                                struct GasGraddata_out_   &accum  = d_small_out[aa];
-                                GradientsSpec::zero_accum(accum);
-                                GradientsSpec::load_active_into(active, dctx, aa, i, (double)phase_p[i].KernelRadius, cs);
-                                NoScatter scatter{};
-                                IdentitySidecar id{};
-                                const int64_t start = d_offsets[aa];
-                                const int64_t end   = d_offsets[aa + 1];
-                                for(int64_t nn = start; nn < end; ++nn) {
-                                    const int j = d_neighbors[nn];
-                                    const auto nb = GradientsSpec::load_neighbor(dctx, j, id, active);
-                                    GradientsSpec::pair_kernel(active, nb, accum, scatter, cs);
-                                }
-                                grad_apply_wb_row_impl(d_passer[aa], accum, phase_p, phase_cell, i, nullptr, nullptr, aa, 1, 0);
-                            });
+                                                 GradSmallInitRangeKernel{first});
                             cg_fence_deferred = true;
                             if(gizmo_gpu_check_launch_error("grad_gpu_small_init_pairs_wb", n_act)) {
                                 gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: small fused kernel launch failed",
@@ -2560,48 +2834,9 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
             [[maybe_unused]] auto *phase_p = phase.p;
             auto *phase_cell = phase.cell;
             try {
-                Kokkos::parallel_for("grad_gpu_mhd_cg", n_act, KOKKOS_LAMBDA(const int aa) {
-                    const int i = ip ? d_act[aa] : 0;
-                    const double mass_i = ip ? (double)phase_p[i].Mass : (double)d_in[aa].Mass;
-                    const double h_i    = ip ? (double)phase_p[i].KernelRadius : (double)d_in[aa].KernelRadius;
-                    const double drk_i  = ip ? (double)phase_p[i].DrkernNgbFactor : (double)d_in[aa].DrkernNgbFactor;
-                    const double psize  = ip ? phase_p[i].Get_Particle_Size() : d_in[aa].ParticleSize;
-                    const double rho_i  = ip ? (double)phase_cell[i].Density : (double)d_in[aa].Density;
-                    const double P_i    = ip ? (double)phase_cell[i].Pressure : (double)d_in[aa].Pressure;
-                    const double cnum_i = ip ? (double)phase_cell[i].ConditionNumber : (double)d_in[aa].ConditionNumber;
-                    const SymmetricTensor2<MyDouble> &nv_t_i = ip ? phase_cell[i].NV_T : d_in[aa].NV_T;
-                    const Vec3<MyDouble> BPred_i = ip ? phase_cell[i].BPred : d_in[aa].BPred;
-                    const double divB_i = ip ? (double)phase_cell[i].divB : (double)d_in[aa].divB;
-                    const Vec3<MyFloat> Face_Area_i = ip ? phase_cell[i].Face_Area : d_out[aa].Face_Area;
-
-                    Mat3<MyDouble> gB{};
-                    Vec3<MyDouble> gPhi{};
-                    int flag_cg = 1;
-                    gradient_mhd_cg_apply_cell_impl(mass_i, h_i, drk_i, psize, rho_i, P_i, cnum_i,
-                                                    nv_t_i, BPred_i, divB_i, Face_Area_i, d_passer[aa],
-                                                    gB, gPhi, flag_cg);
-                    if(ip) {
-                        phase_cell[i].FlagForConstrainedGradients = flag_cg;
-                        phase_cell[i].Gradients.B = gB;
-#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
-                        phase_cell[i].Gradients.Phi = gPhi;
-#endif
-                    } else {
-                        d_out[aa].FlagForConstrainedGradients = flag_cg;
-                        d_out[aa].Gradients.B = gB;
-#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
-                        d_out[aa].Gradients.Phi = gPhi;
-#endif
-                        if(need_cg_sync) {
-                            d_cg_sync[aa].FlagForConstrainedGradients = flag_cg;
-                            for(int k = 0; k < 3; k++) { d_cg_sync[aa].GradB[k] = gB[k]; }
-#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
-                            d_cg_sync[aa].GradPhi = gPhi;
-#endif
-                        }
-                    }
-                    (void)gPhi;
-                });
+                const GradNonfinalCgArgs first_cg = {d_act, d_passer, d_in, d_out, d_cg_sync,
+                                                     phase_p, phase_cell, ip, need_cg_sync, n_act, iteration_dependency};
+                Kokkos::parallel_for("grad_gpu_mhd_cg", n_act, GradNonfinalCgKernel{first_cg});
 #ifndef GIZMO_GPU_ARENA_DEBUG
                 const bool skip_cg_fence = in_place && !need_cg_sync && zero_mass_gas.empty()
                     && (NTask > 1)
@@ -3273,7 +3508,14 @@ static void grad_compute_local_gate(bool corridor_built_csr,
     }
     if(local_ready && n_act > 0) {
         const size_t d_accums_est = (size_t)n_act * sizeof(struct GasGraddata_out_);
-        if(!staging_ok || !grad_dev_pool_acquire(n_act, in_place, d_accums_est, lease)) {
+        GradPoolRequired required;
+        if(lease.held && (!in_place || !grad_pool_required(n_act, in_place, required)
+                         || !grad_pool_covers(required, true))) {lease.release();}
+        if(!lease.held && gpu_ngb_has_pending(&gizmo_sym_neighbor_list_device)) {
+            gpu_ngb_drain_pending();
+            if(gizmo_controlled_stop_local_reason()) {local_ready = 0;}
+        }
+        if(!local_ready || !staging_ok || (!lease.held && !grad_dev_pool_acquire(n_act, in_place, d_accums_est, lease))) {
             local_ready = 0;
         }
     }
@@ -3298,7 +3540,8 @@ static void grad_compute_local_gate(bool corridor_built_csr,
                 && g_grad_dev_pool.cap_small_out >= (size_t)n_act * sizeof(struct GasGraddata_out_)));
     const int local_small_fused = (in_place && ordered_device_rows && local_no_stop
         && gizmo_sym_all_active_gas_eligible
-        && n_act < GIZMO_GRAD_SMALL_FUSED_MAX_ROWS && local_csr_small_ok) ? 1 : 0;
+        && n_act < GIZMO_GRAD_SMALL_FUSED_MAX_ROWS && local_csr_small_ok
+        && (n_act == 0 || grad_small_init_resources_ok())) ? 1 : 0;
 #else
     const int local_small_fused = 0;
 #endif
@@ -3314,7 +3557,18 @@ static void grad_compute_local_gate(bool corridor_built_csr,
 
 bool hydro_gradient_corridor_preflight(int gate_in[5])
 {
+    GradDevPoolLease prepared;
+    const auto *live = gizmo_hydro_corridor_external_csr(false);
+    const bool reuse = g_corridor_grad_gate.resources_prepared && live
+        && !gizmo_gpu_default_space_is_host()
+        && g_corridor_grad_gate.n_act == live->num_active
+        && g_corridor_grad_gate.step == All.NumCurrentTiStep
+        && g_corridor_grad_gate.ti == All.Ti_Current
+        && gizmo_particle_storage_device_reads_in_place()
+        && !gizmo_gpu_memory_is_host_coherent() && !gizmo_controlled_stop_local_reason();
+    if(reuse) {prepared.take_from(g_corridor_grad_gate.lease);}
     hydro_gradient_corridor_release_gate();
+    g_corridor_grad_gate.lease.take_from(prepared);
     if(gizmo_gpu_default_space_is_host()) {return false;}
     const bool corridor_built_csr = (gizmo_hydro_corridor_external_csr(false) != nullptr);
     grad_compute_local_gate(corridor_built_csr,
@@ -3422,6 +3676,12 @@ void hydro_gradient_calc(void)
      * ghosts, no CSR). Mode A WITHOUT a published view and with active gas
      * is a corridor sequencing bug — fail loudly, never quietly rebuild. */
     const GizmoHydroCorridorMode   corridor_mode = gizmo_hydro_corridor_get_mode();
+#if GIZMO_GRADIENTS_GPU_PIPELINE
+    /* A failed plan can re-import during revalidation, before the local gate. */
+    if(!g_corridor_grad_gate.valid && gpu_ngb_has_pending(&gizmo_sym_neighbor_list_device)) {
+        gpu_ngb_drain_pending();
+    }
+#endif
     const bool corridor_built_csr = (gizmo_hydro_corridor_external_csr(false) != nullptr);
     if(corridor_built_csr) {
 #if defined(HYDRO_VOLUME_CORRECTIONS) || defined(TURB_DIFF_DYNAMIC)
@@ -3496,6 +3756,10 @@ void hydro_gradient_calc(void)
         const bool all_ordered_rows = (gate_out[2] == 2);
         const bool skip_initial_stop_poll = all_ordered_rows && (gate_out[3] == 1);
         const bool all_small_fused = (gate_out[4] == 1) && all_ordered_rows;
+        if((!all_ready || !all_small_fused)
+           && gpu_ngb_has_pending(&gizmo_sym_neighbor_list_device)) {
+            gpu_ngb_drain_pending();
+        }
         const int offload_min = gizmo_gpu_offload_min_count(GPU_OFFLOAD_PARTICLE_LOOP);
         if(all_ready && max_n_act > 0
            && (all_ordered_rows || (gate_out[2] && max_n_act >= 256) || max_n_act >= offload_min)) {

@@ -1104,14 +1104,16 @@ template <typename Spec>
 struct NlrDeviceContextCleanupGuard {
     const neighbor_loop_args& args;
     typename Spec::DeviceContext& ctx;
+    bool armed = true;
     NlrDeviceContextCleanupGuard(const neighbor_loop_args& a,
                                   typename Spec::DeviceContext& c)
         : args(a), ctx(c) {}
     NlrDeviceContextCleanupGuard(const NlrDeviceContextCleanupGuard&) = delete;
     NlrDeviceContextCleanupGuard& operator=(const NlrDeviceContextCleanupGuard&) = delete;
+    void dismiss() {armed = false;}
     ~NlrDeviceContextCleanupGuard() {
         if constexpr (nlr_spec_has_cleanup_device_context_v<Spec>) {
-            Spec::cleanup_device_context(args, ctx);
+            if(armed) {Spec::cleanup_device_context(args, ctx);}
         }
     }
 };
@@ -1754,6 +1756,29 @@ void nlr_note_tiny_resident_gradients(bool below_cutoff, bool zero_mass_host, in
 void nlr_corridor_print_read_sites();
 #endif
 
+/* Explicit per-call promises for an optional Mode-A tail. Device pointers are
+ * NEVER host-read here. Enabling this does not supply the numerical guards:
+ * the caller must have integrated them and retain the CSR through call exit. */
+struct NlrModeATailDependencies {
+    const gpu_neighbor_list_t *borrowed_csr = nullptr;
+    const int *device_valid = nullptr;
+    const int *device_error = nullptr;
+    particle_arena::LayoutStamp layout{};
+    uint64_t generation = 0, row_order = 0;
+    bool writers_guarded = false;
+    // Exact context cleanup prepares reverse host effects without retiring any
+    // queued-read dependency. Nonqualifying cleanup stays on the original path.
+    bool context_cleanup_preserves_dependencies = false;
+};
+
+struct NlrModeACompletionBoundary {
+    /* Call after execution completes, before reverse status/count publication.
+     * False requires matching reverse communication to drain before STOP.
+     * Resources remain held until the reverse hook returns. */
+    bool (*after_ready)(void *) = nullptr;
+    void *context = nullptr; // owned by this run_neighbor_loop stack, never retained
+};
+
 struct neighbor_loop_args {
     struct particle_data *P;
     struct gas_cell_data *CellP;
@@ -1813,6 +1838,9 @@ struct neighbor_loop_args {
                                   * forces Mode B, lets the runner skip its redundant
                                   * global-zero-active Allreduce while keeping the
                                   * exact same non-empty execution path. */
+    bool mode_a_stack_tail_enabled = false;
+    NlrModeATailDependencies mode_a_tail_dependencies{};
+    NlrModeACompletionBoundary mode_a_completion{}; // runner-owned output to Spec end hook
 };
 
 /* Effective neighbor-type mask for a non-iterative run_neighbor_loop call:

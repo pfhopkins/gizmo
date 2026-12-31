@@ -8836,8 +8836,10 @@ struct NlrModeATeamPairKernel {
     struct GxMotionTargetSet   motion_targets;   /* for a loop that writes neighbour motion */
     const int    *stage_ids = nullptr;
     const double *stage_radii = nullptr;
+    gpu_ngb_pending_device_view_t producer_dependency{};
 
     KOKKOS_INLINE_FUNCTION void operator()(const TeamMember& team) const {
+        if(!producer_dependency.allows_work()) {return;}
         const int i   = team.league_rank();
         const int out_idx = (active_set != nullptr) ? active_set[i] : i;
         const int row = (active_set != nullptr) ? csr_lookup[out_idx]
@@ -8914,6 +8916,11 @@ struct NlrModeATeamPairKernel {
  * registers than it needs (the sink swallow kernel goes from 111 to 152 vector registers, occupancy 4 -> 1 on
  * MI250X; measured on a STARFORGE run with 761 sinks, its device time was unchanged).  CUDA keeps the unbounded
  * launch: on GB200 the bound removed no spill and gave no measured gain. */
+template <typename Spec, typename = void>
+struct NlrHasBatchWriteback : std::false_type {};
+template <typename Spec, typename DeviceCtx> struct NlrModeAPackedTeamPairKernel;
+template <typename Spec, typename DeviceCtx> struct NlrModeABatchPairWriteback;
+
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
 #if defined(KOKKOS_ENABLE_HIP)
 static constexpr int nlr_mode_a_team_max_lanes = NLR_TEAM_WIDTH_SYMMETRIC;
@@ -8995,8 +9002,10 @@ struct NlrModeAPackedTeamPairKernel {
     struct GxMotionTargetSet   motion_targets;
     const int    *stage_ids = nullptr;
     const double *stage_radii = nullptr;
+    gpu_ngb_pending_device_view_t producer_dependency{};
 
     KOKKOS_INLINE_FUNCTION void operator()(const TeamMember& team) const {
+        if(!producer_dependency.allows_work()) {return;}
         const int base_i = team.league_rank() * rows_per_wg;
         if constexpr (nlr_spec_mode_a_stage_pair_inputs_stable_v<Spec>) {
             if(stage_ids != nullptr) {
@@ -9053,6 +9062,48 @@ struct NlrModeAPackedTeamPairKernel {
                     NlrAccumReducer<Spec>(row_accum));
                 Kokkos::single(Kokkos::PerThread(team), [&]() { d_accums[out_idx] = row_accum; });
             }
+        });
+    }
+};
+
+/* A composite operation supplies its complete pair/writeback field authority. */
+template <typename Spec>
+struct NlrHasBatchWriteback<Spec, std::void_t<
+    decltype(Spec::apply_active_writeback_device_row(0,
+        std::declval<const typename Spec::AccumData &>(),
+        std::declval<particle_data *>(), std::declval<gas_cell_data *>(), 1.0)),
+    decltype(Spec::active_writeback_device_config(
+        std::declval<particle_arena::FieldMask &>(),
+        std::declval<particle_arena::FieldMask &>(), std::declval<bool *>())),
+    decltype(Spec::check_active_writeback_device(0))>> : std::true_type {};
+
+template <typename Spec, typename DeviceCtx>
+struct NlrModeABatchPairWriteback {
+    using Member = typename NlrModeAPackedTeamPolicy::member_type;
+    NlrModeAPackedTeamPairKernel<Spec, DeviceCtx> pair;
+    const int *active_ids = nullptr;
+    particle_data *particles = nullptr;
+    gas_cell_data *cells = nullptr;
+    double row_scale = 1.0;
+    int *invalid = nullptr;
+
+    KOKKOS_INLINE_FUNCTION
+    void operator()(const Member &team) const {
+        if(invalid) {
+            Kokkos::single(Kokkos::PerTeam(team), [&]() {*invalid = 0;});
+            team.team_barrier();
+        }
+        if(!pair.producer_dependency.allows_work() || gizmo_gpu_device_has_error()) {return;}
+        pair(team);
+        // The single team has finished EVERY pair and neighbour scatter.
+        team.team_barrier();
+        if(gizmo_gpu_device_has_error()) {return;}
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, pair.n_items), [&](const int row) {
+            Kokkos::single(Kokkos::PerThread(team), [&]() {
+                const int bad = Spec::apply_active_writeback_device_row(
+                    active_ids[row], pair.d_accums[row], particles, cells, row_scale);
+                if(invalid && bad) {Kokkos::atomic_fetch_or(invalid, 1);}
+            });
         });
     }
 };
@@ -9522,8 +9573,73 @@ static bool nlr_try_prepared_import(const ghost_exchange_spec_t &spec, void *con
 }
 #endif
 
+/* One invocation owns this tail; a reverse-ready callback only marks/checks
+ * completion. Retirement stays outside the reverse hook, whose later branches
+ * can still use Spec context resources. */
 template <typename Spec>
-static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrOrderedSourceRows &source_rows)
+struct NlrModeAStackTail {
+    using DeviceCtx = typename Spec::DeviceContext;
+    const neighbor_loop_args &args;
+    DeviceCtx ctx;
+    void *actives = nullptr, *accums = nullptr;
+    double *radii = nullptr;
+    const gpu_neighbor_list_t *borrowed_csr = nullptr;
+    bool radii_owned = false, radii_pooled = false;
+    bool armed = false, completed = false, checked = false;
+    int count = 0;
+
+    explicit NlrModeAStackTail(const neighbor_loop_args &a) : args(a) {}
+    NlrModeAStackTail(const NlrModeAStackTail &) = delete;
+    NlrModeAStackTail &operator=(const NlrModeAStackTail &) = delete;
+
+    bool check_once() {
+        if(!checked) {
+            checked = true;
+            gizmo_gpu_check_last_error(Spec::loop_name, count, 0);
+        }
+        return gizmo_controlled_stop_local_reason() == nullptr;
+    }
+    static bool after_ready(void *opaque) {
+        auto &tail = *static_cast<NlrModeAStackTail *>(opaque);
+        if(!tail.armed) {return gizmo_controlled_stop_local_reason() == nullptr;}
+        // The callback boundary guarantees actual completion.
+        tail.completed = true;
+        return tail.check_once();
+    }
+    bool finish() noexcept {
+        if(!armed) {return gizmo_controlled_stop_local_reason() == nullptr;}
+        if(!completed) {
+            try {Kokkos::DefaultExecutionSpace().fence("nlr_mode_a_stack_tail");}
+            catch(...) {
+                gizmo_fatal_hard_exit_reviewed(7711,
+                    "run_mode_a: stack tail recovery fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            completed = true;
+        }
+        // Do not retry retirement if an allocator throws.
+        armed = false;
+        try {
+            check_once();
+            gizmo_gpu_free_device_unfenced(accums);
+            nlr_active_stage_free_unfenced(actives);
+            if(radii_owned) {nlr_modea_release_radii_uvm(radii, radii_pooled);}
+            gpu_particles_arena_mark_clean_after_scatter(Spec::loop_name);
+        } catch(...) {
+            gizmo_request_controlled_stop(7711, "run_mode_a: stack tail retirement failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        actives = accums = nullptr;
+        radii = nullptr;
+        borrowed_csr = nullptr; // caller owns it through this invocation
+        return gizmo_controlled_stop_local_reason() == nullptr;
+    }
+    ~NlrModeAStackTail() {if(armed) {finish();}}
+};
+
+template <typename Spec>
+static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrOrderedSourceRows &source_rows,
+                       NlrModeAStackTail<Spec> *stack_tail = nullptr)
 {
     using ActiveData   = typename Spec::ActiveData;
     using AccumData    = typename Spec::AccumData;
@@ -9687,8 +9803,19 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
             use_device_writeback = true;
         }
     }
+    particle_arena::FieldMask batch_reads = 0, batch_writes = 0;
+    double batch_scale = 1.0;
+    bool batch_host_result = false;
+    if constexpr (NlrHasBatchWriteback<Spec>::value) {
+        static_assert(alignof(AccumData) >= alignof(int), "writeback result requires aligned accumulator storage");
+        if(use_device_writeback && gnl_borrowed && K == N && !gizmo_gpu_memory_is_host_coherent()) {
+            batch_scale = Spec::active_writeback_device_config(batch_reads, batch_writes, &batch_host_result);
+            if(batch_host_result && accum_bytes > SIZE_MAX - sizeof(int)) {use_device_writeback = false;}
+        }
+    }
     if(d_actives != NULL && use_device_writeback) {
-        d_accums = (AccumData *) gizmo_gpu_alloc_device(accum_bytes, "modea_accum_data");
+        const size_t device_bytes = accum_bytes + (batch_host_result ? sizeof(int) : 0);
+        d_accums = (AccumData *) gizmo_gpu_alloc_device(device_bytes, "modea_accum_data");
         if(d_accums == NULL) {
             /* DeviceSpace HBM pressure: fall back cleanly to host-writeback ladder before stopping. */
             use_device_writeback = false;
@@ -9827,6 +9954,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
     int     *d_active_idx = gnl.d_active;
     int64_t *offsets      = gnl.offsets;
     int     *neighbors    = gnl.neighbors;
+    const auto producer_dependency = gnl.pending_device;
 
     /* Optional HBM read-only gas mirror when P/CellP live in CUDA coherent system
      * memory (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY, e.g. Grace-Blackwell NVLink-C2C):
@@ -10069,6 +10197,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
         }
     }
 
+    bool whole_batch_wb_checked = false;
     for(int c0 = 0; !probe_exc && c0 < N; c0 += K) {
         const int n = (N - c0 < K) ? (N - c0) : K;
         bool fuse_stage_pair = nlr_spec_mode_a_stage_pair_inputs_stable_v<Spec>
@@ -10092,13 +10221,48 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
          * exceptions so cleanup and caller-side collective ghost hooks always execute. */
         int launch_exc = 0;
         bool pair_fence_pending = false;
+        bool batch_writeback = false;
+        int batch_rows = 0;
+        int *const batch_invalid = use_device_writeback && batch_host_result
+            ? reinterpret_cast<int *>(reinterpret_cast<char *>(d_accums) + accum_bytes) : nullptr;
+        if constexpr (NlrHasBatchWriteback<Spec>::value) {
+            const auto *external = args.external_csr;
+            const bool native_rows = external && args.active_row_order != 0
+                && args.active_row_order == external->row_order
+                && args.device_active_list == d_active_idx
+                && args.active_layout.generation == external->layout.generation
+                && args.active_layout.generation == particle_arena::layout_stamp().generation;
+            if(fuse_stage_pair && c0 == 0 && n == N && K == N && native_rows
+               && gnl.host_count_ready && team_width > 1 && ctx.P == P
+               && ctx.P == P_gpu && ctx.P_write == P_gpu && ctx.CellP == CellP_gpu
+               && !_nlr_hbm_mirror_guard.owns_alloc && !_nlr_hbm_mirror_guard.pinned_use) {
+                using Pair = NlrModeAPackedTeamPairKernel<Spec, DeviceCtx>;
+                const Pair pair{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr,
+                                0, N, N, cs, gx_motion_target_view(), d_active_idx, radii_uvm, producer_dependency};
+                const NlrModeABatchPairWriteback<Spec, DeviceCtx> probe{
+                    pair, d_active_idx, P_gpu, CellP_gpu, batch_scale, batch_invalid};
+                static int rows_max[7] = {-1, -1, -1, -1, -1, -1, -1};
+                int slot = 0;
+                for(int width = team_width; width > 1 && slot < 6; width >>= 1) {++slot;}
+                if(rows_max[slot] < 0) {
+                    try {rows_max[slot] = std::max(0, nlr_mode_a_packed_vec_size_max(probe, team_width));}
+                    catch(...) {rows_max[slot] = 0;}
+                }
+                if(N <= rows_max[slot]) {
+                    batch_rows = 1;
+                    while(batch_rows < N) {batch_rows *= 2;}
+                    batch_writeback = batch_rows <= rows_max[slot];
+                }
+            }
+        }
         particle_arena::DevicePhase pair_phase{};
+        if(batch_writeback) {pair_phase = particle_arena::device_begin(batch_reads, batch_writes, Spec::loop_name);}
         if constexpr (std::is_same_v<Spec, HydroForceSpec> || std::is_same_v<Spec, GradientsSpec>
 #ifdef MHD_CONSTRAINED_GRADIENT
                       || std::is_same_v<Spec, GradientsIterSpec>
 #endif
                       ) {
-            if(ctx.P == P) {
+            if(!batch_writeback && ctx.P == P) {
                 using namespace particle_arena;
                 FieldMask reads = fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_GRAD)
                     | fields(FG_TIMEBIN) | fields(FG_THERM_COOL);
@@ -10123,12 +10287,14 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                 if constexpr (nlr_spec_has_load_active_into_v<Spec>) {
                     if(n <= NLR_STAGE_INPLACE_MAX_N) {
                         Kokkos::parallel_for("nlr_stage_active_inplace", n, KOKKOS_LAMBDA(int kk) {
+                            if(!producer_dependency.allows_work()) {return;}
                             const int aa = c0 + kk;
                             Spec::load_active_into(d_actives[kk], ctx, aa, d_active_idx[aa],
                                                    radii_uvm[aa], cs);
                         });
                     } else {
                         Kokkos::parallel_for("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
+                            if(!producer_dependency.allows_work()) {return;}
                             const int aa = c0 + kk;
                             d_actives[kk] = Spec::load_active(ctx, aa, d_active_idx[aa],
                                                               radii_uvm[aa], cs);
@@ -10136,6 +10302,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                     }
                 } else {
                     Kokkos::parallel_for("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
+                        if(!producer_dependency.allows_work()) {return;}
                         const int aa = c0 + kk;
                         d_actives[kk] = Spec::load_active(ctx, aa, d_active_idx[aa],
                                                           radii_uvm[aa], cs);
@@ -10156,12 +10323,24 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
             {
                 const double t_pair_kernel_start = my_second();
                 const struct GxMotionTargetSet motion_targets = gx_motion_target_view();
-                bool edge_packed = false;
+                bool pair_dispatched = false;
+                if constexpr (NlrHasBatchWriteback<Spec>::value) {
+                    if(batch_writeback) {
+                        using Pair = NlrModeAPackedTeamPairKernel<Spec, DeviceCtx>;
+                        const Pair pair{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr,
+                                        0, N, N, cs, motion_targets, d_active_idx, radii_uvm, producer_dependency};
+                        const NlrModeABatchPairWriteback<Spec, DeviceCtx> composite{
+                            pair, d_active_idx, pair_phase.p, pair_phase.cell, batch_scale, batch_invalid};
+                        pair_fence_pending = true;
+                        nlr_mode_a_packed_vec_launch(Spec::loop_name, 1, batch_rows, team_width, composite, true);
+                        pair_dispatched = true;
+                    }
+                }
 #if defined(KOKKOS_ENABLE_HIP)
                 if constexpr (nlr_mode_a_edge_pack_v<Spec>) {
                     /* Optional host-sized edge packing never requests a
                      * device-count projection just to choose its assignment. */
-                    if(gnl.host_count_ready && n >= 1 && Kokkos::HIP::hip_device_prop().warpSize == nlr_edge_wave) {
+                    if(!pair_dispatched && gnl.host_count_ready && n >= 1 && Kokkos::HIP::hip_device_prop().warpSize == nlr_edge_wave) {
                         int64_t chunk_base_edge = 0;
                         int64_t chunk_edges = gnl.total_pairs;
                         bool bounds_ok = true;
@@ -10188,7 +10367,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                         if(bounds_ok) {
                             const bool edge_defer_fence = nlr_spec_has_device_writeback_v<Spec>
                                 && use_device_writeback && gnl_borrowed && !gizmo_gpu_memory_is_host_coherent();
-                            edge_packed = nlr_mode_a_launch_edge_packed<Spec>(ctx, d_actives, d_accums,
+                            pair_dispatched = nlr_mode_a_launch_edge_packed<Spec>(ctx, d_actives, d_accums,
                                 offsets + c0, neighbors, n, chunk_base_edge, chunk_edges, cs,
                                 edge_defer_fence, &pair_fence_pending);
                         }
@@ -10196,6 +10375,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                 }
 #endif
                 auto flat_kernel = KOKKOS_LAMBDA(int kk) {
+                    if(!producer_dependency.allows_work()) {return;}
                     /* Named here, unconditionally, so that the capture happens outside the
                      * `if constexpr` below: a device lambda may not first-capture a variable
                      * inside one, and a Spec that does not write neighbour motion would
@@ -10225,10 +10405,11 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                 };
 
                 if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce) {
-                    if(team_width > 1 && !edge_packed) {
+                    if(team_width > 1 && !pair_dispatched) {
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
                         using PackedKernel = NlrModeAPackedTeamPairKernel<Spec, DeviceCtx>;
                         PackedKernel pfn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, n, 1, cs, motion_targets};
+                        pfn.producer_dependency = producer_dependency;
                         if(fuse_stage_pair) {pfn.stage_ids = d_active_idx; pfn.stage_radii = radii_uvm;}
                         const int rpw = nlr_mode_a_packed_rows_per_wg<Spec, DeviceCtx>(pfn, team_width);
                         if(rpw > 1) {
@@ -10238,16 +10419,18 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                             nlr_mode_a_packed_vec_launch(Spec::loop_name, league, rpw, team_width, pfn, fuse_stage_pair);
                         } else {
                             TeamKernel fn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, cs, motion_targets};
+                            fn.producer_dependency = producer_dependency;
                             if(fuse_stage_pair) {fn.stage_ids = d_active_idx; fn.stage_radii = radii_uvm;}
                             if(fuse_stage_pair) {pair_fence_pending = true;}
                             nlr_mode_a_team_launch(Spec::loop_name, n, team_width, fn, fuse_stage_pair);
                         }
 #else
                         TeamKernel fn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, cs, motion_targets};
+                        fn.producer_dependency = producer_dependency;
                         if(fuse_stage_pair) {fn.stage_ids = d_active_idx; fn.stage_radii = radii_uvm;}
                         nlr_mode_a_team_launch(Spec::loop_name, n, team_width, fn, fuse_stage_pair);
 #endif
-                    } else if(!edge_packed) {
+                    } else if(!pair_dispatched) {
                         if(fuse_stage_pair) {
                             pair_fence_pending = true;
                             Kokkos::parallel_for(Spec::loop_name, n, flat_kernel);
@@ -10302,11 +10485,23 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
             if(use_device_writeback) {
                 int dwb_err = 0;
                 try {
-                    Spec::apply_active_writeback_device(args, d_active_idx + c0, c0, n, d_accums, P_gpu, CellP_gpu);
+                    if(!batch_writeback) {
+                        Spec::apply_active_writeback_device(args, d_active_idx + c0, c0, n, d_accums, P_gpu, CellP_gpu);
+                    }
                     Kokkos::fence("modea_dev_wb");
                     pair_fence_pending = false;
                     if(gizmo_gpu_check_last_error(Spec::loop_name, n, c0)) {
                         dwb_err = 1;
+                    }
+                    if constexpr (NlrHasBatchWriteback<Spec>::value) {
+                        if(batch_writeback && batch_host_result && !dwb_err) {
+                            int invalid = 0;
+                            if(!gizmo_gpu_copy_from_device_staged(&invalid, batch_invalid, sizeof(invalid))) {
+                                dwb_err = 1;
+                                gizmo_request_controlled_stop(7711, "run_mode_a: writeback result transfer failed",
+                                                              __FILE__, __LINE__, __FUNCTION__);
+                            } else {Spec::check_active_writeback_device(invalid);}
+                        }
                     }
                 } catch(const std::exception &) {
                     dwb_err = 1;
@@ -10321,6 +10516,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                                                   __FILE__, __LINE__, __FUNCTION__);
                 }
                 if(dwb_err) {break;}
+                if(c0 == 0 && n == N) {whole_batch_wb_checked = true;}
                 continue;
             }
         }
@@ -10432,6 +10628,48 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
         }
     }
 
+
+    /* Retain completed staging until the reverse hook returns. Admission requires
+     * guarded dependencies and context cleanup that preserves their storage. */
+    const auto &dep = args.mode_a_tail_dependencies;
+    if constexpr (std::is_copy_assignable_v<DeviceCtx>) {
+        if(stack_tail && args.mode_a_stack_tail_enabled && whole_batch_wb_checked
+           && K == N && gnl_borrowed && use_device_writeback
+           && ctx.P == P_gpu && ctx.P_write == P_gpu && ctx.CellP == CellP_gpu
+           && !_nlr_hbm_mirror_guard.owns_alloc && !_nlr_hbm_mirror_guard.pinned_use
+           && dep.writers_guarded && dep.context_cleanup_preserves_dependencies
+           && dep.device_valid && dep.device_error && dep.generation && dep.row_order
+           && args.external_csr && dep.borrowed_csr == args.external_csr->device
+           && dep.row_order == args.external_csr->row_order
+           && dep.row_order == args.active_row_order
+           && dep.layout.generation == args.external_csr->layout.generation
+           && dep.layout.generation == particle_arena::layout_stamp().generation
+           && gizmo_controlled_stop_local_reason() == nullptr) {
+            // Context cleanup can publish host state needed by the reverse hook.
+            // Admission promises it does not release a queued-read dependency.
+            // Keep this before reverse, not in tail retirement after reverse.
+            _nlr_dctx_cleanup_guard.dismiss();
+            try {
+                if constexpr (nlr_spec_has_cleanup_device_context_v<Spec>) {
+                    Spec::cleanup_device_context(args, ctx);
+                }
+            } catch(...) {
+                gizmo_request_controlled_stop(7711, "run_mode_a: tail context preparation failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+            stack_tail->ctx = ctx;
+            stack_tail->actives = d_actives;
+            stack_tail->accums = d_accums;
+            stack_tail->radii = radii_uvm;
+            stack_tail->radii_owned = !borrow_radii && !use_published_rows;
+            stack_tail->radii_pooled = radii_uvm_pooled;
+            stack_tail->borrowed_csr = dep.borrowed_csr;
+            stack_tail->count = N;
+            stack_tail->completed = stack_tail->checked = true;
+            stack_tail->armed = true;
+            return;
+        }
+    }
 
     /* Cleanup. Pair kernel, optional accum DMA, and deferred edge-pack device writeback
      * have all fenced on the default execution space (via pair fence, modea_dev_wb, or
@@ -12194,6 +12432,8 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
      * object below; every later reader sees the current values.  There is deliberately no
      * second, unrefreshed copy in scope -- reading a stale P[] reads freed storage. */
     neighbor_loop_args args = args_in;
+    // Completion callbacks belong only to this invocation, never an input copy.
+    args.mode_a_completion = {};
 
     /* ---- Compile-time spec consistency ---- */
 
@@ -12477,6 +12717,11 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
     }
 #endif
 
+    NlrModeAStackTail<Spec> mode_a_tail(args);
+    if(args.mode_a_stack_tail_enabled) {
+        args.mode_a_completion = {&NlrModeAStackTail<Spec>::after_ready, &mode_a_tail};
+    }
+
     /* ---- Spec lifecycle hooks (begin) ---- */
     /* Mode A imported-ghost ordering invariant (two channels: detector +
      * writeback). The Spec's writeback_begin/_end body is the per-flag
@@ -12505,7 +12750,7 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
     const double split_t0 = measure_split ? MPI_Wtime() : 0.0;
     switch(plan.path) {
         case NeighborLoopPlan::Path::ModeA_GpuNgl:
-            run_mode_a<Spec>(args, radii_ptr, source_rows);
+            run_mode_a<Spec>(args, radii_ptr, source_rows, &mode_a_tail);
             break;
         case NeighborLoopPlan::Path::ModeB_Local:
             run_mode_b_local<Spec>(args, radii_ptr);
@@ -12526,6 +12771,9 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
 
     /* ---- Spec lifecycle hooks (end, reverse order) ---- */
     nlr_dispatch_ghost_writeback_end<Spec>(args, plan);
+    // Also covers NTask==1, zero/no ghosts and hooks with no ready fence.
+    mode_a_tail.finish();
+    args.mode_a_completion = {};
     nlr_dispatch_ghost_write_detector_end<Spec>(args, plan);
 
     /* ---- Imported-ghost cleanup ---- */

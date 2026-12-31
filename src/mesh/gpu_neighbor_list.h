@@ -40,6 +40,29 @@ struct gpu_ngb_resident_count_t {
     bool validated = false;
 };
 
+struct gpu_ngb_pending_owner_t;
+struct gpu_ngb_pending_token_t {
+    gpu_ngb_pending_owner_t *owner = nullptr;
+    uint64_t generation = 0;
+};
+struct gpu_ngb_pending_device_view_t {
+    const int64_t *count = nullptr;
+    const int64_t *ready = nullptr;
+    const int *error = nullptr;
+    const int *drift_error = nullptr;
+    int64_t capacity = 0;
+    uint64_t generation = 0;
+    bool queued = false;
+
+    GIZMO_GPU_FUNCTION inline bool allows_work() const {
+        if(!queued) {return true;}
+        return generation != 0 && ready && count && error && drift_error
+            && ready[0] == 1 && ready[1] == count[0] && count[0] >= 0 && count[0] <= capacity
+            && error[0] == 0 && error[1] == 0 && drift_error[0] == 0;
+    }
+};
+enum class gpu_ngb_completion_t { Ready, Repaired, Stopped };
+
 struct gpu_neighbor_list_t {
     int64_t *offsets;   /* [num_active+1] in SharedSpace (CSR row pointers; 64-bit) */
     int *neighbors;     /* [total_pairs] in DeviceSpace (GPU HBM — no UVM fault).
@@ -50,11 +73,30 @@ struct gpu_neighbor_list_t {
     int64_t total_pairs; /* Exact only when host_count_ready. */
     bool host_count_ready = true;
     gpu_ngb_resident_count_t resident_count{};
+    gpu_ngb_pending_token_t pending_token{};
+    gpu_ngb_pending_device_view_t pending_device{};
     /* Allocation capacities for the recyclable symmetric CSR. */
     int row_capacity = 0;
     int64_t pair_capacity = 0;
     double *d_radii = nullptr;  /* Raw symmetric query radii, in SharedSpace. */
     bool host_only_empty_offsets = false; /* Empty corridor sentinel. No device reads or writes. */
+};
+
+
+bool gpu_ngb_has_pending(const gpu_neighbor_list_t *list);
+/* Metadata only: device readiness/count/error words remain unobserved. */
+bool gpu_ngb_queued_metadata_valid(const gpu_neighbor_list_t *list);
+gpu_ngb_completion_t gpu_ngb_settle_pending(gpu_neighbor_list_t *list, bool already_completed = false);
+void gpu_ngb_drain_pending(void);
+/* Host-only request-byte allowance; recompute after allocations and before submission. */
+bool gpu_ngb_queued_consumer_budget(int num_active, size_t *consumer_bytes);
+
+/* Internal producer request; null/default callers remain synchronous. */
+struct gpu_ngb_queued_request_t {
+    gpu_neighbor_list_t *stable_destination = nullptr;
+    bool enable = false;
+    size_t consumer_retained_bytes = 0;
+    bool consumer_retention_certified = false;
 };
 
 
@@ -324,7 +366,8 @@ inline gpu_ngb_prepared_build_t gpu_ngb_prepared_sym_builder() {return nullptr;}
 void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_total, int *active_indices, int num_active,
                                        neighbor_list_t *out, double search_radius_factor, int try_heap,
                                        gpu_neighbor_list_t *keep_device, int copy_host_neighbors = 1,
-                                       double *raw_radii_out = nullptr, const int *device_active_indices = nullptr);
+                                       double *raw_radii_out = nullptr, const int *device_active_indices = nullptr,
+                                       const gpu_ngb_queued_request_t *queued_request = nullptr);
 /* Explicit host acquire for future count-unavailable producers; this intermediate
  * publishes exact count in the existing completion receipt. */
 bool gpu_ngb_resident_count_valid(const gpu_neighbor_list_t *list);
