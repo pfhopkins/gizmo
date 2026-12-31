@@ -369,14 +369,13 @@ void cool_extract_ctx_dev(int i, const struct particle_data *kp, const struct ga
     (void)c;
 }
 
+/* Pure scale-free dimensionless log-dt ratio (zero dimensional timestep floor; preserves dt == ref_dt -> 0). */
 KOKKOS_INLINE_FUNCTION
-int cool_strata_bin(double x_norm_rho, double x_norm_xi)
+static double cool_log_dt_ratio(double dt, double ref_dt)
 {
-    int ir = (int)floor(0.5 * (x_norm_rho + 1.0) * 4.0);
-    int iu = (int)floor(0.5 * (x_norm_xi  + 1.0) * 4.0);
-    if(ir < 0) {ir = 0;} else if(ir > 3) {ir = 3;}
-    if(iu < 0) {iu = 0;} else if(iu > 3) {iu = 3;}
-    return (ir << 2) | iu;
+    if(!(ref_dt > 0.0) || !isfinite(ref_dt)) {return 0.0;}
+    const double dtp = (dt > 0.0 && isfinite(dt)) ? dt : 0.0;
+    return log(dtp / ref_dt + 1.0e-12);
 }
 #endif /* COOLING */
 
@@ -815,7 +814,8 @@ static bool cool_build_samples_collective(MPI_Comm comm,
     if(!(glob_ref[2] >= 16.0)) {return false;}
 
     const double ref_rho = std::max(1.0e-30, exp(glob_ref[0] / glob_ref[2]));
-    const double ref_dt  = std::max(1.0e-12, (dt_ref_hint > 0.0) ? dt_ref_hint : exp(glob_ref[1] / glob_ref[2]));
+    const double ref_dt  = (dt_ref_hint > 0.0) ? dt_ref_hint : exp(glob_ref[1] / glob_ref[2]);
+    if(!(ref_dt > 0.0) || !std::isfinite(ref_dt)) {return false;}
     const double u_min   = std::max(1.0e-30, (double)All.MinEgySpec);
 
     /* Log-temperature-stratified (5 bins across log(u/u_min)) + density-sorted subsample scaled by
@@ -860,7 +860,8 @@ static bool cool_build_samples_collective(MPI_Comm comm,
 #else
             const double z0 = 0.02;
 #endif
-            const double dt_i = (dt_ref_hint > 0.0) ? dt_ref_hint : std::max(1.0e-12, get_particle_timestep_in_physical(i, P));
+            const double dt_i = (dt_ref_hint > 0.0) ? dt_ref_hint : get_particle_timestep_in_physical(i, P);
+            if(!(dt_i > 0.0) || !std::isfinite(dt_i)) {continue;}
             const double duh  = include_unsplit_hydro ? cool_compute_unsplit_du_hydro(i, P, CellP, dt_i) : 0.0;
             base_idx.push_back(i);
             base_u0.push_back(u0);
@@ -979,7 +980,7 @@ static bool cool_build_samples_collective(MPI_Comm comm,
             r.x[0]  = log(rho_p / ref_rho);
             r.x[1]  = xi0;
             r.x[2]  = log((s_z[(size_t)k] + 1.0e-4) / 0.02);
-            r.x[3]  = log((s_dt[(size_t)k] + 1.0e-12) / ref_dt);
+            r.x[3]  = cool_log_dt_ratio(s_dt[(size_t)k], ref_dt);
             r.x[4]  = s_ne0[(size_t)k];
             r.x[5]  = include_unsplit_hydro ? asinh(s_duh[(size_t)k] / std::max(u_min, s_u0[(size_t)k])) : 0.0;
             const double rho_sc = s_rho_code[(size_t)k] / std::max(1.0e-30, (double)CellP[i_cell].Density);
@@ -1834,7 +1835,7 @@ static bool cool_spotcheck_standalone_ok(MPI_Comm comm, double rmse_tol)
                 log(rho_p / norm.ref_rho),
                 cool_u_to_xi(uold, norm.u_min),
                 log((z0 + 1.0e-4) / 0.02),
-                log((dtime + 1.0e-12) / norm.ref_dt),
+                cool_log_dt_ratio(dtime, norm.ref_dt),
                 ne0,
                 asinh(duh / uold),
                 cool_feat_log_umag(i, CellP),
@@ -2358,8 +2359,9 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     /* Pass 1: Pure scalar MPI_Allreduce for global geometric reference scales (ref_rho, ref_dt) */
     double loc_ref[3] = {0.0, 0.0, 0.0}, glob_ref[3] = {0.0, 0.0, 0.0};
     for(const auto &r : g_cool_ctx.live_cap_samples) {
+        if(!(r.dt > 0.0) || !std::isfinite(r.dt)) {continue;}
         loc_ref[0] += log(std::max(1.0e-30, r.rho_p));
-        loc_ref[1] += log(std::max(1.0e-12, r.dt));
+        loc_ref[1] += log(r.dt);
         loc_ref[2] += 1.0;
     }
     MPI_Allreduce(loc_ref, glob_ref, 3, MPI_DOUBLE, MPI_SUM, comm);
@@ -2368,6 +2370,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     MlCoolNormBox box{};
     box.ref_rho               = exp(glob_ref[0] / glob_ref[2]);
     box.ref_dt                = exp(glob_ref[1] / glob_ref[2]);
+    if(!(box.ref_dt > 0.0) || !std::isfinite(box.ref_dt)) {return false;}
     box.u_min                 = std::max(1.0e-30, (double)All.MinEgySpec);
     box.ref_gJH0              = ml_cooling_uvb_gJH0();
     box.ref_atime             = (double)All.cf_atime;
@@ -2422,7 +2425,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
             log(r.rho_p / box.ref_rho),
             cool_u_to_xi(r.u0, box.u_min),
             log((r.z0 + 1.0e-4) / 0.02),
-            log((r.dt + 1.0e-12) / box.ref_dt),
+            cool_log_dt_ratio(r.dt, box.ref_dt),
             r.ne0,
             asinh(r.duh / std::max(box.u_min, r.u0)),
             r.f_umag, r.f_uv, r.f_euv, r.f_mol, r.f_hii
@@ -2537,8 +2540,9 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                 }
             }
             for(; qi < 3; ++qi) {q_out[qi] = 1.0;}
-            /* Guarantee strict monotonicity so all 4 quartiles remain distinct even on flat distributions. */
-            if(!(q_out[0] < q_out[1] && q_out[1] < q_out[2])) {
+            /* Preserve nondecreasing empirical quartile edges even when two quartiles share a bin;
+             * fall back to uniform cuts only if all three collapse to one degenerate bin. */
+            if(!(q_out[0] < q_out[2])) {
                 q_out[0] = -0.5; q_out[1] = 0.0; q_out[2] = 0.5;
             }
         };
@@ -2636,7 +2640,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                 log(r.rho_p / box.ref_rho),
                 cool_u_to_xi(r.u0, box.u_min),
                 log((r.z0 + 1.0e-4) / 0.02),
-                log((r.dt + 1.0e-12) / box.ref_dt),
+                cool_log_dt_ratio(r.dt, box.ref_dt),
                 r.ne0,
                 asinh(r.duh / std::max(box.u_min, r.u0)),
                 r.f_umag, r.f_uv, r.f_euv, r.f_mol, r.f_hii
@@ -3120,7 +3124,7 @@ void ml_op_cooling_live_capture_end(void)
                         log(r.rho_p / norm.ref_rho),
                         cool_u_to_xi(r.u0, norm.u_min),
                         log((r.z0 + 1.0e-4) / 0.02),
-                        log((r.dt + 1.0e-12) / norm.ref_dt),
+                        cool_log_dt_ratio(r.dt, norm.ref_dt),
                         r.ne0,
                         asinh(r.duh / std::max(norm.u_min, r.u0)),
                         r.f_umag, r.f_uv, r.f_euv, r.f_mol, r.f_hii
@@ -3753,7 +3757,7 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                 log(rho_p / norm.ref_rho),
                 cool_u_to_xi(uold, norm.u_min),
                 log((z0 + 1.0e-4) / 0.02),
-                log((dtime + 1.0e-12) / norm.ref_dt),
+                cool_log_dt_ratio(dtime, norm.ref_dt),
                 ne0,
                 asinh(duh / uold),
                 cool_feat_log_umag(i, kc),
@@ -3838,7 +3842,7 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                     log(rho_p / norm.ref_rho),
                     cool_u_to_xi(uold, norm.u_min),
                     log((z0 + 1.0e-4) / 0.02),
-                    log((dtime + 1.0e-12) / norm.ref_dt),
+                    cool_log_dt_ratio(dtime, norm.ref_dt),
                     ne0,
                     asinh(duh / uold),
                     cool_feat_log_umag(i, kc),
@@ -4180,7 +4184,7 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
             log(rho_p / norm.ref_rho),
             cool_u_to_xi(uold, norm.u_min),
             log((z0 + 1.0e-4) / 0.02),
-            log((dtime + 1.0e-12) / norm.ref_dt),
+            cool_log_dt_ratio(dtime, norm.ref_dt),
             ne0,
             asinh(duh / uold),
             cool_feat_log_umag(i, CellP),
@@ -4606,7 +4610,7 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
     const MlCoolNormBox norm = g_cool_ctx.norm_ss;
     const int n_nsub = 4;
     const double dt_sub = dt_w / (double)n_nsub;
-    const double l_dt = log((dt_sub + 1.0e-12) / std::max(1.0e-12, norm.ref_dt));
+    const double l_dt = cool_log_dt_ratio(dt_sub, norm.ref_dt);
     std::vector<double> u_cur((size_t)ng), ne_cur((size_t)ng), f_pdv_half((size_t)ng), ratio_v((size_t)ng);
     std::vector<double> dq_cool((size_t)ng, 0.0);
     for(int g = 0; g < ng; g++) {
