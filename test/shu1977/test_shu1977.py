@@ -49,6 +49,10 @@ def plot_shu1977_density_slice(coords, rho, boxsize, output_dir="."):
     plt.close(fig)
 
 
+MFV_EQUAL_STEPS_FLAGS = ("HYDRO_MESHLESS_FINITE_VOLUME", "FORCE_EQUAL_TIMESTEPS", "OUTPUT_IN_DOUBLEPRECISION")
+MFV_EQUAL_STEPS_TIMEMAX = 0.005
+
+
 @pytest.mark.parametrize("num_mpi_ranks", (default_mpi_ranks(max_ranks=8),))  # ranks x threads must fit the machine
 @pytest.mark.parametrize("num_omp_threads", (default_omp_threads(),))
 @pytest.mark.parametrize(
@@ -56,8 +60,12 @@ def plot_shu1977_density_slice(coords, rho, boxsize, output_dir="."):
     # tree_audits: fatal tree audits through sink formation and accretion. Every swallow rearranges
     # the particle list under Hermite sinks with no spawning, the case MAINTAIN_TREE_IN_REARRANGE
     # must cover; without it the first post-swallow moments refresh aborts the run.
-    [(), ("RANDOMIZE_GRAVTREE",), ("TREE_INTEGRITY_AUDITS",)],
-    ids=["baseline", "randomize", "tree_audits"],
+    # mfv_equal_steps: kernel MFV on one global timestep, stopped shortly after the sink forms (t = 0.0046). Snapshots
+    # write the drift-predicted mass of a cell between its kicks; with one step those sum to the conserved total, so the
+    # mass bookkeeping check below sees the mass a swallow loses: 6.1e-6 by t = 0.005 when the sink took the predicted
+    # mass and dropped the cell's pending exchanges, 3.6e-10 with them (2 ranks x 2 threads, 11 min).
+    [(), ("RANDOMIZE_GRAVTREE",), ("TREE_INTEGRITY_AUDITS",), MFV_EQUAL_STEPS_FLAGS],
+    ids=["baseline", "randomize", "tree_audits", "mfv_equal_steps"],
 )
 def test_shu1977(num_mpi_ranks, num_omp_threads, extra_config_flags, request):
     test_name = "shu1977"
@@ -65,10 +73,12 @@ def test_shu1977(num_mpi_ranks, num_omp_threads, extra_config_flags, request):
     variant_id = request.node.callspec.id.split("-")[0]
 
     clean_test_outputs(test_name, extra_config_flags)
-    build_and_run_test(test_name, num_mpi_ranks, num_omp_threads, extra_config_flags)
+    time_max = MFV_EQUAL_STEPS_TIMEMAX if extra_config_flags == MFV_EQUAL_STEPS_FLAGS else None
+    build_and_run_test(test_name, num_mpi_ranks, num_omp_threads, extra_config_flags,
+                       param_overrides={"TimeMax": time_max} if time_max else None)
 
     final_snap = get_final_snapshot(test_name, extra_config_flags)
-    assert_final_time(final_snap, test_name)
+    assert_final_time(final_snap, test_name, time_max=time_max)
 
     with h5py.File(final_snap, "r") as f:
         num_sinks = f["Header"].attrs["NumPart_ThisFile"][5]
