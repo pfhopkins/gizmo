@@ -6008,18 +6008,17 @@ static void ghost_refresh_stride_plan_report_balance_window_impl(void)
     g_tsub_balance_global_calls++;
     if((g_tsub_balance_global_calls % 100ULL) != 0ULL) {return;}
 
-    const int eligible = (g_tsub_balance_calls >= 10ULL && g_tsub_balance_n_act >= 256ULL
-                          && g_tsub_balance_halo_s > 0.0001) ? 1 : 0;
     const unsigned long long local_counts[7] = {
         g_tsub_balance_n_act, g_tsub_balance_b_rows,
         g_tsub_balance_n_rows, g_tsub_balance_d_rows, g_tsub_balance_calls,
-        eligible ? 1ULL : 0ULL,
+        (g_tsub_balance_n_act >= 256ULL && g_tsub_balance_halo_s > 0.0001) ? 1ULL : 0ULL,
         g_tsub_balance_pairs};
     unsigned long long sum_counts[7] = {0, 0, 0, 0, 0, 0, 0};
     unsigned long long max_counts[7] = {0, 0, 0, 0, 0, 0, 0};
     MPI_Allreduce(local_counts, sum_counts, 7, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(local_counts, max_counts, 7, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
 
+    const int eligible = (g_tsub_balance_n_act >= 256ULL && g_tsub_balance_halo_s > 0.0001) ? 1 : 0;
     const double local_times[6] = {
         eligible ? g_tsub_balance_halo_s : 0.,
         g_tsub_diag_waitall_s - g_tsub_balance_wait_base_s,
@@ -6043,31 +6042,12 @@ static void ghost_refresh_stride_plan_report_balance_window_impl(void)
     const double mean_halo = (eligible_halo > 0.0 && sum_counts[5] > 0) ? eligible_halo / (double)sum_counts[5] : 0.0;
     const double mean_rate = (eligible_rows > 0.0) ? eligible_halo / eligible_rows : 0.0;
     const double imbalance = (mean_halo > 0.0) ? halo_maxloc.value / mean_halo : 0.0;
-    /* Broadcast rank-0's integer update decision so FP MPI_SUM rounding differences
-     * near 1.10 can never split participation in the normalization Allreduce. */
-    int do_scale_update = 0;
-    if(ThisTask == 0 && NTask > 1 && eligible_rows > 0.0 && imbalance >= 1.10) {do_scale_update = 1;}
-    if(NTask > 1) {MPI_Bcast(&do_scale_update, 1, MPI_INT, 0, MPI_COMM_WORLD);}
-    if(do_scale_update) {
-        if(eligible) {
-            const double rank_rate = g_tsub_balance_halo_s / (double)g_tsub_balance_n_act;
-            double raw_scale = (mean_rate > 0.0) ? rank_rate / mean_rate : 1.0;
-            if(!std::isfinite(raw_scale)) {raw_scale = 1.0;}
-            raw_scale = std::max(0.5, std::min(2.0, raw_scale));
-            g_tsub_work_scale = std::max(0.5, std::min(2.0, 0.7 * g_tsub_work_scale + 0.3 * raw_scale));
-        }
-        /* Normalize across eligible ranks so the active-row-weighted pre-clamp mean
-         * stays 1.0 (mitigates SubcycleWorkNormFactor drift across decompositions). */
-        const double loc_w[2] = {eligible ? (g_tsub_work_scale * (double)g_tsub_balance_n_act) : 0.0,
-                                 eligible ? (double)g_tsub_balance_n_act : 0.0};
-        double glob_w[2] = {0.0, 0.0};
-        MPI_Allreduce(loc_w, glob_w, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        if(eligible && glob_w[0] > 0.0 && glob_w[1] > 0.0) {
-            const double mean_scale = glob_w[0] / glob_w[1];
-            if(std::isfinite(mean_scale) && mean_scale > 0.0) {
-                g_tsub_work_scale = std::max(0.5, std::min(2.0, g_tsub_work_scale / mean_scale));
-            }
-        }
+    if(NTask > 1 && eligible && eligible_rows > 0.0 && imbalance >= 1.10) {
+        const double rank_rate = eligible ? g_tsub_balance_halo_s / (double)g_tsub_balance_n_act : 0.0;
+        double raw_scale = (mean_rate > 0.0) ? rank_rate / mean_rate : 1.0;
+        if(!std::isfinite(raw_scale)) {raw_scale = 1.0;}
+        raw_scale = std::max(0.5, std::min(2.0, raw_scale));
+        g_tsub_work_scale = std::max(0.5, std::min(2.0, 0.7 * g_tsub_work_scale + 0.3 * raw_scale));
     }
 
     const double ntasks = (double)(NTask > 0 ? NTask : 1);
@@ -6105,18 +6085,6 @@ static double ghost_refresh_subcycle_work_scale_impl(void)
 {
     if(NTask == 1 || !std::isfinite(g_tsub_work_scale)) {return 1.0;}
     return std::max(0.5, std::min(2.0, g_tsub_work_scale));
-}
-
-static void ghost_refresh_subcycle_work_scale_reset_window_impl(void)
-{
-    g_tsub_balance_wait_base_s = g_tsub_diag_waitall_s;
-    g_tsub_balance_calls = 0;
-    g_tsub_balance_n_act = 0;
-    g_tsub_balance_b_rows = 0;
-    g_tsub_balance_n_rows = 0;
-    g_tsub_balance_d_rows = 0;
-    g_tsub_balance_pairs = 0;
-    g_tsub_balance_halo_s = 0.;
 }
 
 static void gx_stride_free_buf(char *&buf, size_t &cap, int &pinned)
@@ -6586,11 +6554,6 @@ void ghost_refresh_stride_plan_report_balance_window(void)
 double ghost_refresh_subcycle_work_scale(void)
 {
     return ghost_refresh_subcycle_work_scale_impl();
-}
-
-void ghost_refresh_subcycle_work_scale_reset_window(void)
-{
-    ghost_refresh_subcycle_work_scale_reset_window_impl();
 }
 
 void ghost_plan_device_recv_fenced(void)
