@@ -2255,7 +2255,7 @@ static bool ws_restore_rollback_ckpt(uint64_t expected_serial)
             gizmo_request_controlled_stop(90009010, "ml_whole_state_step: rollback resize_particle_storage failed",
                                           __FILE__, __LINE__, __FUNCTION__);
             gizmo_exit_bad_stop_if_requested("ml_ws_step:rollback_resize");
-            return;
+            return false;
         }
     }
     const int cur_maxpart    = (need_grow_loc ? All.MaxPart    : live_maxpart);
@@ -4785,7 +4785,11 @@ static void ws_fill_analytic_grav_ctx(AnalyticGravPointCtx &actx)
     actx.cf_a2inv      = All.cf_a2inv;
     actx.HubbleParam   = All.HubbleParam;
     actx.TotN_gas      = (double)All.TotN_gas;
+#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(STARFORGE_GMC_TURBINIT)
     actx.MeanGasMass   = All.MeanGasParticleMass;
+#else
+    actx.MeanGasMass   = 0.0;
+#endif
 #ifdef GRAIN_RDI_TESTPROBLEM
     actx.VertGravStr   = All.Vertical_Gravity_Strength;
     actx.DustToGas     = All.Dust_to_Gas_Mass_Ratio;
@@ -10218,7 +10222,7 @@ bool ml_whole_state_step_end(void)
     /* Step B: Resolve pending zero-rollback shadow audit on native endpoint t1.
      * Globally routes <= 256 samples (migration-safe), scans ONLY ActiveParticleList,
      * forward-closes predicted state via ws_eval_macro_close (phase-identical to post-closing native),
-     * and checks ALL Rev 21 gates: dx_p95 < 1e-2, dx_max < 5e-2, dv_rms < 1e-2,
+     * and checks all physical accuracy and conservation gates: dx_p95 < 1e-2, dx_max < 5e-2, dv_rms < 1e-2,
      * gas du_rms < 1e-2, momentum < 5e-3, energy < 5e-3, and mass conservation <= 1e-10. */
     if(!g_wss.macro_active && g_wss.l1_shadow_active && All.Ti_Current >= g_wss.l1_shadow_t1) {
         const int as = g_wss.l1_shadow_s_idx;

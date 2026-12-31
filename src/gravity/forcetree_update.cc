@@ -729,7 +729,7 @@ void gravity_clear_pending_motion_bounds(void)
 int gravity_preallocate_motion_bounds(void)
 {
     int *g_tmp = NULL, *c_tmp = NULL, *o_tmp = NULL;
-    if(!mb_ensure_gather_buffers(&g_tmp, &c_tmp, &o_tmp)) {return 0;}
+    if(!pending_mb_buffers_ensure(&g_tmp, &c_tmp, &o_tmp)) {return 0;}
     if(g_pending_topnode_cap == NTopnodes &&
        g_pending_topnode_list && g_pending_topnode_stamp &&
        g_pending_topnode_cover && g_pending_topnode_placed) {return 1;}
