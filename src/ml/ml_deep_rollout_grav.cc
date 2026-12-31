@@ -40,8 +40,16 @@
 #ifndef GIZMO_GPU_FUNCTION
 #define GIZMO_GPU_FUNCTION KOKKOS_FUNCTION
 #endif
-#ifndef NUMDIMS
+#ifndef GIZMO_ML_STANDALONE_TEST
+#include "../declarations/constants.h"
+#else
+#if (defined(BOX_SPATIAL_DIMENSION) && (BOX_SPATIAL_DIMENSION == 1)) || defined(ONEDIM)
+#define NUMDIMS 1
+#elif (defined(BOX_SPATIAL_DIMENSION) && (BOX_SPATIAL_DIMENSION == 2)) || defined(TWODIMS)
+#define NUMDIMS 2
+#else
 #define NUMDIMS 3
+#endif
 #endif
 #include "../mesh/kernel.h"
 
@@ -589,26 +597,26 @@ static void sym3_eig(const double M[6], double evals[3], double evec_max[3])
  * 5. Cosmology / Time Factor Helpers
  * ============================================================================ */
 
-static inline double eval_gravkick(const GravRolloutConfig &cfg, int64_t ti_a, int64_t ti_b)
+static inline double eval_gravkick(const GravRolloutConfig &cfg, int cohort_idx, int64_t ti_a, int64_t ti_b)
 {
     if(cfg.hooks.get_gravkick_factor) {
-        return cfg.hooks.get_gravkick_factor(cfg.hooks.user_ctx, ti_a, ti_b);
+        return cfg.hooks.get_gravkick_factor(cfg.hooks.user_ctx, cohort_idx, ti_a, ti_b);
     }
     return static_cast<double>(ti_b - ti_a) * cfg.timebase_interval;
 }
 
-static inline double eval_drift(const GravRolloutConfig &cfg, int64_t ti_a, int64_t ti_b)
+static inline double eval_drift(const GravRolloutConfig &cfg, int cohort_idx, int64_t ti_a, int64_t ti_b)
 {
     if(cfg.hooks.get_drift_factor) {
-        return cfg.hooks.get_drift_factor(cfg.hooks.user_ctx, ti_a, ti_b);
+        return cfg.hooks.get_drift_factor(cfg.hooks.user_ctx, cohort_idx, ti_a, ti_b);
     }
     return static_cast<double>(ti_b - ti_a) * cfg.timebase_interval;
 }
 
-static inline double eval_phys_dt(const GravRolloutConfig &cfg, int64_t ti_a, int64_t ti_b)
+static inline double eval_phys_dt(const GravRolloutConfig &cfg, int cohort_idx, int64_t ti_a, int64_t ti_b)
 {
     if(cfg.hooks.get_phys_dt) {
-        return cfg.hooks.get_phys_dt(cfg.hooks.user_ctx, ti_a, ti_b);
+        return cfg.hooks.get_phys_dt(cfg.hooks.user_ctx, cohort_idx, ti_a, ti_b);
     }
     return static_cast<double>(ti_b - ti_a) * cfg.timebase_interval;
 }
@@ -1568,7 +1576,12 @@ static bool eval_direct_clumps_fused(
     const std::vector<int> *exclude_partner_local = nullptr,
     std::vector<double> *ax_excl_out = nullptr,
     std::vector<double> *ay_excl_out = nullptr,
-    std::vector<double> *az_excl_out = nullptr)
+    std::vector<double> *az_excl_out = nullptr,
+    const std::vector<int> *super_flag_in = nullptr,
+    const std::vector<double> *comp_dx_in = nullptr,
+    const std::vector<double> *comp_dy_in = nullptr,
+    const std::vector<double> *comp_dz_in = nullptr,
+    const std::vector<double> *comp_mass_in = nullptr)
 {
     if(plan.n_dir_glob <= 0) {
         U_self_out = 0.0;
@@ -1622,14 +1635,46 @@ static bool eval_direct_clumps_fused(
             for(size_t k = 0; k < tot_dbl; k++) {plan.h_recv(k) = plan.recv_buf[k];}
             for(int s = 0; s < n_dir_loc; s++) {
                 int eg = -1;
+                const int i = plan.local_indices[s];
                 if(exclude_partner_local) {
-                    const int i = plan.local_indices[s];
                     const int partner_loc = (*exclude_partner_local)[i];
                     if(partner_loc >= 0) {
                         for(int sp = 0; sp < n_dir_loc; sp++) {
                             if(plan.local_indices[sp] == partner_loc) {
                                 eg = my_global_off + sp;
                                 break;
+                            }
+                        }
+                    }
+                }
+                /* Cross-rank binary companion exclusion inside the gathered direct clump:
+                 * match partner globally across recv_buf by (comp_dx, comp_mass) when partner is
+                 * not local on this rank so companion attraction is never included in COM_GravAccel. */
+                if(eg < 0 && want_excl && super_flag_in && (*super_flag_in)[i] >= 2 &&
+                   comp_dx_in && comp_dy_in && comp_dz_in && comp_mass_in && (*comp_mass_in)[i] > 0.0) {
+                    const int g_i = my_global_off + s;
+                    const double xi = x[i], yi = y[i], zi = z[i];
+                    const double cdx = (*comp_dx_in)[i], cdy = (*comp_dy_in)[i], cdz = (*comp_dz_in)[i];
+                    const double cm  = (*comp_mass_in)[i];
+                    const double csep = std::sqrt(cdx * cdx + cdy * cdy + cdz * cdz);
+                    const double pos_tol = 1.0e-4 * std::max(csep, soft[i]);
+                    const double m_tol   = 1.0e-6 * std::max(cm, 1.0e-30);
+                    const int cid_i = group_id[i];
+                    double best_err = pos_tol;
+                    if(pos_tol > 0.0) {
+                        for(int g_j = 0; g_j < n_dir_glob; g_j++) {
+                            if(g_j == g_i) {continue;}
+                            const double *src = plan.recv_buf.data() + static_cast<size_t>(g_j) * kDirPackW;
+                            if(static_cast<int>(src[10] + 0.5) != cid_i) {continue;}
+                            if(std::fabs(src[6] - cm) > m_tol) {continue;}
+                            const double dx = periodic_wrap_delta(src[0] - xi, box_size, periodic);
+                            const double dy = periodic_wrap_delta(src[1] - yi, box_size, periodic);
+                            const double dz = periodic_wrap_delta(src[2] - zi, box_size, periodic);
+                            const double ex = dx - cdx, ey = dy - cdy, ez = dz - cdz;
+                            const double err = std::sqrt(ex * ex + ey * ey + ez * ez);
+                            if(err <= best_err) {
+                                best_err = err;
+                                eg = g_j;
                             }
                         }
                     }
@@ -2134,7 +2179,9 @@ static bool eval_head_potential_clump(
         ay[i] += pws.ay_tmp[s] - acy;
         az[i] += pws.az_tmp[s] - acz;
     }
-    U_pot_out = pot_red_glb[4];
+    /* Self-potential residual energy: apply the 0.5 pairwise self-potential factor
+     * U_pot = 0.5 * sum_i m_i * phi_pot_i matching -0.5 * G * sum m_i * pot_i. */
+    U_pot_out = 0.5 * pot_red_glb[4];
 
     /* Optional scale-free directional FD Hermite material-derivative jerk (v_rel . grad a_pot) with COM subtraction */
     if(compute_jerk && jx && jy && jz) {
@@ -2178,14 +2225,19 @@ static bool eval_head_potential_clump(
                 Kokkos::deep_copy(pws.d_in, pws.h_in);
                 const bool ok_j = ml_schema_dag::eval_potential_batch_device(
                     *cfg.pot_lease, pws.d_in.data(), pws.d_phi.data(), pws.d_acc.data(), pws.d_ood.data(),
-                    static_cast<uint64_t>(2 * n_sub), cfg.pot_ood_pad_frac + 0.05, nullptr);
+                    static_cast<uint64_t>(2 * n_sub), cfg.pot_ood_pad_frac, nullptr);
                 ExecSpace().fence("ml_dg_pot_jerk");
                 if(!ok_j) {
                     j_ok_loc = 0;
                 } else {
                     Kokkos::deep_copy(pws.h_acc, pws.d_acc);
+                    Kokkos::deep_copy(pws.h_ood, pws.d_ood);
                     for(int s = 0; s < n_sub; s++) {
                         const int sp = 2 * s, sm = 2 * s + 1;
+                        if(pws.h_ood(sp) == 0u || pws.h_ood(sm) == 0u) {
+                            j_ok_loc = 0;
+                            break;
+                        }
                         const double inv_2h = 0.5 / pws.h_fd_tmp[s];
                         const double jpx = a_scale * (pws.h_acc(3 * sp + 0) - pws.h_acc(3 * sm + 0)) * inv_2h;
                         const double jpy = a_scale * (pws.h_acc(3 * sp + 1) - pws.h_acc(3 * sm + 1)) * inv_2h;
@@ -2268,6 +2320,7 @@ struct FullRolloutState {
 
     /* Anchors & live accelerations/jerks */
     std::vector<double> anc_x, anc_y, anc_z;
+    std::vector<double> com_anc_x, com_anc_y, com_anc_z;
     std::vector<double> ax, ay, az;
     std::vector<double> jx, jy, jz;
     std::vector<double> com_ax, com_ay, com_az;
@@ -2477,7 +2530,12 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
                                          st.mass, st.soft, st.zeta, st.ptype, st.clump_id,
                                          compute_jerk, ax_out, ay_out, az_out, jx_out, jy_out, jz_out,
                                          u_dir, res_dir, st.comm,
-                                         excl_ptr, com_ax_out, com_ay_out, com_az_out)) {
+                                         excl_ptr, com_ax_out, com_ay_out, com_az_out,
+                                         cfg.single_star_binary ? &st.super_flag : nullptr,
+                                         (cfg.single_star_binary && st.has_comp_input) ? &st.comp_dx : nullptr,
+                                         (cfg.single_star_binary && st.has_comp_input) ? &st.comp_dy : nullptr,
+                                         (cfg.single_star_binary && st.has_comp_input) ? &st.comp_dz : nullptr,
+                                         (cfg.single_star_binary && st.has_comp_input) ? &st.comp_mass : nullptr)) {
                 return false;
             }
             U_tot += u_dir;
@@ -2508,6 +2566,15 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
                     return false;
                 }
                 U_tot += u_pot;
+            }
+
+            /* Propagate smooth multipole (+ Head::Potential) background acceleration to COM_GravAccel */
+            if(com_ax_out && com_ay_out && com_az_out) {
+                for(int i : st.clump_members[c]) {
+                    (*com_ax_out)[i] += ax_out[i];
+                    (*com_ay_out)[i] += ay_out[i];
+                    (*com_az_out)[i] += az_out[i];
+                }
             }
         }
 
@@ -2616,9 +2683,9 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
             ay_out[i] += st.anc_y[i];
             az_out[i] += st.anc_z[i];
             if(com_ax_out && com_ay_out && com_az_out) {
-                (*com_ax_out)[i] += st.anc_x[i];
-                (*com_ay_out)[i] += st.anc_y[i];
-                (*com_az_out)[i] += st.anc_z[i];
+                (*com_ax_out)[i] += st.com_anc_x[i];
+                (*com_ay_out)[i] += st.com_anc_y[i];
+                (*com_az_out)[i] += st.com_anc_z[i];
             }
         }
     }
@@ -2803,11 +2870,11 @@ static bool advance_bridge_fast_recursive(FullRolloutState &st,
         MPI_Allreduce(cnt_loc, cnt_glb, 2, MPI_LONG_LONG, MPI_SUM, st.comm);
         if(cnt_glb[0] > 0 && cnt_glb[1] > 0) {
             BridgeFastSolver child_fs;
-            const double dt_span_phys = eval_phys_dt(cfg, ti_0, ti_1);
+            const double dt_span_phys = eval_phys_dt(cfg, -1, ti_0, ti_1);
             if(!init_bridge_fast_solver(st, sub_fast, cnt_glb[0], dt_span_phys, child_fs)) {return false;}
 
             std::vector<double> ax_p, ay_p, az_p, ax_c, ay_c, az_c;
-            double t_cur = cfg.t_phys_start + eval_phys_dt(cfg, cfg.ti_start, ti_0);
+            double t_cur = cfg.t_phys_start + eval_phys_dt(cfg, -1, cfg.ti_start, ti_0);
             if(!eval_bridge_fast_gravity(st, parent_fs, t_cur, ax_p, ay_p, az_p)) {return false;}
             if(!eval_bridge_fast_gravity(st, child_fs,  t_cur, ax_c, ay_c, az_c)) {return false;}
 
@@ -2815,21 +2882,21 @@ static bool advance_bridge_fast_recursive(FullRolloutState &st,
                 const int64_t ta  = ti_0 + m * h_mid;
                 const int64_t tb  = ta + h_mid;
                 const int64_t tm  = ta + (h_mid / 2);
-                const double dk1  = eval_gravkick(cfg, ta, tm);
-                const double dd   = eval_drift(cfg, ta, tb);
-                const double dk2  = eval_gravkick(cfg, tm, tb);
 
                 for(int i : sub_slow) {
+                    const double dk1 = eval_gravkick(cfg, i, ta, tm);
                     st.vx[i] += dk1 * ax_p[i];
                     st.vy[i] += dk1 * ay_p[i];
                     st.vz[i] += dk1 * az_p[i];
                 }
                 for(int i : sub_fast) {
+                    const double dk1 = eval_gravkick(cfg, i, ta, tm);
                     st.vx[i] += dk1 * (ax_p[i] - ax_c[i]);
                     st.vy[i] += dk1 * (ay_p[i] - ay_c[i]);
                     st.vz[i] += dk1 * (az_p[i] - az_c[i]);
                 }
                 for(int i : sub_slow) {
+                    const double dd = eval_drift(cfg, i, ta, tb);
                     st.x[i] = periodic_wrap_pos(st.x[i] + dd * st.vx[i], cfg.BoxSize, cfg.periodic);
                     st.y[i] = periodic_wrap_pos(st.y[i] + dd * st.vy[i], cfg.BoxSize, cfg.periodic);
                     st.z[i] = periodic_wrap_pos(st.z[i] + dd * st.vz[i], cfg.BoxSize, cfg.periodic);
@@ -2837,16 +2904,18 @@ static bool advance_bridge_fast_recursive(FullRolloutState &st,
                 if(!advance_bridge_fast_recursive(st, child_fs, ta, tb, depth + 1, max_depth_used)) {
                     return false;
                 }
-                t_cur = cfg.t_phys_start + eval_phys_dt(cfg, cfg.ti_start, tb);
+                t_cur = cfg.t_phys_start + eval_phys_dt(cfg, -1, cfg.ti_start, tb);
                 if(!eval_bridge_fast_gravity(st, parent_fs, t_cur, ax_p, ay_p, az_p)) {return false;}
                 if(!eval_bridge_fast_gravity(st, child_fs,  t_cur, ax_c, ay_c, az_c)) {return false;}
 
                 for(int i : sub_slow) {
+                    const double dk2 = eval_gravkick(cfg, i, tm, tb);
                     st.vx[i] += dk2 * ax_p[i];
                     st.vy[i] += dk2 * ay_p[i];
                     st.vz[i] += dk2 * az_p[i];
                 }
                 for(int i : sub_fast) {
+                    const double dk2 = eval_gravkick(cfg, i, tm, tb);
                     st.vx[i] += dk2 * (ax_p[i] - ax_c[i]);
                     st.vy[i] += dk2 * (ay_p[i] - ay_c[i]);
                     st.vz[i] += dk2 * (az_p[i] - az_c[i]);
@@ -2859,18 +2928,17 @@ static bool advance_bridge_fast_recursive(FullRolloutState &st,
     /* Base case: uniform symplectic KDK over n_sub steps on parent_fs.fast_idx */
     const int64_t h_step = dti_span / n_sub;
     std::vector<double> ax_f, ay_f, az_f;
-    double t_cur = cfg.t_phys_start + eval_phys_dt(cfg, cfg.ti_start, ti_0);
+    double t_cur = cfg.t_phys_start + eval_phys_dt(cfg, -1, cfg.ti_start, ti_0);
     if(!eval_bridge_fast_gravity(st, parent_fs, t_cur, ax_f, ay_f, az_f)) {return false;}
 
     for(int64_t m = 0; m < n_sub; m++) {
         const int64_t ta = ti_0 + m * h_step;
         const int64_t tb = (m == n_sub - 1) ? ti_1 : (ta + h_step);
         const int64_t tm = ta + (tb - ta) / 2;
-        const double dk1 = eval_gravkick(cfg, ta, tm);
-        const double dd  = eval_drift(cfg, ta, tb);
-        const double dk2 = eval_gravkick(cfg, tm, tb);
 
         for(int i : parent_fs.fast_idx) {
+            const double dk1 = eval_gravkick(cfg, i, ta, tm);
+            const double dd  = eval_drift(cfg, i, ta, tb);
             st.vx[i] += dk1 * ax_f[i];
             st.vy[i] += dk1 * ay_f[i];
             st.vz[i] += dk1 * az_f[i];
@@ -2878,9 +2946,10 @@ static bool advance_bridge_fast_recursive(FullRolloutState &st,
             st.y[i]   = periodic_wrap_pos(st.y[i] + dd * st.vy[i], cfg.BoxSize, cfg.periodic);
             st.z[i]   = periodic_wrap_pos(st.z[i] + dd * st.vz[i], cfg.BoxSize, cfg.periodic);
         }
-        t_cur = cfg.t_phys_start + eval_phys_dt(cfg, cfg.ti_start, tb);
+        t_cur = cfg.t_phys_start + eval_phys_dt(cfg, -1, cfg.ti_start, tb);
         if(!eval_bridge_fast_gravity(st, parent_fs, t_cur, ax_f, ay_f, az_f)) {return false;}
         for(int i : parent_fs.fast_idx) {
+            const double dk2 = eval_gravkick(cfg, i, tm, tb);
             st.vx[i] += dk2 * ax_f[i];
             st.vy[i] += dk2 * ay_f[i];
             st.vz[i] += dk2 * az_f[i];
@@ -3580,6 +3649,7 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
             else             {st.comp_mass.assign(N, 0.0);}
 
             st.anc_x.assign(N, 0.0); st.anc_y.assign(N, 0.0); st.anc_z.assign(N, 0.0);
+            st.com_anc_x.assign(N, 0.0); st.com_anc_y.assign(N, 0.0); st.com_anc_z.assign(N, 0.0);
             st.ax.assign(N, 0.0);    st.ay.assign(N, 0.0);    st.az.assign(N, 0.0);
             st.jx.assign(N, 0.0);    st.jy.assign(N, 0.0);    st.jz.assign(N, 0.0);
             st.com_ax.assign(N, 0.0); st.com_ay.assign(N, 0.0); st.com_az.assign(N, 0.0);
@@ -3641,7 +3711,7 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
 
     /* ---- S1-S3: Pin t0 multipole bases & pre-allocate per-window workspaces ONCE ---- */
     const bool use_hermite = cfg.hermite_active && (cfg.hermite_type_mask != 0);
-    const double dt_win_phys = eval_phys_dt(cfg, cfg.ti_start, cfg.ti_end);
+    const double dt_win_phys = eval_phys_dt(cfg, -1, cfg.ti_start, cfg.ti_end);
     for(int c = 0; c < st.K_clump; c++) {
         auto &cd = diag.clumps[c];
         cd.regime = st.clump_regime[c];
@@ -3720,14 +3790,64 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
             st.anc_x[i] = in.ax_nat0[i] - (st.ax[i] + a_cor0[0]);
             st.anc_y[i] = in.ay_nat0[i] - (st.ay[i] + a_cor0[1]);
             st.anc_z[i] = in.az_nat0[i] - (st.az[i] + a_cor0[2]);
+            /* For SINGLE_STAR_TIMESTEPPING super-timestepped binaries (super_flag >= 2), anchor
+             * COM_GravAccel separately to exact native COM_GravAccel(t0) (or analytic companion-subtracted
+             * GravAccel(t0) matching gravtree.cc:1619) so companion attraction NEVER leaks into COM kicks
+             * even when the partner lives on another rank or outside the cohort. */
+            if(cfg.single_star_binary && st.super_flag[i] >= 2) {
+                double ac0[3] = {in.ax_nat0[i], in.ay_nat0[i], in.az_nat0[i]};
+                if(in.ax_com0 && in.ay_com0 && in.az_com0) {
+                    ac0[0] = in.ax_com0[i];
+                    ac0[1] = in.ay_com0[i];
+                    ac0[2] = in.az_com0[i];
+                } else {
+                    double cdx[3] = {0.0, 0.0, 0.0}, mc = 0.0, hs = st.soft[i];
+                    if(st.has_comp_input && st.comp_mass[i] > 0.0) {
+                        cdx[0] = st.comp_dx[i]; cdx[1] = st.comp_dy[i]; cdx[2] = st.comp_dz[i];
+                        mc = st.comp_mass[i];
+                    } else if(st.partner_loc[i] >= 0) {
+                        const int p = st.partner_loc[i];
+                        cdx[0] = periodic_wrap_delta(st.x[p] - st.x[i], cfg.BoxSize, cfg.periodic);
+                        cdx[1] = periodic_wrap_delta(st.y[p] - st.y[i], cfg.BoxSize, cfg.periodic);
+                        cdx[2] = periodic_wrap_delta(st.z[p] - st.z[i], cfg.BoxSize, cfg.periodic);
+                        mc = st.mass[p];
+                        hs = std::max(st.soft[i], st.soft[p]);
+                    }
+                    const double dr = std::sqrt(cdx[0] * cdx[0] + cdx[1] * cdx[1] + cdx[2] * cdx[2]);
+                    if(dr > 0.0 && mc > 0.0) {
+                        const double fac = mc * native_kernel_grav_force(dr, hs) * cfg.G;
+                        ac0[0] -= cdx[0] * fac;
+                        ac0[1] -= cdx[1] * fac;
+                        ac0[2] -= cdx[2] * fac;
+                    }
+                }
+                double a_cor_com0[3] = {0.0, 0.0, 0.0};
+                if(cfg.box_shearing) {
+                    const double u0[3] = {st.vx[i], st.vy[i], st.vz[i]};
+                    const double dt_prev = in.dt_prev_phys ? in.dt_prev_phys[i] : 0.0;
+                    const double a_nc0[3] = {
+                        st.com_ax[i] + st.ax_nongrav0[i],
+                        st.com_ay[i] + st.ay_nongrav0[i],
+                        st.com_az[i] + st.az_nongrav0[i]
+                    };
+                    eval_boris_coriolis(cfg, u0, a_nc0, dt_prev, a_cor_com0);
+                }
+                st.com_anc_x[i] = ac0[0] - (st.com_ax[i] + a_cor_com0[0]);
+                st.com_anc_y[i] = ac0[1] - (st.com_ay[i] + a_cor_com0[1]);
+                st.com_anc_z[i] = ac0[2] - (st.com_az[i] + a_cor_com0[2]);
+            } else {
+                st.com_anc_x[i] = st.anc_x[i];
+                st.com_anc_y[i] = st.anc_y[i];
+                st.com_anc_z[i] = st.anc_z[i];
+            }
             /* Full non-Coriolis accel at t0 now includes Delta_a_anchor */
             st.ax[i] += st.anc_x[i];
             st.ay[i] += st.anc_y[i];
             st.az[i] += st.anc_z[i];
             if(cfg.single_star_binary) {
-                st.com_ax[i] += st.anc_x[i];
-                st.com_ay[i] += st.anc_y[i];
-                st.com_az[i] += st.anc_z[i];
+                st.com_ax[i] += st.com_anc_x[i];
+                st.com_ay[i] += st.com_anc_y[i];
+                st.com_az[i] += st.com_anc_z[i];
             }
         }
     }
@@ -3766,10 +3886,14 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
         }
         MPI_Allreduce(&bsplit_loc, &bsplit_glb, 1, MPI_INT, MPI_MAX, comm);
         if(bsplit_glb != 0) {return GRAV_REGIME_NATIVE_ABORT;}
-        long long sc_loc[2] = {static_cast<long long>(fast_idx.size()), static_cast<long long>(slow_idx.size())};
-        long long sc_glb[2] = {0, 0};
-        MPI_Allreduce(sc_loc, sc_glb, 2, MPI_LONG_LONG, MPI_SUM, comm);
-        if(sc_glb[0] > 0 && sc_glb[1] > 0) {
+        long long sc_loc[3] = {static_cast<long long>(fast_idx.size()), static_cast<long long>(slow_idx.size()), 0LL};
+        long long sc_glb[3] = {0, 0, 0};
+        if(cfg.single_star_binary) {
+            for(int i : fast_idx) {if(st.super_flag[i] >= 2) {sc_loc[2] = 1LL; break;}}
+            for(int i : slow_idx) {if(st.super_flag[i] >= 2) {sc_loc[2] = 1LL; break;}}
+        }
+        MPI_Allreduce(sc_loc, sc_glb, 3, MPI_LONG_LONG, MPI_SUM, comm);
+        if(sc_glb[0] > 0 && sc_glb[1] > 0 && sc_glb[2] == 0) {
             if(!init_bridge_fast_solver(st, fast_idx, sc_glb[0], dt_win_phys, fast_solver)) {
                 return GRAV_REGIME_NATIVE_ABORT;
             }
@@ -3795,14 +3919,13 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
         const int64_t ta  = cfg.ti_start + m * h_outer;
         const int64_t tb  = (m == M_outer - 1) ? cfg.ti_end : (ta + h_outer);
         const int64_t tm  = ta + (tb - ta) / 2;
-        const double dk1  = eval_gravkick(cfg, ta, tm);
-        const double dd   = eval_drift(cfg, ta, tb);
-        const double dk2  = eval_gravkick(cfg, tm, tb);
-        const double dt_s = eval_phys_dt(cfg, ta, tb);
+        const double dt_s_glb = eval_phys_dt(cfg, -1, ta, tb);
 
         if(use_bridge) {
             /* Outer opening half-kick: S gets a_all, F gets a_all - a_FF (exact cancellation!) */
             for(int i : slow_idx) {
+                const double dk1  = eval_gravkick(cfg, i, ta, tm);
+                const double dt_s = eval_phys_dt(cfg, i, ta, tb);
                 double a_cor[3] = {0, 0, 0};
                 if(cfg.box_shearing) {
                     const double u[3]   = {st.vx[i], st.vy[i], st.vz[i]};
@@ -3820,6 +3943,8 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
                 st.vz[i] += k1 * (st.az[i] + a_cor[2]) + dv_ng[2];
             }
             for(int i : fast_idx) {
+                const double dk1  = eval_gravkick(cfg, i, ta, tm);
+                const double dt_s = eval_phys_dt(cfg, i, ta, tb);
                 const double asx = st.ax[i] - ax_ff[i];
                 const double asy = st.ay[i] - ay_ff[i];
                 const double asz = st.az[i] - az_ff[i];
@@ -3842,6 +3967,7 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
 
             /* Slow drift + Fast recursive BRIDGE inner sub-stepping */
             for(int i : slow_idx) {
+                const double dd = eval_drift(cfg, i, ta, tb);
                 st.x[i] = periodic_wrap_pos(st.x[i] + dd * st.vx[i], cfg.BoxSize, cfg.periodic);
                 st.y[i] = periodic_wrap_pos(st.y[i] + dd * st.vy[i], cfg.BoxSize, cfg.periodic);
                 st.z[i] = periodic_wrap_pos(st.z[i] + dd * st.vz[i], cfg.BoxSize, cfg.periodic);
@@ -3852,8 +3978,8 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
             }
 
             /* Re-evaluate full-system gravity and fast-only gravity at tb */
-            const double t_b = cfg.t_phys_start + eval_phys_dt(cfg, cfg.ti_start, tb);
-            if(!eval_full_system_gravity(st, t_b, true, use_hermite, dt_s,
+            const double t_b = cfg.t_phys_start + eval_phys_dt(cfg, -1, cfg.ti_start, tb);
+            if(!eval_full_system_gravity(st, t_b, true, use_hermite, dt_s_glb,
                                          st.ax, st.ay, st.az,
                                          use_hermite ? &st.jx : nullptr,
                                          use_hermite ? &st.jy : nullptr,
@@ -3871,6 +3997,8 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
 
             /* Outer closing half-kick */
             for(int i : slow_idx) {
+                const double dk2  = eval_gravkick(cfg, i, tm, tb);
+                const double dt_s = eval_phys_dt(cfg, i, ta, tb);
                 double a_cor[3] = {0, 0, 0};
                 if(cfg.box_shearing) {
                     const double u[3]   = {st.vx[i], st.vy[i], st.vz[i]};
@@ -3888,6 +4016,8 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
                 st.vz[i] += k2 * (st.az[i] + a_cor[2]) + dv_ng[2];
             }
             for(int i : fast_idx) {
+                const double dk2  = eval_gravkick(cfg, i, tm, tb);
+                const double dt_s = eval_phys_dt(cfg, i, ta, tb);
                 const double asx = st.ax[i] - ax_ff[i];
                 const double asy = st.ay[i] - ay_ff[i];
                 const double asz = st.az[i] - az_ff[i];
@@ -3929,6 +4059,9 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
             /* Opening half-kick + Drift (or Hermite Predictor / Adaptive Hermite Binary Super-Step) */
             int bin_err_loc = 0, bin_err_glb = 0;
             for(int i = 0; i < st.n_loc; i++) {
+                const double dk1  = eval_gravkick(cfg, i, ta, tm);
+                const double dd   = eval_drift(cfg, i, ta, tb);
+                const double dt_s = eval_phys_dt(cfg, i, ta, tb);
                 const bool is_herm = use_hermite && (((1 << st.ptype[i]) & cfg.hermite_type_mask) != 0);
                 if(is_herm) {
                     /* 4th-order Hermite predictor */
@@ -3989,14 +4122,15 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
                         if(bin_done[i]) {continue;}
                         const int j = st.partner_loc[i];
                         bin_done[i] = 1u; bin_done[j] = 1u;
+                        const double dk1_j = eval_gravkick(cfg, j, ta, tm);
                         const double mf_i = (st.mass_new[i] > 0.0) ? (st.mass_pred[i] / st.mass_new[i]) : 1.0;
                         const double mf_j = (st.mass_new[j] > 0.0) ? (st.mass_pred[j] / st.mass_new[j]) : 1.0;
-                        st.vx[i] += (mf_i * dk1) * st.com_ax[i];
-                        st.vy[i] += (mf_i * dk1) * st.com_ay[i];
-                        st.vz[i] += (mf_i * dk1) * st.com_az[i];
-                        st.vx[j] += (mf_j * dk1) * st.com_ax[j];
-                        st.vy[j] += (mf_j * dk1) * st.com_ay[j];
-                        st.vz[j] += (mf_j * dk1) * st.com_az[j];
+                        st.vx[i] += (mf_i * dk1)   * st.com_ax[i];
+                        st.vy[i] += (mf_i * dk1)   * st.com_ay[i];
+                        st.vz[i] += (mf_i * dk1)   * st.com_az[i];
+                        st.vx[j] += (mf_j * dk1_j) * st.com_ax[j];
+                        st.vy[j] += (mf_j * dk1_j) * st.com_ay[j];
+                        st.vz[j] += (mf_j * dk1_j) * st.com_az[j];
                         if(!subcycle_binary_pair_drift(cfg, st, i, j, dd, dt_s)) {bin_err_loc = 1; break;}
                         continue;
                     }
@@ -4024,8 +4158,8 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
             if(bin_err_glb != 0) {rollout_ok = false; break;}
 
             /* Force (+ Jerk) evaluation at tb */
-            const double t_b = cfg.t_phys_start + eval_phys_dt(cfg, cfg.ti_start, tb);
-            if(!eval_full_system_gravity(st, t_b, true, use_hermite, dt_s,
+            const double t_b = cfg.t_phys_start + eval_phys_dt(cfg, -1, cfg.ti_start, tb);
+            if(!eval_full_system_gravity(st, t_b, true, use_hermite, dt_s_glb,
                                          st.ax, st.ay, st.az,
                                          use_hermite ? &st.jx : nullptr,
                                          use_hermite ? &st.jy : nullptr,
@@ -4039,6 +4173,9 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
 
             /* Closing half-kick (or Hermite Corrector) */
             for(int i = 0; i < st.n_loc; i++) {
+                const double dk2  = eval_gravkick(cfg, i, tm, tb);
+                const double dd   = eval_drift(cfg, i, ta, tb);
+                const double dt_s = eval_phys_dt(cfg, i, ta, tb);
                 const bool is_herm = use_hermite && (((1 << st.ptype[i]) & cfg.hermite_type_mask) != 0);
                 if(is_herm) {
                     const double h  = dd;
@@ -4102,10 +4239,10 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
 
     if(rollout_ok && err_end_loc == 0LL) {
         const int64_t ti_macro_mid = cfg.ti_start + cfg.dti_l1 / 2;
-        const double  dk_macro_close = eval_gravkick(cfg, ti_macro_mid, cfg.ti_end);
-        const double  dt_l1_phys     = eval_phys_dt(cfg, cfg.ti_start, cfg.ti_end);
 
         for(int i = 0; i < st.n_loc; i++) {
+            const double dk_macro_close = eval_gravkick(cfg, i, ti_macro_mid, cfg.ti_end);
+            const double dt_l1_phys     = eval_phys_dt(cfg, i, cfg.ti_start, cfg.ti_end);
             const double mf = (st.mass_new[i] > 0.0) ? (st.mass_pred[i] / st.mass_new[i]) : 1.0;
             const double k_eff = mf * dk_macro_close;
             double dv_ng_close[3] = {0.0, 0.0, 0.0};
@@ -4113,32 +4250,44 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
                 cfg.hooks.eval_nongrav_gas_kick(cfg.hooks.user_ctx, i, ti_macro_mid, cfg.ti_end, dv_ng_close);
             }
             const double w[3]   = {st.vx[i], st.vy[i], st.vz[i]};
-            const double agr[3] = {st.ax[i], st.ay[i], st.az[i]};
+            /* Match kick_functions.h:666: for SINGLE_STAR_TIMESTEPPING super-timestepped binaries
+             * (super_flag >= 2), the native closing kick applies COM_GravAccel, NOT full GravAccel! */
+            const bool is_bin_close = cfg.single_star_binary && (st.super_flag[i] >= 2);
+            const double agr_close[3] = {
+                is_bin_close ? st.com_ax[i] : st.ax[i],
+                is_bin_close ? st.com_ay[i] : st.ay[i],
+                is_bin_close ? st.com_az[i] : st.az[i]
+            };
             const double ang[3] = {st.ax_nongrav0[i], st.ay_nongrav0[i], st.az_nongrav0[i]};
 
             if(cfg.box_shearing) {
                 double u_pre[3] = {0, 0, 0};
                 double det = 0.0;
-                if(!invert_boris_closing_kick(w, agr, ang, dv_ng_close, k_eff, dt_l1_phys,
+                if(!invert_boris_closing_kick(w, agr_close, ang, dv_ng_close, k_eff, dt_l1_phys,
                                               cfg.shearing_omega, cfg.shearing_phi_coord, u_pre, &det)) {
                     boris_det_loc++;
                     err_end_loc = 1LL;
                     break;
                 }
                 double a_cor_end[3] = {0, 0, 0};
-                const double a_nc_end[3] = {agr[0] + ang[0], agr[1] + ang[1], agr[2] + ang[2]};
+                const double a_nc_end[3] = {agr_close[0] + ang[0], agr_close[1] + ang[1], agr_close[2] + ang[2]};
                 eval_boris_coriolis(cfg, u_pre, a_nc_end, dt_l1_phys, a_cor_end);
                 v_pre_x[i] = u_pre[0]; v_pre_y[i] = u_pre[1]; v_pre_z[i] = u_pre[2];
-                a_grav_end_x[i] = agr[0] + a_cor_end[0];
-                a_grav_end_y[i] = agr[1] + a_cor_end[1];
-                a_grav_end_z[i] = agr[2] + a_cor_end[2];
+                a_grav_end_x[i] = st.ax[i] + a_cor_end[0];
+                a_grav_end_y[i] = st.ay[i] + a_cor_end[1];
+                a_grav_end_z[i] = st.az[i] + a_cor_end[2];
+                if(is_bin_close) {
+                    st.com_ax[i] += a_cor_end[0];
+                    st.com_ay[i] += a_cor_end[1];
+                    st.com_az[i] += a_cor_end[2];
+                }
             } else {
-                v_pre_x[i] = w[0] - k_eff * agr[0] - dv_ng_close[0];
-                v_pre_y[i] = w[1] - k_eff * agr[1] - dv_ng_close[1];
-                v_pre_z[i] = w[2] - k_eff * agr[2] - dv_ng_close[2];
-                a_grav_end_x[i] = agr[0];
-                a_grav_end_y[i] = agr[1];
-                a_grav_end_z[i] = agr[2];
+                v_pre_x[i] = w[0] - k_eff * agr_close[0] - dv_ng_close[0];
+                v_pre_y[i] = w[1] - k_eff * agr_close[1] - dv_ng_close[1];
+                v_pre_z[i] = w[2] - k_eff * agr_close[2] - dv_ng_close[2];
+                a_grav_end_x[i] = st.ax[i];
+                a_grav_end_y[i] = st.ay[i];
+                a_grav_end_z[i] = st.az[i];
             }
 
             if(!std::isfinite(st.x[i]) || !std::isfinite(st.y[i]) || !std::isfinite(st.z[i]) ||

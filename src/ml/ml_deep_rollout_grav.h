@@ -115,10 +115,12 @@ struct GravNativeHooks {
                                          double a_cor_out[3]) = nullptr;
 
     /* Cosmological / physical kick, drift, and elapsed-time interval factors.
+     * cohort_idx >= 0 selects per-particle timestep dilation (e.g. DILATION_FOR_STELLAR_KINEMATICS_ONLY);
+     * cohort_idx == -1 requests the undilated clump/window-global interval.
      * If nullptr, non-comoving defaults (ti_b - ti_a) * timebase_interval are used. */
-    double (*get_gravkick_factor)(const void *ctx, int64_t ti_a, int64_t ti_b) = nullptr;
-    double (*get_drift_factor)(const void *ctx, int64_t ti_a, int64_t ti_b)    = nullptr;
-    double (*get_phys_dt)(const void *ctx, int64_t ti_a, int64_t ti_b)         = nullptr;
+    double (*get_gravkick_factor)(const void *ctx, int cohort_idx, int64_t ti_a, int64_t ti_b) = nullptr;
+    double (*get_drift_factor)(const void *ctx, int cohort_idx, int64_t ti_a, int64_t ti_b)    = nullptr;
+    double (*get_phys_dt)(const void *ctx, int cohort_idx, int64_t ti_a, int64_t ti_b)         = nullptr;
 };
 
 struct GravRolloutConfig {
@@ -183,6 +185,7 @@ struct GravRolloutInput {
     const double *x0 = nullptr, *y0 = nullptr, *z0 = nullptr;
     const double *vx0 = nullptr, *vy0 = nullptr, *vz0 = nullptr;
     const double *ax_nat0 = nullptr, *ay_nat0 = nullptr, *az_nat0 = nullptr; /* short-range GravAccel(t0) */
+    const double *ax_com0 = nullptr, *ay_com0 = nullptr, *az_com0 = nullptr; /* exact native COM_GravAccel(t0), optional */
     const double *ax_pm0  = nullptr, *ay_pm0  = nullptr, *az_pm0  = nullptr; /* GravPM(t0), optional */
     const double *ax_nongrav0 = nullptr, *ay_nongrav0 = nullptr, *az_nongrav0 = nullptr; /* Hydro+Turb+Rad at t0, optional */
     const double *mass = nullptr;
