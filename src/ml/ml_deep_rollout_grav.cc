@@ -2179,9 +2179,14 @@ static bool eval_head_potential_clump(
         ay[i] += pws.ay_tmp[s] - acy;
         az[i] += pws.az_tmp[s] - acz;
     }
-    /* Self-potential residual energy: apply the 0.5 pairwise self-potential factor
-     * U_pot = 0.5 * sum_i m_i * phi_pot_i matching -0.5 * G * sum m_i * pot_i. */
-    U_pot_out = 0.5 * pot_red_glb[4];
+    /* Exact Hamiltonian for frozen pointwise potential phi_net(r_i - x_COM):
+     *   U_pot = +1.0 * sum_j m_j * phi_net(r_j - x_COM)
+     * Differentiating wrt r_i (including d(x_COM)/dr_i = (m_i/M) * I) yields
+     *   -(1/m_i) grad_{r_i} U_pot = -grad phi_net(r_i - x_COM) + (1/M) sum_j m_j grad phi_net(r_j - x_COM)
+     *                             = a_raw_i - a_COM_mean,
+     * matching the COM-subtracted acceleration applied above exactly (factor 0.5 applies only
+     * to bilinear pair potentials where differentiating hits both particles i and j). */
+    U_pot_out = pot_red_glb[4];
 
     /* Optional scale-free directional FD Hermite material-derivative jerk (v_rel . grad a_pot) with COM subtraction */
     if(compute_jerk && jx && jy && jz) {
@@ -3866,8 +3871,8 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
 
     /* ---- M-Loop: Uniform Symplectic KDK / Hermite OR Operator-Consistent Gravitational BRIDGE ---- */
     const int cap = std::max(1, cfg.bridge_outer_cap);
-    const int64_t h_outer = (M_tot > cap) ? std::max<int64_t>(h_finest, cfg.dti_l1 / cap) : h_finest;
-    const int64_t M_outer = std::max<int64_t>(1LL, cfg.dti_l1 / h_outer);
+    int64_t h_outer = (M_tot > cap) ? std::max<int64_t>(h_finest, cfg.dti_l1 / cap) : std::min(h_finest, cfg.dti_l1);
+    int64_t M_outer = std::max<int64_t>(1LL, cfg.dti_l1 / h_outer);
 
     /* Determine whether BRIDGE split is active at level 0 */
     std::vector<int> slow_idx, fast_idx;
@@ -3899,6 +3904,15 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
             }
             use_bridge = true;
             diag.bridge_depth_used = 1;
+        }
+    }
+    if(!use_bridge) {
+        /* Never advance fast particles at coarse h_outer > h_finest when BRIDGE is inactive
+         * (e.g. binary super-stepping active, empty slow/fast split, or bridge_max_depth == 0). */
+        h_outer = std::min(h_finest, cfg.dti_l1);
+        M_outer = M_tot;
+        if(M_outer > cap) {
+            return GRAV_REGIME_NATIVE_ABORT;
         }
     }
 
@@ -4173,12 +4187,9 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
 
             /* Closing half-kick (or Hermite Corrector) */
             for(int i = 0; i < st.n_loc; i++) {
-                const double dk2  = eval_gravkick(cfg, i, tm, tb);
-                const double dd   = eval_drift(cfg, i, ta, tb);
-                const double dt_s = eval_phys_dt(cfg, i, ta, tb);
                 const bool is_herm = use_hermite && (((1 << st.ptype[i]) & cfg.hermite_type_mask) != 0);
                 if(is_herm) {
-                    const double h  = dd;
+                    const double h  = eval_drift(cfg, i, ta, tb);
                     const double h2 = (1.0 / 12.0) * h * h;
                     const double vx1 = hvx0[i] + 0.5 * h * (hax0[i] + st.ax[i]) + h2 * (hjx0[i] - st.jx[i]);
                     const double vy1 = hvy0[i] + 0.5 * h * (hay0[i] + st.ay[i]) + h2 * (hjy0[i] - st.jy[i]);
@@ -4189,6 +4200,7 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
                     st.vx[i] = vx1; st.vy[i] = vy1; st.vz[i] = vz1;
                     continue;
                 }
+                const double dk2  = eval_gravkick(cfg, i, tm, tb);
                 const bool is_bin = cfg.single_star_binary && (st.super_flag[i] >= 2) &&
                                     (cfg.hooks.eval_binary_superstep || st.has_comp_input || st.partner_loc[i] >= 0);
                 if(is_bin) {
@@ -4198,6 +4210,7 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
                     st.vz[i] += (mf * dk2) * st.com_az[i];
                     continue;
                 }
+                const double dt_s = eval_phys_dt(cfg, i, ta, tb);
                 double a_cor[3] = {0, 0, 0};
                 if(cfg.box_shearing) {
                     const double u[3]   = {st.vx[i], st.vy[i], st.vz[i]};
