@@ -6091,17 +6091,22 @@ struct ModeBEntryOwnerGroupScratch {
     }
 };
 
-/* Answer the CURRENT received group; never joins self, finishes own receive or
- * waits for own entries. False is solely a compile-time unsupported capability.
- * Active groups require pre-admitted scratch; contradictions use transport's
- * existing fault policy. All optional refusal chooses stock Scalar BEFORE
- * native submission. No numerical replay is legal after evaluate_roles succeeds. */
+/* Answer the CURRENT received group; never finishes own receive or waits for
+ * own entries. Optional join_self is passed ONLY when caller has zero pending
+ * Entries replies (!entry_call.origin_ready), matching stock join_self.
+ * False is solely a compile-time unsupported capability. Active groups require
+ * pre-admitted scratch; contradictions use transport's existing fault policy.
+ * All optional refusal chooses stock Scalar BEFORE native submission. No
+ * numerical replay is legal after evaluate_roles succeeds. */
 template<typename Spec>
 static bool mode_b_answer_entry_group(
     ModeBCapacityExchange<NlrModeBEntryQueryEnvelope<typename Spec::ActiveData>> &xch,
     ModeBEntryOwnerGroupScratch<Spec> &s, ModeBRemoteWorkspace &ws,
     NlrModeBPeerIterCache *peer_cache, const typename Spec::DeviceContext &ctx,
-    const typename Spec::CallScalars &cs, unsigned int type_mask)
+    const typename Spec::CallScalars &cs, unsigned int type_mask,
+    ModeBNativeBatchRole<Spec> *join_self = nullptr,
+    typename Spec::AccumData *join_self_out = nullptr,
+    bool *self_joined = nullptr)
 {
     if constexpr (!ModeBForeignDensityEligible<Spec>::value) {return false;}
     else {
@@ -6276,17 +6281,29 @@ static bool mode_b_answer_entry_group(
             if(!s.builders[pp].begin(span.data, span.capacity, h)) {fault("entry owner builder preflight contradiction"); return false;}
         }
         bool native_done = false;
+        if(self_joined) {*self_joined = false;}
         if(native_ready) {
             auto role = transaction.role();
             role.actives = s.true_actives.data(); // physics ALWAYS original true h
             role.owner_pack.rows = &s.pack_rows; role.owner_pack.output = s.packed.data();
             role.owner_pack.output_capacity = s.packed.size();
             ModeBNativeBatchRole<Spec> no_self;
-            native_done = mode_b_native_evaluate_roles<Spec>(*peer_cache->native_owner,
-                role, no_self, ctx, cs, type_mask, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                nlr_spec_symmetric_j_radius_scale<Spec>(), s.replies.data(), nullptr, [&]() {xch.progress();});
-            /* false is pre-enqueue refusal by evaluator contract. Do NOT retry
-             * native or reinterpret already published results. */
+            if(join_self && join_self_out && self_joined && !join_self->foreign.rows) {
+                native_done = mode_b_native_evaluate_roles<Spec>(*peer_cache->native_owner,
+                    role, *join_self, ctx, cs, type_mask, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                    nlr_spec_symmetric_j_radius_scale<Spec>(), s.replies.data(), join_self_out,
+                    [&]() {xch.progress();});
+                if(native_done) {*self_joined = true;}
+            }
+            if(!native_done) {
+                native_done = mode_b_native_evaluate_roles<Spec>(*peer_cache->native_owner,
+                    role, no_self, ctx, cs, type_mask, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                    nlr_spec_symmetric_j_radius_scale<Spec>(), s.replies.data(), nullptr,
+                    [&]() {xch.progress();});
+            }
+            /* false is pre-enqueue refusal by evaluator contract. A refused
+             * joined call may retry peer-only once; never retry after native_done
+             * or reinterpret already published results. */
             if(!native_done) {transaction.rollback();}
         }
         if(!native_done && raw_prepared) {
@@ -7786,7 +7803,8 @@ static void mode_b_remote_evaluate_into_buffer_impl(
             for(const size_t cap : entry_call.reply_caps) {
                 admitted_reply_wire = (cap > SIZE_MAX - admitted_reply_wire) ? SIZE_MAX : (admitted_reply_wire + cap);
             }
-            entry_call.origin_ready = offer_entries && admitted_reply_wire <= SIZE_MAX - entry_call.owner_wire_bytes
+            entry_call.origin_ready = offer_entries && !entry_call.peers.empty()
+                && admitted_reply_wire <= SIZE_MAX - entry_call.owner_wire_bytes
                 && entry_call.plan.prepare(entry_call.rows.data(), entry_call.rows.size(),
                     entry_call.peers.data(), entry_call.peers.size(), rank, nt,
                     entry_call.call_token, particle_arena::layout_stamp().generation, All.Ti_Current,
@@ -7815,16 +7833,41 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                 return; // agreed STOP posted no query/reply payload anywhere
             }
             any_more_rounds = (agreed_flags & MODE_D_MORE_ACTIVES) != 0;
+            const bool self_independent = !entry_call.origin_ready && !self_eval_done;
             if(xch.has_payload()) {
                 while(xch.next_group()) {
+                    const bool can_join_self = self_independent && defer_self_eval && !self_eval_done
+                        && self_native_ready && !xch.has_more_incoming_groups()
+                        && peer_cache && iter_cache
+                        && peer_cache->native_owner == iter_cache->native_owner;
+                    bool self_joined = false;
                     if(!mode_b_answer_entry_group<Spec>(xch, entry_call.owner, ws,
-                            peer_cache, ctx, cs, neighbor_type_mask)) {
+                            peer_cache, ctx, cs, neighbor_type_mask,
+                            can_join_self ? &self_native_role : nullptr,
+                            can_join_self ? accums_out : nullptr,
+                            can_join_self ? &self_joined : nullptr)) {
                         wire_fault("eligible entry owner answer was refused"); return;
+                    }
+                    if(self_joined) {
+                        if(self_native_role.foreign.rows) {
+                            wire_fault("joined self with foreign rows"); return;
+                        }
+                        self_native_transaction.commit();
+                        publish_native_local_epoch();
+                        self_native_ready = false;
+                        self_eval_done = true;
                     }
                 }
             }
+            /* Interior-only and Scalar-only origins never receive Entries
+             * replies, so self evaluation overlaps in-flight MPI before finish. */
+            if(self_independent && !self_eval_done && !gizmo_controlled_stop_local_reason()) {
+                run_self_drift_cache_eval(xch.has_payload() ? &xch : nullptr);
+                self_eval_done = true;
+            }
             /* ALL owner answers are posted before waiting on our own entries.
-             * Complete/retire MPI before local epochs or fallback local work. */
+             * Complete/retire MPI before decoding foreign entries or running
+             * entry-dependent local epochs. */
             if(!xch.finish()) {wire_fault("entry round finish failed"); return;}
             if(gizmo_controlled_stop_local_reason()) {
                 if(any_more_rounds) {entry_call.first_round = false; continue;}
@@ -8144,8 +8187,11 @@ static void mode_b_remote_evaluate_into_buffer(
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
     if constexpr (ModeBForeignDensityEligible<Spec>::value && !gizmo_gpu_default_space_is_host()) {
         /* Iteration is globally scheduled by the unchanged Mode-B driver.
+         * Use ForeignWire on iter_index == 1 (first envelope iteration) so
+         * boundary rows converge in one local-epoch round-trip while rare
+         * iter >= 2 stragglers stay on the compact scalar/peer-cache path.
          * Local admission changes request_kind, never this shared wire ABI. */
-        if(NTask > 1 && iter_index >= 1) {
+        if(NTask > 1 && iter_index == 1) {
             mode_b_remote_evaluate_into_buffer_impl<Spec, true>(args, radii, cs, ctx,
                 neighbor_type_mask, accums_out, iter_cache, subgroup_slots, populate_cache,
                 iter_index, peer_cache, peer_cache_populate, retain, local_epoch_state);
