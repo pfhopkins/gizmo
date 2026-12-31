@@ -43,6 +43,7 @@
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../system/gpu_particles_arena.h"
+#include "../core/wakeup_sidecar.h"
 #include "../core/timestep_functions.h"
 #if defined(GALSF) && !defined(CHIMES) && defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
 #include "../gravity/cosmology_functions.h"
@@ -3395,21 +3396,34 @@ int gpu_domain_apply_home_wakeups(const int *home_idx, const int *val, int n)
             return 0;
         }
     }
+    const WakeupDirtyDeviceView kWakeupDirty = wakeup_sidecar_device_view();
+    particle_arena::DevicePhase wake_phase =
+        particle_arena::device_begin(0, particle_arena::fields(particle_arena::FG_TIMEBIN), "gpu_domain_apply_home_wakeups");
+    bool launched = false;
     try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
         Kokkos::DefaultExecutionSpace ex;
         if(staged_async) {
             Kokkos::deep_copy(ex,
                 Kokkos::View<struct DdHomeWakeup *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_hw, (size_t) n),
                 Kokkos::View<const struct DdHomeWakeup *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_pin_home_wakeups, (size_t) n));
         }
+        launched = true;
         Kokkos::parallel_for("gpu_domain_apply_home_wakeups",
             Kokkos::RangePolicy<DdExec>(ex, 0, n),
             KOKKOS_LAMBDA(const int k) {
                 const struct DdHomeWakeup hw = d_hw[k];
                 Kokkos::atomic_max(&pp[hw.idx].wakeup, hw.val);
+                wakeup_sidecar_mark_device(kWakeupDirty, hw.idx);
             });
         ex.fence("gpu_domain_apply_home_wakeups");
-    } catch(...) {dd_recover(); return 0;}
+    } catch(...) {
+        dd_recover();
+        if(launched) {particle_arena::device_end(wake_phase);}
+        else {particle_arena::device_cancel(wake_phase);}
+        return 0;
+    }
+    particle_arena::device_end(wake_phase);
     return gizmo_gpu_check_last_error("gpu_domain_apply_home_wakeups", n) == 0 ? 1 : 0;
 }
 

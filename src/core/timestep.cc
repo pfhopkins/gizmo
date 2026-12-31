@@ -13,6 +13,7 @@
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
 #include "../domain/gpu_domain.h"
+#include "../mesh/ghost_writeback.h"
 #include "../system/gpu_particles_arena.h"
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/kernel.h"
@@ -712,6 +713,7 @@ integertime step_local_next_kick(void)
 
 static integertime process_wake_ups()
 {
+    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
     WokenParticles.clear();
     step_reset_wakeups();
 #ifdef FORCE_EQUAL_TIMESTEPS
@@ -754,6 +756,7 @@ static integertime process_wake_ups()
         if(step_commit_wakeups(max_time_bin_active, lowest_occupied_active_bin, wakeup_bin_offset, &n)) {
             NumForceUpdate += n;
         } else {
+        particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_TIMEBIN), "process_wake_ups_host");
         OTH_HOST_ACQ_SITE(WakeupHost, WakeupDirtyBlockQueue && (WakeupDirtyBlockQueue[0] > 0 || WakeupDirtyBlockQueue[1]));
 	/* Dirty-sidecar scan: 2-level coarse block bitmap (WakeupDirtyBlock, ~9 KB in L1)
 	 * + contiguous WakeupDirty byte array. Tiny-N steps with 0 or few dirty blocks

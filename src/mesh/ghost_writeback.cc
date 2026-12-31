@@ -807,8 +807,8 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
     const long long hbm_win_bytes = (!skip_round2 && !r2_send_host && on_window)
         ? (long long)ns_rem * (long long)record_bytes : 0LL;
     if(n_peers) {
-        const int rev_win_used = (!skip_round2 && on_window && !r2_send_host && !r2_recv_host) ? 1 : 0;
-        ghost_exchange_note_reverse_window(rev_win_used, payload_rounds, hbm_win_bytes);
+        const int rev_win_mode = skip_round2 ? 2 : ((on_window && !r2_send_host && !r2_recv_host) ? 1 : 0);
+        ghost_exchange_note_reverse_window(rev_win_mode, payload_rounds, hbm_win_bytes);
     }
     /* Multi-round staging is transient: not held in HBM between exchanges. */
     if(staged_rounds) {wire.stage_send = {};}
@@ -1715,8 +1715,10 @@ void ghost_writeback_begin_bundle(const struct ghost_writeback_bundle *bundle)
 
 void ghost_writeback_begin_wakeup_prezeroed_gpu(void)
 {
-    if (ghost_get_num_ghosts() <= 0) return;
-    gpu_particles_arena_invalidate();
+    /* Drain any prior async transport-substep wakeup writeback before starting a new one.
+     * Ghost wakeup zeroing updates FG_TIMEBIN under scoped device_begin / note_host_write
+     * in hydro_substep_zero_ghost_wakeup_gpu(); no global arena invalidation is needed. */
+    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
 }
 
 namespace {
@@ -1785,11 +1787,94 @@ struct WakeupPrezeroedScratch {
     }
 };
 WakeupPrezeroedScratch g_wakeup_prezeroed_scratch;
+
+/* Non-copyable state for in-flight async transport-substep wakeup writeback.
+ * Owns dedicated MPI buffers so buffers never relocate after posting and never
+ * collide with synchronous wakeup scratch or idle trims. */
+struct AsyncWakeupState {
+    AsyncWakeupState() = default;
+    AsyncWakeupState(const AsyncWakeupState &) = delete;
+    AsyncWakeupState &operator=(const AsyncWakeupState &) = delete;
+
+    bool active = false;
+    bool want_status = false;
+    bool status_req_pending = false;
+    int  scan_on_host = 0;
+    int  motion_armed = 0;
+    int  tag_cnt = 0;
+    int  tag_dat = 0;
+    int  n_wb_peers = 0;
+    int  n_req_r1 = 0;
+    long long local_records_sent = 0;
+    long long global_records = 0;
+    const char *loop_name = nullptr;
+    MPI_Request status_req = MPI_REQUEST_NULL;
+
+    std::vector<int> wb_peers;
+    std::vector<int> p_send_cnt;
+    std::vector<int> p_recv_cnt;
+    std::vector<int> sdisp;
+    std::vector<int> rdisp;
+    std::vector<int> cur;
+    std::vector<WakeupInlineEnv> send_env;
+    std::vector<WakeupInlineEnv> recv_env;
+    std::vector<WakeupWire> sbuf;
+    std::vector<WakeupWire> rbuf;
+    std::vector<int> ridx;
+    std::vector<int> rval;
+    std::vector<MPI_Request> reqs;
+    std::vector<MPI_Status> statuses;
+
+    void trim_if_idle() {
+        if (active) return;
+        std::vector<int>().swap(wb_peers);
+        std::vector<int>().swap(p_send_cnt);
+        std::vector<int>().swap(p_recv_cnt);
+        std::vector<int>().swap(sdisp);
+        std::vector<int>().swap(rdisp);
+        std::vector<int>().swap(cur);
+        std::vector<WakeupInlineEnv>().swap(send_env);
+        std::vector<WakeupInlineEnv>().swap(recv_env);
+        std::vector<WakeupWire>().swap(sbuf);
+        std::vector<WakeupWire>().swap(rbuf);
+        std::vector<int>().swap(ridx);
+        std::vector<int>().swap(rval);
+        std::vector<MPI_Request>().swap(reqs);
+        std::vector<MPI_Status>().swap(statuses);
+    }
+};
+AsyncWakeupState g_async_wakeup_state;
+
+static void wakeup_apply_received_scoped(const int *ridx, const int *rval, int total_recv,
+                                         int scan_on_host, int motion_armed)
+{
+    if (total_recv <= 0) {return;}
+    constexpr int kWakeupHostDirectMax = 256;
+    bool applied_on_gpu = false;
+    if (!(scan_on_host && total_recv < kWakeupHostDirectMax)) {
+        applied_on_gpu = (gpu_domain_apply_home_wakeups(ridx, rval, total_recv) != 0);
+    }
+    if (!applied_on_gpu) {
+        particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_TIMEBIN),
+                                        "ghost_wakeup_apply_host");
+        for (int r = 0; r < total_recv; r++) {
+            const int hi = ridx[r];
+            if (rval[r] > P[hi].wakeup) {P[hi].wakeup = rval[r];}
+            wakeup_sidecar_mark(hi);
+        }
+        particle_arena::note_host_write(particle_arena::fields(particle_arena::FG_TIMEBIN));
+    }
+    NeedToWakeupParticles_local = 1;
+    if (motion_armed) {
+        for (int r = 0; r < total_recv; r++) {gx_motion_target_mark_host(ridx[r]);}
+    }
+}
 } // namespace
 
 void ghost_wakeup_scratch_trim_if_idle(void)
 {
     g_wakeup_prezeroed_scratch.trim();
+    g_async_wakeup_state.trim_if_idle();
 }
 
 void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_local_scan, int scan_on_host)
@@ -1850,6 +1935,8 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
             wk.host_nz_w.clear();
             wk.host_nz_home.clear();
             hydro_substep_wakeup_zero_drain_if_pending();
+            particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_TIMEBIN),
+                                            "ghost_wakeup_scan_host");
             for (int g = 0; g < num_ghosts; g++) {
                 const int w = P[num_local + g].wakeup;
                 if (w > 0) {
@@ -2068,21 +2155,8 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
                     }
                 }
             }
-            constexpr int kWakeupHostDirectMax = 256;
-            if ((scan_on_host && total_recv < kWakeupHostDirectMax) || !gpu_domain_apply_home_wakeups(wk.ridx.data(), wk.rval.data(), total_recv)) {
-                for (int r = 0; r < total_recv; r++) {
-                    if (wk.rval[(size_t)r] > P[wk.ridx[(size_t)r]].wakeup) {
-                        P[wk.ridx[(size_t)r]].wakeup = wk.rval[(size_t)r];
-                    }
-                }
-            }
-            for (int r = 0; r < total_recv; r++) {
-                const int hi = wk.ridx[(size_t)r];
-                wakeup_sidecar_mark(hi);
-                NeedToWakeupParticles_local = 1;
-                if (gx_motion_target_armed()) { gx_motion_target_mark_host(hi); }
-            }
-            gpu_particles_arena_invalidate();
+            wakeup_apply_received_scoped(wk.ridx.data(), wk.rval.data(), total_recv,
+                                         scan_on_host, gx_motion_target_armed());
         }
         if (loop_name != nullptr && PRINT_STATUS_THIS_STEP) {
             long long global_records = 0;
@@ -2145,21 +2219,8 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
             ridx[(size_t)r] = rbuf[(size_t)r].home_idx;
             rval[(size_t)r] = rbuf[(size_t)r].val;
         }
-        constexpr int kWakeupHostDirectMax = 256;
-if ((scan_on_host && total_recv < kWakeupHostDirectMax) || !gpu_domain_apply_home_wakeups(ridx.data(), rval.data(), total_recv)) {
-            for (int r = 0; r < total_recv; r++) {
-                if (rval[(size_t)r] > P[ridx[(size_t)r]].wakeup) {
-                    P[ridx[(size_t)r]].wakeup = rval[(size_t)r];
-                }
-            }
-        }
-        for (int r = 0; r < total_recv; r++) {
-            const int hi = ridx[(size_t)r];
-            wakeup_sidecar_mark(hi);
-            NeedToWakeupParticles_local = 1;
-            if (gx_motion_target_armed()) { gx_motion_target_mark_host(hi); }
-        }
-        gpu_particles_arena_invalidate();
+        wakeup_apply_received_scoped(ridx.data(), rval.data(), total_recv,
+                                     scan_on_host, gx_motion_target_armed());
     }
     if (loop_name != nullptr && PRINT_STATUS_THIS_STEP) {
         long long global_records = 0;
@@ -2169,6 +2230,329 @@ if ((scan_on_host && total_recv < kWakeupHostDirectMax) || !gpu_domain_apply_hom
                          loop_name, global_records);
         }
     }
+}
+
+void ghost_writeback_finish_wakeup_prezeroed_gpu_async(void)
+{
+    auto &as = g_async_wakeup_state;
+    if (!as.active) {return;}
+
+    if (as.n_req_r1 > 0) {
+        MPI_Waitall(as.n_req_r1, as.reqs.data(), as.statuses.data());
+    }
+
+    int total_recv = 0;
+    int total_ovf_send = 0, total_ovf_recv = 0;
+    for (int p = 0; p < as.n_wb_peers; p++) {
+        const int sc = as.p_send_cnt[(size_t)p];
+        const int rc = as.recv_env[(size_t)p].count;
+        as.p_recv_cnt[(size_t)p] = rc;
+        total_recv += rc;
+        if (sc > kWakeupInlineCap) { total_ovf_send += (sc - kWakeupInlineCap); }
+        as.rdisp[(size_t)p] = total_ovf_recv;
+        if (rc > kWakeupInlineCap) { total_ovf_recv += (rc - kWakeupInlineCap); }
+    }
+
+    try {
+        if (total_ovf_recv > 0) { as.rbuf.resize((size_t)total_ovf_recv); }
+        if (total_recv > 0) {
+            as.ridx.resize((size_t)total_recv);
+            as.rval.resize((size_t)total_recv);
+        }
+    } catch (const std::bad_alloc &) {
+        as.active = false;
+        gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup async finish: payload scratch allocation failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+    }
+
+    if (total_ovf_send > 0 || total_ovf_recv > 0) {
+        int n_req = 0;
+        for (int p = 0; p < as.n_wb_peers; p++) {
+            const int rc = as.p_recv_cnt[(size_t)p];
+            const int sc = as.p_send_cnt[(size_t)p];
+            if (rc > kWakeupInlineCap) {
+                MPI_Irecv(&as.rbuf[(size_t)as.rdisp[(size_t)p]], (rc - kWakeupInlineCap) * (int)sizeof(WakeupWire),
+                          MPI_BYTE, as.wb_peers[(size_t)p], as.tag_dat, MPI_COMM_WORLD, &as.reqs[(size_t)n_req++]);
+            }
+            if (sc > kWakeupInlineCap) {
+                MPI_Isend(&as.sbuf[(size_t)as.sdisp[(size_t)p]], (sc - kWakeupInlineCap) * (int)sizeof(WakeupWire),
+                          MPI_BYTE, as.wb_peers[(size_t)p], as.tag_dat, MPI_COMM_WORLD, &as.reqs[(size_t)n_req++]);
+            }
+        }
+        if (n_req > 0) { MPI_Waitall(n_req, as.reqs.data(), as.statuses.data()); }
+    }
+
+    if (total_recv > 0) {
+        int rpos = 0;
+        for (int p = 0; p < as.n_wb_peers; p++) {
+            const int rc = as.p_recv_cnt[(size_t)p];
+            if (rc <= 0) continue;
+            const int n_in = (rc < kWakeupInlineCap) ? rc : kWakeupInlineCap;
+            for (int q = 0; q < n_in; q++) {
+                as.ridx[(size_t)rpos] = as.recv_env[(size_t)p].recs[q].home_idx;
+                as.rval[(size_t)rpos] = as.recv_env[(size_t)p].recs[q].val;
+                rpos++;
+            }
+            if (rc > kWakeupInlineCap) {
+                const int n_ovf = rc - kWakeupInlineCap;
+                const int base = as.rdisp[(size_t)p];
+                for (int q = 0; q < n_ovf; q++) {
+                    as.ridx[(size_t)rpos] = as.rbuf[(size_t)(base + q)].home_idx;
+                    as.rval[(size_t)rpos] = as.rbuf[(size_t)(base + q)].val;
+                    rpos++;
+                }
+            }
+        }
+        wakeup_apply_received_scoped(as.ridx.data(), as.rval.data(), total_recv,
+                                     as.scan_on_host, as.motion_armed);
+    }
+
+    if (as.status_req_pending) {
+        MPI_Wait(&as.status_req, MPI_STATUS_IGNORE);
+        as.status_req_pending = false;
+        if (as.want_status && as.loop_name != nullptr && as.global_records > 0) {
+            PRINT_STATUS("  Ghost writeback (%s): %lld records exchanged (global, sent==received)",
+                         as.loop_name, as.global_records);
+        }
+    }
+    as.active = false;
+}
+
+void ghost_writeback_begin_wakeup_prezeroed_gpu_async(const char *loop_name, int skip_local_scan, int scan_on_host)
+{
+    /* Drain any prior pending async exchange before reusing AsyncWakeupState. */
+    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
+    if (NTask <= 1) {
+        ghost_write_detector_register_writeback();
+        return;
+    }
+
+    const int *wb_peers = nullptr, *fwd_send_cnt = nullptr, *fwd_recv_cnt = nullptr;
+    int n_wb_peers = 0;
+    if (!ghost_wb_peer_topology(&wb_peers, &n_wb_peers, &fwd_send_cnt, &fwd_recv_cnt)) {
+        /* Dense Alltoall fallback is rank-uniform and stays synchronous. */
+        ghost_writeback_end_wakeup_prezeroed_gpu(loop_name, skip_local_scan, scan_on_host);
+        return;
+    }
+
+    ghost_write_detector_register_writeback();
+    static unsigned int wb_async_seq = 0;
+    const int tag_cnt = 27700 + (int)((wb_async_seq & 31u) * 2u);
+    const int tag_dat = tag_cnt + 1;
+    wb_async_seq++;
+
+    auto &as = g_async_wakeup_state;
+    as.active = false;
+    as.want_status = (loop_name != nullptr && PRINT_STATUS_THIS_STEP);
+    as.status_req_pending = false;
+    as.scan_on_host = scan_on_host;
+    as.motion_armed = gx_motion_target_armed();
+    as.tag_cnt = tag_cnt;
+    as.tag_dat = tag_dat;
+    as.n_wb_peers = n_wb_peers;
+    as.n_req_r1 = 0;
+    as.local_records_sent = 0;
+    as.global_records = 0;
+    as.loop_name = loop_name;
+    as.status_req = MPI_REQUEST_NULL;
+
+    if (n_wb_peers == 0) {
+        if (as.want_status) {
+            MPI_Ireduce(&as.local_records_sent, &as.global_records, 1, MPI_LONG_LONG, MPI_SUM, 0,
+                        MPI_COMM_WORLD, &as.status_req);
+            as.status_req_pending = true;
+            as.active = true;
+        }
+        return;
+    }
+
+    static constexpr size_t kWakeupScratchRetainCapBytes = (size_t)4 << 20;
+    struct ScratchGuard {
+        WakeupPrezeroedScratch *s;
+        explicit ScratchGuard(WakeupPrezeroedScratch *p) : s(p) { s->in_use = true; }
+        ~ScratchGuard() {
+            s->in_use = false;
+            s->trim_oversized(kWakeupScratchRetainCapBytes);
+        }
+    } scratch_guard(&g_wakeup_prezeroed_scratch);
+    auto &wk = g_wakeup_prezeroed_scratch;
+
+    const int num_ghosts = ghost_get_num_ghosts();
+    const int num_local  = ghost_get_num_local();
+    int *nz_g = nullptr, *nz_w = nullptr, *nz_home = nullptr;
+    int n_nz = 0;
+    wk.host_nz_g.clear();
+    wk.host_nz_w.clear();
+    wk.host_nz_home.clear();
+    if (!skip_local_scan && num_ghosts > 0) {
+        const int *d_home_idx = ghost_get_home_index_device();
+        auto reserve_wk = [](void *ctx, int count, int need_home, int **g_out, int **w_out, int **home_out) -> int {
+            auto *s = static_cast<WakeupPrezeroedScratch *>(ctx);
+            try {
+                s->host_nz_g.resize((size_t) count);
+                s->host_nz_w.resize((size_t) count);
+                if (need_home) { s->host_nz_home.resize((size_t) count); }
+                else { s->host_nz_home.clear(); }
+            } catch (const std::bad_alloc &) {
+                s->host_nz_g.clear(); s->host_nz_w.clear(); s->host_nz_home.clear();
+                return 0;
+            }
+            *g_out = s->host_nz_g.data();
+            *w_out = s->host_nz_w.data();
+            *home_out = need_home ? s->host_nz_home.data() : nullptr;
+            return 1;
+        };
+        if (!scan_on_host && gpu_domain_extract_ghost_wakeups_into(num_local, num_ghosts, d_home_idx, 1,
+                                                                   reserve_wk, &wk, &n_nz)) {
+            nz_g = n_nz > 0 ? wk.host_nz_g.data() : nullptr;
+            nz_w = n_nz > 0 ? wk.host_nz_w.data() : nullptr;
+            nz_home = (n_nz > 0 && !wk.host_nz_home.empty()) ? wk.host_nz_home.data() : nullptr;
+        } else {
+            wk.host_nz_g.clear(); wk.host_nz_w.clear(); wk.host_nz_home.clear();
+            hydro_substep_wakeup_zero_drain_if_pending();
+            particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_TIMEBIN),
+                                            "ghost_wakeup_scan_host_async");
+            for (int g = 0; g < num_ghosts; g++) {
+                const int w = P[num_local + g].wakeup;
+                if (w > 0) {
+                    wk.host_nz_g.push_back(g);
+                    wk.host_nz_w.push_back(w);
+                }
+            }
+            nz_g = wk.host_nz_g.data();
+            nz_w = wk.host_nz_w.data();
+            nz_home = nullptr;
+            n_nz = (int) wk.host_nz_g.size();
+        }
+    }
+
+    auto find_peer_slot = [wb_peers, n_wb_peers](int rank) -> int {
+        int lo = 0, hi = n_wb_peers - 1;
+        while (lo <= hi) {
+            int mid = lo + ((hi - lo) >> 1);
+            int v = wb_peers[mid];
+            if (v == rank) return mid;
+            if (v < rank) lo = mid + 1; else hi = mid - 1;
+        }
+        return -1;
+    };
+
+    try {
+        as.wb_peers.assign(wb_peers, wb_peers + n_wb_peers);
+        as.p_send_cnt.assign((size_t)n_wb_peers, 0);
+        as.p_recv_cnt.assign((size_t)n_wb_peers, 0);
+        as.sdisp.assign((size_t)n_wb_peers, 0);
+        as.rdisp.assign((size_t)n_wb_peers, 0);
+        as.send_env.assign((size_t)n_wb_peers, WakeupInlineEnv{});
+        as.recv_env.resize((size_t)n_wb_peers);
+        as.reqs.resize((size_t)2 * (size_t)n_wb_peers);
+        as.statuses.resize((size_t)2 * (size_t)n_wb_peers);
+        wk.nz_peer.assign((size_t)n_nz, -1);
+    } catch (const std::bad_alloc &) {
+        gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup async begin: metadata allocation failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+    }
+    for (int p = 0; p < n_wb_peers; p++) { as.recv_env[(size_t)p].count = 0; }
+
+    int *home_index = nullptr;
+    if (n_nz > 0) {
+        const int *recv_disp = ghost_get_wb_recv_disp();
+        if (!nz_home) {
+            home_index = ghost_get_home_index();
+            if (!home_index) {
+                gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup async begin: owner index map unavailable",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+        int *home_rank = recv_disp ? nullptr : ghost_get_home_rank();
+        if (!recv_disp && !home_rank) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup async begin: owner rank map unavailable",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        auto find_owner_peer_slot = [&](int g) -> int {
+            if (recv_disp) {
+                int lo = 0, hi = n_wb_peers - 1;
+                while (lo <= hi) {
+                    const int mid = lo + ((hi - lo) >> 1);
+                    const int rank = wb_peers[mid];
+                    const int cnt = fwd_recv_cnt[rank];
+                    const int start = recv_disp[rank];
+                    if (g < start) { hi = mid - 1; }
+                    else if (g >= start + cnt) { lo = mid + 1; }
+                    else { return (rank != ThisTask && cnt > 0) ? mid : -1; }
+                }
+                return -1;
+            }
+            const int r = home_rank[g];
+            if (r == ThisTask || r < 0 || r >= NTask) { return -1; }
+            return find_peer_slot(r);
+        };
+        for (int k = 0; k < n_nz; k++) {
+            const int g = nz_g[k];
+            const int p = find_owner_peer_slot(g);
+            if (p >= 0) {
+                const int slot_in_peer = as.p_send_cnt[(size_t)p]++;
+                const int owner_idx = nz_home ? nz_home[k] : home_index[g];
+                if (slot_in_peer < kWakeupInlineCap) {
+                    as.send_env[(size_t)p].recs[slot_in_peer] = {owner_idx, nz_w[k]};
+                } else {
+                    wk.nz_peer[(size_t)k] = p;
+                }
+            }
+        }
+        for (int p = 0; p < n_wb_peers; p++) {
+            as.send_env[(size_t)p].count = as.p_send_cnt[(size_t)p];
+        }
+    }
+
+    int total_send = 0, total_ovf_send = 0;
+    for (int p = 0; p < n_wb_peers; p++) {
+        const int sc = as.p_send_cnt[(size_t)p];
+        total_send += sc;
+        as.sdisp[(size_t)p] = total_ovf_send;
+        if (sc > kWakeupInlineCap) { total_ovf_send += (sc - kWakeupInlineCap); }
+    }
+    as.local_records_sent = (long long) total_send;
+
+    /* Pre-pack overflow send payload now while nz_g/nz_home/home_index are live. */
+    if (total_ovf_send > 0) {
+        try {
+            as.sbuf.resize((size_t)total_ovf_send);
+            as.cur.assign(as.sdisp.begin(), as.sdisp.end());
+        } catch (const std::bad_alloc &) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup async begin: overflow send alloc failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        for (int k = 0; k < n_nz; k++) {
+            const int p = wk.nz_peer[(size_t)k];
+            if (p < 0) continue;
+            const int dst = as.cur[(size_t)p]++;
+            const int owner_idx = nz_home ? nz_home[k] : home_index[nz_g[k]];
+            as.sbuf[(size_t)dst] = {owner_idx, nz_w[k]};
+        }
+    }
+
+    /* Post non-blocking Round-1 P2P and optional non-blocking status MPI_Ireduce
+     * after all buffers are in their final storage. */
+    int n_req = 0;
+    for (int p = 0; p < n_wb_peers; p++) {
+        const int t = as.wb_peers[(size_t)p];
+        if (fwd_send_cnt[t] > 0) {
+            MPI_Irecv(&as.recv_env[(size_t)p], (int)sizeof(WakeupInlineEnv), MPI_BYTE, t, tag_cnt,
+                      MPI_COMM_WORLD, &as.reqs[(size_t)n_req++]);
+        }
+        if (fwd_recv_cnt[t] > 0) {
+            MPI_Isend(&as.send_env[(size_t)p], (int)sizeof(WakeupInlineEnv), MPI_BYTE, t, tag_cnt,
+                      MPI_COMM_WORLD, &as.reqs[(size_t)n_req++]);
+        }
+    }
+    as.n_req_r1 = n_req;
+    if (as.want_status) {
+        MPI_Ireduce(&as.local_records_sent, &as.global_records, 1, MPI_LONG_LONG, MPI_SUM, 0,
+                    MPI_COMM_WORLD, &as.status_req);
+        as.status_req_pending = true;
+    }
+    as.active = true;
 }
 
 void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)

@@ -125,7 +125,7 @@ struct GxCorridorDiag {
        device undrift, and the per-caller split (0 corridor "hydro_*", 1 explicit-query runner/feedback,
        2 legacy ActiveParticleList scan). */
     long long win_ok = 0, win_rounds = 0, win_host_rounds = 0, win_bytes = 0, win_xpmem_bytes = 0, home_piggy = 0;
-    long long rev_win_ok = 0, rev_win_rounds = 0, rev_fallback = 0, rev_win_bytes = 0;
+    long long rev_win_ok = 0, rev_inline_ok = 0, rev_win_rounds = 0, rev_fallback = 0, rev_win_bytes = 0;
     long long recv_gpu_undrift_dev = 0;
     long long env_agreed_ok = 0, env_pin_recv_ok = 0;
     long long caller_calls[3] = {0, 0, 0}, caller_bytes[3] = {0, 0, 0};
@@ -223,11 +223,11 @@ static void gx_corridor_diag_report()
     long long rch_ok = 0, rch_sfb = 0, rch_ovf = 0, rch_2p = 0;
     gx_device_receiver_chain_stats(&rch_ok, &rch_sfb, &rch_ovf, &rch_2p);
     printf("..gi_corridor_d3 (rank0 cum): win_ok=%lld win_rounds=%lld win_host_rounds=%lld win_GB=%.3f xpmem_GB=%.3f home_piggy=%lld "
-           "rev_win_ok=%lld rev_win_rounds=%lld rev_fallback=%lld rev_win_GB=%.3f recv_gpu_undrift_dev=%lld "
+           "rev_win_ok=%lld rev_inline_ok=%lld rev_win_rounds=%lld rev_fallback=%lld rev_win_GB=%.3f recv_gpu_undrift_dev=%lld "
            "recv_ch[ok/sfb/ovf/nochain]=%lld/%lld/%lld/%lld "
            "caller[corridor/explicit/legacy] calls=%lld/%lld/%lld s=%.3f/%.3f/%.3f payload_GB=%.3f/%.3f/%.3f\n",
            d.win_ok, d.win_rounds, d.win_host_rounds, (double)d.win_bytes * 1e-9, (double)d.win_xpmem_bytes * 1e-9, d.home_piggy,
-           d.rev_win_ok, d.rev_win_rounds, d.rev_fallback, (double)d.rev_win_bytes * 1e-9, d.recv_gpu_undrift_dev,
+           d.rev_win_ok, d.rev_inline_ok, d.rev_win_rounds, d.rev_fallback, (double)d.rev_win_bytes * 1e-9, d.recv_gpu_undrift_dev,
            rch_ok, rch_sfb, rch_ovf, rch_2p,
            d.caller_calls[0], d.caller_calls[1], d.caller_calls[2], d.caller_s[0], d.caller_s[1], d.caller_s[2],
            (double)d.caller_bytes[0] * 1e-9, (double)d.caller_bytes[1] * 1e-9, (double)d.caller_bytes[2] * 1e-9);
@@ -11472,6 +11472,8 @@ int ghost_pool_is_live(void) { return (NumPart_before_ghost >= 0) ? 1 : 0; }
 
 int ghost_require_no_live_pool_for_layout_change(const char *who)
 {
+    /* Drain any in-flight async wakeup writeback before local particle slots can move. */
+    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
     if(NumPart_before_ghost < 0) {
         if(who && strcmp(who, "rearrange_particle_sequence") == 0) {particle_arena::layout_drain(who);}
         return 0;
@@ -11651,7 +11653,8 @@ void ghost_exchange_note_reverse_window(int on_window, int rounds, long long byt
 {
     GxCorridorDiag &d = g_gx_corridor_diag;
     if(ThisTask == 0) {d.reverse_s += MPI_Wtime() - g_reverse_payload_started;}
-    if(on_window) {d.rev_win_ok++; d.rev_win_rounds += rounds; d.rev_win_bytes += bytes;}
+    if(on_window == 2) {d.rev_inline_ok++;}
+    else if(on_window == 1) {d.rev_win_ok++; d.rev_win_rounds += rounds; d.rev_win_bytes += bytes;}
     else {d.rev_fallback++;}
 }
 int *ghost_get_wb_recv_count(void) { return ghost_wb_recv_count; }

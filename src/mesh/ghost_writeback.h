@@ -131,6 +131,13 @@ void ghost_writeback_end_bundle_ex(const struct ghost_writeback_bundle *bundle, 
  * bundled alongside wakeup. */
 void ghost_writeback_begin_wakeup_prezeroed_gpu(void);
 void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_local_scan, int scan_on_host = 0);
+/* Asynchronous transport-substep wakeup writeback: extracts sparse ghost wakeups and posts
+ * non-blocking Round-1 P2P (plus non-blocking status MPI_Ireduce) on dedicated tags 27700..27763,
+ * overlapping peer waits with subsequent transport substeps. Must be drained by
+ * ghost_writeback_finish_wakeup_prezeroed_gpu_async() before topology teardown, layout change,
+ * restart/snapshot I/O, or find_timesteps(). Idempotent when no async exchange is pending. */
+void ghost_writeback_begin_wakeup_prezeroed_gpu_async(const char *loop_name, int skip_local_scan, int scan_on_host = 0);
+void ghost_writeback_finish_wakeup_prezeroed_gpu_async(void);
 
 /* Per-physics compatibility wrappers retired:
  *   - ghost_writeback_{zero_,}hydro      — hydro corridor commit 8b retired

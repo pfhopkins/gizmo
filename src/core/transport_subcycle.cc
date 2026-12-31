@@ -1402,6 +1402,7 @@ void transport_subcycle_prepare_topology(void)
 void transport_subcycle_finish_topology(void)
 {
     const double finish_start = my_second();
+    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
     transport_substep_async_drain("transport_subcycle_finish_topology");
 #ifdef TRANSPORT_SUBSTEP_KICK_INPLACE_GPU
     transport_substep_kick_inplace_gpu_invalidate();
@@ -2325,6 +2326,7 @@ static void transport_substep_cache_acquire(void)
    order (the list is rebuilt from gizmo_sym_active_indices), so per-cell levels stay valid. */
 static void transport_substep_rebuild_topology(void)
 {
+    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
     transport_substep_async_drain("transport_substep_rebuild_topology");
     tsub_hbm_mirror_invalidate();
     g_substep_ghosts_compact_only = 0;
@@ -3763,7 +3765,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     && !defined(RT_SOLVER_EXPLICIT) && !(defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)) \
     && !defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_M1_SECONDORDER) \
     && !defined(CBE_INTEGRATOR_RADIATION) && (N_CR_PARTICLE_BINS >= 4) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
-            if(transport_sub == 0 && !g_transport_substep_flush_failed && !g_substep_run_on_host
+            if((transport_sub == 0 || later_ok) && !g_transport_substep_flush_failed && !g_substep_run_on_host
                && !g_substep_ghosts_compact_only && !gizmo_gpu_is_host_backend()
                && !hydro_substep_default_space_is_host()
                && gizmo_particle_storage_device_reads_in_place()
@@ -3772,11 +3774,13 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                && transport_subcycle_prefix_pairs(n_rows_now) <= g_substep_geom_pairs
                /* First-compact pack snapshots ghost gradients ahead of hydro_evaluate_gpu(),
                 * so keep that regime synchronous until the gradient refresh has unpacked. */
-               && !hydro_substep_dev_cache_can_run_first_compact(n_rows_now, transport_subcycle_prefix_pairs(n_rows_now))
+               && (transport_sub > 0 || !hydro_substep_dev_cache_can_run_first_compact(n_rows_now, transport_subcycle_prefix_pairs(n_rows_now)))
                && gradient_record.pack_device(nullptr, nullptr, 0, gradient_record.bytes) != 0
                && gradient_record.unpack_device(nullptr, nullptr, 0, gradient_record.bytes, nullptr, -1) != 0) {
                 const bool use_stride = (g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch);
-                const bool use_corridor = !use_stride && ghost_corridor_plan_is_valid();
+                /* On sub>0, synchronous fallback uses stride plan only (never corridor); keep
+                 * sub>0 async strictly stride-only so idle and busy ranks match protocols 1-to-1. */
+                const bool use_corridor = (transport_sub == 0) && !use_stride && ghost_corridor_plan_is_valid();
                 if(use_stride || use_corridor) {
                     const int plan_key = use_stride
                         ? refresh.gradient_class
@@ -3991,6 +3995,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                 (n_rows_now > 0 ? n_rows_now : 1) * sizeof(struct hydro_data_out));
 
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
+            ghost_writeback_finish_wakeup_prezeroed_gpu_async();
             const int num_local = ghost_get_num_local();
             const int num_ghosts_wb = ghost_get_num_ghosts();
             if(!ghost_wakeups_zeroed && !(tsub_prezeroed_gpu_wb && (n_rows_now <= 0 || g_transport_substep_flush_failed))) {
@@ -4051,6 +4056,11 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         }
 #endif
         if(try_kick_pipeline) {
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+            /* Ensure any in-flight async gradient refresh unpacks before queuing a kick-pipelined
+             * flux consumer that bypasses hydro_evaluate_gpu()'s interior/boundary split. */
+            if(async_grad.active) {(void)async_grad.finish();}
+#endif
             queued_with_kick = transport_substep_kick_prepare_round(n_rows_now,
                 transport_level_overlap_class(transport_sub), transport_subcycle_last_round(transport_sub),
                 g_substep_geom, g_substep_geom_pairs);
@@ -4101,7 +4111,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
             const int skip_local_scan = (g_transport_substep_flush_failed || n_rows_now <= 0 || !hydro_evaluate_gpu_last_call_had_wakeup()) ? 1 : 0;
             if(tsub_prezeroed_gpu_wb) {
-                ghost_writeback_end_wakeup_prezeroed_gpu("transport_substep", skip_local_scan, g_substep_run_on_host);
+                ghost_writeback_begin_wakeup_prezeroed_gpu_async("transport_substep", skip_local_scan, g_substep_run_on_host);
             } else {
                 ghost_writeback_end_bundle_ex(transport_substep_ghost_writeback_bundle_ptr(), skip_local_scan);
             }

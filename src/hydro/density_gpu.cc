@@ -370,8 +370,167 @@ static size_t hydro_substep_dev_csr_pool_bytes(void)
     return b;
 }
 
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE) && defined(TSUB_CR_BIN_CACHED_GPU)
+struct TsubGradRowSplitCache {
+    uint64_t epoch = 0;
+    int num_local = -1;
+    int num_ghosts = -1;
+    int n_full = 0;
+    int cached_prefix = -1;
+    int cached_n_int = 0;
+    int cached_n_bnd = 0;
+    const int64_t *offsets_ptr = nullptr;
+    const int64_t *pair_starts_ptr = nullptr;
+    const int *neighbors_ptr = nullptr;
+    unsigned char *d_has_ghost = nullptr;
+    int *d_int_scan = nullptr;
+    int *d_int_rows = nullptr;
+    int *d_bnd_rows = nullptr;
+    int cap = 0;
+
+    void invalidate() {
+        epoch = 0;
+        n_full = 0;
+        cached_prefix = -1;
+        cached_n_int = 0;
+        cached_n_bnd = 0;
+        offsets_ptr = nullptr;
+        pair_starts_ptr = nullptr;
+        neighbors_ptr = nullptr;
+    }
+
+    void free_unfenced() {
+        if(d_has_ghost) {gizmo_gpu_free_device_unfenced(d_has_ghost); d_has_ghost = nullptr;}
+        if(d_int_scan)  {gizmo_gpu_free_device_unfenced(d_int_scan);  d_int_scan  = nullptr;}
+        if(d_int_rows)  {gizmo_gpu_free_device_unfenced(d_int_rows);  d_int_rows  = nullptr;}
+        if(d_bnd_rows)  {gizmo_gpu_free_device_unfenced(d_bnd_rows);  d_bnd_rows  = nullptr;}
+        cap = 0;
+        invalidate();
+    }
+};
+static TsubGradRowSplitCache g_tsub_grad_row_split;
+
+static bool tsub_grad_row_split_prepare(const Kokkos::DefaultExecutionSpace &exec,
+                                        int num_active, int n_full_avail,
+                                        const int64_t *offsets, const int64_t *pair_starts,
+                                        const int *neighbors, int64_t kgeom_pairs,
+                                        const int **d_int_out, int *n_int_out,
+                                        const int **d_bnd_out, int *n_bnd_out)
+{
+    *d_int_out = nullptr; *n_int_out = num_active;
+    *d_bnd_out = nullptr; *n_bnd_out = 0;
+    if(num_active <= 0) {return true;}
+    const int num_ghosts = ghost_get_num_ghosts();
+    const int num_local  = ghost_get_num_local();
+    if(num_ghosts <= 0) {return true;}
+    const uint64_t cur_epoch = ghost_provenance_epoch();
+    if(cur_epoch == 0 || num_local <= 0) {return false;}
+
+    auto &sc = g_tsub_grad_row_split;
+    const int n_full = (n_full_avail >= num_active) ? n_full_avail : num_active;
+    const bool topo_match = (sc.epoch == cur_epoch && sc.num_local == num_local
+                             && sc.num_ghosts == num_ghosts && sc.n_full >= num_active
+                             && sc.offsets_ptr == offsets && sc.pair_starts_ptr == pair_starts
+                             && sc.neighbors_ptr == neighbors && sc.d_has_ghost != nullptr);
+    if(topo_match && sc.cached_prefix == num_active) {
+        const bool need_ind = (sc.cached_n_int > 0 && sc.cached_n_bnd > 0);
+        *d_int_out = need_ind ? sc.d_int_rows : nullptr; *n_int_out = sc.cached_n_int;
+        *d_bnd_out = need_ind ? sc.d_bnd_rows : nullptr; *n_bnd_out = sc.cached_n_bnd;
+        return true;
+    }
+
+    if(sc.cap < n_full) {
+        const int new_cap = n_full + n_full / 4 + 256;
+        const size_t bytes = (size_t)new_cap * (sizeof(unsigned char) + 3u * sizeof(int));
+        if(!gizmo_device_has_room(bytes + (16ULL << 20), 0.1)) {return false;}
+        if(sc.cap > 0) {
+            exec.fence("tsub_grad_row_split_grow");
+            sc.free_unfenced();
+        }
+        sc.d_has_ghost = (unsigned char *)gizmo_gpu_alloc_device((size_t)new_cap * sizeof(unsigned char), "tsub_grad_has_gh");
+        sc.d_int_scan  = (int *)gizmo_gpu_alloc_device((size_t)new_cap * sizeof(int), "tsub_grad_int_scan");
+        sc.d_int_rows  = (int *)gizmo_gpu_alloc_device((size_t)new_cap * sizeof(int), "tsub_grad_int_rows");
+        sc.d_bnd_rows  = (int *)gizmo_gpu_alloc_device((size_t)new_cap * sizeof(int), "tsub_grad_bnd_rows");
+        if(!sc.d_has_ghost || !sc.d_int_scan || !sc.d_int_rows || !sc.d_bnd_rows) {
+            sc.free_unfenced();
+            return false;
+        }
+        sc.cap = new_cap;
+    }
+
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        unsigned char *d_hg = sc.d_has_ghost;
+        int *d_scan = sc.d_int_scan;
+        int *d_ir   = sc.d_int_rows;
+        int *d_br   = sc.d_bnd_rows;
+        if(!topo_match) {
+            Kokkos::parallel_for("tsub_grad_classify_rows",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_full),
+                KOKKOS_LAMBDA(const int aa) {
+                    const int64_t row_beg = offsets[aa];
+                    const int64_t row_end = offsets[aa + 1];
+                    const int64_t end_lim = (row_end < kgeom_pairs) ? row_end : kgeom_pairs;
+                    const int64_t pair_shift = pair_starts ? (pair_starts[aa] - row_beg) : 0;
+                    unsigned char has_g = 0u;
+                    for(int64_t idx = row_beg; idx < end_lim; idx++) {
+                        if(neighbors[idx + pair_shift] >= num_local) {has_g = 1u; break;}
+                    }
+                    d_hg[aa] = has_g;
+                });
+            sc.epoch = cur_epoch;
+            sc.num_local = num_local;
+            sc.num_ghosts = num_ghosts;
+            sc.n_full = n_full;
+            sc.offsets_ptr = offsets;
+            sc.pair_starts_ptr = pair_starts;
+            sc.neighbors_ptr = neighbors;
+            sc.cached_prefix = -1;
+        }
+
+        int n_int = 0;
+        Kokkos::parallel_scan("tsub_grad_prefix_int",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, num_active),
+            KOKKOS_LAMBDA(const int aa, int &acc, const bool final) {
+                const int is_int = (d_hg[aa] == 0u) ? 1 : 0;
+                if(final) {d_scan[aa] = acc;}
+                acc += is_int;
+            }, n_int);
+        exec.fence("tsub_grad_row_split_scan");
+        if(gizmo_gpu_check_last_error("tsub_grad_row_split_scan", num_active) != 0) {
+            sc.invalidate();
+            return false;
+        }
+        const int n_bnd = num_active - n_int;
+        if(n_int > 0 && n_bnd > 0) {
+            Kokkos::parallel_for("tsub_grad_scatter_rows",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, num_active),
+                KOKKOS_LAMBDA(const int aa) {
+                    const int int_pos = d_scan[aa];
+                    if(d_hg[aa] == 0u) {d_ir[int_pos] = aa;}
+                    else {d_br[aa - int_pos] = aa;}
+                });
+        }
+        sc.cached_prefix = num_active;
+        sc.cached_n_int  = n_int;
+        sc.cached_n_bnd  = n_bnd;
+        const bool need_ind = (n_int > 0 && n_bnd > 0);
+        *d_int_out = need_ind ? d_ir : nullptr; *n_int_out = n_int;
+        *d_bnd_out = need_ind ? d_br : nullptr; *n_bnd_out = n_bnd;
+        return true;
+    } catch(...) {
+        try {exec.fence("tsub_grad_row_split_err");} catch(...) {}
+        sc.invalidate();
+        return false;
+    }
+}
+#endif
+
 void hydro_substep_dev_cache_clear_uploaded_csr(void)
 {
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE) && defined(TSUB_CR_BIN_CACHED_GPU)
+    g_tsub_grad_row_split.invalidate();
+#endif
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     g_substep_long_ids_valid = false;
     g_substep_long_host_synced = false;
@@ -388,6 +547,9 @@ void hydro_substep_dev_cache_clear_uploaded_csr(void)
 
 static void hydro_substep_dev_csr_free_unfenced(void)
 {
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE) && defined(TSUB_CR_BIN_CACHED_GPU)
+    g_tsub_grad_row_split.free_unfenced();
+#endif
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     if(g_substep_dev_long_ids)  {gizmo_gpu_free_device_unfenced(g_substep_dev_long_ids);  g_substep_dev_long_ids = nullptr;}
     if(g_substep_dev_long_meta) {gizmo_gpu_free_device_unfenced(g_substep_dev_long_meta); g_substep_dev_long_meta = nullptr;}
@@ -2160,6 +2322,9 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
                           && native.d_active && native.offsets
                           && native.num_active == n_rows_all && native.total_pairs == n_pairs_all;
     g_substep_dev_pair_starts = nullptr;
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE) && defined(TSUB_CR_BIN_CACHED_GPU)
+    g_tsub_grad_row_split.invalidate();
+#endif
     int csr_rows = n_rows_later;
     int64_t csr_pairs = n_pairs_later;
     auto has_room_or_trim_pool = [&](size_t need_b, double frac) -> bool {
@@ -5004,8 +5169,13 @@ extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int num_local, int num_ghost
            || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_ghosts))) {
         struct particle_data *P_d = P;
         const int base = num_local;
+        particle_arena::DevicePhase zero_phase =
+            particle_arena::device_begin(0, particle_arena::fields(particle_arena::FG_TIMEBIN), "hydro_substep_zero_ghost_wakeup");
+        bool launched = false;
         try {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
             Kokkos::DefaultExecutionSpace exec;
+            launched = true;
             Kokkos::parallel_for("hydro_substep_zero_ghost_wakeup",
                 Kokkos::RangePolicy<>(exec, 0, num_ghosts),
                 KOKKOS_LAMBDA(const int g) {
@@ -5016,6 +5186,7 @@ extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int num_local, int num_ghost
                  * execution space; never read __managed__ sentinel or fall back to host unfenced. */
                 if(!gizmo_gpu_check_launch_error("hydro_substep_zero_ghost_wakeup", num_ghosts)) {
                     g_substep_wakeup_zero_pending = 1;
+                    particle_arena::device_end(zero_phase);
                     return;
                 }
                 exec.fence("hydro_substep_zero_ghost_wakeup_launch_err_fence");
@@ -5024,6 +5195,7 @@ extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int num_local, int num_ghost
                 exec.fence("hydro_substep_zero_ghost_wakeup_fence");
                 g_substep_wakeup_zero_pending = 0;
                 if(!gizmo_gpu_check_last_error("hydro_substep_zero_ghost_wakeup", num_ghosts, 0)) {
+                    particle_arena::device_end(zero_phase);
                     return;
                 }
             }
@@ -5036,12 +5208,16 @@ extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int num_local, int num_ghost
             }
             g_substep_wakeup_zero_pending = 0;
         }
+        if(launched) {particle_arena::device_end(zero_phase);}
+        else {particle_arena::device_cancel(zero_phase);}
     }
     hydro_substep_wakeup_zero_drain_if_pending();
+    particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_TIMEBIN), "hydro_substep_zero_ghost_wakeup_host");
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
 #endif
     for(int g = 0; g < num_ghosts; g++) {P[num_local + g].wakeup = 0;}
+    particle_arena::note_host_write(particle_arena::fields(particle_arena::FG_TIMEBIN));
 }
 
 #ifdef TRANSPORT_SUBCYCLE
@@ -9826,12 +10002,14 @@ struct HydroSubstepCachedCrBin {
     double k_inv_a3inv;
     double k_inv_atime;
     bool kdirect_out;
+    const int *orig_rows;
 
     KOKKOS_INLINE_FUNCTION
     void operator()(int64_t flat_idx) const
     {
-        const int aa = (int)(flat_idx / N_CR_PARTICLE_BINS);
-        const int k  = (int)(flat_idx - (int64_t)aa * N_CR_PARTICLE_BINS);
+        const int row_slot = (int)(flat_idx / N_CR_PARTICLE_BINS);
+        const int k  = (int)(flat_idx - (int64_t)row_slot * N_CR_PARTICLE_BINS);
+        const int aa = orig_rows ? orig_rows[row_slot] : row_slot;
         const int ii = active[aa];
         if(kdirect_out) {
             if(kp[ii].Type != 0) {return;}
@@ -9951,6 +10129,7 @@ struct HydroSubstepCachedCrBinTeam {
     double k_inv_a3inv;
     double k_inv_atime;
     bool kdirect_out;
+    const int *orig_rows;
 
     struct Shared {
         struct cr_pair_bin_i_state si;
@@ -9978,8 +10157,9 @@ struct HydroSubstepCachedCrBinTeam {
         const int tsz  = team.team_size();
         if(lane == 0) {
             const int64_t flat_idx = (int64_t)team.league_rank();
-            const int aa = (int)(flat_idx / N_CR_PARTICLE_BINS);
-            const int k  = (int)(flat_idx - (int64_t)aa * N_CR_PARTICLE_BINS);
+            const int row_slot = (int)(flat_idx / N_CR_PARTICLE_BINS);
+            const int k  = (int)(flat_idx - (int64_t)row_slot * N_CR_PARTICLE_BINS);
+            const int aa = orig_rows ? orig_rows[row_slot] : row_slot;
             const int ii = active[aa];
             sh.aa = aa; sh.k = k; sh.ii = ii; sh.valid = 0;
             if(kdirect_out && (kp[ii].Type != 0 || !(kp[ii].Mass > 0))) {
@@ -11690,47 +11870,76 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #ifdef TSUB_CR_BIN_CACHED_GPU
             if(!exec_on_host && !host_zero_copy) {
                 if(num_active > 0) {
-                    const int64_t n_flat = (int64_t)num_active * N_CR_PARTICLE_BINS;
                     try {
                         Kokkos::DefaultExecutionSpace exec;
-                        bool used_team = false;
-                        if constexpr (TSUB_CR_TEAM_SIZE > 1) {
-                            if(n_flat <= TSUB_CR_TEAM_MAX_LEAGUE) {
-                                const HydroSubstepCachedCrBinTeam cr_team_body{
-                                    offsets, pair_starts, neighbors, active, kp, kc, kc_write, kout,
-                                    kgeom, kgeom_pairs, klevels, k_inv_a3inv, k_inv_atime, kdirect_out
-                                };
-                                TsubCrBinTeamPolicy policy(exec, (int)n_flat, TSUB_CR_TEAM_SIZE);
-                                policy.set_scratch_size(0, Kokkos::PerTeam(HydroSubstepCachedCrBinTeam::shmem_bytes()));
-                                Kokkos::parallel_for("hydro_substep_cached_cr_bin", policy, cr_team_body);
-                                used_team = true;
+                        auto launch_cr_pass = [&](const int *orig_rows_ptr, int n_rows_pass) {
+                            if(n_rows_pass <= 0) {return;}
+                            const int64_t n_flat = (int64_t)n_rows_pass * N_CR_PARTICLE_BINS;
+                            bool used_team = false;
+                            if constexpr (TSUB_CR_TEAM_SIZE > 1) {
+                                if(n_flat <= TSUB_CR_TEAM_MAX_LEAGUE) {
+                                    const HydroSubstepCachedCrBinTeam cr_team_body{
+                                        offsets, pair_starts, neighbors, active, kp, kc, kc_write, kout,
+                                        kgeom, kgeom_pairs, klevels, k_inv_a3inv, k_inv_atime, kdirect_out,
+                                        orig_rows_ptr
+                                    };
+                                    TsubCrBinTeamPolicy policy(exec, (int)n_flat, TSUB_CR_TEAM_SIZE);
+                                    policy.set_scratch_size(0, Kokkos::PerTeam(HydroSubstepCachedCrBinTeam::shmem_bytes()));
+                                    Kokkos::parallel_for("hydro_substep_cached_cr_bin", policy, cr_team_body);
+                                    used_team = true;
+                                }
                             }
-                        }
-                        if(!used_team) {
-                            const HydroSubstepCachedCrBin cr_cached_body{
-                                offsets, pair_starts, neighbors, active, kp, kc, kc_write, kout,
-                                kgeom, kgeom_pairs, klevels, k_inv_a3inv, k_inv_atime, kdirect_out
-                            };
-                            Kokkos::parallel_for("hydro_substep_cached_cr_bin",
-                                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int64_t>>(
-                                    exec, 0, n_flat),
-                                cr_cached_body);
-                        }
-                        const bool can_defer_cached_fence = kdirect_out && !wakeup_from_pool
-                            && (d_NeedToWakeup == nullptr) && use_dev_csr
-                            && gizmo_particle_storage_device_reads_in_place()
-                            && P_gpu == P_host && CellP_gpu == CellP_host
-#ifdef KOKKOS_ENABLE_CUDA
-                            && (kp == P_gpu && kc == CellP_gpu)
-#endif
-                            ;
-                        if(can_defer_cached_fence) {
-                            if(tsub_check_launch_error_unfenced("hydro_substep_cached_cr_bin", num_active)) {eval_ok = false;}
-                            transport_substep_async_note_pending();
+                            if(!used_team) {
+                                const HydroSubstepCachedCrBin cr_cached_body{
+                                    offsets, pair_starts, neighbors, active, kp, kc, kc_write, kout,
+                                    kgeom, kgeom_pairs, klevels, k_inv_a3inv, k_inv_atime, kdirect_out,
+                                    orig_rows_ptr
+                                };
+                                Kokkos::parallel_for("hydro_substep_cached_cr_bin",
+                                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int64_t>>(
+                                        exec, 0, n_flat),
+                                    cr_cached_body);
+                            }
+                        };
+
+                        if(after_geom_cb != nullptr) {
+                            const int *d_int_rows = nullptr, *d_bnd_rows = nullptr;
+                            int n_int = 0, n_bnd = 0;
+                            const int full_rows_avail = use_dev_csr ? g_substep_dev_csr_rows : num_active;
+                            const bool can_split = (kc == CellP_gpu)
+                                && tsub_grad_row_split_prepare(exec, num_active, full_rows_avail,
+                                                               offsets, pair_starts, neighbors, kgeom_pairs,
+                                                               &d_int_rows, &n_int, &d_bnd_rows, &n_bnd);
+                            if(can_split) {
+                                if(n_int > 0) {launch_cr_pass(d_int_rows, n_int);}
+                                ghost_refresh_stride_plan_progress_async();
+                                const bool cb_ok = after_geom_cb(after_geom_ctx);
+                                if(!cb_ok) {eval_ok = false;}
+                                else if(n_bnd > 0) {launch_cr_pass(d_bnd_rows, n_bnd);}
+                            } else {
+                                if(!after_geom_cb(after_geom_ctx)) {eval_ok = false;}
+                                else {launch_cr_pass(nullptr, num_active);}
+                            }
                         } else {
-                            exec.fence("hydro_substep_cached_cr_bin_fence");
-                            transport_substep_async_note_fenced();
-                            if(gizmo_gpu_check_last_error("hydro_substep_cached_cr_bin", num_active, -1)) {eval_ok = false;}
+                            launch_cr_pass(nullptr, num_active);
+                        }
+                        if(eval_ok) {
+                            const bool can_defer_cached_fence = kdirect_out && !wakeup_from_pool
+                                && (d_NeedToWakeup == nullptr) && use_dev_csr
+                                && gizmo_particle_storage_device_reads_in_place()
+                                && P_gpu == P_host && CellP_gpu == CellP_host
+#ifdef KOKKOS_ENABLE_CUDA
+                                && (kp == P_gpu && kc == CellP_gpu)
+#endif
+                                ;
+                            if(can_defer_cached_fence) {
+                                if(tsub_check_launch_error_unfenced("hydro_substep_cached_cr_bin", num_active)) {eval_ok = false;}
+                                transport_substep_async_note_pending();
+                            } else {
+                                exec.fence("hydro_substep_cached_cr_bin_fence");
+                                transport_substep_async_note_fenced();
+                                if(gizmo_gpu_check_last_error("hydro_substep_cached_cr_bin", num_active, -1)) {eval_ok = false;}
+                            }
                         }
                     } catch(...) {
                         eval_ok = false;
