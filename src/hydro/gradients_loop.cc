@@ -1130,6 +1130,14 @@ static bool grad_bytes_add(size_t &total, size_t bytes)
     return true;
 }
 
+#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
+static inline void grad_small_scratch_bytes(size_t &sin_bytes, size_t &sout_bytes)
+{
+    sin_bytes  = (size_t)GIZMO_GRAD_SMALL_FUSED_MAX_ROWS * sizeof(GradientsSpec::ActiveData);
+    sout_bytes = (size_t)GIZMO_GRAD_SMALL_FUSED_MAX_ROWS * sizeof(struct GasGraddata_out_);
+}
+#endif
+
 static bool grad_pool_required(int n_act, bool in_place, GradPoolRequired &r)
 {
     r = {};
@@ -1150,8 +1158,7 @@ static bool grad_pool_required(int n_act, bool in_place, GradPoolRequired &r)
 #endif
 #if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
     if(in_place && n_act < GIZMO_GRAD_SMALL_FUSED_MAX_ROWS) {
-        r.small_in = (size_t)GIZMO_GRAD_SMALL_FUSED_MAX_ROWS * sizeof(GradientsSpec::ActiveData);
-        r.small_out = (size_t)GIZMO_GRAD_SMALL_FUSED_MAX_ROWS * sizeof(struct GasGraddata_out_);
+        grad_small_scratch_bytes(r.small_in, r.small_out);
     }
 #endif
     return grad_bytes_add(r.total, r.passer) && grad_bytes_add(r.total, r.in)
@@ -1268,13 +1275,17 @@ static bool grad_dev_pool_acquire(int n_act, bool in_place, size_t d_accums_est,
     }
 
 #if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
-    /* Best-effort small fixed-cap scratch (<=1024 rows) for single-kernel fused
-     * ordered_small_rows gradients; failure simply declines small_fused cleanly. */
-    if(in_place && n_act < GIZMO_GRAD_SMALL_FUSED_MAX_ROWS
-       && (g_grad_dev_pool.d_small_in == nullptr || g_grad_dev_pool.d_small_out == nullptr)) {
-        const size_t need_sin = required.small_in;
-        const size_t need_sout = required.small_out;
-        if(gizmo_device_has_room(need_sin + need_sout, 0.55)) {
+    /* Best-effort fixed-cap scratch (<1024 rows) for single-kernel fused
+     * ordered_small_rows gradients; pre-warm on any in-place acquire (using a
+     * non-trimming HBM check on >=1024 steps) so queued GradFirstSegment is ready
+     * from the very first <1024 step without triggering idle-pool trims. */
+    if(in_place && (g_grad_dev_pool.d_small_in == nullptr || g_grad_dev_pool.d_small_out == nullptr)) {
+        size_t need_sin = 0, need_sout = 0;
+        grad_small_scratch_bytes(need_sin, need_sout);
+        const bool small_fits = (n_act < GIZMO_GRAD_SMALL_FUSED_MAX_ROWS)
+            ? (gizmo_device_has_room(need_sin + need_sout, 0.55) != 0)
+            : (gizmo_gpu_let_hbm_fits(need_sin + need_sout) != 0);
+        if(small_fits) {
             if(!g_grad_dev_pool.d_small_in) {
                 void *p = gizmo_gpu_alloc_device(need_sin, "grad_dev_small_in");
                 if(p) { g_grad_dev_pool.d_small_in = (GradientsSpec::ActiveData *)p; g_grad_dev_pool.cap_small_in = need_sin; }
