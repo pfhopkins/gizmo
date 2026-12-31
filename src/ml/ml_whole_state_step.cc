@@ -5015,29 +5015,6 @@ static void ws_sync_neural_pot_published_frame(void)
 #endif
 }
 
-#ifdef BOX_SHEARING
-void ml_whole_state_record_pre_coriolis_grav(void)
-{
-    if(g_ml_whole_state_mode_param != 2) {return;}
-    g_wss.pre_coriolis_grav.clear();
-    g_wss.pre_coriolis_ti = All.Ti_Current;
-    const size_t n_act = ActiveParticleList.size();
-    g_wss.pre_coriolis_grav.reserve(n_act);
-    for(size_t ii = 0; ii < n_act; ++ii) {
-        const int i = ActiveParticleList[ii];
-        if(i < 0 || i >= NumPart) {continue;}
-        const WsIdentKey key{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
-                             (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
-        g_wss.pre_coriolis_grav.emplace_back(
-            key, Vec3<double>{(double)P[i].GravAccel[0], (double)P[i].GravAccel[1], (double)P[i].GravAccel[2]});
-    }
-    std::sort(g_wss.pre_coriolis_grav.begin(), g_wss.pre_coriolis_grav.end(),
-              [](const std::pair<WsIdentKey, Vec3<double>> &a, const std::pair<WsIdentKey, Vec3<double>> &b) {
-                  return ws_ident_less(a.first, b.first);
-              });
-}
-#endif
-
 static inline bool ws_extract_grav_sr_part(const particle_data &p, const gas_cell_data *c, double aout[3])
 {
     aout[0] = (double)p.GravAccel[0];
@@ -9159,6 +9136,29 @@ static void ws_emit_summary(const char *tag)
 }
 
 } /* anonymous namespace */
+
+#ifdef BOX_SHEARING
+void ml_whole_state_record_pre_coriolis_grav(void)
+{
+    if(g_ml_whole_state_mode_param != 2) {return;}
+    g_wss.pre_coriolis_grav.clear();
+    g_wss.pre_coriolis_ti = All.Ti_Current;
+    const size_t n_act = ActiveParticleList.size();
+    g_wss.pre_coriolis_grav.reserve(n_act);
+    for(size_t ii = 0; ii < n_act; ++ii) {
+        const int i = ActiveParticleList[ii];
+        if(i < 0 || i >= NumPart) {continue;}
+        const WsIdentKey key{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
+                             (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
+        g_wss.pre_coriolis_grav.emplace_back(
+            key, Vec3<double>{(double)P[i].GravAccel[0], (double)P[i].GravAccel[1], (double)P[i].GravAccel[2]});
+    }
+    std::sort(g_wss.pre_coriolis_grav.begin(), g_wss.pre_coriolis_grav.end(),
+              [](const std::pair<WsIdentKey, Vec3<double>> &a, const std::pair<WsIdentKey, Vec3<double>> &b) {
+                  return ws_ident_less(a.first, b.first);
+              });
+}
+#endif
 
 void ml_whole_state_step_register(void)
 {
