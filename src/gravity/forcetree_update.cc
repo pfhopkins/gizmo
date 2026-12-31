@@ -155,6 +155,7 @@ static inline T host_atomic_max_fp(T *addr, T val)
 
 static inline void force_soa_mark_kick_atomic(int no, MyFloat vmax_aos)
 {
+    if(gpu_gravity_tree_slabs_are_raw_ipc()) {return;}   /* synced in batch after OpenMP loop */
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa) {return;}
     const int k = gpu_gravity_tree_mirror_slot(no);
@@ -226,12 +227,19 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
     if(threaded) {max_t = omp_get_max_threads(); if(max_t < 1) {max_t = 1;}}
 #endif
     const int grav_host_active = grav_host_tree_is_active();
+    const bool raw_ipc_soa = (gpu_gravity_tree_slabs_are_raw_ipc() != 0);
     std::vector<std::vector<int>> thr_sync;
+    std::vector<std::vector<int>> thr_kicked;
     int sync_oom = 0;
+    int kicked_oom = 0;
     if(hv || grav_host_active) {
         try { thr_sync.resize((size_t) max_t); } catch(const std::bad_alloc &) { sync_oom = 1; }
     }
+    if(raw_ipc_soa) {
+        try { thr_kicked.resize((size_t) max_t); } catch(const std::bad_alloc &) { kicked_oom = 1; }
+    }
     const int init_sync_oom = sync_oom;
+    const int init_kicked_oom = kicked_oom;
 #ifdef _OPENMP
 #pragma omp parallel if(threaded) num_threads(max_t)
 #endif
@@ -241,6 +249,7 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
         if(threaded) {tid = omp_get_thread_num();}
 #endif
         std::vector<int> *loc_sync = ((hv || grav_host_active) && !init_sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
+        std::vector<int> *loc_kicked = (raw_ipc_soa && !init_kicked_oom && tid < (int) thr_kicked.size()) ? &thr_kicked[(size_t) tid] : nullptr;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, chunk)
 #endif
@@ -282,6 +291,10 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
                          | (1u << BITFLAG_NODEHASBEENKICKED);
                 }
                 force_soa_mark_kick_atomic(no, node_vmax);
+                if(loc_kicked && !__atomic_load_n(&kicked_oom, __ATOMIC_RELAXED)) {
+                    try { loc_kicked->push_back(no); }
+                    catch(const std::bad_alloc &) { __atomic_store_n(&kicked_oom, 1, __ATOMIC_RELAXED); }
+                }
                 __atomic_store_n(&Extnodes[no].Ti_lastkicked, ti_now, __ATOMIC_RELAXED);
                 if(loc_sync && !__atomic_load_n(&sync_oom, __ATOMIC_RELAXED)) {
                     const int off = no - hbase;
@@ -308,6 +321,39 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
         }
     }
     if(DomainNumChanged > domain_list_cap) {DomainNumChanged = domain_list_cap;}
+    if(raw_ipc_soa && Numnodestree > 0) {
+        if(kicked_oom) {
+            endrun(90009023);
+        } else {
+            size_t tot_k = 0;
+            for(const auto &v : thr_kicked) {tot_k += v.size();}
+            if(tot_k > 0) {
+                std::vector<int> slots;
+                std::vector<MyFloat> vmaxs;
+                try {
+                    slots.reserve(tot_k);
+                    const int tbase = All.TreeNodeIndexBase;
+                    for(const auto &v : thr_kicked) {
+                        for(int no : v) {
+                            const int k = no - tbase;
+                            if(k >= 0 && k < Numnodestree) {slots.push_back(k);}
+                        }
+                    }
+                    std::sort(slots.begin(), slots.end());
+                    slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+                    vmaxs.resize(slots.size());
+                    for(size_t i = 0; i < slots.size(); ++i) {
+                        vmaxs[i] = Extnodes_base[slots[i]].vmax;
+                    }
+                    if(!slots.empty()) {
+                        gpu_tree_sync_sparse_kicks_to_soa_dev(slots.data(), vmaxs.data(), (int) slots.size());
+                    }
+                } catch(const std::bad_alloc &) {
+                    endrun(90009023);
+                }
+            }
+        }
+    }
     if(hv || grav_host_active) {
         if(sync_oom) {
             mode_b_host_tree_invalidate(false);
@@ -442,6 +488,9 @@ void force_update_tree(void)
         PRINT_STATUS(" ..Tree has been updated dynamically");
     }
     mode_b_tree_note_bound_change();
+    if(gpu_gravity_tree_slabs_are_raw_ipc() && mode_b_host_tree_view_if_ready() == nullptr && !gizmo_controlled_stop_local_reason()) {
+        mode_b_host_tree_ensure_for_host_fallback();
+    }
     gpu_force_update_diag(on_gpu, !wave65a && on_gpu, device_candidate && host_lazy && n_kicks > 0, n_kicks == 0);
 }
 
@@ -473,6 +522,10 @@ static inline int force_soa_raise_vmax(int no, MyFloat vmax_aos)   /* returns th
        walk precisely when capacity < that sum), and writing past it corrupts the
        neighbouring SoA arrays -- which surfaces as the LET walk resolving
        structure the import does not carry, nowhere near this line. */
+    if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+        gpu_tree_soa_raise_vmax_dev(no, vmax_aos);
+        return gpu_gravity_tree_mirror_slot(no);
+    }
     const int k = gpu_gravity_tree_mirror_slot(no);
     if(k < 0) {return -1;}
     const MyGravFloat v = (MyGravFloat) vmax_aos;
@@ -485,6 +538,7 @@ static inline int force_soa_raise_vmax(int no, MyFloat vmax_aos)   /* returns th
  * certified current, whose mirror no later repair would revisit. */
 static inline void force_soa_raise_len(int no, MyFloat len_aos)
 {
+    if(gpu_gravity_tree_slabs_are_raw_ipc()) {gpu_tree_soa_raise_len_dev(no, len_aos); return;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !soa->len) {return;}
     const int k = gpu_gravity_tree_mirror_slot(no);
@@ -497,6 +551,7 @@ static inline void force_soa_raise_len(int no, MyFloat len_aos)
  * impulse to read, and the node's kick time was not stamped. */
 static inline void force_soa_mark_kick(int no, MyFloat vmax_aos)
 {
+    if(gpu_gravity_tree_slabs_are_raw_ipc()) {gpu_tree_soa_mark_kick_dev(no, vmax_aos); return;}
     const int k = force_soa_raise_vmax(no, vmax_aos);
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(k < 0 || !soa->bitflags) {return;}
@@ -1051,23 +1106,41 @@ void gravity_note_inserted_motion_bound(int i)
         gpu_top_bounds_drain_async();
         struct gpu_gravity_tree_soa_t *tree = gpu_gravity_tree_soa();
         if(tree && tree->vmax && tree->father && tree->bitflags) {
-            gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
             pending_topnodes_ensure();
             const MyGravFloat v = (MyGravFloat) particle_motion_speed_bound(i, P, CellP);
-            const int base = All.TreeNodeIndexBase;
-            int raised = 0;
-            for(int no = Father[i]; no >= base && no - base < Numnodestree; ) {
-                const int slot = no - base;
-                if(tree->vmax[slot] < v) {
-                    tree->vmax[slot] = v;
-                    mode_b_host_tree_sync_node(no);
-                    raised = 1;
+            if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+                struct GpuTreeChainNode chain[128];
+                int nch = 0;
+                if(gpu_tree_walk_chain_read_dev(Father[i], chain, 128, &nch) == 0) {
+                    int raised = 0;
+                    for(int c = 0; c < nch; ++c) {
+                        if(chain[c].vmax < v) {
+                            gpu_tree_soa_raise_vmax_dev(chain[c].no, (MyFloat) v);
+                            mode_b_host_tree_sync_node(chain[c].no);
+                            raised = 1;
+                        }
+                        if(chain[c].bitflags & (1u << BITFLAG_TOPLEVEL)) {list_pending_topnode(chain[c].no);}
+                    }
+                    if(raised) {mode_b_tree_note_bound_change();}
+                    return;
                 }
-                if(tree->bitflags[slot] & (1u << BITFLAG_TOPLEVEL)) {list_pending_topnode(no);}
-                no = tree->father[slot];
+            } else {
+                gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
+                const int base = All.TreeNodeIndexBase;
+                int raised = 0;
+                for(int no = Father[i]; no >= base && no - base < Numnodestree; ) {
+                    const int slot = no - base;
+                    if(tree->vmax[slot] < v) {
+                        tree->vmax[slot] = v;
+                        mode_b_host_tree_sync_node(no);
+                        raised = 1;
+                    }
+                    if(tree->bitflags[slot] & (1u << BITFLAG_TOPLEVEL)) {list_pending_topnode(no);}
+                    no = tree->father[slot];
+                }
+                if(raised) {mode_b_tree_note_bound_change();}
+                return;
             }
-            if(raised) {mode_b_tree_note_bound_change();}
-            return;
         }
     }
     if(!gpu_gravity_tree_ensure_host_aos("gravity_note_inserted_motion_bound")) {return;}
@@ -1119,6 +1192,27 @@ void gravity_note_retyped(int i)
 #endif
     if(gpu_gravity_tree_mirror_canonical()) {
         gpu_top_bounds_drain_async();
+        if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+            struct GpuTreeChainNode chain[128];
+            int nch = 0;
+            if(gpu_tree_walk_chain_read_dev(Father[i], chain, 128, &nch) != 0) {
+                mode_b_host_tree_invalidate(false);
+                endrun(90009021);
+                return;
+            }
+            bool top_leaf_listed = false;
+            for(int c = 0; c < nch; ++c) {
+                if(chain[c].hmax_per_type[type] < rad || (scalar_eligible && chain[c].hmax < (MyGravFloat) scalar_rad)) {
+                    gpu_tree_soa_raise_hmax_typed_dev(chain[c].no, type, rad, scalar_eligible, scalar_rad);
+                    mode_b_host_tree_sync_node(chain[c].no);
+                }
+                if(!top_leaf_listed && (chain[c].bitflags & (1u << BITFLAG_TOPLEVEL))) {
+                    list_pending_placed_topnode(chain[c].no);
+                    top_leaf_listed = true;
+                }
+            }
+            return;
+        }
         gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
         auto &tree = *gpu_gravity_tree_soa();
         const int base = All.TreeNodeIndexBase;
@@ -1145,16 +1239,21 @@ void gravity_note_retyped(int i)
     for(int no = Father[i]; no >= 0; no = Nodes[no].u.d.father)
     {
         int node_changed = 0;
-        if(Extnodes[no].hmax_per_type[type] < rad) {
-            Extnodes[no].hmax_per_type[type] = rad;
-            struct gpu_gravity_tree_soa_t *soa_h = gpu_gravity_tree_soa();
-            const int kh = gpu_gravity_tree_mirror_slot(no);
-            if(soa_h && soa_h->hmax_per_type && kh >= 0 && kh < soa_h->hmax_per_type_cap) {
-                soa_h->hmax_per_type[(size_t)kh * 6ULL + (size_t)type] = rad;
+        const bool typed_up = (Extnodes[no].hmax_per_type[type] < rad);
+        const bool scalar_up = (scalar_eligible && Extnodes[no].hmax < scalar_rad);
+        if(typed_up) {Extnodes[no].hmax_per_type[type] = rad; node_changed = 1;}
+        if(scalar_up) {Extnodes[no].hmax = scalar_rad; node_changed = 1;}
+        if(typed_up || scalar_up) {
+            if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+                gpu_tree_soa_raise_hmax_typed_dev(no, type, rad, scalar_up ? 1 : 0, scalar_rad);
+            } else if(typed_up) {
+                struct gpu_gravity_tree_soa_t *soa_h = gpu_gravity_tree_soa();
+                const int kh = gpu_gravity_tree_mirror_slot(no);
+                if(soa_h && soa_h->hmax_per_type && kh >= 0 && kh < soa_h->hmax_per_type_cap) {
+                    soa_h->hmax_per_type[(size_t)kh * 6ULL + (size_t)type] = rad;
+                }
             }
-            node_changed = 1;
         }
-        if(scalar_eligible && Extnodes[no].hmax < scalar_rad) {Extnodes[no].hmax = scalar_rad; node_changed = 1;}
         if(node_changed) {mode_b_host_tree_sync_node(no); any_changed = 1;}
         if(!top_leaf_listed && (Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)))
         {
@@ -1171,6 +1270,47 @@ void gravity_note_set_positions(const int *idx, int n)
     const bool mirror = gpu_gravity_tree_mirror_canonical();
     if(mirror) {
         gpu_top_bounds_drain_async();
+        if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+            const int base = All.TreeNodeIndexBase;
+            int any_changed = 0;
+            for(int k = 0; k < n; k++) {
+                const int i = idx[k];
+                if(i < 0 || i >= All.TreeParticleSlots) {continue;}
+                struct GpuTreeChainNode chain[128];
+                int nch = 0;
+                if(gpu_tree_walk_chain_read_dev(Father[i], chain, 128, &nch) != 0) {
+                    mode_b_host_tree_invalidate(false);
+                    endrun(90009022);
+                    return;
+                }
+                int top_leaf_listed = 0;
+                for(int c = 0; c < nch; ++c) {
+                    const int no = chain[c].no;
+                    const int slot = no - base;
+                    const unsigned flags = chain[c].bitflags;
+                    if(!top_leaf_listed && (flags & (1u << BITFLAG_TOPLEVEL))) {
+                        top_leaf_listed = 1;
+                        list_pending_placed_topnode(no);
+                    }
+                    const double need = node_length_to_hold(chain[c].center, i);
+                    if(chain[c].len < need) {
+                        const MyFloat new_len = (MyFloat) (need * (1. + 1.e-6));
+                        gpu_tree_soa_raise_len_dev(no, new_len);
+                        mode_b_host_tree_sync_node(no);
+                        any_changed = 1;
+                        if(flags & (1u << BITFLAG_TOPLEVEL)) {
+                            pending_topnodes_ensure();
+                            list_pending_topnode(no);
+                            if(g_pending_topnode_cover && slot < g_pending_topnode_cap && g_pending_topnode_cover[slot] < new_len) {
+                                g_pending_topnode_cover[slot] = new_len;
+                            }
+                        }
+                    }
+                }
+            }
+            if(any_changed) {mode_b_tree_note_bound_change();}
+            return;
+        }
         gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
     }
     if(!mirror && !gpu_gravity_tree_ensure_host_aos("gravity_note_set_positions")) {return;}
@@ -1478,10 +1618,14 @@ void gravity_flush_pending_motion_bounds(void)
                     {
                         if(Extnodes[no].hmax_per_type[b] < all[r].hmax_per_type[b]) {
                             Extnodes[no].hmax_per_type[b] = all[r].hmax_per_type[b];
-                            struct gpu_gravity_tree_soa_t *soa_h = gpu_gravity_tree_soa();
-                            const int kh = gpu_gravity_tree_mirror_slot(no);
-                            if(soa_h && soa_h->hmax_per_type && kh >= 0 && kh < soa_h->hmax_per_type_cap) {
-                                soa_h->hmax_per_type[(size_t)kh * 6ULL + (size_t)b] = all[r].hmax_per_type[b];
+                            if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+                                gpu_tree_soa_raise_hmax_typed_dev(no, b, all[r].hmax_per_type[b], 1, Extnodes[no].hmax);
+                            } else {
+                                struct gpu_gravity_tree_soa_t *soa_h = gpu_gravity_tree_soa();
+                                const int kh = gpu_gravity_tree_mirror_slot(no);
+                                if(soa_h && soa_h->hmax_per_type && kh >= 0 && kh < soa_h->hmax_per_type_cap) {
+                                    soa_h->hmax_per_type[(size_t)kh * 6ULL + (size_t)b] = all[r].hmax_per_type[b];
+                                }
                             }
                             raised_hmax = 1;
                         }
@@ -2409,6 +2553,9 @@ bool force_update_hmax(bool absorb_pre_stop)
 
   mode_b_tree_note_bound_change();
   force_bump_hmax_refresh_generation();   /* ancestor boxes re-drifted + per-type bands re-seeded */
+  if(gpu_gravity_tree_slabs_are_raw_ipc() && mode_b_host_tree_view_if_ready() == nullptr && !gizmo_controlled_stop_local_reason()) {
+      mode_b_host_tree_ensure_for_host_fallback();
+  }
   cpu_charge(CPU_TREEHMAXUPDATE, measure_time());
   /* Return true iff the negative-sentinel Allgather already served as the stop poll: valid only
    * when totDomainNumChanged == 0 because nothing after the Allgather can raise a stop on that path. */

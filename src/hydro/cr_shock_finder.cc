@@ -23,6 +23,7 @@
 #include "../mesh/mode_b_local_walker.h"
 #include "../mesh/mode_b_p2p_transport.h"
 #include "../mesh/ghost_exchange_spec.h"
+#include "../gravity/gpu_gravity_tree.h"
 #include "cr_shock_finder.h"
 
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && ((CRFLUID_INJECTION_AT_SHOCKS) == 2)
@@ -340,7 +341,10 @@ static bool shock_route_exchange(const std::vector<std::vector<OwnerQuery>> &out
         transport.receive_group(peers, receives.data(), sizeof(OwnerQuery));
         const bool skip_group = local_error || gizmo_controlled_stop_local_reason();
         int group_error = 0;
-        if(!skip_group && next > 0) {mode_b_host_tree_ensure_for_host_fallback_if_worth((long)next);}
+        if(!skip_group && next > 0) {
+            if(gpu_gravity_tree_slabs_are_raw_ipc()) {mode_b_host_tree_ensure_for_host_fallback();}
+            else {mode_b_host_tree_ensure_for_host_fallback_if_worth((long)next);}
+        }
 #ifdef _OPENMP
 #pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, next)) reduction(|:group_error)
 #endif

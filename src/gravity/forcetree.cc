@@ -772,6 +772,9 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     host_walk_shadow_invalidate();
     source_reach_map_invalidate();
     source_reach_map_build(pseudo_ok);
+    if(gpu_gravity_tree_slabs_are_raw_ipc() && !gizmo_controlled_stop_local_reason()) {
+        mode_b_host_tree_ensure_for_host_fallback();
+    }
     TimeOfLastTreeConstruction = All.Time;
     g_gpu_publication_ti = All.Ti_Current;
     g_gpu_publication_generation = g_force_treebuild_generation;
@@ -1389,6 +1392,9 @@ let_build_attempt:
         g_gpu_publication_generation = g_force_treebuild_generation;
         g_gpu_publication_membership_valid = true;
         (void) gpu_topology_snapshot_nominal_lens(npart, Numnodestree, g_force_treebuild_generation);
+    }
+    if(gpu_gravity_tree_slabs_are_raw_ipc() && !gizmo_controlled_stop_local_reason()) {
+        mode_b_host_tree_ensure_for_host_fallback();
     }
     static double tree_phase_cum[4] = {0, 0, 0, 0};
     tree_phase_cum[0] += host_topo_s;
@@ -2892,10 +2898,14 @@ void force_treeupdate_pseudos(int no)
     Extnodes[no].hmax = hmax;
     for(int t = 0; t < 6; t++) Extnodes[no].hmax_per_type[t] = hmax_per_type[t];
     {
-        struct gpu_gravity_tree_soa_t *soa_h = gpu_gravity_tree_soa();
-        const int kh = gpu_gravity_tree_mirror_slot(no);
-        if(soa_h && soa_h->hmax_per_type && kh >= 0 && kh < soa_h->hmax_per_type_cap) {
-            for(int t = 0; t < 6; t++) {soa_h->hmax_per_type[(size_t)kh * 6ULL + (size_t)t] = hmax_per_type[t];}
+        if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+            for(int t = 0; t < 6; t++) {gpu_tree_soa_raise_hmax_typed_dev(no, t, hmax_per_type[t], t == 0 ? 1 : 0, hmax);}
+        } else {
+            struct gpu_gravity_tree_soa_t *soa_h = gpu_gravity_tree_soa();
+            const int kh = gpu_gravity_tree_mirror_slot(no);
+            if(soa_h && soa_h->hmax_per_type && kh >= 0 && kh < soa_h->hmax_per_type_cap) {
+                for(int t = 0; t < 6; t++) {soa_h->hmax_per_type[(size_t)kh * 6ULL + (size_t)t] = hmax_per_type[t];}
+            }
         }
     }
     Extnodes[no].vmax = vmax;
@@ -3040,6 +3050,32 @@ void force_tree_note_type_presence(int particle)
     }
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+        if(mirror_only) {
+            if(!soa || !soa->bitflags || gpu_gravity_tree_mirror_slot(no) < 0) {TypePresenceMaskTrusted = 0; return;}
+            gpu_tree_note_type_presence_dev(no, bit);
+            if(mode_b_host_tree_view_if_ready() != nullptr) {
+                struct GpuTreeChainNode chain[128];
+                int nch = 0;
+                if(gpu_tree_walk_chain_read_dev(no, chain, 128, &nch) == 0) {
+                    for(int c = 0; c < nch; ++c) {mode_b_host_tree_sync_node(chain[c].no);}
+                } else {
+                    mode_b_host_tree_invalidate(false);
+                }
+            }
+            return;
+        }
+        /* Host AoS canonical: update Nodes[] on host and update device SoA in one kernel. */
+        if(soa && soa->bitflags && gpu_gravity_tree_mirror_slot(no) >= 0) {
+            gpu_tree_note_type_presence_dev(no, bit);
+        }
+        while(no >= 0) {
+            if(!(Nodes[no].u.d.bitflags & bit)) {Nodes[no].u.d.bitflags |= bit;}
+            mode_b_host_tree_sync_node(no);
+            no = Nodes[no].u.d.father;
+        }
+        return;
+    }
 
     while(no >= 0)
     {
@@ -3126,6 +3162,7 @@ void force_add_element_to_tree(int iparent, int ichild)
     Nextnode[iparent] = ichild; // insert new particle into linked list
     Nextnode[ichild] = no; // order correctly
     Father[ichild] = father; // set parent node to be the same
+    let_note_particle_slot_rearranged(ichild, father);
     /* The child's speed bound goes up its whole chain, to the top-level node other ranks route by; the
      * parent's node alone would let it outrun every ancestor box until its first kick or the next build. */
     gravity_note_inserted_motion_bound(ichild);
@@ -3138,20 +3175,29 @@ void force_add_element_to_tree(int iparent, int ichild)
     const double htmp = force_hmax_per_type_particle_radius(iparent);
     if(mirror_only)
     {
-        gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
-        const MyFloat cur_hmax = (MyFloat) soa->hmax[k_soa];
-        const MyFloat new_hmax = DMAX(cur_hmax, parent_hmax);
-        soa->hmax[k_soa] = (MyGravFloat) new_hmax;
-        if(ptype >= 0 && ptype < 6)
-        {
-            MyFloat &hpt = soa->hmax_per_type[(size_t)k_soa * 6ULL + (size_t)ptype];
-            if(htmp > hpt) {hpt = (MyFloat) htmp;}
+        MyFloat new_hmax = parent_hmax;
+        if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+            (void) gpu_tree_raise_node_hmax_dev(father, parent_hmax, ptype, (MyFloat) htmp, &new_hmax);
+        } else {
+            gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
+            const MyFloat cur_hmax = (MyFloat) soa->hmax[k_soa];
+            new_hmax = DMAX(cur_hmax, parent_hmax);
+            soa->hmax[k_soa] = (MyGravFloat) new_hmax;
+            if(ptype >= 0 && ptype < 6)
+            {
+                MyFloat &hpt = soa->hmax_per_type[(size_t)k_soa * 6ULL + (size_t)ptype];
+                if(htmp > hpt) {hpt = (MyFloat) htmp;}
+            }
         }
         /* Invalidate the host gravity shadow BEFORE mode_b_host_tree_on_insert so its
          * internal grav_host_tree_sync_node(father) becomes a no-op instead of reading
          * stale host AoS Nodes[]/Extnodes[] while the mirror is canonical. */
         grav_host_tree_invalidate();
         mode_b_host_tree_on_insert(iparent, ichild, no, father, ptype, htmp, (double) new_hmax);
+        if(gpu_gravity_tree_slabs_are_raw_ipc() && mode_b_host_tree_view_if_ready() == nullptr
+           && !gizmo_controlled_stop_local_reason()) {
+            mode_b_host_tree_ensure_for_host_fallback();
+        }
     }
     else
     {
@@ -3163,22 +3209,17 @@ void force_add_element_to_tree(int iparent, int ichild)
             Extnodes[father].hmax_per_type[ptype] = (MyFloat) htmp;
         }
         mode_b_host_tree_on_insert(iparent, ichild, no, father, ptype, htmp, (double) new_hmax);
-        /* Keep SoA walk-mirror coherent with the AoS Extnodes
-         * change above.  hmax is read by the walk's opening criteria (vmax was
-         * mirrored by the chain raise above).  Indexing matches the local-or-foreign convention from gpu_force_drift_nodes:
-         * SoA slot k = father - All.TreeNodeIndexBase for both local nodes (k < MaxNodes) and
-         * foreign nodes (MaxNodes <= k < MaxNodes + AllocatedForeignNodes) -- bounded by the mirror
-         * that exists, not by the index range it sits in. */
+        /* Keep SoA walk-mirror coherent with the AoS Extnodes change above. */
         if(soa && k_soa >= 0) {
-            if(soa->hmax) {soa->hmax[k_soa] = (MyGravFloat) new_hmax;}
-            if(soa->hmax_per_type && k_soa < soa->hmax_per_type_cap) {
-                for(int t = 0; t < 6; t++) {soa->hmax_per_type[(size_t)k_soa * 6ULL + (size_t)t] = Extnodes[father].hmax_per_type[t];}
+            if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+                (void) gpu_tree_raise_node_hmax_dev(father, new_hmax, ptype,
+                    (ptype >= 0 && ptype < 6) ? Extnodes[father].hmax_per_type[ptype] : (MyFloat) 0, NULL);
+            } else {
+                if(soa->hmax) {soa->hmax[k_soa] = (MyGravFloat) new_hmax;}
+                if(soa->hmax_per_type && k_soa < soa->hmax_per_type_cap) {
+                    for(int t = 0; t < 6; t++) {soa->hmax_per_type[(size_t)k_soa * 6ULL + (size_t)t] = Extnodes[father].hmax_per_type[t];}
+                }
             }
-            /* ⛔ node_ti is deliberately NOT written here. It must pair with the
-               LENGTH it describes, and this site does not write soa->len: stamping a
-               newer time onto an older length makes the walk widen by too little --
-               silent under-inclusion. A fresher vmax is safe (running max, so it can
-               only over-widen); a fresher time is not. */
         }
     }
 
@@ -7166,6 +7207,9 @@ void force_refresh_node_moments(void)
         }
         source_reach_map_build(pseudo_ok);   /* collective: members' radii and types may have changed (the lifetime margin
                                                      is the last build's, counted from now: its validity test keeps it exact) */
+        if(gpu_gravity_tree_slabs_are_raw_ipc() && !gizmo_controlled_stop_local_reason()) {
+            mode_b_host_tree_ensure_for_host_fallback();
+        }
         PRINT_STATUS(" ..tree node moments refreshed (GPU).");
         return;
     }

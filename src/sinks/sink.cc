@@ -1001,7 +1001,7 @@ void sink_final_operations(void)
             P[n].B += SinkTempInfo[i].accreted_B;
 #endif
             P[n].Mass += SinkTempInfo[i].accreted_Mass; if(P[n].Type==0) {CellP[n].Mass = P[n].Mass;}
-            if(SinkTempInfo[i].accreted_Mass != 0) {let_note_particle_slot_dirty_from_father(n);}
+            if(SinkTempInfo[i].accreted_Mass != 0) {let_note_particle_chain_dirty_from_father(n);}
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
             P[n].Sink_AccretionDeficit += SinkTempInfo[i].Sink_AccretionDeficit;
 #endif
@@ -1039,6 +1039,7 @@ void sink_final_operations(void)
         if(All.SinkRadiativeEfficiency > 0 && All.SinkRadiativeEfficiency < 1 && P[n].ProtoStellarStage != 7) {radiation_loss = 0;} // negligible radiation loss term unless the object is actually a compact relic
 #endif
         P[n].dp -= P[n].Vel * radiation_loss; P[n].Mass -= radiation_loss; P[n].Sink_Mass -= radiation_loss; if(P[n].Type==0) {CellP[n].Mass = P[n].Mass;}
+        if(radiation_loss != 0) {let_note_particle_chain_dirty_from_father(n);}
         host_walk_shadow_update_particle(n);
 
 
@@ -1107,6 +1108,7 @@ void sink_final_operations(void)
                 P[n].Sink_Mass = DMAX(0, m_relic); // zero out mass if nothing is left-over
             }
             if(P[n].Sink_Mass <= m_relic) {
+                let_note_particle_chain_dirty_from_father(n);
                 TreeMomentsStaleFlag = 1; /* sink mass changed: refresh moments, tree structure maintained by MAINTAIN_TREE_IN_REARRANGE */
                 Max_Unspawned_MassUnits_fromSink = DMAX(2, Max_Unspawned_MassUnits_fromSink); // a high enough number to ensure that we do spawn winds
             }

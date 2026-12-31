@@ -471,7 +471,7 @@ static void apply_fn(void *vctx, const void *in_delta)
     if(P[idx].Type == 0 && old_mass > 0 && P[idx].Mass <= 0) {
         ghost_exchange_gas_eligibility_changed("sink_swk_apply_fn");
     }
-    if(d->dMass != 0) {let_note_particle_slot_dirty_from_father(idx);}
+    if(d->dMass != 0) {let_note_particle_chain_dirty_from_father(idx);}
     for(int k = 0; k < 3; k++) {
         P[idx].Vel[k] += d->dVel[k];
         P[idx].dp[k]  += d->ddp[k];

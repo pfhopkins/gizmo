@@ -170,8 +170,93 @@ double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
 /* a star pair can merge only inside this many of the larger of their two softenings (evaluate_starstar_merger_for_starcluster_particle_pair) */
 #define STARCLUSTER_MERGER_MAX_SEPARATION_IN_SOFTENINGS 1.
 #endif
+static std::vector<std::pair<int, int>> g_ms_last_splits;
+static std::vector<int> g_ms_last_merge_survivors;
+static int g_ms_last_merged_count = 0;
+static int g_ms_last_split_count = 0;
+static int g_ms_last_failed_splits = 0;
+static int g_ms_last_overflow = 0;
+
+int merge_split_last_zc_eligible(int max_ops)
+{
+    if(g_ms_last_overflow || g_ms_last_failed_splits > 0) {return 0;}
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    if(g_ms_last_merged_count > 0) {return 0;}
+#endif
+#ifdef CHIMES
+    if(g_ms_last_merged_count > 0 || g_ms_last_split_count > 0) {return 0;}
+#endif
+    if(g_ms_last_merged_count + g_ms_last_split_count > max_ops) {return 0;}
+    if(!g_ms_last_splits.empty() || !g_ms_last_merge_survivors.empty()) {
+        if(!Father || !force_tree_is_allocated()) {return 0;}
+        const int tbase = All.TreeNodeIndexBase;
+        for(const auto &sp : g_ms_last_splits) {
+            const int pi = sp.first, dj = sp.second;
+            if(pi < 0 || pi >= All.TreeParticleSlots || dj < 0 || dj >= All.TreeParticleSlots) {return 0;}
+            const int pf = Father[pi];
+            if(pf < tbase || pf >= tbase + MaxNodes) {return 0;}
+        }
+        for(int jm : g_ms_last_merge_survivors) {
+            if(jm < 0 || jm >= All.TreeParticleSlots) {return 0;}
+            const int jf = Father[jm];
+            if(jf < tbase || jf >= tbase + MaxNodes) {return 0;}
+        }
+    }
+    return 1;
+}
+
+int merge_split_insert_splits_into_tree(std::vector<int> *split_parents_out,
+                                        std::vector<int> *split_daughters_out,
+                                        std::vector<int> *split_parent_nodes_out,
+                                        std::vector<int> *dirty_parents_out)
+{
+    if(!Father || !Nextnode || !force_tree_is_allocated()) {
+        return (g_ms_last_splits.empty() && g_ms_last_merge_survivors.empty()) ? 1 : 0;
+    }
+    const int tbase = All.TreeNodeIndexBase;
+    try {
+        for(int jm : g_ms_last_merge_survivors) {
+            if(jm >= 0 && jm < All.TreeParticleSlots) {
+                const int jf = Father[jm];
+                if(jf < tbase || jf >= tbase + MaxNodes) {return 0;}
+                if(dirty_parents_out) {dirty_parents_out->push_back(jf);}
+            }
+        }
+        if(!g_ms_last_splits.empty()) {
+            /* Link split daughters directly into Nextnode[]/Father[] with zero per-split
+             * device launches: domain_light immediately runs either force_tree_try_refit_device()
+             * (which recomputes all len/moments/hmax_per_type on GPU) or full force_treebuild(). */
+            gpu_tree_note_nextnode_mutation();
+            for(const auto &sp : g_ms_last_splits) {
+                const int pi = sp.first, dj = sp.second;
+                if(pi < 0 || pi >= All.TreeParticleSlots || dj < 0 || dj >= All.TreeParticleSlots) {return 0;}
+                const int pf = Father[pi];
+                if(pf < tbase || pf >= tbase + MaxNodes) {return 0;}
+                if(split_parents_out) {split_parents_out->push_back(pi);}
+                if(split_daughters_out) {split_daughters_out->push_back(dj);}
+                if(split_parent_nodes_out) {split_parent_nodes_out->push_back(pf);}
+                if(dirty_parents_out) {dirty_parents_out->push_back(pf);}
+                const int old_next = Nextnode[pi];
+                Nextnode[pi] = dj;
+                Nextnode[dj] = old_next;
+                Father[dj] = pf;
+                let_note_particle_slot_rearranged(dj, pf);
+            }
+        }
+    } catch(const std::bad_alloc &) {
+        return 0;
+    }
+    return 1;
+}
+
 void merge_and_split_particles(void)
 {
+    g_ms_last_splits.clear();
+    g_ms_last_merge_survivors.clear();
+    g_ms_last_merged_count = 0;
+    g_ms_last_split_count = 0;
+    g_ms_last_failed_splits = 0;
+    g_ms_last_overflow = 0;
     if(ghost_require_no_live_pool_for_layout_change("merge_and_split_particles")) {return;}
     struct flags_merg_split {
         int flag = 0; // 0 for nothing, -1 for clipping, 1 for merging, 2 for splitting, and 3 marked as merged
@@ -788,13 +873,35 @@ void merge_and_split_particles(void)
             /* Even a rejected merge can normalize a nonpositive mass to zero. */
             note_shadow_change(i);
             note_shadow_change(j_merge);
-            if(did_merge == 1) {n_particles_merged++;}
+            if(did_merge == 1) {
+                n_particles_merged++;
+                if(!g_ms_last_overflow) {
+                    if(g_ms_last_merge_survivors.size() < 8192) {
+                        try {g_ms_last_merge_survivors.push_back(j_merge);}
+                        catch(const std::bad_alloc &) {g_ms_last_overflow = 1;}
+                    } else {g_ms_last_overflow = 1;}
+                }
+            }
         }
         if (fi.flag == 2) {
+            const int daughter_j = NumPart + n_particles_split;
             int did_split = split_particle_i(i, n_particles_split, ms_split_nearest_distance[aa_apply]);
-            if(did_split == 1) {note_shadow_change(i); n_particles_split++; if(P[i].Type==0) {n_particles_gas_split++;}} else {failed_splits++;}
+            if(did_split == 1) {
+                note_shadow_change(i);
+                if(!g_ms_last_overflow) {
+                    if(g_ms_last_splits.size() < 8192) {
+                        try {g_ms_last_splits.emplace_back(i, daughter_j);}
+                        catch(const std::bad_alloc &) {g_ms_last_overflow = 1;}
+                    } else {g_ms_last_overflow = 1;}
+                }
+                n_particles_split++;
+                if(P[i].Type==0) {n_particles_gas_split++;}
+            } else {failed_splits++;}
         }
     }
+    g_ms_last_merged_count = n_particles_merged;
+    g_ms_last_split_count = n_particles_split;
+    g_ms_last_failed_splits = failed_splits;
     if(n_particles_merged > 0 || n_particles_split > 0) {ghost_s2_invalidate("merge_split");}
     if(failed_splits) {printf ("On Task=%d with NumPart=%d we tried and failed to split %d elements, after running out of space (REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPart=%d, REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPartGas=%d ).\n We did split %d total (%d gas) elements. Try using more nodes, or raising PartAllocFac, or changing the split conditions to avoid this.\n", ThisTask, NumPart, failed_splits, (int)(REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPart), (int)(REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPartGas), n_particles_split, n_particles_gas_split); fflush(stdout);}
 
@@ -1934,17 +2041,104 @@ struct TreeRearrangeBatch {
         int val;
     };
 
-    static constexpr size_t AUTO_FLUSH_SLOTS = 512;
+    static constexpr size_t AUTO_FLUSH_SLOTS = 2048;
     int part_scan_end;
     bool failed;
+    bool zc_overflow;
+    ZcRearrangeSummary *zc_track;
+    std::unordered_map<int, int> cur_to_orig;
+    std::unordered_set<int> removed_orig;
     std::vector<SlotEntry> slots;
 
-    explicit TreeRearrangeBatch(int numpart_bound)
-        : failed(false)
+    explicit TreeRearrangeBatch(int numpart_bound, ZcRearrangeSummary *zc_out = nullptr)
+        : failed(false), zc_overflow(false), zc_track(zc_out)
     {
         int cap = All.TreeParticleSlots;
         if(numpart_bound < 0) {numpart_bound = 0;}
         part_scan_end = (numpart_bound < cap) ? numpart_bound : cap;
+    }
+
+    void zc_note_parent(int fno)
+    {
+        if(!zc_track || zc_overflow) {return;}
+        if(fno < All.TreeNodeIndexBase || fno >= All.TreeNodeIndexBase + MaxNodes) {return;}
+        if(zc_track->dirty_parents.size() >= 16384) {zc_overflow = true; return;}
+        try {zc_track->dirty_parents.push_back(fno);}
+        catch(const std::bad_alloc &) {zc_overflow = true;}
+    }
+
+    void export_zc_summary()
+    {
+        if(!zc_track) {return;}
+        if(failed || zc_overflow) {zc_track->ok = 0; return;}
+        try {
+            const int n0 = zc_track->pre_ms_npart;
+            std::vector<std::pair<int, int>> pairs;
+            pairs.reserve(cur_to_orig.size() + removed_orig.size());
+            for(const auto &kv : cur_to_orig) {
+                const int cur = kv.first, orig = kv.second;
+                if(orig >= 0 && orig < n0 && cur != orig) {pairs.emplace_back(orig, cur);}
+            }
+            for(int orig : removed_orig) {
+                if(orig >= 0 && orig < n0) {pairs.emplace_back(orig, -1);}
+            }
+            std::sort(pairs.begin(), pairs.end(),
+                      [](const std::pair<int, int> &x, const std::pair<int, int> &y) {return x.first < y.first;});
+            zc_track->orig_keys.clear();
+            zc_track->final_vals.clear();
+            zc_track->orig_keys.reserve(pairs.size());
+            zc_track->final_vals.reserve(pairs.size());
+            for(const auto &pr : pairs) {
+                zc_track->orig_keys.push_back(pr.first);
+                zc_track->final_vals.push_back(pr.second);
+            }
+            if(zc_track->split_parents.size() != zc_track->split_daughters.size()) {
+                zc_track->ok = 0;
+                return;
+            }
+            if(!zc_track->split_parents.empty()) {
+                std::unordered_map<int, int> orig_to_cur;
+                orig_to_cur.reserve(cur_to_orig.size());
+                for(const auto &kv : cur_to_orig) {orig_to_cur[kv.second] = kv.first;}
+                std::vector<std::pair<int, int>> sp_pairs;
+                sp_pairs.reserve(zc_track->split_parents.size());
+                for(size_t s = 0; s < zc_track->split_parents.size(); ++s) {
+                    const int orig_p = zc_track->split_parents[s];
+                    const int orig_d = zc_track->split_daughters[s];
+                    if(removed_orig.count(orig_p) || removed_orig.count(orig_d)) {
+                        zc_track->ok = 0;
+                        return;
+                    }
+                    auto itd = orig_to_cur.find(orig_d);
+                    const int final_d = (itd != orig_to_cur.end()) ? itd->second : orig_d;
+                    if(final_d < 0) {zc_track->ok = 0; return;}
+                    sp_pairs.emplace_back(orig_p, final_d);
+                }
+                std::sort(sp_pairs.begin(), sp_pairs.end(),
+                          [](const std::pair<int, int> &x, const std::pair<int, int> &y) {return x.first < y.first;});
+                zc_track->split_parents.clear();
+                zc_track->split_daughters.clear();
+                for(size_t s = 0; s < sp_pairs.size(); ++s) {
+                    if(s > 0 && sp_pairs[s].first == sp_pairs[s - 1].first) {
+                        zc_track->ok = 0;
+                        return;
+                    }
+                    zc_track->split_parents.push_back(sp_pairs[s].first);
+                    zc_track->split_daughters.push_back(sp_pairs[s].second);
+                }
+            }
+            std::sort(zc_track->split_parent_nodes.begin(), zc_track->split_parent_nodes.end());
+            zc_track->split_parent_nodes.erase(
+                std::unique(zc_track->split_parent_nodes.begin(), zc_track->split_parent_nodes.end()),
+                zc_track->split_parent_nodes.end());
+            std::sort(zc_track->dirty_parents.begin(), zc_track->dirty_parents.end());
+            zc_track->dirty_parents.erase(
+                std::unique(zc_track->dirty_parents.begin(), zc_track->dirty_parents.end()),
+                zc_track->dirty_parents.end());
+            zc_track->ok = 1;
+        } catch(const std::bad_alloc &) {
+            zc_track->ok = 0;
+        }
     }
 
     int find_slot(int s) const
@@ -1987,8 +2181,23 @@ struct TreeRearrangeBatch {
         if(Father) {
             let_note_particle_slot_rearranged(a, Father[a]);
             let_note_particle_slot_rearranged(b, Father[b]);
+            zc_note_parent(Father[a]);
+            zc_note_parent(Father[b]);
         } else {
             let_note_particle_slots_rearranged();
+            if(zc_track) {zc_overflow = true;}
+        }
+        if(zc_track && !zc_overflow) {
+            try {
+                auto ita = cur_to_orig.find(a);
+                auto itb = cur_to_orig.find(b);
+                const int oa = (ita != cur_to_orig.end()) ? ita->second : a;
+                const int ob = (itb != cur_to_orig.end()) ? itb->second : b;
+                cur_to_orig[a] = ob;
+                cur_to_orig[b] = oa;
+            } catch(const std::bad_alloc &) {
+                zc_overflow = true;
+            }
         }
         const int ia = ensure_slot(a);
         const int ib = ensure_slot(b);
@@ -2018,6 +2227,18 @@ struct TreeRearrangeBatch {
             if(failed) {return;}
         }
         source_reach_map_clear_slot(r);
+        if(Father) {zc_note_parent(Father[r]);}
+        else if(zc_track) {zc_overflow = true;}
+        if(zc_track && !zc_overflow) {
+            try {
+                auto itr = cur_to_orig.find(r);
+                const int orig_r = (itr != cur_to_orig.end()) ? itr->second : r;
+                removed_orig.insert(orig_r);
+                if(itr != cur_to_orig.end()) {cur_to_orig.erase(itr);}
+            } catch(const std::bad_alloc &) {
+                zc_overflow = true;
+            }
+        }
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         /* MFV continuously exchanges mass across all gas cells via dMass; stay fail-closed globally. */
         let_note_particle_slots_rearranged();
@@ -2295,17 +2516,21 @@ void remove_particle_from_treewalk(int i){
     (when it is called in standard sequence) do its job and 'clean up' the particle
  */
 void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_appended_at_tail,
-                                 bool prefer_host, int *changed_out)
+                                 bool prefer_host, int *changed_out,
+                                 struct ZcRearrangeSummary *zc_out)
 {
     if(changed_out) {*changed_out = 1;} /* conservative default if early-aborted */
+    if(zc_out) {zc_out->ok = 0;}
     /* Under MAINTAIN_TREE_IN_REARRANGE every slot move repairs the standing tree's walk links, and finding the links into
        one slot means walking the whole tree -- so a call that moves many particles costs that many full-tree walks. When
        the caller frees or rebuilds the tree before anything walks it again, those repairs are discarded unread, and only
-       the attachment record (Father) is carried, as it is without the flag. */
+       the attachment record (Father) is carried, as it is without the flag.
+       When zc_out != nullptr (domain_light zero-churn tree maintenance), always repair walk links regardless of
+       MAINTAIN_TREE_IN_REARRANGE so the standing topology stays intact for GPU tree refit. */
 #ifdef MAINTAIN_TREE_IN_REARRANGE
-    const int repair_walk_links = !tree_rebuilt_before_next_walk;
+    const int repair_walk_links = (zc_out != nullptr) ? 1 : !tree_rebuilt_before_next_walk;
 #else
-    const int repair_walk_links = 0;
+    const int repair_walk_links = (zc_out != nullptr) ? 1 : 0;
     (void) tree_rebuilt_before_next_walk;
 #endif
     /* With imported ghosts in [num_local, NumPart) this would scan ghost slots into the gas block,
@@ -2398,7 +2623,12 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     if(NumPart <= N_gas) {do_loop_check=0;}
     if(N_gas <= 0) {do_loop_check=0;}
 
-    TreeRearrangeBatch tree_batch(NumPart);
+    TreeRearrangeBatch tree_batch(NumPart, zc_out);
+#ifdef GALSF
+    if(zc_out && identity_changed && !do_loop_check && Gas_split == 0 && orig_numpart == NumPart) {
+        /* Defensive: Stars_converted is checked before calling with zc_out. */
+    }
+#endif
 
     /* if more gas than stars, need to be sure the block ordering is correct (gas first, then stars) */
     int post_launch_gpu_err = 0;
@@ -2991,6 +3221,10 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         }
     }
     if(repair_walk_links) {tree_batch.flush();}
+    if(zc_out) {
+        if(post_launch_gpu_err || tree_batch.failed) {tree_batch.zc_overflow = true;}
+        tree_batch.export_zc_summary();
+    }
     NumPart = numpart_local; N_gas = ngas_local; /* publish compacted counts once */
 
     {
@@ -3033,7 +3267,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                                || tree_batch.failed || orig_numpart != NumPart || orig_ngas != N_gas) ? 1 : 0;
     if(local_mutated) {
         gravity_last_ninter_invalidate();
-        gpu_topology_forget_nominal_lens();
+        if(!(zc_out && zc_out->ok)) {
+            gpu_topology_forget_nominal_lens();
+        }
     }
     int red_in[2] = {flag, local_mutated}, red_out[2] = {0, 0};
     MPI_Allreduce(red_in, red_out, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
@@ -3070,6 +3306,10 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         if(gas_appended_at_tail || !skip_particle_prefetch) {
             gpu_particles_arena_prefetch_after_rearrange(device_only_append);
         }
+    }
+    if(repair_walk_links && !zc_out && gpu_gravity_tree_slabs_are_raw_ipc()
+       && mode_b_host_tree_view_if_ready() == nullptr && !gizmo_controlled_stop_local_reason()) {
+        mode_b_host_tree_ensure_for_host_fallback();
     }
 }
 

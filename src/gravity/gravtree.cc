@@ -36,8 +36,9 @@ int gravity_walk_route_to_host(long long n_local_active)
      * to avoid a < 0.1 ms GPU walk over the already-resident HBM SoA tree. */
     if(n_local_active > 0 && !gizmo_gpu_is_host_backend()
        && gizmo_particle_storage_device_reads_in_place()
-       && gpu_gravity_tree_host_aos_stale() && gpu_gravity_tree_soa() != nullptr
-       && grav_host_tree_view_if_ready() == nullptr) {return 0;}
+       && ((gpu_gravity_tree_host_aos_stale() && gpu_gravity_tree_soa() != nullptr
+            && grav_host_tree_view_if_ready() == nullptr)
+           || (gpu_gravity_tree_slabs_are_raw_ipc() && let_foreign_aos_is_lazy()))) {return 0;}
     return 1;
 }
 
@@ -578,7 +579,7 @@ void gravity_tree(bool allow_active_horizon)
             gpu_gravtree_flush_pending_fence("grav_softening_moments");
             cpu_charge(CPU_MISC, measure_time());
             force_refresh_node_moments();
-            let_note_moments_refreshed();
+            let_note_moments_refreshed_ex(TreeMomentsStaleFlag);
             gizmo_exit_bad_stop_if_requested("gravtree:after_refresh_moments"); /* drain refresh bad-stop before any gravity walk */
             cpu_charge(CPU_TREEBUILD, measure_time());
             TreeMomentsStaleFlag = 0;
@@ -905,7 +906,8 @@ gravity_walk_attempt:
             }
         }
         if(GravPrimaryLoopLen > 0) {gravity_walk_workspace_allocate(host_candidates);}
-        if(Ewald_iter > 0 || (host_candidates > 0 && let_foreign_aos_is_lazy() && !gpu_gravity_tree_soa())) {
+        if(Ewald_iter > 0 || (host_candidates > 0 && let_foreign_aos_is_lazy()
+                              && (!gpu_gravity_tree_soa() || gpu_gravity_tree_slabs_are_raw_ipc()))) {
             if(let_ensure_foreign_aos_materialized() != 0) {NextParticle = GravPrimaryLoopLen;}
         }
         do /* primary point-element loop */
@@ -921,7 +923,9 @@ gravity_walk_attempt:
             if(Ewald_iter == 0) {have_host_node_view = false;}
 #endif
             if(NextParticle < GravPrimaryLoopLen && !have_host_node_view &&
-               !gpu_gravity_tree_ensure_host_aos("gravtree_host_walk")) {
+               (!gpu_gravity_tree_ensure_host_aos("gravtree_host_walk") ||
+                (gpu_gravity_tree_slabs_are_raw_ipc() && let_foreign_aos_is_lazy() &&
+                 let_ensure_foreign_aos_materialized() != 0))) {
                 NextParticle = GravPrimaryLoopLen;
             }
             if(NextParticle < GravPrimaryLoopLen) {

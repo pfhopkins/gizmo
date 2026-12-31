@@ -38,6 +38,56 @@ struct GpuLetSource {
     integertime ti_build;
     int node_base, live_nodes, particle_slots, npart;
 
+    KOKKOS_INLINE_FUNCTION void emit_zero_tombstone(LETNodeWire &wire) const
+    {
+        memset(&wire, 0, sizeof(wire));
+        wire.remote_id = INT_MIN;
+        wire.node.Ti_current = ti_build;
+        wire.node.u.d.bitflags = 1u << BITFLAG_MULTIPLEPARTICLES;
+        wire.leaf_tag = LET_LEAF_TAG_TRUNCATED_AGGREGATE;
+    }
+
+    KOKKOS_INLINE_FUNCTION void fill_split_pair_geometry(int p, int q, LETNodeWire &wire) const
+    {
+        Vec3<double> sep = {(double) particles[q].Pos[0] - (double) particles[p].Pos[0],
+                            (double) particles[q].Pos[1] - (double) particles[p].Pos[1],
+                            (double) particles[q].Pos[2] - (double) particles[p].Pos[2]};
+        nearest_xyz(sep, -1);
+        double max_abs = fabs(sep[0]);
+        if(fabs(sep[1]) > max_abs) {max_abs = fabs(sep[1]);}
+        if(fabs(sep[2]) > max_abs) {max_abs = fabs(sep[2]);}
+        wire.node.center = Vec3<MyFloat>{
+            (MyFloat)((double) particles[p].Pos[0] + 0.5 * sep[0]),
+            (MyFloat)((double) particles[p].Pos[1] + 0.5 * sep[1]),
+            (MyFloat)((double) particles[p].Pos[2] + 0.5 * sep[2])};
+        wire.node.len = (MyFloat)(2.0 * max_abs);
+        wire.node.u.d.bitflags = 1u << BITFLAG_MULTIPLEPARTICLES;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        if(particles[p].Type == 4 && particles[q].Type == 4) {
+            wire.node.u.d.bitflags |= 1u << BITFLAG_PURE_TYPE4_NODE;
+        }
+#endif
+        wire.node.Ti_current = ti_build;
+        wire.leaf_tag = LET_LEAF_TAG_TRUNCATED_AGGREGATE;
+    }
+
+    KOKKOS_INLINE_FUNCTION bool materialize_split_pair(int p, int q, LETNodeWire &wire) const
+    {
+        if(!is_particle(p) || !is_particle(q)) {return false;}
+        memset(&wire, 0, sizeof(wire));
+        wire.remote_id = INT_MIN;
+        moment_node_ref<MyFloat> ref;
+        let_wire_moment_ref(&wire, &ref);
+        moment_particle_src<MyFloat> sp, sq;
+        let_fill_particle_src(p, particles, cells, &sp);
+        let_fill_particle_src(q, particles, cells, &sq);
+        moment_accum_add_particle<moment_plain_ops, MyFloat>(ref, sp);
+        moment_accum_add_particle<moment_plain_ops, MyFloat>(ref, sq);
+        fill_split_pair_geometry(p, q, wire);
+        moment_finalize<MyFloat>(ref, wire.node.center);
+        return true;
+    }
+
     KOKKOS_INLINE_FUNCTION bool is_particle(int p) const
     {
         return p >= 0 && p < particle_slots && p < npart;
@@ -169,7 +219,10 @@ struct GpuLetSource {
             all_type4 = all_type4 && particles[p].Type == 4;
 #endif
         }
-        if(n < 2) {return false;}
+        if(n == 0) {
+            emit_zero_tombstone(wire);
+            return true;
+        }
 
         double cen[3], len;
         bucket_geometry(parent, slot, parent_cube, cen, len);
@@ -190,7 +243,11 @@ struct GpuLetSource {
     {
         const int source = selection.source;
         const int aux = selection.aux;
-        if(source < 0 && aux < 0) {
+        if(source == INT_MIN && aux < 0) {
+            emit_zero_tombstone(wire);
+        } else if(source < 0 && aux <= -2) {
+            if(!materialize_split_pair(~source, -(aux + 2), wire)) {return false;}
+        } else if(source < 0 && aux < 0) {
             const int p = ~source;
             if(!is_particle(p)) {return false;}
             moment_particle_src<MyFloat> particle_src;
@@ -286,7 +343,7 @@ struct GpuLetSource {
          * (source < 0, aux < 0, nextnode == LET_WIRE_EXIT), matching materialize() +
          * let_wire_classify_leaf_ex() bit-for-bit across all Config.sh flags, float/double
          * MyFloat, and -0.0/underflow corners. Returns -1 to fall back to full materialize(). */
-        if(selection.source >= 0 || selection.aux >= 0 || selection.nextnode != LET_WIRE_EXIT) {return -1;}
+        if(selection.source >= 0 || selection.aux != -1 || selection.nextnode != LET_WIRE_EXIT) {return -1;}
         const int p = ~selection.source;
         if(!is_particle(p)) {return -1;}
         const int type = particles[p].Type;

@@ -1867,10 +1867,31 @@ extern "C" int gpu_topnode_moment_resum(long *root_count, bool finalize)
 /* write-combining bursts instead of interleaving 20+ disjoint streams   */
 /* per node.                                                             */
 /* ===================================================================== */
+static KOKKOS_INLINE_FUNCTION void mirror_put_imported_node(const struct gpu_gravity_tree_soa_t *m, int no,
+                                                            const struct LETNodeWire *rec,
+                                                            int tree_base, int max_nodes);
+
 extern "C" void gpu_mirror_publish_imported_batch(struct gpu_gravity_tree_soa_t *m, int no_first,
                                                   const struct LETNodeWire *recs, int n)
 {
     if(!m || !recs || n <= 0) {return;}
+    if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+        const int tree_base = All.TreeNodeIndexBase;
+        const int max_nodes = MaxNodes;
+        struct LETNodeWire *d_recs = (struct LETNodeWire *) gizmo_gpu_alloc_device((size_t) n * sizeof(struct LETNodeWire), "let_pub_batch");
+        if(d_recs && gizmo_gpu_copy_to_device_staged(d_recs, recs, (size_t) n * sizeof(struct LETNodeWire))) {
+            const struct gpu_gravity_tree_soa_t mv = *m;
+            try {
+                Kokkos::parallel_for("gpu_mirror_publish_imported_batch", n, KOKKOS_LAMBDA(int q) {
+                    struct gpu_gravity_tree_soa_t ml = mv;
+                    mirror_put_imported_node(&ml, no_first + q, &d_recs[q], tree_base, max_nodes);
+                });
+                Kokkos::fence("gpu_mirror_publish_imported_batch");
+            } catch(...) {}
+        }
+        if(d_recs) {gizmo_gpu_free_device(d_recs);}
+        return;
+    }
     gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_FOREIGN);
     const long k0 = (long)(no_first - All.TreeNodeIndexBase);
     const int fs0 = no_first - (All.TreeNodeIndexBase + MaxNodes);
@@ -2269,6 +2290,11 @@ static KOKKOS_INLINE_FUNCTION bool let_install_decode(int kind, LetInstallReader
 
 extern "C" void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *m, int no, const struct LETNodeWire *rec)
 {
+    if(!m || !rec) {return;}
+    if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+        gpu_mirror_publish_imported_batch(m, no, rec, 1);
+        return;
+    }
     gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_FOREIGN);
     mirror_put_imported_node(m, no, rec, All.TreeNodeIndexBase, MaxNodes);
 }
@@ -2331,6 +2357,8 @@ extern "C" int gpu_tree_remap_walk_pointers(const int *keys, const int *vals, in
     int *const next = Nextnode;
     int *const node_next = soa->nextnode;
     int *const node_sibling = soa->sibling;
+    int *const suns_backup = soa->suns_backup;
+    const int suns_cap = soa->suns_backup_cap;
     NODE *const local_aos = gpu_gravity_tree_host_aos_stale() ? nullptr : Nodes_base;
     NODE *const foreign_aos = let_foreign_aos_is_lazy() ? nullptr : Nodes_base;
     const int me = ThisTask;
@@ -2377,6 +2405,26 @@ extern "C" int gpu_tree_remap_walk_pointers(const int *keys, const int *vals, in
                             node_sibling[k] = new_sibling;
                             if(aos) {aos[k].u.d.sibling = new_sibling;}
                         }
+                        /* Keep local suns_backup[k*8 + 0..7] synchronized with Nextnode[] so
+                         * multi-particle bucket materialization stays exact after rearrange.
+                         * Walk right-to-left so any octant emptied by elimination (mapped ==
+                         * next octant's head or new_sibling) cleanly resets to -1 without
+                         * colliding with its right neighbor's bucket head. */
+                        if(local && suns_backup && k < suns_cap) {
+                            int *const sb = suns_backup + (size_t)k * 8ULL;
+                            int cur_boundary = new_sibling;
+                            for(int s = 7; s >= 0; --s) {
+                                const int old_sun = sb[s];
+                                if(old_sun < 0) {continue;}
+                                int new_sun = remap_walk_link(old_sun, lists, d_vals, npairs);
+                                if(new_sun == cur_boundary) {
+                                    new_sun = -1;
+                                } else {
+                                    cur_boundary = new_sun;
+                                }
+                                if(new_sun != old_sun) {sb[s] = new_sun;}
+                            }
+                        }
                     }
                 });
         }
@@ -2405,10 +2453,11 @@ extern "C" int gpu_set_soa_nextnode(int abs_idx, int new_nextnode)
     if(!soa || !soa->nextnode) {return 1;}
     const int k = gpu_gravity_tree_mirror_slot(abs_idx);
     if(k < 0) {return 1;}
-    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
+    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_NEXTNODE);
     soa->nextnode[k] = new_nextnode;
     if(k >= MaxNodes) {gpu_tree_note_foreign_mutation();}
     else {gpu_tree_note_local_static_mutation();}
+    gpu_tree_note_nextnode_mutation();
     return 0;
 }
 
@@ -2423,8 +2472,12 @@ extern "C" int gpu_set_soa_sibling(int abs_idx, int new_sibling)
     if(!soa || !soa->sibling) {return 1;}
     const int k = gpu_gravity_tree_mirror_slot(abs_idx);
     if(k < 0) {return 1;}
-    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
-    soa->sibling[k] = new_sibling;
+    if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+        gpu_tree_soa_set_sibling_dev(k, new_sibling);
+    } else {
+        gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
+        soa->sibling[k] = new_sibling;
+    }
     if(k >= MaxNodes) {gpu_tree_note_foreign_mutation();}
     else {gpu_tree_note_local_static_mutation();}
     return 0;
@@ -2439,8 +2492,12 @@ extern "C" int gpu_set_soa_bitflags(int abs_idx, unsigned int new_bitflags)
     if(!soa || !soa->bitflags) {return 1;}
     const int k = gpu_gravity_tree_mirror_slot(abs_idx);
     if(k < 0) {return 1;}
-    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
-    soa->bitflags[k] = new_bitflags;
+    if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+        gpu_tree_soa_set_bitflags_dev(k, new_bitflags);
+    } else {
+        gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
+        soa->bitflags[k] = new_bitflags;
+    }
     if(k >= MaxNodes) {gpu_tree_note_foreign_mutation();}
     return 0;
 }
@@ -2452,8 +2509,12 @@ extern "C" int gpu_set_soa_foreign_leaf_tag(int abs_idx, int new_tag)
     if(!soa || !soa->foreign_leaf_tag) {return 1;}
     const int fs = abs_idx - (All.TreeNodeIndexBase + MaxNodes);
     if(fs < 0 || fs >= soa->foreign_leaf_cap) {return 1;}
-    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_FOREIGN);
-    soa->foreign_leaf_tag[fs] = new_tag;
+    if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+        gpu_tree_soa_set_foreign_leaf_tag_dev(fs, new_tag);
+    } else {
+        gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_FOREIGN);
+        soa->foreign_leaf_tag[fs] = new_tag;
+    }
     gpu_tree_note_foreign_mutation();
     return 0;
 }

@@ -3874,7 +3874,7 @@ extern "C" int gizmo_gpu_domain_mpi_windows(GizmoDomainMpiWindows *windows)
     *windows = g_let_mpi_windows;
     return 1;
 }
-#ifdef KOKKOS_ENABLE_HIP
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
 struct MpiDirectAllocation {
     size_t bytes;
     std::string label;
@@ -3927,6 +3927,31 @@ extern "C" void *gizmo_gpu_alloc_mpi_direct(size_t nbytes, const char *label)
         return nullptr;
     }
     return ptr;
+#elif defined(KOKKOS_ENABLE_CUDA)
+    /* Dedicated base device allocation outside cudaMallocAsync pools so CUDA IPC handles stay valid. */
+    void *ptr = nullptr;
+    cudaError_t status = cudaMalloc(&ptr, nbytes);
+    if(status == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        if(trim_device_pools_if_idle()) {status = cudaMalloc(&ptr, nbytes);}
+    }
+    if(status != cudaSuccess) {(void)cudaGetLastError(); return nullptr;}
+    try {
+        std::lock_guard<std::mutex> guard(g_mpi_direct_mutex);
+        auto entry = g_mpi_direct_allocations.emplace(ptr, MpiDirectAllocation{nbytes, label ? label : ""});
+        try {
+            Kokkos::Tools::allocateData(Kokkos::Tools::make_space_handle(Kokkos::CudaSpace::name()),
+                                        entry.first->second.label, ptr, nbytes);
+        } catch(...) {
+            g_mpi_direct_allocations.erase(entry.first);
+            throw;
+        }
+    } catch(const std::bad_alloc &) {
+        mpi_direct_fence_before_hip_free();
+        (void)cudaFree(ptr);
+        return nullptr;
+    }
+    return ptr;
 #else
     return gizmo_gpu_alloc_device(nbytes, label);
 #endif
@@ -3947,6 +3972,20 @@ extern "C" void gizmo_gpu_free_mpi_direct(void *ptr)
         return;
     }
     Kokkos::Tools::deallocateData(Kokkos::Tools::make_space_handle(Kokkos::HIPSpace::name()),
+                                  std::move(entry->second.label), ptr, entry->second.bytes);
+    g_mpi_direct_allocations.erase(entry);
+#elif defined(KOKKOS_ENABLE_CUDA)
+    mpi_direct_fence_before_hip_free();
+    std::lock_guard<std::mutex> guard(g_mpi_direct_mutex);
+    auto entry = g_mpi_direct_allocations.find(ptr);
+    if(entry == g_mpi_direct_allocations.end()) {return;}
+    if(cudaFree(ptr) != cudaSuccess) {
+        (void)cudaGetLastError();
+        gizmo_request_controlled_stop(90009001, "gizmo_gpu_free_mpi_direct: cudaFree failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    Kokkos::Tools::deallocateData(Kokkos::Tools::make_space_handle(Kokkos::CudaSpace::name()),
                                   std::move(entry->second.label), ptr, entry->second.bytes);
     g_mpi_direct_allocations.erase(entry);
 #else

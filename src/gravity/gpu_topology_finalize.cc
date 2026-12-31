@@ -729,14 +729,15 @@ extern "C" int gpu_tree_zero_shared_bytes(int n, void *const *ptrs, const size_t
 {
     if(n <= 0 || !ptrs || !bytes) {return 0;}
     if(gizmo_gpu_default_space_is_host()) {return 1;}   /* the caller's host path owns host-resident memory */
-    /* One bulk migration of the destination first (HIP; a no-op elsewhere), so the fill does not
-     * fault fresh pages to the device one at a time. */
-    gizmo_gpu_prefetch_shared_to_device(n, ptrs, bytes, "tree foreign-leaf sidecars");
+    /* Only prefetch when slabs are SharedSpace; raw DeviceSpace slabs are already device-resident. */
+    if(!gpu_gravity_tree_slabs_are_raw_ipc()) {
+        gizmo_gpu_prefetch_shared_to_device(n, ptrs, bytes, "tree foreign-leaf sidecars");
+    }
     try {
         Kokkos::DefaultExecutionSpace ex;
         for(int i = 0; i < n; i++) {
             if(!ptrs[i] || bytes[i] == 0) {continue;}
-            Kokkos::View<unsigned char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> v((unsigned char *) ptrs[i], bytes[i]);
+            Kokkos::View<unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> v((unsigned char *) ptrs[i], bytes[i]);
             Kokkos::deep_copy(ex, v, (unsigned char) 0);
         }
         ex.fence("gpu_tree_zero_shared_bytes");
@@ -764,7 +765,7 @@ extern "C" void gpu_tree_copy_to_host_bytes(void *dst_host, const void *src_shar
     Kokkos::DefaultExecutionSpace exec;
     Kokkos::View<char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
         dst_v((char *) dst_host, bytes);
-    Kokkos::View<const char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+    Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
         src_v((const char *) src_shared, bytes);
     Kokkos::deep_copy(exec, dst_v, src_v);
     exec.fence("gpu_tree_copy_to_host_bytes");
@@ -910,8 +911,12 @@ extern "C" void gpu_mode_b_read_node_soa(struct ModeBHostNode *out, int slot)
 #endif
         gpu_top_bounds_drain_async();
     }
-    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_NEXTNODE);
-    gpu_mode_b_pack_one_node_soa(*out, *gpu_gravity_tree_soa(), slot);
+    if(!gpu_gravity_tree_slabs_are_raw_ipc()) {
+        gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_NEXTNODE);
+        gpu_mode_b_pack_one_node_soa(*out, *gpu_gravity_tree_soa(), slot);
+    } else {
+        (void) gpu_gravity_tree_read_mode_b_node_dev(out, slot);
+    }
 }
 
 extern "C" int gpu_mode_b_pack_top_nodes(struct ModeBHostNode *out, int count)
@@ -1011,11 +1016,14 @@ extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int *
     const int *src_fath = Father;
     const int n_copy = (n_part_copy < 0) ? 0 : ((n_part_copy > tree_slots) ? tree_slots : n_part_copy);
     const bool aos_stale = gpu_gravity_tree_host_aos_stale();
-    ForcePublishedGpuTree published;
-    const bool have_publication = aos_stale && force_tree_published_gpu_view(published);
-    const auto *soa_ptr = have_publication ? published.nodes : nullptr;
-    const bool use_soa = soa_ptr && num_nodes == published.local_nodes &&
-                         num_nodes <= soa_ptr->hmax_per_type_cap;
+    const auto *soa_ptr = (aos_stale && gpu_gravity_tree_mirror_canonical() && gpu_gravity_tree_valid())
+                          ? gpu_gravity_tree_soa() : nullptr;
+    const bool use_soa = soa_ptr && soa_ptr->center && soa_ptr->len && soa_ptr->node_ti &&
+                         soa_ptr->vmax && soa_ptr->divVmax && soa_ptr->hmax &&
+                         soa_ptr->nextnode && soa_ptr->sibling && soa_ptr->father &&
+                         soa_ptr->bitflags && soa_ptr->hmax_per_type &&
+                         num_nodes <= soa_ptr->hmax_per_type_cap &&
+                         num_nodes <= gpu_gravity_tree_capacity();
     /* The AoS is unwritten and the mirror cannot serve: decline (the host fallback build takes the lease). */
     if(!use_soa && aos_stale) {return -1;}
     const struct gpu_gravity_tree_soa_t soa_v = use_soa ? *soa_ptr : (struct gpu_gravity_tree_soa_t){0};

@@ -47,6 +47,7 @@
 #include "../core/proto.h"
 #include "../declarations/gpu_error_check.h"
 #include "../core/timestep_control.h"
+#include "../gravity/gpu_gravity_tree.h"
 #include "../system/gpu_particles_arena.h"
 #include "../system/mpi_alltoallv_typed.h"
 #include "mode_b_p2p_transport.h"
@@ -3656,7 +3657,8 @@ static void gx_walk_export_discover(
         } catch(const std::bad_alloc &) {
             split_prep_ptr = nullptr;
         }
-        mode_b_host_tree_ensure_for_host_fallback_if_worth(device_sender_done ? 0 : (long)n_local_queries);
+        if(gpu_gravity_tree_slabs_are_raw_ipc()) {mode_b_host_tree_ensure_for_host_fallback();}
+        else {mode_b_host_tree_ensure_for_host_fallback_if_worth(device_sender_done ? 0 : (long)n_local_queries);}
         const ModeBTopleafMap &map = *map_ptr;
         auto &tsink = s_tsink;
 #ifdef _OPENMP
@@ -4243,7 +4245,8 @@ static void gx_walk_export_discover(
      * buffer growth has finished, in ascending peer order; the shared accept then drifts and
      * accepts candidates (threaded) and emits serially. */
     if(receiver_ok && !receiver_done_on_device && tot_r > 0) {
-        mode_b_host_tree_ensure_for_host_fallback_if_worth(tot_r);
+        if(gpu_gravity_tree_slabs_are_raw_ipc()) {mode_b_host_tree_ensure_for_host_fallback();}
+        else {mode_b_host_tree_ensure_for_host_fallback_if_worth(tot_r);}
 #ifdef _OPENMP
         const int nthr_rcv = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, tot_r) ? std::max(1, omp_get_max_threads()) : 1;
 #else

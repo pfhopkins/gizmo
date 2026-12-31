@@ -4,6 +4,9 @@
 #include <cfloat>
 #include <stdint.h>
 #include <string.h>
+#ifdef __cplusplus
+#include <vector>
+#endif
 #include "../gravity/forcetree.h"
 #include "../domain/domain.h"
 #ifdef COOLING
@@ -67,6 +70,23 @@ long long report_comittable_memory(long long *MemTotal,
                                    long long *SwapFree);
 
 void merge_and_split_particles(void);
+#ifdef __cplusplus
+struct ZcRearrangeSummary {
+    int pre_ms_npart = 0;
+    int ok = 0;
+    std::vector<int> orig_keys;
+    std::vector<int> final_vals;
+    std::vector<int> split_parents;
+    std::vector<int> split_daughters;
+    std::vector<int> split_parent_nodes;
+    std::vector<int> dirty_parents;
+};
+int merge_split_last_zc_eligible(int max_ops);
+int merge_split_insert_splits_into_tree(std::vector<int> *split_parents_out,
+                                        std::vector<int> *split_daughters_out,
+                                        std::vector<int> *split_parent_nodes_out,
+                                        std::vector<int> *dirty_parents_out);
+#endif
 int does_particle_need_to_be_merged(int i);
 int does_particle_need_to_be_split(int i);
 double target_mass_renormalization_factor_for_mergesplit(int i, int split_key);
@@ -2177,7 +2197,8 @@ void gizmo_register_hdf5_deflate_filter(void);  /* file_io/hdf5_deflate_filter.c
 int read_outputlist(char *fname);
 void read_parameter_file(char *fname);
 void rearrange_particle_sequence(int tree_rebuilt_before_next_walk = 0, bool gas_appended_at_tail = false,
-                                 bool prefer_host = false, int *changed_out = nullptr);
+                                 bool prefer_host = false, int *changed_out = nullptr,
+                                 struct ZcRearrangeSummary *zc_out = nullptr);
 void swap_treewalk_pointers(int i, int j);
 void remove_particle_from_tree(int i);
 void reorder_gas(void);

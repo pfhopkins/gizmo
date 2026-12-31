@@ -23,6 +23,8 @@
 #include "../gravity/gpu_gravity_tree.h"
 #endif
 #include "../gravity/gpu_topology_build.h"
+#include "../gravity/let_data.h"
+#include "../gravity/gpu_let_pack.h"
 #include "domain_cost_functions.h"
 #include "gpu_domain_sort.h"
 #include "gpu_domain.h"
@@ -2367,6 +2369,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
     b0_begin_light();
 #endif
+    const int pre_ms_numpart = NumPart;
+    const uint64_t pre_ms_rearrange_epoch = let_unverified_rearrange_epoch();
+    const int pre_ms_has_nominal_lens = gpu_topology_has_nominal_lens(pre_ms_numpart, Numnodestree, force_treebuild_generation());
     if((All.Ti_Current > All.TimeBegin) && (do_particle_mergesplit_key == 1))
     {
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
@@ -2382,7 +2387,46 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     t_light_mergesplit = timediff(t_light_start, my_second());
     double t_tmp_light = my_second();
     int rearrange_changed = 1;
-    rearrange_particle_sequence(1, false, false, &rearrange_changed); /* must be called after merge_and_split_particles; zero-churn skip requires rearrange_changed==0 */
+    int zc_maintain_tree_all = 0;
+    int zc_summary_ok = 0;
+    ZcRearrangeSummary zc_summary;
+    zc_summary.pre_ms_npart = pre_ms_numpart;
+    {
+        constexpr int kZeroChurnMaxConsecPre = 6;
+        /* Keep zero-churn rearrange gated to 0 merge/split ops until GPU-parallel
+         * walk-link rearrange + bucket-head remap lands (serial repair_walk_links=1
+         * adds +6.4s / +51k launches on CAAR res8 steps with 30k-70k merges). */
+        constexpr int kZeroChurnMaxMergeSplitOps = 0;
+        int zc_maint_loc = (UseAllTimeBins == 0 && !preserve_work_history
+                            && force_tree_global_topology_valid()
+                            && pre_ms_rearrange_epoch == 0ULL
+                            && pre_ms_has_nominal_lens
+                            && DomainCallsSincePeanoOrder < MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS
+                            && g_consecutive_zero_churn_light < kZeroChurnMaxConsecPre
+                            && merge_split_last_zc_eligible(kZeroChurnMaxMergeSplitOps)) ? 1 : 0;
+#ifdef GALSF
+        if(Stars_converted != 0) {zc_maint_loc = 0;}
+#endif
+#if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
+        if(Grains_promoted != 0) {zc_maint_loc = 0;}
+#endif
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+        zc_maint_loc = 0;
+#endif
+        MPI_Allreduce(&zc_maint_loc, &zc_maintain_tree_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    }
+    if(zc_maintain_tree_all)
+    {
+        const int split_ins_ok = merge_split_insert_splits_into_tree(
+            &zc_summary.split_parents, &zc_summary.split_daughters,
+            &zc_summary.split_parent_nodes, &zc_summary.dirty_parents);
+        rearrange_particle_sequence(0, false, false, &rearrange_changed, &zc_summary);
+        zc_summary_ok = (split_ins_ok && zc_summary.ok) ? 1 : 0;
+    }
+    else
+    {
+        rearrange_particle_sequence(1, false, false, &rearrange_changed); /* must be called after merge_and_split_particles */
+    }
     t_light_rearrange = timediff(t_tmp_light, my_second());
     UseAllParticles = UseAllTimeBins;
 
@@ -2458,6 +2502,10 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     const int any_wrapped_global = light_abort_all[2];
     if(light_abort_all[0] || light_abort_all[1])
     {
+        if(rearrange_changed && zc_maintain_tree_all) {
+            let_invalidate_direct_refresh();
+            gpu_topology_forget_nominal_lens();
+        }
         if(ThisTask == 0 && light_abort_all[0]) {printf("Domain: the particles have moved outside the bounds the domain was built on, so the Peano keys the lightweight repartition reuses are no longer valid there; forcing a full decomposition. If this fires often, widen the margin domain_findExtent() puts around the particles.\n"); fflush(stdout);}
         /* This call re-measures the extent and rebuilds the top tree from it.  Merging and
            splitting is skipped either way: if this call was asked for it, that pass already ran at
@@ -3383,6 +3431,10 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     domain_free_aux_cost_arrays();
     if(give_way_to_full)
     {
+        if(rearrange_changed && zc_maintain_tree_all) {
+            let_invalidate_direct_refresh();
+            gpu_topology_forget_nominal_lens();
+        }
         if(ThisTask == 0)
         {
             if(status != 0)
@@ -3420,7 +3472,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         constexpr double kZeroChurnMaxCrossedFrac = 0.01;
         const int zc_pre_ok = (fast_cand1_accepted && fast_moved_segments == 0
                                && UseAllTimeBins == 0 && !preserve_work_history
-                               && !rearrange_changed && !any_wrapped_global
+                               && (!rearrange_changed || (zc_maintain_tree_all && zc_summary_ok))
+                               && !any_wrapped_global
                                && force_tree_global_topology_valid()
                                && DomainCallsSincePeanoOrder < MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS
                                && g_consecutive_zero_churn_light < kZeroChurnMaxConsec
@@ -3431,12 +3484,53 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         {
             long n_crossed = 0, n_unrec = 0, n_out = 0;
             const int chk_rc = gpu_topology_check_retained_attachment(NumPart, 1, &n_crossed, &n_unrec, &n_out);
-            const int zc_loc_ok = (chk_rc == 0 && n_unrec == 0 && n_out == 0
+            int let_remap_ok = 1;
+            int leaf_dirty = 0;
+            if(rearrange_changed && zc_maintain_tree_all && NTask > 1)
+            {
+                leaf_dirty = 1;
+                const int ver_ok = gpu_let_refresh_direct_verify_rearrange(
+                    zc_summary.orig_keys.empty() ? NULL : zc_summary.orig_keys.data(),
+                    zc_summary.final_vals.empty() ? NULL : zc_summary.final_vals.data(),
+                    (int) zc_summary.orig_keys.size(),
+                    zc_summary.split_parents.empty() ? NULL : zc_summary.split_parents.data(),
+                    (int) zc_summary.split_parents.size(),
+                    zc_summary.split_parent_nodes.empty() ? NULL : zc_summary.split_parent_nodes.data(),
+                    (int) zc_summary.split_parent_nodes.size(),
+                    zc_summary.dirty_parents.empty() ? NULL : zc_summary.dirty_parents.data(),
+                    (int) zc_summary.dirty_parents.size(),
+                    &leaf_dirty);
+                if(!ver_ok || leaf_dirty != 0) {let_remap_ok = 0;}
+            }
+            const int zc_loc_ok = (chk_rc == 0 && n_unrec == 0 && n_out == 0 && let_remap_ok
                                    && (NumPart <= 0 || (double) n_crossed < kZeroChurnMaxCrossedFrac * (double) NumPart)) ? 1 : 0;
             int zc_all_ok = 0;
             MPI_Allreduce(&zc_loc_ok, &zc_all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
             if(zc_all_ok)
             {
+                if(rearrange_changed && zc_maintain_tree_all)
+                {
+                    int commit_ok = gpu_topology_note_nominal_len_rearrange(NumPart, force_treebuild_generation());
+                    if(commit_ok && NTask > 1)
+                    {
+                        commit_ok = gpu_let_refresh_direct_apply_remap(
+                            zc_summary.orig_keys.empty() ? NULL : zc_summary.orig_keys.data(),
+                            zc_summary.final_vals.empty() ? NULL : zc_summary.final_vals.data(),
+                            (int) zc_summary.orig_keys.size(),
+                            zc_summary.split_parents.empty() ? NULL : zc_summary.split_parents.data(),
+                            zc_summary.split_daughters.empty() ? NULL : zc_summary.split_daughters.data(),
+                            (int) zc_summary.split_parents.size(),
+                            NumPart);
+                    }
+                    if(commit_ok) {let_note_zc_rearrange_verified();}
+                    else {let_invalidate_direct_refresh(); gpu_topology_forget_nominal_lens();}
+                }
+                else if(!rearrange_changed && zc_maintain_tree_all && pre_ms_has_nominal_lens
+                        && NumPart == pre_ms_numpart
+                        && !gpu_topology_has_nominal_lens(NumPart, Numnodestree, force_treebuild_generation()))
+                {
+                    (void) gpu_topology_note_nominal_len_rearrange(NumPart, force_treebuild_generation());
+                }
                 t_dl_split = timediff(t_dl_p0, my_second());
                 g_domain_phase_diag.prep += t_dl_keys;
                 g_domain_phase_diag.cost += t_dl_costs;
@@ -3469,6 +3563,10 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     }
 #endif
 
+    if(rearrange_changed && zc_maintain_tree_all) {
+        let_invalidate_direct_refresh();
+        gpu_topology_forget_nominal_lens();
+    }
     /* Migration is proceeding: retire GPU/topology buffers now while deferring the
      * LIFO myfree(TopNodeNodeIndex/DomainNodeIndex) until domain_light_free_work_arrays()
      * pops the light-decomp work arrays allocated above them. */

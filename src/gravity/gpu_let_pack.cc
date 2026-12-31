@@ -61,9 +61,10 @@ static void let_device_wait(LetExSpace &ex)
         if(!event.create()) {
             if(event.record(ex)) {status = GIZMO_GPU_EVENT_ERROR;}
             else {
+                unsigned int polls = 0;
                 while(force_exchange_pseudodata_in_flight() &&
                       (status = event.query()) == GIZMO_GPU_EVENT_NOT_READY) {
-                    force_exchange_pseudodata_progress();
+                    if((polls++ & 15u) == 0u) {force_exchange_pseudodata_progress();}
                 }
             }
         }
@@ -998,11 +999,26 @@ struct LetNativeProjection {
 
     KOKKOS_INLINE_FUNCTION bool materialize(const GpuLetSelection &sel, LETNodeWire &wire) const
     {
+        if(sel.source == INT_MIN && sel.aux < 0) {return source.materialize(sel, wire);}
 #if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
         if(precomputed.valid && sel.source < 0) {
             const int p = ~sel.source;
             if(!source.is_particle(p)) {return false;}
-            if(sel.aux < 0) {
+            if(sel.aux <= -2) {
+                const int q = -(sel.aux + 2);
+                if(!source.is_particle(q)) {return false;}
+                memset(&wire, 0, sizeof(wire));
+                wire.remote_id = INT_MIN;
+                moment_node_ref<MyFloat> ref;
+                let_wire_moment_ref(&wire, &ref);
+                moment_particle_src<MyFloat> sp, sq;
+                particle(p, sp);
+                particle(q, sq);
+                moment_accum_add_particle<moment_plain_ops, MyFloat>(ref, sp);
+                moment_accum_add_particle<moment_plain_ops, MyFloat>(ref, sq);
+                source.fill_split_pair_geometry(p, q, wire);
+                moment_finalize<MyFloat>(ref, wire.node.center);
+            } else if(sel.aux < 0) {
                 moment_particle_src<MyFloat> input;
                 particle(p, input);
                 let_emit_particle_leaf_from_src(p, source.particles[p], &input, source.ti_build, LET_WIRE_EXIT, &wire);
@@ -1032,18 +1048,21 @@ struct LetNativeProjection {
                     all_type4 = all_type4 && source.particles[q].Type == 4;
 #endif
                 }
-                if(n < 2) {return false;}
-                double center[3], len;
-                source.bucket_geometry(sel.aux, slot, parent_cube, center, len);
-                wire.node.center = Vec3<MyFloat>{(MyFloat) center[0], (MyFloat) center[1], (MyFloat) center[2]};
-                moment_finalize<MyFloat>(ref, wire.node.center);
-                wire.node.len = (MyFloat) len;
-                wire.node.u.d.bitflags = 1u << BITFLAG_MULTIPLEPARTICLES;
+                if(n == 0) {
+                    source.emit_zero_tombstone(wire);
+                } else {
+                    double center[3], len;
+                    source.bucket_geometry(sel.aux, slot, parent_cube, center, len);
+                    wire.node.center = Vec3<MyFloat>{(MyFloat) center[0], (MyFloat) center[1], (MyFloat) center[2]};
+                    moment_finalize<MyFloat>(ref, wire.node.center);
+                    wire.node.len = (MyFloat) len;
+                    wire.node.u.d.bitflags = 1u << BITFLAG_MULTIPLEPARTICLES;
 #ifdef STELLAR_DILATION_LOCAL_FRAME
-                if(all_type4) {wire.node.u.d.bitflags |= 1u << BITFLAG_PURE_TYPE4_NODE;}
+                    if(all_type4) {wire.node.u.d.bitflags |= 1u << BITFLAG_PURE_TYPE4_NODE;}
 #endif
-                wire.node.Ti_current = source.ti_build;
-                wire.leaf_tag = LET_LEAF_TAG_TRUNCATED_AGGREGATE;
+                    wire.node.Ti_current = source.ti_build;
+                    wire.leaf_tag = LET_LEAF_TAG_TRUNCATED_AGGREGATE;
+                }
 #else
                 return false;
 #endif
@@ -2935,6 +2954,249 @@ extern "C" int gpu_let_refresh_direct_available(int npart, int live_nodes)
     return 1;
 #else
     (void)npart; (void)live_nodes;
+    return 0;
+#endif
+}
+
+extern "C" int gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, const int *final_vals, int n_map,
+                                                       const int *split_parents, int n_split_parents,
+                                                       const int *split_parent_nodes, int n_split_parent_nodes,
+                                                       const int *dirty_parents, int n_dirty_parents,
+                                                       int *leaf_dirty_out)
+{
+    if(leaf_dirty_out) {*leaf_dirty_out = 1;}
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    if(!let_direct_refresh.valid || let_send_lease || gizmo_gpu_default_space_is_host()) {return 0;}
+    if(let_direct_refresh.nranks != NTask || let_direct_refresh.live_nodes != Numnodestree) {return 0;}
+    const int records = let_direct_refresh.total_records;
+    if(records == 0 || (n_map <= 0 && n_split_parents <= 0 && n_split_parent_nodes <= 0 && n_dirty_parents <= 0)) {
+        if(leaf_dirty_out) {*leaf_dirty_out = 0;}
+        return 1;
+    }
+    auto has_slot = [](const void *p) {
+        if(!p) {return false;}
+        for(const auto &s : let_native_device.slots) {if(s.ptr == p) {return true;}}
+        return false;
+    };
+    if(!has_slot(let_direct_refresh.selections)) {
+        let_direct_refresh.valid = false;
+        return 0;
+    }
+    const size_t total_ints = (size_t)(n_map > 0 ? 2 * n_map : 0)
+                            + (size_t)(n_split_parents > 0 ? n_split_parents : 0)
+                            + (size_t)(n_split_parent_nodes > 0 ? n_split_parent_nodes : 0)
+                            + (size_t)(n_dirty_parents > 0 ? n_dirty_parents : 0);
+    LetExSpace ex;
+    try {
+        Kokkos::View<int *, LetDevSpace> v_buf(
+            Kokkos::view_alloc(ex, Kokkos::WithoutInitializing, "let_ref_verify_buf"),
+            total_ints > 0 ? total_ints : 1);
+        int *d_base = v_buf.data();
+        const int *d_ok = nullptr, *d_fv = nullptr, *d_sp = nullptr, *d_spn = nullptr, *d_dp = nullptr;
+        size_t off = 0;
+        if(n_map > 0) {
+            let_native_upload(ex, d_base + off, orig_keys, (size_t)n_map);
+            d_ok = d_base + off; off += (size_t)n_map;
+            let_native_upload(ex, d_base + off, final_vals, (size_t)n_map);
+            d_fv = d_base + off; off += (size_t)n_map;
+        }
+        if(n_split_parents > 0) {
+            let_native_upload(ex, d_base + off, split_parents, (size_t)n_split_parents);
+            d_sp = d_base + off; off += (size_t)n_split_parents;
+        }
+        if(n_split_parent_nodes > 0) {
+            let_native_upload(ex, d_base + off, split_parent_nodes, (size_t)n_split_parent_nodes);
+            d_spn = d_base + off; off += (size_t)n_split_parent_nodes;
+        }
+        if(n_dirty_parents > 0) {
+            let_native_upload(ex, d_base + off, dirty_parents, (size_t)n_dirty_parents);
+            d_dp = d_base + off; off += (size_t)n_dirty_parents;
+        }
+        const GpuLetSelection *d_sel = let_direct_refresh.selections;
+        int dirty = 0;
+        Kokkos::parallel_reduce("gpu_let_refresh_verify_rearrange", LetNativeRange(ex, 0, records),
+            KOKKOS_LAMBDA(int i, int &any_dirty) {
+            if(any_dirty) {return;}
+            auto bsearch_set = [](const int *arr, int n, int key) -> bool {
+                if(n <= 0 || !arr || key < arr[0] || key > arr[n - 1]) {return false;}
+                int lo = 0, hi = n - 1;
+                while(lo <= hi) {
+                    const int mid = lo + ((hi - lo) >> 1);
+                    const int v = arr[mid];
+                    if(v == key) {return true;}
+                    if(v < key) {lo = mid + 1;} else {hi = mid - 1;}
+                }
+                return false;
+            };
+            auto bsearch_map = [](const int *keys, const int *vals, int n, int key, int &val_out) -> bool {
+                if(n <= 0 || !keys || key < keys[0] || key > keys[n - 1]) {return false;}
+                int lo = 0, hi = n - 1;
+                while(lo <= hi) {
+                    const int mid = lo + ((hi - lo) >> 1);
+                    const int v = keys[mid];
+                    if(v == key) {val_out = vals[mid]; return true;}
+                    if(v < key) {lo = mid + 1;} else {hi = mid - 1;}
+                }
+                return false;
+            };
+            const GpuLetSelection s = d_sel[i];
+            if(s.source == INT_MIN && s.aux < 0) {return;}
+            if(s.source < 0) {
+                const int p = ~s.source;
+                if(s.aux == -1) {
+                    /* Single-particle bare leaf: moved -> ~fv, eliminated -> INT_MIN tombstone,
+                     * split -> exact 2-particle split-pair aggregate (aux = -2 - final_daughter). */
+                    return;
+                } else if(s.aux <= -2) {
+                    /* Existing split-pair aggregate (p, q): reject only if either member splits again. */
+                    const int q = -(s.aux + 2);
+                    if(bsearch_set(d_sp, n_split_parents, p) || bsearch_set(d_sp, n_split_parents, q)) {
+                        any_dirty = 1; return;
+                    }
+                } else {
+                    /* Multi-particle bucket aggregate: suns_backup was remapped in place, so
+                     * moved heads remap to ~fv and shrunk buckets (n >= 1) materialize cleanly.
+                     * Reject only if parent had a split (new daughter) or bucket head eliminated. */
+                    if(bsearch_set(d_spn, n_split_parent_nodes, s.aux)
+                       || bsearch_set(d_sp, n_split_parents, p)) {
+                        any_dirty = 1; return;
+                    }
+                    int fv = -1;
+                    if(bsearch_map(d_ok, d_fv, n_map, p, fv) && fv < 0) {
+                        any_dirty = 1; return;
+                    }
+                }
+            } else if(s.aux == LET_LEAF_TAG_REAL_LEAF) {
+                /* Single-particle internal node exported as real leaf: reject if parent touched. */
+                if(bsearch_set(d_dp, n_dirty_parents, s.source)) {any_dirty = 1; return;}
+            }
+        }, Kokkos::Max<int>(dirty));
+        let_device_wait(ex);
+        if(let_native_check_error("gpu_let_refresh_verify_rearrange")) {return 0;}
+        if(leaf_dirty_out) {*leaf_dirty_out = dirty ? 1 : 0;}
+        return 1;
+    } catch(...) {
+        let_dev_fence_recover(ex, g_lbl_let_cover_recover);
+        (void) let_native_check_error("gpu_let_refresh_verify_rearrange_recover");
+        return 0;
+    }
+#else
+    (void)orig_keys; (void)final_vals; (void)n_map;
+    (void)split_parents; (void)n_split_parents;
+    (void)split_parent_nodes; (void)n_split_parent_nodes;
+    (void)dirty_parents; (void)n_dirty_parents;
+    return 0;
+#endif
+}
+
+extern "C" int gpu_let_refresh_direct_apply_remap(const int *orig_keys, const int *final_vals, int n_map,
+                                                  const int *split_parents, const int *split_daughters,
+                                                  int n_split_parents, int new_npart)
+{
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    if(!let_direct_refresh.valid || let_send_lease || gizmo_gpu_default_space_is_host()) {return 0;}
+    if(let_direct_refresh.nranks != NTask || let_direct_refresh.live_nodes != Numnodestree || new_npart < 0) {return 0;}
+    const int records = let_direct_refresh.total_records;
+    if(records > 0 && (n_map > 0 || n_split_parents > 0)) {
+        auto has_slot = [](const void *p) {
+            if(!p) {return false;}
+            for(const auto &s : let_native_device.slots) {if(s.ptr == p) {return true;}}
+            return false;
+        };
+        if(!has_slot(let_direct_refresh.selections)) {
+            let_direct_refresh.valid = false;
+            return 0;
+        }
+        const size_t total_ints = (size_t)(n_map > 0 ? 2 * n_map : 0)
+                                + (size_t)(n_split_parents > 0 ? 2 * n_split_parents : 0);
+        LetExSpace ex;
+        try {
+            Kokkos::View<int *, LetDevSpace> v_buf(
+                Kokkos::view_alloc(ex, Kokkos::WithoutInitializing, "let_ref_remap_buf"),
+                total_ints > 0 ? total_ints : 1);
+            int *d_base = v_buf.data();
+            const int *d_ok = nullptr, *d_fv = nullptr, *d_sp = nullptr, *d_sd = nullptr;
+            size_t off = 0;
+            if(n_map > 0) {
+                let_native_upload(ex, d_base + off, orig_keys, (size_t)n_map);
+                d_ok = d_base + off; off += (size_t)n_map;
+                let_native_upload(ex, d_base + off, final_vals, (size_t)n_map);
+                d_fv = d_base + off; off += (size_t)n_map;
+            }
+            if(n_split_parents > 0) {
+                let_native_upload(ex, d_base + off, split_parents, (size_t)n_split_parents);
+                d_sp = d_base + off; off += (size_t)n_split_parents;
+                let_native_upload(ex, d_base + off, split_daughters, (size_t)n_split_parents);
+                d_sd = d_base + off; off += (size_t)n_split_parents;
+            }
+            GpuLetSelection *d_sel = let_direct_refresh.selections;
+            Kokkos::parallel_for("gpu_let_refresh_apply_remap", LetNativeRange(ex, 0, records),
+                KOKKOS_LAMBDA(int i) {
+                auto lookup_map = [](const int *keys, const int *vals, int n, int key, int def_val) -> int {
+                    if(n <= 0 || !keys || key < keys[0] || key > keys[n - 1]) {return def_val;}
+                    int lo = 0, hi = n - 1;
+                    while(lo <= hi) {
+                        const int mid = lo + ((hi - lo) >> 1);
+                        const int k = keys[mid];
+                        if(k == key) {return vals[mid];}
+                        if(k < key) {lo = mid + 1;} else {hi = mid - 1;}
+                    }
+                    return def_val;
+                };
+                GpuLetSelection s = d_sel[i];
+                if(s.source == INT_MIN && s.aux < 0) {return;}
+                if(s.source < 0) {
+                    const int p = ~s.source;
+                    const int fp = lookup_map(d_ok, d_fv, n_map, p, p);
+                    if(s.aux == -1) {
+                        const int fd = lookup_map(d_sp, d_sd, n_split_parents, p, -1);
+                        if(fd >= 0 && fp >= 0) {
+                            d_sel[i].source = ~fp;
+                            d_sel[i].aux = -2 - fd;
+                        } else if(fp >= 0) {
+                            if(fp != p) {d_sel[i].source = ~fp;}
+                        } else {
+                            d_sel[i].source = INT_MIN;
+                        }
+                    } else if(s.aux <= -2) {
+                        const int q = -(s.aux + 2);
+                        const int fq = lookup_map(d_ok, d_fv, n_map, q, q);
+                        if(fp >= 0 && fq >= 0) {
+                            d_sel[i].source = ~fp;
+                            d_sel[i].aux = -2 - fq;
+                        } else if(fp >= 0) {
+                            d_sel[i].source = ~fp;
+                            d_sel[i].aux = -1;
+                        } else if(fq >= 0) {
+                            d_sel[i].source = ~fq;
+                            d_sel[i].aux = -1;
+                        } else {
+                            d_sel[i].source = INT_MIN;
+                            d_sel[i].aux = -1;
+                        }
+                    } else {
+                        if(fp >= 0 && fp != p) {d_sel[i].source = ~fp;}
+                    }
+                }
+            });
+            let_device_wait(ex);
+            if(let_native_check_error("gpu_let_refresh_apply_remap")) {
+                let_direct_refresh.valid = false;
+                return 0;
+            }
+        } catch(...) {
+            let_dev_fence_recover(ex, g_lbl_let_cover_recover);
+            (void) let_native_check_error("gpu_let_refresh_apply_remap_recover");
+            let_direct_refresh.valid = false;
+            return 0;
+        }
+    }
+    let_direct_refresh.npart = new_npart;
+    let_direct_pack.projection.source.npart = new_npart;
+    return 1;
+#else
+    (void)orig_keys; (void)final_vals; (void)n_map;
+    (void)split_parents; (void)split_daughters; (void)n_split_parents; (void)new_npart;
     return 0;
 #endif
 }

@@ -158,6 +158,7 @@ int gpu_topology_check_retained_attachment(int npart, int topology_valid,
  * positions via nearest_xyz, and reports the maximum bloat ratio len / nominal_len. */
 int gpu_topology_snapshot_nominal_lens(int npart, int numnodes, long gen);
 int gpu_topology_has_nominal_lens(int npart, int numnodes, long gen);
+int gpu_topology_note_nominal_len_rearrange(int new_npart, long expected_gen);
 void gpu_topology_forget_nominal_lens(void);
 int gpu_topology_refit_node_lens(int npart, int numnodes, long expected_gen, double *max_bloat_out);
 

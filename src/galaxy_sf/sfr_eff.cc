@@ -11,6 +11,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
+#include "../gravity/let_data.h"
 #include "../system/gpu_particles_arena.h"
 #include "../core/timestep_control.h"
 #ifdef COOLING
@@ -682,6 +683,8 @@ void star_formation_parent_routine(void)
 #ifdef SINK_RETURN_BFLUX
                             P[i_star].B = {};
 #endif
+                            let_note_particle_chain_dirty_from_father(i_star);
+                            if(i != i_star) {let_note_particle_chain_dirty_from_father(i);}
                             TreeMomentsStaleFlag = 1; /* particle changed type/mass: tree pointers maintained by MAINTAIN_TREE_IN_REARRANGE, just refresh moments */
 #ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
                             P[i_star].SinkRadius = ForceSoftening_KernelRadius(i_star);

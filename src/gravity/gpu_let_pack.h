@@ -11,6 +11,7 @@
 #ifndef GIZMO_GPU_LET_PACK_H
 #define GIZMO_GPU_LET_PACK_H
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -302,6 +303,14 @@ int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out);
 void gpu_let_pack_native_release(uint64_t lease);
 void gpu_let_refresh_direct_invalidate(void);
 int  gpu_let_refresh_direct_available(int npart, int live_nodes);
+int  gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, const int *final_vals, int n_map,
+                                             const int *split_parents, int n_split_parents,
+                                             const int *split_parent_nodes, int n_split_parent_nodes,
+                                             const int *dirty_parents, int n_dirty_parents,
+                                             int *leaf_dirty_out);
+int  gpu_let_refresh_direct_apply_remap(const int *orig_keys, const int *final_vals, int n_map,
+                                        const int *split_parents, const int *split_daughters, int n_split_parents,
+                                        int new_npart);
 int  gpu_let_refresh_direct(integertime ti_build, double lifetime_drift, integertime lifetime_dti,
                             GpuLetPackOutput *out);
 void gpu_let_pack_release(void);

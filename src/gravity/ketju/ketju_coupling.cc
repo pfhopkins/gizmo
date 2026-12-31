@@ -12,6 +12,7 @@
 #include "../../core/proto.h"
 #include "../gravity_box_distance.h"
 #include "../forcetree.h"
+#include "../let_data.h"
 #include "../../mesh/kernel.h"
 #include "../gravtree_force_kernel.h" /* the walk's pair kernel, which the negative half-kicks take out */
 #include "../../mesh/gpu_neighbor_list.h" /* gizmo_motion_bound_raise */
@@ -556,6 +557,7 @@ static void ketju_apply_merger(int i, const struct ketju_result &r)
         }
 #endif
     }
+    let_note_particle_chain_dirty_from_father(i);
     TreeMomentsStaleFlag = 1; /* the node masses follow at the next gravity call */
     host_walk_shadow_update_particle(i);
     gpu_particles_arena_invalidate();

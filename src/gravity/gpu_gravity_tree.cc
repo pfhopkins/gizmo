@@ -6,6 +6,7 @@
  */
 
 #include <atomic>
+#include <mutex>
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,17 +39,68 @@
 #include "gpu_topology_finalize.h"   /* gizmo_gpu_prepare_shared_for_free */
 #include "gpu_topology_build.h"      /* gpu_topology_writeback_to_aos: the lease's direct-writeback fallback */
 #include "forcetree.h"   /* force_treebuild_generation() — SoA-drift stamp invalidation key */
+#include "../mesh/mode_b_local_walker.h"   /* struct ModeBHostNode */
 
 
 static struct gpu_gravity_tree_soa_t soa_ = {0};
 static void  *soa_walk_slab_    = NULL;
 static void  *soa_build_slab_   = NULL;
 static void  *soa_foreign_slab_ = NULL;
+static int   *soa_nextnode_slab_ = NULL;   /* SharedSpace int[n] kept host-readable for sparse Mode-B callers */
 static size_t soa_build_bytes_  = 0;   /* byte length of soa_build_slab_: a foreign-only grow adopts the slab only at this exact layout */
+static uint64_t soa_walk_ipc_gen_    = 0;
+static uint64_t soa_build_ipc_gen_   = 0;
+static uint64_t soa_foreign_ipc_gen_ = 0;
+static int      soa_walk_ipc_exported_    = 0;
+static int      soa_build_ipc_exported_   = 0;
+static int      soa_foreign_ipc_exported_ = 0;
+static std::atomic<uint64_t> g_tree_ipc_gen_seq{1};
 static int soa_capacity_ = 0;
 static int soa_capacity_unpadded_ = 0;
 static int soa_suns_cap_ = 0;
 static int soa_valid_    = 0;
+
+static inline bool tree_slab_is_raw_ipc_(void)
+{
+#if (defined(__HIPCC__) && defined(KOKKOS_ENABLE_HIP)) || (defined(__CUDACC__) && defined(KOKKOS_ENABLE_CUDA))
+    return gizmo_gpu_default_space_is_host() == 0;
+#else
+    return false;
+#endif
+}
+
+static inline void *tree_slab_alloc_raw_ipc_(size_t bytes)
+{
+    if(bytes == 0) {return NULL;}
+#if (defined(__HIPCC__) && defined(KOKKOS_ENABLE_HIP)) || (defined(__CUDACC__) && defined(KOKKOS_ENABLE_CUDA))
+    return gizmo_gpu_alloc_mpi_direct(bytes, "gravity_tree_soa_ipc");
+#else
+    (void) bytes;
+    return NULL;
+#endif
+}
+
+static inline void tree_slab_free_raw_ipc_immediate_(void *ptr)
+{
+    if(!ptr) {return;}
+#if (defined(__HIPCC__) && defined(KOKKOS_ENABLE_HIP)) || (defined(__CUDACC__) && defined(KOKKOS_ENABLE_CUDA))
+    gizmo_gpu_free_mpi_direct(ptr);
+#else
+    (void) ptr;
+#endif
+}
+
+extern "C" int gpu_gravity_tree_slabs_are_raw_ipc(void)
+{
+    return tree_slab_is_raw_ipc_() ? 1 : 0;
+}
+
+extern "C" void gpu_gravity_tree_mark_slab_ipc_exported(int slab_kind)
+{
+    if(slab_kind == 0 && soa_walk_slab_)    {soa_walk_ipc_exported_ = 1;}
+    if(slab_kind == 1 && soa_build_slab_)   {soa_build_ipc_exported_ = 1;}
+    if(slab_kind == 2 && soa_foreign_slab_) {soa_foreign_ipc_exported_ = 1;}
+}
 
 /* Host-only seed buffers for discrete, non-coherent devices.  Keeping the
  * AoS unpack on the host avoids an XNACK read of Nodes_base in the seed
@@ -128,23 +180,49 @@ static void free_arrays_(bool invalidate_stamps = true)
         gpu_tree_note_local_static_mutation();
         gpu_tree_note_nextnode_mutation();
     }
-    /* Role-pure 3-slab release: batch async host-prefetch on at most 3 slabs behind ONE
-     * stream synchronization before freeing, instead of one wait per managed allocation. */
-    void *to_free[3];
-    int n_free = 0;
+    /* Release raw IPC DeviceSpace slabs (retiring any S3-exported slab until all node peers
+     * close their cached handles and ACK) and the tiny SharedSpace node_nextnode slab. */
+    void *shared_free[4];
+    int n_shared = 0;
     int any_prefetched = 0;
-    auto queue_slab = [&](void *&slab) {
-        if(slab) {
-            any_prefetched |= gizmo_gpu_prepare_shared_for_free_async(slab);
-            to_free[n_free++] = slab;
-            slab = NULL;
+    auto queue_shared = [&](void *ptr) {
+        if(ptr) {
+            any_prefetched |= gizmo_gpu_prepare_shared_for_free_async(ptr);
+            shared_free[n_shared++] = ptr;
         }
     };
-    queue_slab(soa_walk_slab_);
-    queue_slab(soa_build_slab_);
-    queue_slab(soa_foreign_slab_);
+    void *ipc_imm[3];
+    int n_ipc_imm = 0;
+    auto release_main_slab = [&](void *&slab, uint64_t &gen, int &exported) {
+        if(!slab) {return;}
+        void *p = slab;
+        slab = NULL;
+        gen = 0;
+        const int was_exp = exported;
+        exported = 0;
+        if(tree_slab_is_raw_ipc_()) {
+            if(was_exp) {
+                gpu_gravtree_s3_retire_external_ipc_ptr(p);
+            } else {
+                ipc_imm[n_ipc_imm++] = p;
+            }
+        } else {
+            queue_shared(p);
+        }
+    };
+    release_main_slab(soa_walk_slab_, soa_walk_ipc_gen_, soa_walk_ipc_exported_);
+    release_main_slab(soa_build_slab_, soa_build_ipc_gen_, soa_build_ipc_exported_);
+    release_main_slab(soa_foreign_slab_, soa_foreign_ipc_gen_, soa_foreign_ipc_exported_);
+    if(soa_nextnode_slab_) {
+        queue_shared(soa_nextnode_slab_);
+        soa_nextnode_slab_ = NULL;
+    }
+    if(n_ipc_imm > 0) {
+        Kokkos::fence("tree_soa_raw_ipc_free");
+        for(int k = 0; k < n_ipc_imm; k++) {tree_slab_free_raw_ipc_immediate_(ipc_imm[k]);}
+    }
     if(any_prefetched) {gizmo_gpu_prepare_shared_for_free_sync();}
-    for(int k = 0; k < n_free; k++) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(to_free[k]);}
+    for(int k = 0; k < n_shared; k++) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(shared_free[k]);}
     /* Clear all field pointers while preserving nextnode_aux / nextnode_aux_size (alias
      * owned by force_treeallocate that outlives SoA realloc cycles). */
     int *saved_nextnode_aux = soa_.nextnode_aux;
@@ -399,7 +477,7 @@ static int tree_soa_layout_ex_(int n, int suns_cap, int foreign_cap,
     PLACE_WALK_HOT(s,        Vec3<MyGravFloat>, 1, 1);
     PLACE_WALK_HOT(mass,     MyGravFloat,       1, 0);
     PLACE_WALK_HOT(sibling,  int,               1, 0);
-    PLACE_WALK_HOT(nextnode, int,               1, 0);
+    /* nextnode lives in separate SharedSpace soa_nextnode_slab_ (host-readable by sparse Mode-B callers). */
     PLACE_WALK_HOT(bitflags, unsigned int,      1, 1);
     PLACE_WALK_HOT(maxsoft,  MyGravFloat,       1, 0);
     PLACE_WALK_HOT(N_part,   long,              1, 0);
@@ -462,7 +540,10 @@ static int tree_soa_layout_ex_(int n, int suns_cap, int foreign_cap,
     /* Slab B: local-only build/drift fields (suns_backup & hmax_per_type right-sized to MaxNodes+1). */
     PLACE_BUILD(suns_backup,   int,         (size_t) suns_cap * 8ULL);
     PLACE_BUILD(hmax_per_type, MyFloat,     (size_t) suns_cap * 6ULL);
-    if(out_soa) {out_soa->hmax_per_type_cap = suns_cap;}
+    if(out_soa) {
+        out_soa->suns_backup_cap   = suns_cap;
+        out_soa->hmax_per_type_cap = suns_cap;
+    }
     /* Local pending-kick state (canonical while the host AoS is retired; same local bound).  Only a build that
      * can retire the AoS holds it: elsewhere the arrays stay NULL and every reader takes the AoS route. */
     {
@@ -520,7 +601,8 @@ static int tree_soa_layout_(int n, int suns_cap, int foreign_cap,
  * field offsets.  *adopted_out reports an adoption, so the caller never frees the slab twice. */
 static int alloc_arrays_(int n, int quiet = 0, int *suns_cap_out = NULL,
                          void *keep_build_slab = NULL, int keep_suns_cap = 0, size_t keep_build_bytes = 0, int *adopted_out = NULL,
-                         int backing_suns_cap = 0)
+                         int backing_suns_cap = 0,
+                         uint64_t keep_build_gen = 0, int keep_build_exported = 0)
 {
     const int suns_cap = backing_suns_cap > 0 ? backing_suns_cap : tree_soa_suns_cap_for(n);
     if(adopted_out) {*adopted_out = 0;}
@@ -534,26 +616,64 @@ static int alloc_arrays_(int n, int quiet = 0, int *suns_cap_out = NULL,
     }
 
     const bool adopt_build = keep_build_slab && keep_suns_cap == suns_cap && keep_build_bytes == b_bytes;
-    bool walk_pf_ok = false, foreign_pf_ok = false;
-    soa_walk_slab_    = tree_soa_alloc(w_bytes, /*sync_stream=*/false, &walk_pf_ok);
-    soa_build_slab_   = soa_walk_slab_ ? (adopt_build ? keep_build_slab : tree_soa_alloc(b_bytes, /*sync_stream=*/false)) : NULL;
-    if(soa_build_slab_) {soa_build_bytes_ = b_bytes;}
-    if(adopted_out && soa_build_slab_ && adopt_build) {*adopted_out = 1;}
-    soa_foreign_slab_ = (soa_walk_slab_ && soa_build_slab_ && f_bytes > 0) ? tree_soa_alloc(f_bytes, /*sync_stream=*/false, &foreign_pf_ok) : NULL;
-    if(!soa_walk_slab_ || !soa_build_slab_ || (f_bytes > 0 && !soa_foreign_slab_)) {
-        tree_soa_prefetch_sync();
-        if(!quiet) {
-            printf("gpu_gravity_tree: 3-slab kokkos_malloc failed for n=%d foreign=%d (walk=%zu build=%zu foreign=%zu)\n",
-                   n, foreign_cap, w_bytes, b_bytes, f_bytes);
+    const size_t nn_bytes = (size_t) n * sizeof(int);
+    bool nn_pf_ok = false;
+    if(tree_slab_is_raw_ipc_()) {
+        soa_walk_slab_    = tree_slab_alloc_raw_ipc_(w_bytes);
+        soa_build_slab_   = soa_walk_slab_ ? (adopt_build ? keep_build_slab : tree_slab_alloc_raw_ipc_(b_bytes)) : NULL;
+        if(soa_build_slab_) {soa_build_bytes_ = b_bytes;}
+        if(adopted_out && soa_build_slab_ && adopt_build) {*adopted_out = 1;}
+        soa_foreign_slab_ = (soa_walk_slab_ && soa_build_slab_ && f_bytes > 0) ? tree_slab_alloc_raw_ipc_(f_bytes) : NULL;
+        soa_nextnode_slab_ = (soa_walk_slab_ && soa_build_slab_ && (f_bytes == 0 || soa_foreign_slab_))
+                             ? (int *) tree_soa_alloc(nn_bytes, /*sync_stream=*/false, &nn_pf_ok) : NULL;
+        if(!soa_walk_slab_ || !soa_build_slab_ || (f_bytes > 0 && !soa_foreign_slab_) || !soa_nextnode_slab_) {
+            tree_soa_prefetch_sync();
+            if(!quiet) {
+                printf("gpu_gravity_tree: raw-IPC slab alloc failed for n=%d foreign=%d (walk=%zu build=%zu foreign=%zu nextnode=%zu)\n",
+                       n, foreign_cap, w_bytes, b_bytes, f_bytes, nn_bytes);
+            }
+            return 0;
         }
-        return 0;
+        tree_soa_prefetch_sync();
+        soa_walk_ipc_gen_    = g_tree_ipc_gen_seq.fetch_add(1, std::memory_order_relaxed);
+        soa_walk_ipc_exported_ = 0;
+        if(adopt_build) {
+            soa_build_ipc_gen_ = keep_build_gen;
+            soa_build_ipc_exported_ = keep_build_exported;
+        } else {
+            soa_build_ipc_gen_ = g_tree_ipc_gen_seq.fetch_add(1, std::memory_order_relaxed);
+            soa_build_ipc_exported_ = 0;
+        }
+        soa_foreign_ipc_gen_ = (f_bytes > 0) ? g_tree_ipc_gen_seq.fetch_add(1, std::memory_order_relaxed) : 0;
+        soa_foreign_ipc_exported_ = 0;
+        gpu_gravity_tree_note_slabs_device_migrated(GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_FOREIGN);
+        if(!nn_pf_ok) {gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_NEXTNODE);}
+    } else {
+        bool walk_pf_ok = false, foreign_pf_ok = false;
+        soa_walk_slab_    = tree_soa_alloc(w_bytes, /*sync_stream=*/false, &walk_pf_ok);
+        soa_build_slab_   = soa_walk_slab_ ? (adopt_build ? keep_build_slab : tree_soa_alloc(b_bytes, /*sync_stream=*/false)) : NULL;
+        if(soa_build_slab_) {soa_build_bytes_ = b_bytes;}
+        if(adopted_out && soa_build_slab_ && adopt_build) {*adopted_out = 1;}
+        soa_foreign_slab_ = (soa_walk_slab_ && soa_build_slab_ && f_bytes > 0) ? tree_soa_alloc(f_bytes, /*sync_stream=*/false, &foreign_pf_ok) : NULL;
+        soa_nextnode_slab_ = (soa_walk_slab_ && soa_build_slab_ && (f_bytes == 0 || soa_foreign_slab_))
+                             ? (int *) tree_soa_alloc(nn_bytes, /*sync_stream=*/false, &nn_pf_ok) : NULL;
+        if(!soa_walk_slab_ || !soa_build_slab_ || (f_bytes > 0 && !soa_foreign_slab_) || !soa_nextnode_slab_) {
+            tree_soa_prefetch_sync();
+            if(!quiet) {
+                printf("gpu_gravity_tree: 3-slab kokkos_malloc failed for n=%d foreign=%d (walk=%zu build=%zu foreign=%zu nextnode=%zu)\n",
+                       n, foreign_cap, w_bytes, b_bytes, f_bytes, nn_bytes);
+            }
+            return 0;
+        }
+        tree_soa_prefetch_sync();
+        if(walk_pf_ok) {gpu_gravity_tree_note_slabs_device_migrated(GIZMO_TREE_S3_PF_WALK);}
+        else {gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);}
+        if(f_bytes == 0 || foreign_pf_ok) {gpu_gravity_tree_note_slabs_device_migrated(GIZMO_TREE_S3_PF_FOREIGN);}
+        else {gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_FOREIGN);}
+        if(!nn_pf_ok) {gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_NEXTNODE);}
     }
-    tree_soa_prefetch_sync();
-    if(walk_pf_ok) {gpu_gravity_tree_note_slabs_device_migrated(GIZMO_TREE_S3_PF_WALK);}
-    else {gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);}
-    if(f_bytes == 0 || foreign_pf_ok) {gpu_gravity_tree_note_slabs_device_migrated(GIZMO_TREE_S3_PF_FOREIGN);}
-    else {gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_FOREIGN);}
     tree_soa_layout_(n, suns_cap, foreign_cap, NULL, NULL, NULL, &soa_, soa_walk_slab_, soa_build_slab_, soa_foreign_slab_);
+    soa_.nextnode = soa_nextnode_slab_;
     return 1;
 }
 
@@ -586,8 +706,9 @@ extern "C" size_t gpu_gravity_tree_slab_bytes_for(int n, int foreign_cap)
     const int suns_cap = tree_soa_suns_cap_for(n);
     size_t w_bytes = 0, b_bytes = 0, f_bytes = 0;
     if(!tree_soa_layout_(n, suns_cap, foreign_cap, &w_bytes, &b_bytes, &f_bytes, NULL, NULL, NULL, NULL)) {return SIZE_MAX;}
-    if(w_bytes > SIZE_MAX - b_bytes || w_bytes + b_bytes > SIZE_MAX - f_bytes) {return SIZE_MAX;}
-    return w_bytes + b_bytes + f_bytes;
+    const size_t nn_bytes = (size_t) n * sizeof(int);
+    if(w_bytes > SIZE_MAX - b_bytes || w_bytes + b_bytes > SIZE_MAX - f_bytes || w_bytes + b_bytes + f_bytes > SIZE_MAX - nn_bytes) {return SIZE_MAX;}
+    return w_bytes + b_bytes + f_bytes + nn_bytes;
 }
 
 /* Reserve only backing slots. Foreign ordinals still start at MaxNodes, and the
@@ -710,6 +831,13 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     void *const old_walk_slab    = soa_walk_slab_;
     void *const old_build_slab   = soa_build_slab_;
     void *const old_foreign_slab = soa_foreign_slab_;
+    int  *const old_nextnode_slab = soa_nextnode_slab_;
+    const uint64_t old_walk_gen    = soa_walk_ipc_gen_;
+    const uint64_t old_build_gen   = soa_build_ipc_gen_;
+    const uint64_t old_foreign_gen = soa_foreign_ipc_gen_;
+    const int old_walk_exp    = soa_walk_ipc_exported_;
+    const int old_build_exp   = soa_build_ipc_exported_;
+    const int old_foreign_exp = soa_foreign_ipc_exported_;
     const int old_suns_cap = soa_suns_cap_;
     const size_t old_build_bytes = soa_build_bytes_;
     int n_old = (soa_capacity_ < min_nodes) ? soa_capacity_ : min_nodes;
@@ -728,9 +856,12 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
         blank.nextnode_aux      = soa_.nextnode_aux;
         blank.nextnode_aux_size = soa_.nextnode_aux_size;
         soa_ = blank;
-        soa_walk_slab_    = NULL;
-        soa_build_slab_   = NULL;
-        soa_foreign_slab_ = NULL;
+        soa_walk_slab_     = NULL;
+        soa_build_slab_    = NULL;
+        soa_foreign_slab_  = NULL;
+        soa_nextnode_slab_ = NULL;
+        soa_walk_ipc_gen_ = soa_build_ipc_gen_ = soa_foreign_ipc_gen_ = 0;
+        soa_walk_ipc_exported_ = soa_build_ipc_exported_ = soa_foreign_ipc_exported_ = 0;
     }
     int new_suns_cap = 0;
     int build_adopted = 0;
@@ -740,9 +871,9 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     if(pad > 0) {
         backing_nodes += pad;
         alloc_ok = alloc_arrays_(backing_nodes, 1, &new_suns_cap, old_build_slab, old_suns_cap,
-                                 old_build_bytes, &build_adopted, need_suns + pad);
+                                 old_build_bytes, &build_adopted, need_suns + pad, old_build_gen, old_build_exp);
         if(!alloc_ok) {
-            if(build_adopted) {soa_build_slab_ = NULL;}
+            if(build_adopted) {soa_build_slab_ = NULL; soa_build_ipc_gen_ = 0; soa_build_ipc_exported_ = 0;}
             free_arrays_(/*invalidate_stamps=*/false);
             backing_nodes = min_nodes;
         }
@@ -752,11 +883,25 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
          * a replacement walk slab with extra slots would exceed the budget. */
         const int reuse_suns = old_suns_cap >= need_suns ? old_suns_cap : need_suns;
         alloc_ok = alloc_arrays_(backing_nodes, quiet, &new_suns_cap, old_build_slab, old_suns_cap,
-                                 old_build_bytes, &build_adopted, reuse_suns);
+                                 old_build_bytes, &build_adopted, reuse_suns, old_build_gen, old_build_exp);
     }
     /* An adopted slab B is still the live tree's: no rollback or release below may free it. */
+    auto restore_old_slabs = [&]() {
+        soa_ = old_soa;
+        soa_walk_slab_     = old_walk_slab;
+        soa_build_slab_    = old_build_slab;
+        soa_foreign_slab_  = old_foreign_slab;
+        soa_nextnode_slab_ = old_nextnode_slab;
+        soa_walk_ipc_gen_    = old_walk_gen;
+        soa_build_ipc_gen_   = old_build_gen;
+        soa_foreign_ipc_gen_ = old_foreign_gen;
+        soa_walk_ipc_exported_    = old_walk_exp;
+        soa_build_ipc_exported_   = old_build_exp;
+        soa_foreign_ipc_exported_ = old_foreign_exp;
+        soa_suns_cap_ = old_suns_cap;
+    };
     auto drop_new_slabs = [&]() {
-        if(build_adopted) {soa_build_slab_ = NULL;}
+        if(build_adopted) {soa_build_slab_ = NULL; soa_build_ipc_gen_ = 0; soa_build_ipc_exported_ = 0;}
         free_arrays_(/*invalidate_stamps=*/false);
         soa_build_bytes_ = old_build_bytes;
         g_s3_slabs_host_touched.fetch_or(old_s3_touched, std::memory_order_relaxed);
@@ -764,17 +909,20 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     if(!alloc_ok)
     {
         drop_new_slabs();                          /* drop the partially-allocated new slabs only */
-        soa_ = old_soa;                            /* the tree's mirror is untouched and still current */
-        soa_walk_slab_    = old_walk_slab;
-        soa_build_slab_   = old_build_slab;
-        soa_foreign_slab_ = old_foreign_slab;
-        soa_suns_cap_ = old_suns_cap;
+        restore_old_slabs();                       /* the tree's mirror is untouched and still current */
         return 0;
     }
     const struct gpu_gravity_tree_soa_t new_soa = soa_;
-    void *const new_walk_slab    = soa_walk_slab_;
-    void *const new_build_slab   = soa_build_slab_;
-    void *const new_foreign_slab = soa_foreign_slab_;
+    void *const new_walk_slab     = soa_walk_slab_;
+    void *const new_build_slab    = soa_build_slab_;
+    void *const new_foreign_slab  = soa_foreign_slab_;
+    int  *const new_nextnode_slab = soa_nextnode_slab_;
+    const uint64_t new_walk_gen    = soa_walk_ipc_gen_;
+    const uint64_t new_build_gen   = soa_build_ipc_gen_;
+    const uint64_t new_foreign_gen = soa_foreign_ipc_gen_;
+    const int new_walk_exp    = soa_walk_ipc_exported_;
+    const int new_build_exp   = soa_build_ipc_exported_;
+    const int new_foreign_exp = soa_foreign_ipc_exported_;
 
     /* Pre-construct fence labels before submitting async D2D copies so no std::string
      * allocation can throw after work has been enqueued on grow_exec. */
@@ -784,15 +932,12 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
         rollback_label.assign("gpu_gravity_tree_grow_foreign_rollback");
     } catch(...) {
         soa_ = new_soa;
-        soa_walk_slab_    = new_walk_slab;
-        soa_build_slab_   = new_build_slab;
-        soa_foreign_slab_ = new_foreign_slab;
+        soa_walk_slab_     = new_walk_slab;
+        soa_build_slab_    = new_build_slab;
+        soa_foreign_slab_  = new_foreign_slab;
+        soa_nextnode_slab_ = new_nextnode_slab;
         drop_new_slabs();
-        soa_ = old_soa;
-        soa_walk_slab_    = old_walk_slab;
-        soa_build_slab_   = old_build_slab;
-        soa_foreign_slab_ = old_foreign_slab;
-        soa_suns_cap_ = old_suns_cap;
+        restore_old_slabs();
         return 0;
     }
 
@@ -1006,27 +1151,38 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
                                            __FILE__, __LINE__, __FUNCTION__);
         }
         soa_ = new_soa;
-        soa_walk_slab_    = new_walk_slab;
-        soa_build_slab_   = new_build_slab;
-        soa_foreign_slab_ = new_foreign_slab;
+        soa_walk_slab_     = new_walk_slab;
+        soa_build_slab_    = new_build_slab;
+        soa_foreign_slab_  = new_foreign_slab;
+        soa_nextnode_slab_ = new_nextnode_slab;
         drop_new_slabs();
-        soa_ = old_soa;
-        soa_walk_slab_    = old_walk_slab;
-        soa_build_slab_   = old_build_slab;
-        soa_foreign_slab_ = old_foreign_slab;
-        soa_suns_cap_ = old_suns_cap;
+        restore_old_slabs();
         return 0;
     }
 
     soa_ = old_soa;    /* release the superseded slabs through the one function that knows them */
-    soa_walk_slab_    = old_walk_slab;
-    soa_build_slab_   = build_adopted ? NULL : old_build_slab;   /* an adopted slab B lives on in new_soa */
-    soa_foreign_slab_ = old_foreign_slab;
+    soa_walk_slab_     = old_walk_slab;
+    soa_build_slab_    = build_adopted ? NULL : old_build_slab;   /* an adopted slab B lives on in new_soa */
+    soa_foreign_slab_  = old_foreign_slab;
+    soa_nextnode_slab_ = old_nextnode_slab;
+    soa_walk_ipc_gen_    = old_walk_gen;
+    soa_build_ipc_gen_   = build_adopted ? 0 : old_build_gen;
+    soa_foreign_ipc_gen_ = old_foreign_gen;
+    soa_walk_ipc_exported_    = old_walk_exp;
+    soa_build_ipc_exported_   = build_adopted ? 0 : old_build_exp;
+    soa_foreign_ipc_exported_ = old_foreign_exp;
     free_arrays_();
     soa_ = new_soa;
-    soa_walk_slab_    = new_walk_slab;
-    soa_build_slab_   = new_build_slab;
-    soa_foreign_slab_ = new_foreign_slab;
+    soa_walk_slab_     = new_walk_slab;
+    soa_build_slab_    = new_build_slab;
+    soa_foreign_slab_  = new_foreign_slab;
+    soa_nextnode_slab_ = new_nextnode_slab;
+    soa_walk_ipc_gen_    = new_walk_gen;
+    soa_build_ipc_gen_   = new_build_gen;
+    soa_foreign_ipc_gen_ = new_foreign_gen;
+    soa_walk_ipc_exported_    = new_walk_exp;
+    soa_build_ipc_exported_   = new_build_exp;
+    soa_foreign_ipc_exported_ = new_foreign_exp;
     soa_capacity_ = backing_nodes;
     soa_capacity_unpadded_ = min_nodes;
     soa_suns_cap_ = new_suns_cap;
@@ -1042,6 +1198,14 @@ extern "C" void gpu_gravity_tree_prefetch_foreign_soa(int foreign_start, int n_f
     long long count = (long long) n_foreign;
     if(start_slot + count > (long long) soa_capacity_) {count = (long long) soa_capacity_ - start_slot;}
     if(count <= 0) {return;}
+    if(tree_slab_is_raw_ipc_()) {
+        if(soa_.nextnode) {
+            void *p = (void *)((char *) soa_.nextnode + (size_t) start_slot * sizeof(int));
+            size_t l = (size_t) count * sizeof(int);
+            gizmo_gpu_prefetch_shared_to_device(1, &p, &l, "foreign gravity tree nextnode");
+        }
+        return;
+    }
 
     void *ptrs[40];
     size_t lens[40];
@@ -1172,6 +1336,11 @@ extern "C" int gpu_gravity_tree_aos_canonical_retired(void)
 
 extern "C" unsigned int gpu_gravity_tree_slabs_need_s3_prefetch(void)
 {
+    if(tree_slab_is_raw_ipc_()) {
+        /* walk/build/foreign slabs live in raw DeviceSpace (zero XNACK migration).
+         * Only the tiny SharedSpace Nextnode + node_nextnode slabs can ever need prefetch. */
+        return g_s3_slabs_host_touched.load(std::memory_order_relaxed) & GIZMO_TREE_S3_PF_NEXTNODE;
+    }
 #if GPU_TREE_STORAGE_PLACEMENT == GRAV_TREE_PLACEMENT_DEVICE
     if(!gpu_gravity_tree_host_aos_stale()) {return GIZMO_TREE_S3_PF_ALL;}
     return g_s3_slabs_host_touched.load(std::memory_order_relaxed) & GIZMO_TREE_S3_PF_ALL;
@@ -1363,12 +1532,15 @@ extern "C" int gpu_gravity_tree_read_root_count(long *count)
     return !soa_.N_part || !gizmo_gpu_copy_from_device_staged(count, soa_.N_part, sizeof(*count));
 }
 
+static void tree_dev_helpers_release_(void);
+
 extern "C" void gpu_gravity_tree_release(void)
 {
     gpu_force_kick_trim_children(0);
     (void) gpu_let_install_soa_async_drain_all();
     host_aos_forget_();   /* the mirror that held the canonical tree is going away with the node arrays */
     if(g_node_view_dev) {gizmo_gpu_free_device(g_node_view_dev); g_node_view_dev = NULL;}
+    tree_dev_helpers_release_();
     free_arrays_();   /* invalidates the drift stamp (SSOT inside free_arrays_) */
     gpu_gravity_tree_seed_host_release_();
     release_relative_seed();
@@ -1457,7 +1629,7 @@ extern "C" int gpu_gravity_tree_get_slab_desc(struct gpu_gravity_tree_slab_desc_
 {
     if(!out) {return 0;}
     memset(out, 0, sizeof(*out));
-    if(!soa_valid_ || !soa_walk_slab_ || !soa_build_slab_ || soa_capacity_ <= 0 || soa_suns_cap_ <= 0) {return 0;}
+    if(!soa_valid_ || !soa_walk_slab_ || !soa_build_slab_ || !soa_nextnode_slab_ || soa_capacity_ <= 0 || soa_suns_cap_ <= 0) {return 0;}
     size_t w_bytes = 0, b_bytes = 0, f_bytes = 0;
     const int fcap = soa_.foreign_leaf_cap;
     if(!tree_soa_layout_(soa_capacity_, soa_suns_cap_, fcap, &w_bytes, &b_bytes, &f_bytes, NULL, NULL, NULL, NULL)) {return 0;}
@@ -1471,6 +1643,12 @@ extern "C" int gpu_gravity_tree_get_slab_desc(struct gpu_gravity_tree_slab_desc_
     out->build_bytes   = b_bytes;
     out->foreign_slab  = soa_foreign_slab_;
     out->foreign_bytes = f_bytes;
+    out->node_nextnode_slab  = soa_nextnode_slab_;
+    out->node_nextnode_bytes = (size_t) soa_capacity_ * sizeof(int);
+    out->walk_ipc_gen        = soa_walk_ipc_gen_;
+    out->build_ipc_gen       = soa_build_ipc_gen_;
+    out->foreign_ipc_gen     = soa_foreign_ipc_gen_;
+    out->slabs_are_raw_ipc   = tree_slab_is_raw_ipc_() ? 1 : 0;
     out->nnodes        = soa_capacity_;
     out->suns_cap      = soa_suns_cap_;
     out->foreign_cap   = fcap;
@@ -1489,15 +1667,416 @@ extern "C" int gpu_gravity_tree_walk_hot_field_spans(int n, int suns_cap, int fo
 
 extern "C" int gpu_gravity_tree_rebind_soa(int n, int suns_cap, int foreign_cap,
                                            void *walk_base, void *build_base, void *foreign_base,
-                                           int *nextnode_aux, struct gpu_gravity_tree_soa_t *out_soa)
+                                           int *node_nextnode_base, int *nextnode_aux,
+                                           struct gpu_gravity_tree_soa_t *out_soa)
 {
-    if(!out_soa || !walk_base || !build_base || !nextnode_aux || n <= 0 || suns_cap <= 0 || foreign_cap < 0) {return 0;}
+    if(!out_soa || !walk_base || !build_base || !node_nextnode_base || !nextnode_aux || n <= 0 || suns_cap <= 0 || foreign_cap < 0) {return 0;}
     if(foreign_cap > 0 && !foreign_base) {return 0;}
     memset(out_soa, 0, sizeof(*out_soa));
     if(!tree_soa_layout_(n, suns_cap, foreign_cap, NULL, NULL, NULL, out_soa, walk_base, build_base, foreign_base)) {return 0;}
     out_soa->nnodes       = n;
+    out_soa->nextnode     = node_nextnode_base;
     out_soa->nextnode_aux = nextnode_aux;
     return 1;
+}
+
+/* ============================================================================
+ * Device-safe O(1)/O(depth) single-node and ancestor-chain helpers for raw
+ * DeviceSpace TreeSoA (zero host derefs, zero XNACK prefetch storms).
+ * ========================================================================== */
+static std::mutex g_tree_dev_helper_mutex;
+static struct GpuTreeChainNode *g_tree_chain_dev_ = NULL;
+static int                      g_tree_chain_cap_ = 0;
+static int                     *g_tree_chain_cnt_dev_ = NULL;
+static struct ModeBHostNode    *g_tree_modeb_node_dev_ = NULL;
+static MyFloat                 *g_tree_scalar_mf_dev_ = NULL;
+
+static void tree_dev_helpers_release_(void)
+{
+    if(g_tree_chain_dev_)      {gizmo_gpu_free_device(g_tree_chain_dev_);      g_tree_chain_dev_ = NULL; g_tree_chain_cap_ = 0;}
+    if(g_tree_chain_cnt_dev_)  {gizmo_gpu_free_device(g_tree_chain_cnt_dev_);  g_tree_chain_cnt_dev_ = NULL;}
+    if(g_tree_modeb_node_dev_) {gizmo_gpu_free_device(g_tree_modeb_node_dev_); g_tree_modeb_node_dev_ = NULL;}
+    if(g_tree_scalar_mf_dev_)  {gizmo_gpu_free_device(g_tree_scalar_mf_dev_);  g_tree_scalar_mf_dev_ = NULL;}
+}
+
+extern "C" int gpu_tree_walk_chain_read_dev(int start_no, struct GpuTreeChainNode *out, int max_depth, int *n_out)
+{
+    if(n_out) {*n_out = 0;}
+    if(!out || max_depth <= 0 || !soa_valid_ || !soa_.father || !soa_.bitflags || !soa_.center
+       || !soa_.len || !soa_.vmax || !soa_.hmax || !soa_.hmax_per_type) {return 1;}
+    const int base = All.TreeNodeIndexBase;
+    const int nloc = Numnodestree;
+    if(start_no < base || start_no - base >= nloc) {return 0;}
+    if(!tree_slab_is_raw_ipc_()) {
+        int n = 0;
+        for(int no = start_no; no >= base && no - base < nloc && n < max_depth; ) {
+            const int k = no - base;
+            auto &d = out[n++];
+            d.no = no;
+            d.father = soa_.father[k];
+            d.bitflags = soa_.bitflags[k];
+            d.center = soa_.center[k];
+            d.len = soa_.len[k];
+            d.vmax = soa_.vmax[k];
+            d.hmax = soa_.hmax[k];
+            for(int t = 0; t < 6; ++t) {d.hmax_per_type[t] = (k < soa_.hmax_per_type_cap) ? soa_.hmax_per_type[(size_t)k * 6ULL + t] : (MyFloat)0;}
+            no = d.father;
+        }
+        if(n_out) {*n_out = n;}
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(g_tree_dev_helper_mutex);
+    if(max_depth > g_tree_chain_cap_) {
+        if(g_tree_chain_dev_) {gizmo_gpu_free_device(g_tree_chain_dev_); g_tree_chain_dev_ = NULL; g_tree_chain_cap_ = 0;}
+        g_tree_chain_dev_ = (struct GpuTreeChainNode *) gizmo_gpu_alloc_device((size_t) max_depth * sizeof(struct GpuTreeChainNode), "tree_chain_read");
+        if(!g_tree_chain_dev_) {return 1;}
+        g_tree_chain_cap_ = max_depth;
+    }
+    if(!g_tree_chain_cnt_dev_) {
+        g_tree_chain_cnt_dev_ = (int *) gizmo_gpu_alloc_device(sizeof(int), "tree_chain_cnt");
+        if(!g_tree_chain_cnt_dev_) {return 1;}
+    }
+    const struct gpu_gravity_tree_soa_t m = soa_;
+    struct GpuTreeChainNode *d_out = g_tree_chain_dev_;
+    int *d_cnt = g_tree_chain_cnt_dev_;
+    try {
+        Kokkos::parallel_for("gpu_tree_walk_chain_read", 1, KOKKOS_LAMBDA(int) {
+            int n = 0;
+            int no = start_no;
+            for(; no >= base && no - base < nloc && n < max_depth; ) {
+                const int k = no - base;
+                GpuTreeChainNode rec{};
+                rec.no = no;
+                rec.father = m.father[k];
+                rec.bitflags = m.bitflags[k];
+                rec.center = m.center[k];
+                rec.len = m.len[k];
+                rec.vmax = m.vmax[k];
+                rec.hmax = m.hmax[k];
+                for(int t = 0; t < 6; ++t) {rec.hmax_per_type[t] = (k < m.hmax_per_type_cap) ? m.hmax_per_type[(size_t)k * 6ULL + t] : (MyFloat)0;}
+                d_out[n++] = rec;
+                if(rec.father == no) {no = -1; break;}
+                no = rec.father;
+            }
+            *d_cnt = (no >= base && no - base < nloc) ? -1 : n;
+        });
+        Kokkos::fence("gpu_tree_walk_chain_read");
+    } catch(...) {return 1;}
+    if(gizmo_gpu_check_last_error("gpu_tree_walk_chain_read", 1) != 0) {return 1;}
+    int n_host = 0;
+    gizmo_gpu_copy_to_host(&n_host, d_cnt, sizeof(int));
+    if(n_host < 0) {return 1;}
+    if(n_host > 0) {
+        if(n_host > max_depth) {return 1;}
+        gizmo_gpu_copy_to_host(out, d_out, (size_t) n_host * sizeof(struct GpuTreeChainNode));
+    }
+    if(n_out) {*n_out = n_host;}
+    return 0;
+}
+
+extern "C" void gpu_tree_note_type_presence_dev(int start_no, unsigned int type_bit)
+{
+    if(!soa_valid_ || !soa_.bitflags || !soa_.father) {return;}
+    const int base = All.TreeNodeIndexBase;
+    const int cap = soa_capacity_;
+    if(start_no < base || start_no - base >= cap) {return;}
+    if(!tree_slab_is_raw_ipc_()) {
+        for(int no = start_no; no >= base && no - base < cap; ) {
+            const int k = no - base;
+            if(!(soa_.bitflags[k] & type_bit)) {soa_.bitflags[k] |= type_bit;}
+            no = soa_.father[k];
+        }
+        return;
+    }
+    const struct gpu_gravity_tree_soa_t m = soa_;
+    try {
+        Kokkos::parallel_for("gpu_tree_note_type_presence", 1, KOKKOS_LAMBDA(int) {
+            for(int guard = 0, no = start_no; guard < 128 && no >= base && no - base < cap; ++guard) {
+                const int k = no - base;
+                if(!(m.bitflags[k] & type_bit)) {m.bitflags[k] |= type_bit;}
+                no = m.father[k];
+            }
+        });
+        Kokkos::fence("gpu_tree_note_type_presence");
+    } catch(...) {}
+}
+
+extern "C" int gpu_tree_raise_node_hmax_dev(int father_no, MyFloat parent_hmax, int ptype, MyFloat htmp, MyFloat *new_hmax_out)
+{
+    if(!soa_valid_ || !soa_.hmax) {return 1;}
+    const int k = gpu_gravity_tree_mirror_slot(father_no);
+    if(k < 0) {return 1;}
+    const int want_typed = (ptype >= 0 && ptype < 6) ? 1 : 0;
+    const int can_typed = (want_typed && soa_.hmax_per_type && k < soa_.hmax_per_type_cap) ? 1 : 0;
+    if(want_typed && !can_typed) {return 1;}
+    if(!tree_slab_is_raw_ipc_()) {
+        const MyFloat cur = (MyFloat) soa_.hmax[k];
+        const MyFloat nh = (parent_hmax > cur) ? parent_hmax : cur;
+        soa_.hmax[k] = (MyGravFloat) nh;
+        if(can_typed) {
+            MyFloat &hpt = soa_.hmax_per_type[(size_t)k * 6ULL + (size_t)ptype];
+            if(htmp > hpt) {hpt = htmp;}
+        }
+        if(new_hmax_out) {*new_hmax_out = nh;}
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(g_tree_dev_helper_mutex);
+    if(!g_tree_scalar_mf_dev_) {
+        g_tree_scalar_mf_dev_ = (MyFloat *) gizmo_gpu_alloc_device(sizeof(MyFloat), "tree_scalar_mf");
+        if(!g_tree_scalar_mf_dev_) {return 1;}
+    }
+    const struct gpu_gravity_tree_soa_t m = soa_;
+    MyFloat *d_out = g_tree_scalar_mf_dev_;
+    try {
+        Kokkos::parallel_for("gpu_tree_raise_node_hmax", 1, KOKKOS_LAMBDA(int) {
+            const MyFloat cur = (MyFloat) m.hmax[k];
+            const MyFloat nh = (parent_hmax > cur) ? parent_hmax : cur;
+            m.hmax[k] = (MyGravFloat) nh;
+            if(can_typed) {
+                MyFloat &hpt = m.hmax_per_type[(size_t)k * 6ULL + (size_t)ptype];
+                if(htmp > hpt) {hpt = htmp;}
+            }
+            *d_out = nh;
+        });
+        Kokkos::fence("gpu_tree_raise_node_hmax");
+    } catch(...) {return 1;}
+    if(new_hmax_out) {gizmo_gpu_copy_to_host(new_hmax_out, d_out, sizeof(MyFloat));}
+    return 0;
+}
+
+extern "C" void gpu_tree_soa_raise_vmax_dev(int no, MyFloat vmax_aos)
+{
+    if(!soa_valid_ || !soa_.vmax) {return;}
+    const int k = gpu_gravity_tree_mirror_slot(no);
+    if(k < 0) {return;}
+    const MyGravFloat v = (MyGravFloat) vmax_aos;
+    if(!tree_slab_is_raw_ipc_()) {
+        if(soa_.vmax[k] < v) {soa_.vmax[k] = v;}
+        return;
+    }
+    MyGravFloat *vm = soa_.vmax;
+    try {
+        Kokkos::parallel_for("gpu_tree_soa_raise_vmax", 1, KOKKOS_LAMBDA(int) {
+            if(vm[k] < v) {vm[k] = v;}
+        });
+        Kokkos::fence("gpu_tree_soa_raise_vmax");
+    } catch(...) {}
+}
+
+extern "C" void gpu_tree_soa_raise_len_dev(int no, MyFloat len_aos)
+{
+    if(!soa_valid_ || !soa_.len) {return;}
+    const int k = gpu_gravity_tree_mirror_slot(no);
+    if(k < 0) {return;}
+    if(!tree_slab_is_raw_ipc_()) {
+        if(soa_.len[k] < len_aos) {soa_.len[k] = len_aos;}
+        return;
+    }
+    MyFloat *ln = soa_.len;
+    try {
+        Kokkos::parallel_for("gpu_tree_soa_raise_len", 1, KOKKOS_LAMBDA(int) {
+            if(ln[k] < len_aos) {ln[k] = len_aos;}
+        });
+        Kokkos::fence("gpu_tree_soa_raise_len");
+    } catch(...) {}
+}
+
+extern "C" void gpu_tree_soa_mark_kick_dev(int no, MyFloat vmax_aos)
+{
+    if(!soa_valid_ || !soa_.vmax || !soa_.bitflags) {return;}
+    const int k = gpu_gravity_tree_mirror_slot(no);
+    if(k < 0) {return;}
+    const MyGravFloat v = (MyGravFloat) vmax_aos;
+    const unsigned int bit = (1u << BITFLAG_NODEHASBEENKICKED);
+    if(!tree_slab_is_raw_ipc_()) {
+        if(soa_.vmax[k] < v) {soa_.vmax[k] = v;}
+        if((soa_.bitflags[k] & bit) == 0u) {soa_.bitflags[k] |= bit;}
+        return;
+    }
+    MyGravFloat *vm = soa_.vmax;
+    unsigned int *bf = soa_.bitflags;
+    try {
+        Kokkos::parallel_for("gpu_tree_soa_mark_kick", 1, KOKKOS_LAMBDA(int) {
+            if(vm[k] < v) {vm[k] = v;}
+            if((bf[k] & bit) == 0u) {bf[k] |= bit;}
+        });
+        Kokkos::fence("gpu_tree_soa_mark_kick");
+    } catch(...) {}
+}
+
+extern "C" void gpu_tree_soa_raise_hmax_typed_dev(int no, int type, MyFloat rad, int scalar_eligible, MyFloat scalar_rad)
+{
+    if(!soa_valid_ || !soa_.hmax || !soa_.hmax_per_type || type < 0 || type >= 6) {return;}
+    const int k = gpu_gravity_tree_mirror_slot(no);
+    if(k < 0 || k >= soa_.hmax_per_type_cap) {return;}
+    if(!tree_slab_is_raw_ipc_()) {
+        auto &typed = soa_.hmax_per_type[(size_t)k * 6ULL + (size_t)type];
+        if(typed < rad) {typed = rad;}
+        if(scalar_eligible && soa_.hmax[k] < (MyGravFloat) scalar_rad) {soa_.hmax[k] = (MyGravFloat) scalar_rad;}
+        return;
+    }
+    const struct gpu_gravity_tree_soa_t m = soa_;
+    try {
+        Kokkos::parallel_for("gpu_tree_soa_raise_hmax_typed", 1, KOKKOS_LAMBDA(int) {
+            auto &typed = m.hmax_per_type[(size_t)k * 6ULL + (size_t)type];
+            if(typed < rad) {typed = rad;}
+            if(scalar_eligible && m.hmax[k] < (MyGravFloat) scalar_rad) {m.hmax[k] = (MyGravFloat) scalar_rad;}
+        });
+        Kokkos::fence("gpu_tree_soa_raise_hmax_typed");
+    } catch(...) {}
+}
+
+extern "C" void gpu_tree_soa_set_sibling_dev(int slot, int val)
+{
+    if(!soa_valid_ || !soa_.sibling || slot < 0 || slot >= soa_capacity_) {return;}
+    if(!tree_slab_is_raw_ipc_()) {soa_.sibling[slot] = val; return;}
+    int *sib = soa_.sibling;
+    try {
+        Kokkos::parallel_for("gpu_tree_set_sibling", 1, KOKKOS_LAMBDA(int) {sib[slot] = val;});
+        Kokkos::fence("gpu_tree_set_sibling");
+    } catch(...) {}
+}
+
+extern "C" void gpu_tree_soa_set_bitflags_dev(int slot, unsigned int val)
+{
+    if(!soa_valid_ || !soa_.bitflags || slot < 0 || slot >= soa_capacity_) {return;}
+    if(!tree_slab_is_raw_ipc_()) {soa_.bitflags[slot] = val; return;}
+    unsigned int *bf = soa_.bitflags;
+    try {
+        Kokkos::parallel_for("gpu_tree_set_bitflags", 1, KOKKOS_LAMBDA(int) {bf[slot] = val;});
+        Kokkos::fence("gpu_tree_set_bitflags");
+    } catch(...) {}
+}
+
+extern "C" void gpu_tree_soa_set_foreign_leaf_tag_dev(int fslot, int val)
+{
+    if(!soa_valid_ || !soa_.foreign_leaf_tag || fslot < 0 || fslot >= soa_.foreign_leaf_cap) {return;}
+    if(!tree_slab_is_raw_ipc_()) {soa_.foreign_leaf_tag[fslot] = val; return;}
+    int *tag = soa_.foreign_leaf_tag;
+    try {
+        Kokkos::parallel_for("gpu_tree_set_fltag", 1, KOKKOS_LAMBDA(int) {tag[fslot] = val;});
+        Kokkos::fence("gpu_tree_set_fltag");
+    } catch(...) {}
+}
+
+extern "C" void gpu_tree_sync_sparse_kicks_to_soa_dev(const int *slots, const MyFloat *vmaxs, int n_kicked)
+{
+    if(!soa_valid_ || !soa_.vmax || !soa_.bitflags || !slots || !vmaxs || n_kicked <= 0) {return;}
+    const int cap = soa_capacity_;
+    const unsigned int bit = (1u << BITFLAG_NODEHASBEENKICKED);
+    if(!tree_slab_is_raw_ipc_()) {
+        for(int i = 0; i < n_kicked; ++i) {
+            const int k = slots[i];
+            if(k < 0 || k >= cap) {continue;}
+            const MyGravFloat v = (MyGravFloat) vmaxs[i];
+            if(soa_.vmax[k] < v) {soa_.vmax[k] = v;}
+            if((soa_.bitflags[k] & bit) == 0u) {soa_.bitflags[k] |= bit;}
+        }
+        return;
+    }
+    const size_t s_bytes = (size_t) n_kicked * sizeof(int);
+    const size_t v_bytes = (size_t) n_kicked * sizeof(MyFloat);
+    int *d_slots = (int *) gizmo_gpu_alloc_device(s_bytes, "tree_sparse_kick_slots");
+    MyFloat *d_vmaxs = d_slots ? (MyFloat *) gizmo_gpu_alloc_device(v_bytes, "tree_sparse_kick_vmax") : NULL;
+    if(!d_slots || !d_vmaxs) {
+        if(d_vmaxs) {gizmo_gpu_free_device(d_vmaxs);}
+        if(d_slots) {gizmo_gpu_free_device(d_slots);}
+        endrun(90009023);
+        return;
+    }
+    const struct gizmo_gpu_copy_region regions[2] = {
+        {d_slots, slots, s_bytes},
+        {d_vmaxs, vmaxs, v_bytes}
+    };
+    if(!gizmo_gpu_copy_to_device_staged_batch(regions, 2)) {
+        gizmo_gpu_free_device(d_vmaxs);
+        gizmo_gpu_free_device(d_slots);
+        endrun(90009023);
+        return;
+    }
+    MyGravFloat *vm = soa_.vmax;
+    unsigned int *bf = soa_.bitflags;
+    try {
+        Kokkos::parallel_for("gpu_tree_sync_sparse_kicks", n_kicked, KOKKOS_LAMBDA(int i) {
+            const int k = d_slots[i];
+            if(k < 0 || k >= cap) {return;}
+            const MyGravFloat v = (MyGravFloat) d_vmaxs[i];
+            if(vm[k] < v) {Kokkos::atomic_max(&vm[k], v);}
+            if((bf[k] & bit) == 0u) {Kokkos::atomic_fetch_or(&bf[k], bit);}
+        });
+        Kokkos::fence("gpu_tree_sync_sparse_kicks");
+    } catch(...) {
+        gizmo_gpu_free_device(d_vmaxs);
+        gizmo_gpu_free_device(d_slots);
+        endrun(90009023);
+        return;
+    }
+    gizmo_gpu_free_device(d_vmaxs);
+    gizmo_gpu_free_device(d_slots);
+}
+
+extern "C" int gpu_tree_read_suns_backup_dev(int no, int suns_out[8])
+{
+    if(!suns_out || !soa_valid_ || !soa_.suns_backup) {return 1;}
+    const int k = no - All.TreeNodeIndexBase;
+    if(k < 0 || k >= soa_suns_cap_) {return 1;}
+    const int *src = soa_.suns_backup + (long) k * 8L;
+    if(!tree_slab_is_raw_ipc_()) {
+        memcpy(suns_out, src, 8 * sizeof(int));
+        return 0;
+    }
+    return gizmo_gpu_copy_from_device_staged(suns_out, src, 8 * sizeof(int)) ? 0 : 1;
+}
+
+extern "C" int gpu_gravity_tree_read_mode_b_node_dev(struct ModeBHostNode *out, int slot)
+{
+    if(!out || !soa_valid_ || slot < 0 || slot >= soa_capacity_ || !soa_.center || !soa_.len
+       || !soa_.vmax || !soa_.node_ti || !soa_.nextnode || !soa_.sibling || !soa_.bitflags
+       || !soa_.father || !soa_.divVmax || !soa_.hmax || !soa_.hmax_per_type
+       || slot >= soa_.hmax_per_type_cap) {return 1;}
+    if(!tree_slab_is_raw_ipc_()) {
+        for(int d = 0; d < 3; d++) {out->center[d] = (double) soa_.center[slot][d];}
+        out->len        = (double) soa_.len[slot];
+        out->vmax       = (double) soa_.vmax[slot];
+        out->ti_current = (long long) soa_.node_ti[slot];
+        out->nextnode   = soa_.nextnode[slot];
+        out->sibling    = soa_.sibling[slot];
+        out->bitflags   = soa_.bitflags[slot];
+        out->father     = soa_.father[slot];
+        out->divVmax    = (double) soa_.divVmax[slot];
+        const size_t hb = (size_t) slot * 6ULL;
+        for(int t = 0; t < 6; t++) {out->hmax_per_type[t] = (double) soa_.hmax_per_type[hb + (size_t) t];}
+        out->hmax       = (double) soa_.hmax[slot];
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(g_tree_dev_helper_mutex);
+    if(!g_tree_modeb_node_dev_) {
+        g_tree_modeb_node_dev_ = (struct ModeBHostNode *) gizmo_gpu_alloc_device(sizeof(struct ModeBHostNode), "tree_modeb_node");
+        if(!g_tree_modeb_node_dev_) {return 1;}
+    }
+    const struct gpu_gravity_tree_soa_t m = soa_;
+    struct ModeBHostNode *d_out = g_tree_modeb_node_dev_;
+    try {
+        Kokkos::parallel_for("gpu_tree_read_mode_b_node", 1, KOKKOS_LAMBDA(int) {
+            ModeBHostNode dst{};
+            for(int d = 0; d < 3; d++) {dst.center[d] = (double) m.center[slot][d];}
+            dst.len        = (double) m.len[slot];
+            dst.vmax       = (double) m.vmax[slot];
+            dst.ti_current = (long long) m.node_ti[slot];
+            dst.nextnode   = m.nextnode[slot];
+            dst.sibling    = m.sibling[slot];
+            dst.bitflags   = m.bitflags[slot];
+            dst.father     = m.father[slot];
+            dst.divVmax    = (double) m.divVmax[slot];
+            const size_t hb = (size_t) slot * 6ULL;
+            for(int t = 0; t < 6; t++) {dst.hmax_per_type[t] = (double) m.hmax_per_type[hb + (size_t) t];}
+            dst.hmax       = (double) m.hmax[slot];
+            *d_out = dst;
+        });
+        Kokkos::fence("gpu_tree_read_mode_b_node");
+    } catch(...) {return 1;}
+    gizmo_gpu_copy_to_host(out, d_out, sizeof(*out));
+    return 0;
 }
 extern "C" int gpu_gravity_tree_mirror_slot(int no)
 {

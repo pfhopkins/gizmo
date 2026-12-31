@@ -509,7 +509,11 @@ int let_patch_shortfalls(long long *nodes_added_global_out, long long *roots_pat
 void let_note_particle_slots_rearranged(void);
 void let_note_particle_slot_rearranged(int slot, int parent_node);
 void let_note_particle_slot_dirty_from_father(int slot);
+void let_note_particle_chain_dirty_from_father(int slot);
 void let_note_moments_refreshed(void);
+void let_note_moments_refreshed_ex(int local_stale_flag);
+uint64_t let_unverified_rearrange_epoch(void);
+void let_note_zc_rearrange_verified(void);
 
 /*! LET completeness finalizer.  Call from force_treebuild() after
  *  gpu_scatter_pseudo_to_soa(): redirects provably-empty unredirected foreign

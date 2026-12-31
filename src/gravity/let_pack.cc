@@ -2030,6 +2030,12 @@ static int let_bucket_members(int no, int head, int sib_terminator,
 {
     const int psoa = no - All.TreeNodeIndexBase;
     if(psoa < 0 || psoa >= Numnodestree) {return 0;}
+    if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+        int suns_buf[8];
+        if(gpu_tree_read_suns_backup_dev(no, suns_buf) != 0) {return 0;}
+        return let_bucket_members_from_suns(suns_buf, head, sib_terminator,
+                                            slot_out, boundary_out, members_out);
+    }
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !soa->suns_backup) {return 0;}
     return let_bucket_members_from_suns(soa->suns_backup + (long) psoa * 8, head, sib_terminator,
@@ -5298,20 +5304,48 @@ static std::unordered_set<int> g_let_rearranged_slots;
 static std::unordered_set<int> g_let_rearranged_parents;
 static bool g_let_rearrange_overflow = false;
 static bool g_let_moments_refreshed_since_export = false;
+static bool g_let_moments_refreshed_untracked = false;
+static bool g_let_stale_was_tracked = false;
+static uint64_t g_let_unverified_rearrange_epoch = 0;
 
 extern "C" void let_note_particle_slots_rearranged(void)
 {
     g_let_rearrange_overflow = true;
+    ++g_let_unverified_rearrange_epoch;
     let_invalidate_direct_refresh();
+}
+
+extern "C" void let_note_moments_refreshed_ex(int local_stale_flag)
+{
+    g_let_moments_refreshed_since_export = true;
+    if(local_stale_flag != 0 && !g_let_stale_was_tracked)
+    {
+        g_let_moments_refreshed_untracked = true;
+    }
+    g_let_stale_was_tracked = false;
 }
 
 extern "C" void let_note_moments_refreshed(void)
 {
-    g_let_moments_refreshed_since_export = true;
+    let_note_moments_refreshed_ex(1);
+}
+
+extern "C" uint64_t let_unverified_rearrange_epoch(void)
+{
+    return g_let_rearrange_overflow ? UINT64_MAX : g_let_unverified_rearrange_epoch;
+}
+
+extern "C" void let_note_zc_rearrange_verified(void)
+{
+    if(!g_let_rearrange_overflow)
+    {
+        g_let_unverified_rearrange_epoch = 0;
+    }
 }
 
 extern "C" void let_note_particle_slot_rearranged(int slot, int parent_node)
 {
+    ++g_let_unverified_rearrange_epoch;
     if(g_let_rearrange_overflow) {return;}
     if(g_let_rearranged_slots.size() >= LET_REARRANGE_DIRTY_CAP
        || g_let_rearranged_parents.size() >= LET_REARRANGE_DIRTY_CAP)
@@ -5332,6 +5366,7 @@ extern "C" void let_note_particle_slot_rearranged(int slot, int parent_node)
 
 extern "C" void let_note_particle_slot_dirty_from_father(int slot)
 {
+    ++g_let_unverified_rearrange_epoch;
     if(g_let_rearrange_overflow) {return;}
     if(!Father || slot < 0 || slot >= All.TreeParticleSlots)
     {
@@ -5345,6 +5380,60 @@ extern "C" void let_note_particle_slot_dirty_from_father(int slot)
         return;
     }
     let_note_particle_slot_rearranged(slot, pno);
+}
+
+extern "C" void let_note_particle_chain_dirty_from_father(int slot)
+{
+    ++g_let_unverified_rearrange_epoch;
+    g_let_stale_was_tracked = true;
+    if(g_let_rearrange_overflow) {return;}
+    if(!Father || slot < 0 || slot >= All.TreeParticleSlots)
+    {
+        g_let_rearrange_overflow = true;
+        return;
+    }
+    const int tbase = All.TreeNodeIndexBase;
+    const int pno = Father[slot];
+    if(pno < tbase || pno >= tbase + MaxNodes)
+    {
+        g_let_rearrange_overflow = true;
+        return;
+    }
+    let_note_particle_slot_rearranged(slot, pno);
+    if(g_let_rearrange_overflow) {return;}
+    const bool use_dev = (gpu_gravity_tree_slabs_are_raw_ipc() != 0)
+                      || (gpu_gravity_tree_host_aos_stale() != 0 && gpu_gravity_tree_mirror_canonical() != 0);
+    if(use_dev)
+    {
+        GpuTreeChainNode chain[128];
+        int n_chain = 0;
+        if(gpu_tree_walk_chain_read_dev(pno, chain, 128, &n_chain) != 0 || n_chain <= 0 || n_chain >= 128)
+        {
+            g_let_rearrange_overflow = true;
+            return;
+        }
+        for(int k = 0; k < n_chain; k++)
+        {
+            let_note_particle_slot_rearranged(-1, chain[k].no);
+            if(g_let_rearrange_overflow) {return;}
+        }
+        return;
+    }
+    if(!Nodes)
+    {
+        g_let_rearrange_overflow = true;
+        return;
+    }
+    int cur = Nodes[pno].u.d.father;
+    for(int guard = 0; guard < 128 && cur >= tbase && cur < tbase + MaxNodes; guard++)
+    {
+        let_note_particle_slot_rearranged(-1, cur);
+        if(g_let_rearrange_overflow) {return;}
+        const int next = Nodes[cur].u.d.father;
+        if(next == cur) {break;}
+        cur = next;
+    }
+    if(cur >= tbase && cur < tbase + MaxNodes) {g_let_rearrange_overflow = true;}
 }
 
 /* Records one parallel decode task takes at a time. */
@@ -6407,7 +6496,8 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
                     send_window(w, false);
                 }
             }
-            force_exchange_pseudodata_progress();
+            static thread_local unsigned int s_direct_pseudo_polls = 0;
+            if((s_direct_pseudo_polls++ & 15u) == 0u) {force_exchange_pseudodata_progress();}
         }
         /* Install time is elapsed time through the readback. Charge the
          * remaining pipeline wall time to progress, with overlap counted once. */
@@ -6418,7 +6508,10 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         MPI_Request final_vote;
         const int rc_vote = MPI_Iallreduce(MPI_IN_PLACE, &status, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD, &final_vote);
         if(rc_vote != MPI_SUCCESS) {gizmo_fatal_fast_exit(rc_vote, "LET direct MPI_Iallreduce failed");}
-        while(!test(1, &final_vote, MPI_STATUSES_IGNORE)) {force_exchange_pseudodata_progress();}
+        unsigned int vote_polls = 0;
+        while(!test(1, &final_vote, MPI_STATUSES_IGNORE)) {
+            if((vote_polls++ & 15u) == 0u) {force_exchange_pseudodata_progress();}
+        }
         credit_s += timediff(final_vote_begin, my_second());
         gpu_let_encode_pipeline_close(encoder);
         encoder = nullptr;
@@ -9430,6 +9523,9 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
     }
     g_let_rearrange_overflow = false;
     g_let_moments_refreshed_since_export = false;
+    g_let_moments_refreshed_untracked = false;
+    g_let_stale_was_tracked = false;
+    g_let_unverified_rearrange_epoch = 0;
 
     /* Reset foreign count -- fresh LET each tree-build cycle */
     Numforeignnodes = 0;
@@ -10402,7 +10498,7 @@ int let_can_refresh_direct(int npart, int live_nodes, long expected_gen, uint64_
     if(NTask <= 1) {return 0;}
     if(!g_let_recv_refresh.valid || g_let_recv_refresh.generation != expected_gen) {return 0;}
     if((active_bin_mask & ~g_let_recv_refresh.horizon_bin_mask) != 0ULL) {return 0;}
-    if(g_let_rearrange_overflow || !g_let_rearranged_slots.empty() || !g_let_rearranged_parents.empty()) {return 0;}
+    if(g_let_rearrange_overflow || g_let_unverified_rearrange_epoch != 0ULL) {return 0;}
     if(Numforeignnodes != (int) g_let_recv_refresh.foreign_needed) {return 0;}
     if(!gpu_let_refresh_direct_available(npart, live_nodes)) {return 0;}
     GizmoLetMpiWindows direct_windows = {};
@@ -10661,9 +10757,15 @@ static int let_patch_emit_internal_child_from_record(int c, const struct NODE &n
                                                      unsigned int *decline_mask_out = nullptr)
 {
     if(c < All.TreeNodeIndexBase || c >= All.TreeNodeIndexBase + MaxNodes) {return 0;}
+    if(g_let_moments_refreshed_since_export
+       && (g_let_moments_refreshed_untracked || g_let_rearrange_overflow || g_let_rearranged_parents.count(c) != 0))
+    {
+        if(decline_mask_out) {*decline_mask_out |= (1u << 5);}
+        return 0;
+    }
     if(!(nd.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)))
     {
-        if(g_let_rearrange_overflow || g_let_moments_refreshed_since_export || g_let_rearranged_parents.count(c) != 0)
+        if(g_let_rearrange_overflow || g_let_moments_refreshed_untracked || g_let_rearranged_parents.count(c) != 0)
         {
             if(decline_mask_out) {*decline_mask_out |= (1u << 5);}
             return 0;
@@ -10695,24 +10797,31 @@ static int let_patch_emit_internal_child_from_record(int c, const struct NODE &n
     w.extnode = ex;
     if(w.node.u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED))
     {
-        /* Fold a pending kick whenever Ti_lastkicked == Ti_current. Only reject
-         * w.node.Ti_current == All.Ti_Current on builds whose gravity walks read
-         * pre-kick node velocity (vs / sink_vel) at dt_drift == 0; otherwise
-         * folding dp into vs at All.Ti_Current is bit-identical at All.Ti_Current
-         * and exact for all future drift ticks. */
-#if defined(SINK_DYNFRICTION_FROMTREE) || defined(COMPUTE_JERK_IN_GRAVTREE) || \
-    defined(STELLAR_DILATION_LOCAL_FRAME) || defined(SINK_NODE_MOTION_TRACKED) || \
-    (defined(SINK_CALC_DISTANCES) && (defined(SPECIAL_POINT_WEIGHTED_MOTION) || defined(SINGLE_STAR_TIMESTEPPING) || defined(SPECIAL_POINT_MOTION)))
-        if(w.extnode.Ti_lastkicked != w.node.Ti_current || w.node.Ti_current == All.Ti_Current) {
-            if(decline_mask_out) {*decline_mask_out |= (1u << 9);}
-            return 0;
-        }
-#else
+        /* Fold a pending kick whenever Ti_lastkicked == Ti_current. At dt_drift == 0
+         * (Ti_current == All.Ti_Current), only reject when a walk actually reads a
+         * velocity field whose pending dp is non-zero; otherwise folding is exact and
+         * bit-identical at All.Ti_Current and exact for all future drift ticks. */
         if(w.extnode.Ti_lastkicked != w.node.Ti_current) {
             if(decline_mask_out) {*decline_mask_out |= (1u << 9);}
             return 0;
         }
+        if(w.node.Ti_current == All.Ti_Current) {
+            int kick_conflicts_dt0 = 0;
+#if defined(SINK_DYNFRICTION_FROMTREE) || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(STELLAR_DILATION_LOCAL_FRAME)
+            if(w.extnode.dp[0] != 0 || w.extnode.dp[1] != 0 || w.extnode.dp[2] != 0) {kick_conflicts_dt0 = 1;}
 #endif
+#if defined(SINK_NODE_MOTION_TRACKED)
+            if(w.node.sink_mass > 0 && (w.extnode.sink_dp[0] != 0 || w.extnode.sink_dp[1] != 0 || w.extnode.sink_dp[2] != 0)) {
+                kick_conflicts_dt0 = 1;
+            }
+#elif defined(SINK_CALC_DISTANCES) && (defined(SPECIAL_POINT_WEIGHTED_MOTION) || defined(SINGLE_STAR_TIMESTEPPING) || defined(SPECIAL_POINT_MOTION))
+            if(w.extnode.dp[0] != 0 || w.extnode.dp[1] != 0 || w.extnode.dp[2] != 0) {kick_conflicts_dt0 = 1;}
+#endif
+            if(kick_conflicts_dt0) {
+                if(decline_mask_out) {*decline_mask_out |= (1u << 9);}
+                return 0;
+            }
+        }
         const node_motion_in_arrays mnode = {&w.node, &w.extnode, 0};
         node_motion_fold_kick(mnode);
         w.node.u.d.bitflags &= ~(1u << BITFLAG_NODEHASBEENKICKED);
@@ -11011,7 +11120,8 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
             for(int q = 0; q < req_rtot && sender_ok; q++)
             {
                 const struct LETPatchRequest &req = req_rbuf[(size_t) q];
-                if(g_let_moments_refreshed_since_export)
+                if(g_let_moments_refreshed_untracked
+                   || (g_let_moments_refreshed_since_export && g_let_rearrange_overflow))
                 {
                     sender_ok = 0; decline_mask |= (1u << 5); break;
                 }
@@ -11039,6 +11149,10 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                 if(pno < All.TreeNodeIndexBase || pno >= All.TreeNodeIndexBase + Numnodestree)
                 {
                     sender_ok = 0; decline_mask |= (1u << 6); break;
+                }
+                if(g_let_moments_refreshed_since_export && g_let_rearranged_parents.count(pno) != 0)
+                {
+                    sender_ok = 0; decline_mask |= (1u << 5); break;
                 }
                 if(parent_seen.insert(pno).second) {parent_nos.push_back(pno);}
             }
@@ -11092,7 +11206,8 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
         {
             for(int q = 0; q < req_rcnt[(size_t) r] && sender_ok; q++)
             {
-                if(g_let_moments_refreshed_since_export)
+                if(g_let_moments_refreshed_untracked
+                   || (g_let_moments_refreshed_since_export && g_let_rearrange_overflow))
                 {
                     sender_ok = 0; decline_mask |= (1u << 5); break;
                 }
@@ -11144,6 +11259,10 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                         ? ((req.remote_id >= 0 && req.remote_id < NTopleaves) ? DomainNodeIndex[req.remote_id] : -1)
                         : req.remote_id;
                     if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                    if(g_let_moments_refreshed_since_export && g_let_rearranged_parents.count(no) != 0)
+                    {
+                        sender_ok = 0; decline_mask |= (1u << 5); break;
+                    }
                     const struct GpuLetPatchParentInfo *pinfo_ptr = nullptr;
                     int sib_term = -1, child = -1;
                     if(sender_soa)
@@ -11329,7 +11448,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
             if(gpu_let_patch_install_supported() && gpu_let_patch_install_begin_reserve(w_rtot, h_rtot)) {patch_pool_guard.held = true;}
             else {room_ok = 0;}
         }
-        if(!room_ok) {decline_mask |= (1u << 9);}
+        if(!room_ok) {decline_mask |= (1u << 12);}
     }
     std::vector<struct LETNodeWire> w_sbuf, w_rbuf;
     std::vector<struct LETPatchHeader> h_sbuf, h_rbuf;

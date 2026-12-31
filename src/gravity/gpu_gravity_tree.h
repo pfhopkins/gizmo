@@ -83,9 +83,10 @@ struct gpu_gravity_tree_soa_t {
     int             nextnode_aux_size;
     /* Build-time suns[8] per internal node, snapshotted before
      * force_update_node_recursive overwrites the union with the d struct.
-     * Sized [capacity * 8].  The GPU nextnode-threading kernel reads from
+     * Sized [suns_backup_cap * 8].  The GPU nextnode-threading kernel reads from
      * here to reconstruct DFS-order links in parallel. */
     int            *suns_backup;
+    int             suns_backup_cap;
 
     /* --- Optional payloads: gated by the same flags as the AoS
      *     NODE definition in allvars.h. Each block is present iff the host
@@ -730,6 +731,11 @@ struct gpu_gravity_tree_slab_desc_t {
     const void *walk_slab;    size_t walk_bytes;    size_t walk_hot_bytes;
     const void *build_slab;   size_t build_bytes;
     const void *foreign_slab; size_t foreign_bytes;
+    const int  *node_nextnode_slab; size_t node_nextnode_bytes;
+    uint64_t    walk_ipc_gen;
+    uint64_t    build_ipc_gen;
+    uint64_t    foreign_ipc_gen;
+    int         slabs_are_raw_ipc;
     int nnodes;
     int suns_cap;
     int foreign_cap;
@@ -742,6 +748,9 @@ struct gpu_gravity_tree_walk_field_span_t {
 int  gpu_gravity_tree_get_slab_desc(struct gpu_gravity_tree_slab_desc_t *out);
 int  gpu_gravity_tree_walk_hot_field_spans(int n, int suns_cap, int foreign_cap,
                                            struct gpu_gravity_tree_walk_field_span_t *out, int max_out);
+int  gpu_gravity_tree_slabs_are_raw_ipc(void);
+void gpu_gravity_tree_mark_slab_ipc_exported(int slab_kind); /* 0=walk, 1=build, 2=foreign */
+void gpu_gravtree_s3_retire_external_ipc_ptr(void *ptr);
 uint64_t gpu_tree_foreign_mutation_generation(void);
 void     gpu_tree_note_foreign_mutation(void);
 uint64_t gpu_tree_local_static_mutation_generation(void);
@@ -752,11 +761,37 @@ void     gpu_tree_note_topleaf_patch(int mirror_slot);
 int      gpu_tree_topleaf_patch_hi_for_gen(long treebuild_gen);
 int  gpu_gravity_tree_rebind_soa(int n, int suns_cap, int foreign_cap,
                                  void *walk_base, void *build_base, void *foreign_base,
-                                 int *nextnode_aux, struct gpu_gravity_tree_soa_t *out_soa);
+                                 int *node_nextnode_base, int *nextnode_aux,
+                                 struct gpu_gravity_tree_soa_t *out_soa);
 void gpu_gravtree_s3_node_entry(const int *idx, int local_n_active);
 void gpu_gravtree_s3_node_finish(void);
 void gpu_gravtree_s3_report_window(long long call_count);
 void gpu_gravtree_s3_shutdown_release(void);
+
+/* Device-safe O(1)/O(depth) single-node and ancestor-chain helpers for raw DeviceSpace TreeSoA. */
+struct GpuTreeChainNode {
+    int           no;
+    int           father;
+    unsigned int  bitflags;
+    Vec3<MyFloat> center;
+    MyFloat       len;
+    MyGravFloat   vmax;
+    MyGravFloat   hmax;
+    MyFloat       hmax_per_type[6];
+};
+int  gpu_tree_walk_chain_read_dev(int start_no, struct GpuTreeChainNode *out, int max_depth, int *n_out);
+void gpu_tree_note_type_presence_dev(int start_no, unsigned int type_bit);
+int  gpu_tree_raise_node_hmax_dev(int father_no, MyFloat parent_hmax, int ptype, MyFloat htmp, MyFloat *new_hmax_out);
+void gpu_tree_soa_raise_vmax_dev(int no, MyFloat vmax_aos);
+void gpu_tree_soa_raise_len_dev(int no, MyFloat len_aos);
+void gpu_tree_soa_mark_kick_dev(int no, MyFloat vmax_aos);
+void gpu_tree_soa_raise_hmax_typed_dev(int no, int type, MyFloat rad, int scalar_eligible, MyFloat scalar_rad);
+void gpu_tree_soa_set_sibling_dev(int slot, int val);
+void gpu_tree_soa_set_bitflags_dev(int slot, unsigned int val);
+void gpu_tree_soa_set_foreign_leaf_tag_dev(int fslot, int val);
+void gpu_tree_sync_sparse_kicks_to_soa_dev(const int *slots, const MyFloat *vmaxs, int n_kicked);
+int  gpu_tree_read_suns_backup_dev(int no, int suns_out[8]);
+int  gpu_gravity_tree_read_mode_b_node_dev(struct ModeBHostNode *out, int slot);
 #ifdef __cplusplus
 }
 #endif

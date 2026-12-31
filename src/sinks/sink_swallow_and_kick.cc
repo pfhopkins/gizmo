@@ -1535,10 +1535,10 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #endif
         /* Note: New tree construction can be avoided because of  `force_add_element_to_tree()' */
         force_add_element_to_tree(i0, j);// (buggy) /* we solve this by only calling the merge/split algorithm when we're doing the new domain decomposition */
-        let_note_particle_slot_dirty_from_father(i);
-        let_note_particle_slot_dirty_from_father(j);
+        let_note_particle_chain_dirty_from_father(i);
+        let_note_particle_chain_dirty_from_father(j);
     }
-    if(drain_ssp_source) {P[i].Mass = 0; let_note_particle_slot_dirty_from_father(i);}
+    if(drain_ssp_source) {P[i].Mass = 0; let_note_particle_chain_dirty_from_father(i);}
     host_walk_shadow_update_particle(i);
     if(drain_ssp_source || drain_ssp_balance || *unspawned_mass_ptr < 0) {*unspawned_mass_ptr=0;}
     return n_particles_split;

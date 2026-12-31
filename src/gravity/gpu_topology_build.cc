@@ -1188,6 +1188,16 @@ extern "C" int gpu_topology_has_nominal_lens(int npart, int numnodes, long gen)
             && g_nominal_len_layout_gen == particle_arena::layout_stamp().generation) ? 1 : 0;
 }
 
+extern "C" int gpu_topology_note_nominal_len_rearrange(int new_npart, long expected_gen)
+{
+    if(!g_nominal_len_dev || g_nominal_len_n <= 0 || g_nominal_len_gen != expected_gen || new_npart < 0) {
+        return 0;
+    }
+    g_nominal_len_npart      = new_npart;
+    g_nominal_len_layout_gen = particle_arena::layout_stamp().generation;
+    return 1;
+}
+
 extern "C" int gpu_topology_snapshot_nominal_lens(int npart, int numnodes, long gen)
 {
     gpu_topology_forget_nominal_lens();
