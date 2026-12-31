@@ -125,13 +125,16 @@ struct LetBboxAccum {
 };
 static_assert(sizeof(LetBboxAccum) % 8 == 0, "LetBboxAccum must be a multiple of 8 bytes");
 
+template<class Space = Kokkos::HostSpace>
 struct LetBboxReducer {
-    using reducer          = LetBboxReducer;
+    using reducer          = LetBboxReducer<Space>;
     using value_type       = LetBboxAccum;
-    using result_view_type = Kokkos::View<value_type, Kokkos::AnonymousSpace, LetUnmanaged>;
-    value_type &value;
+    using result_view_type = Kokkos::View<value_type, Space, LetUnmanaged>;
+    result_view_type value;
+    bool refs_scalar;
 
-    KOKKOS_INLINE_FUNCTION explicit LetBboxReducer(value_type &v) : value(v) {}
+    KOKKOS_INLINE_FUNCTION explicit LetBboxReducer(value_type &v) : value(&v), refs_scalar(true) {}
+    KOKKOS_INLINE_FUNCTION explicit LetBboxReducer(const result_view_type &v) : value(v), refs_scalar(false) {}
     KOKKOS_INLINE_FUNCTION void init(value_type &v) const
     {
         v.bmin[0] = v.bmin[1] = v.bmin[2] =  DBL_MAX;
@@ -148,9 +151,9 @@ struct LetBboxReducer {
         }
         dst.found_any = 1;
     }
-    KOKKOS_INLINE_FUNCTION value_type &reference() const {return value;}
-    KOKKOS_INLINE_FUNCTION result_view_type view() const {return result_view_type(&value);}
-    KOKKOS_INLINE_FUNCTION bool references_scalar() const {return true;}
+    KOKKOS_INLINE_FUNCTION value_type &reference() const {return *value.data();}
+    KOKKOS_INLINE_FUNCTION result_view_type view() const {return value;}
+    KOKKOS_INLINE_FUNCTION bool references_scalar() const {return refs_scalar;}
 };
 
 struct LetRankScalarAccum {
@@ -165,13 +168,16 @@ struct LetRankScalarAccum {
 };
 static_assert(sizeof(LetRankScalarAccum) % 8 == 0, "LetRankScalarAccum must be a multiple of 8 bytes");
 
+template<class Space = Kokkos::HostSpace>
 struct LetRankScalarReducer {
-    using reducer          = LetRankScalarReducer;
+    using reducer          = LetRankScalarReducer<Space>;
     using value_type       = LetRankScalarAccum;
-    using result_view_type = Kokkos::View<value_type, Kokkos::AnonymousSpace, LetUnmanaged>;
-    value_type &value;
+    using result_view_type = Kokkos::View<value_type, Space, LetUnmanaged>;
+    result_view_type value;
+    bool refs_scalar;
 
-    KOKKOS_INLINE_FUNCTION explicit LetRankScalarReducer(value_type &v) : value(v) {}
+    KOKKOS_INLINE_FUNCTION explicit LetRankScalarReducer(value_type &v) : value(&v), refs_scalar(true) {}
+    KOKKOS_INLINE_FUNCTION explicit LetRankScalarReducer(const result_view_type &v) : value(v), refs_scalar(false) {}
     KOKKOS_INLINE_FUNCTION void init(value_type &v) const
     {
         v.min_oa   = DBL_MAX;
@@ -196,9 +202,9 @@ struct LetRankScalarReducer {
         dst.n_owned_targets += src.n_owned_targets;
         dst.n_orphans       += src.n_orphans;
     }
-    KOKKOS_INLINE_FUNCTION value_type &reference() const {return value;}
-    KOKKOS_INLINE_FUNCTION result_view_type view() const {return result_view_type(&value);}
-    KOKKOS_INLINE_FUNCTION bool references_scalar() const {return true;}
+    KOKKOS_INLINE_FUNCTION value_type &reference() const {return *value.data();}
+    KOKKOS_INLINE_FUNCTION result_view_type view() const {return value;}
+    KOKKOS_INLINE_FUNCTION bool references_scalar() const {return refs_scalar;}
 };
 
 struct LetClusterAccum {
@@ -279,6 +285,80 @@ KOKKOS_INLINE_FUNCTION double let_particle_disp_dev(int i, const struct particle
 
 static constexpr double LET_GPU_HBM_FRACTION = 0.5;
 
+/* Grow-only device + pinned pool for gpu_let_compute_local_payload (compiled outside
+ * GIZMO_GPU_LET_NATIVE_ENABLED so builds without GIZMO_GPU_LET_NATIVE_SOURCE also
+ * trim and release cleanly before Kokkos::finalize()). */
+struct LetPayloadDevPool {
+    uint64_t *d_part_key = nullptr; size_t part_key_cap = 0;
+    int      *d_part_tl  = nullptr; size_t part_tl_cap  = 0;
+    int      *d_cnt      = nullptr;
+    uint64_t *d_keys     = nullptr; size_t keys_cap     = 0;
+    int      *d_pidx     = nullptr; size_t pidx_cap     = 0;
+    int      *d_seg_id   = nullptr; size_t seg_id_cap   = 0;
+    int      *d_seg_start= nullptr; size_t seg_start_cap= 0;
+    struct LETClusterWire *d_clusters = nullptr; size_t clusters_cap = 0;
+    LetBboxAccum *d_bbox = nullptr;
+    LetRankScalarAccum *d_rsc = nullptr;
+    LetBboxAccum *h_bbox_pin = nullptr;
+    LetRankScalarAccum *h_rsc_pin = nullptr;
+    struct LETClusterWire *h_clusters_pin = nullptr; size_t h_clusters_pin_cap = 0;
+    size_t device_bytes = 0;
+    bool busy = false;
+
+    template<class T>
+    bool reserve_dev(T *&ptr, size_t &cap, size_t want, const char *label)
+    {
+        if(want == 0) {return true;}
+        if(cap >= want && ptr) {return true;}
+        const size_t bytes = want * sizeof(T);
+        T *fresh = (T *) gizmo_gpu_alloc_device(bytes, label);
+        if(!fresh || gizmo_controlled_stop_local_reason() != NULL) {
+            if(fresh) {gizmo_gpu_free_device_unfenced(fresh);}
+            return false;
+        }
+        if(ptr) {
+            device_bytes -= cap * sizeof(T);
+            gizmo_gpu_free_device_unfenced(ptr);
+        }
+        ptr = fresh;
+        cap = want;
+        device_bytes += bytes;
+        return true;
+    }
+
+    int release_all()
+    {
+        if(busy) {return 0;}
+        const bool any_dev = d_part_key || d_part_tl || d_cnt || d_keys || d_pidx
+                          || d_seg_id || d_seg_start || d_clusters || d_bbox || d_rsc;
+        const bool any_pin = h_bbox_pin || h_rsc_pin || h_clusters_pin;
+        if(!any_dev && !any_pin) {return 0;}
+        auto free_dev = [&](auto *&p, size_t &cap) {
+            if(p) {
+                gizmo_gpu_free_device_unfenced(p);
+                p = nullptr;
+            }
+            cap = 0;
+        };
+        free_dev(d_part_key, part_key_cap);
+        free_dev(d_part_tl, part_tl_cap);
+        if(d_cnt)  {gizmo_gpu_free_device_unfenced(d_cnt);  d_cnt  = nullptr;}
+        free_dev(d_keys, keys_cap);
+        free_dev(d_pidx, pidx_cap);
+        free_dev(d_seg_id, seg_id_cap);
+        free_dev(d_seg_start, seg_start_cap);
+        free_dev(d_clusters, clusters_cap);
+        if(d_bbox) {gizmo_gpu_free_device_unfenced(d_bbox); d_bbox = nullptr;}
+        if(d_rsc)  {gizmo_gpu_free_device_unfenced(d_rsc);  d_rsc  = nullptr;}
+        device_bytes = 0;
+        if(h_bbox_pin)     {gizmo_gpu_free_pinned_host(h_bbox_pin);     h_bbox_pin     = nullptr;}
+        if(h_rsc_pin)      {gizmo_gpu_free_pinned_host(h_rsc_pin);      h_rsc_pin      = nullptr;}
+        if(h_clusters_pin) {gizmo_gpu_free_pinned_host(h_clusters_pin); h_clusters_pin = nullptr; h_clusters_pin_cap = 0;}
+        return 1;
+    }
+};
+static LetPayloadDevPool let_payload_dev_pool;
+
 } /* anonymous namespace */
 
 extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
@@ -321,10 +401,13 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
     const int *dtask = gpu_peano_walk_domain_task();
     if(!dni || !dtask) {return 0;}
 
-    /* Preflight HBM room for local payload scratch + sort workspace before launching. */
+    /* Preflight incremental HBM room (subtracting already-retained pool bytes so the
+     * pool never triggers spurious CPU fallbacks). */
     const size_t est_cover_hbm = (size_t) n * (sizeof(uint64_t) + sizeof(int))
                                + (size_t) n * (sizeof(uint64_t) + sizeof(int)) * 3ULL;
-    if(!gizmo_device_has_room(est_cover_hbm, LET_GPU_HBM_FRACTION)) {return 0;}
+    const size_t need_extra_hbm = (est_cover_hbm > let_payload_dev_pool.device_bytes)
+                                ? (est_cover_hbm - let_payload_dev_pool.device_bytes) : 0ULL;
+    if(need_extra_hbm > 0 && !gizmo_device_has_room(need_extra_hbm, LET_GPU_HBM_FRACTION)) {return 0;}
 
     if(n > 0) {
         gpu_particles_arena_set_site("gpu_let_compute_local_payload");
@@ -346,6 +429,12 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
     const int           *soa_father = soa->father;
     const int           *Fa         = Father;
 
+    struct LetPayloadPoolBusyGuard {
+        bool &flag;
+        explicit LetPayloadPoolBusyGuard(bool &f) : flag(f) {flag = true;}
+        ~LetPayloadPoolBusyGuard() {flag = false;}
+    } pool_busy_guard(let_payload_dev_pool.busy);
+
     uint64_t *d_part_key = NULL;
     int      *d_part_tl  = NULL;
     uint64_t *d_keys     = NULL;
@@ -360,18 +449,10 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
     struct GpuLetOrphanRaw *h_orphans  = NULL;
 
     auto free_dev_all = [&]() {
-        auto rel = [](auto *&p) {
-            if(p) { auto *q = p; p = NULL; gizmo_gpu_free_device_unfenced(q); }
-        };
-        rel(d_orphans);
-        rel(d_clusters);
-        rel(d_seg_start);
-        rel(d_seg_id);
-        rel(d_pidx);
-        rel(d_keys);
-        rel(d_cnt);
-        rel(d_part_tl);
-        rel(d_part_key);
+        if(d_orphans) {
+            auto *q = d_orphans; d_orphans = NULL;
+            gizmo_gpu_free_device_unfenced(q);
+        }
     };
 
     LetExSpace ex;
@@ -380,8 +461,41 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
     try {
         GIZMO_GPU_ENSURE_ALL_FRESH();
 
-        /* 1. Owned topleaf union AABB reduction. */
-        LetBboxAccum bbox_res;
+        auto &pool = let_payload_dev_pool;
+        if(!pool.d_bbox) {
+            pool.d_bbox = (LetBboxAccum *) gizmo_gpu_alloc_device(sizeof(LetBboxAccum), "let_cover_bbox_dev");
+            if(pool.d_bbox) {pool.device_bytes += sizeof(LetBboxAccum);}
+        }
+        if(!pool.d_rsc) {
+            pool.d_rsc = (LetRankScalarAccum *) gizmo_gpu_alloc_device(sizeof(LetRankScalarAccum), "let_cover_rsc_dev");
+            if(pool.d_rsc) {pool.device_bytes += sizeof(LetRankScalarAccum);}
+        }
+        if(!pool.h_bbox_pin) {
+            pool.h_bbox_pin = (LetBboxAccum *) gizmo_gpu_alloc_pinned_host(sizeof(LetBboxAccum), "let_cover_bbox_pin");
+        }
+        if(!pool.h_rsc_pin) {
+            pool.h_rsc_pin = (LetRankScalarAccum *) gizmo_gpu_alloc_pinned_host(sizeof(LetRankScalarAccum), "let_cover_rsc_pin");
+        }
+        if(!pool.d_bbox || !pool.d_rsc || !pool.h_bbox_pin || !pool.h_rsc_pin || gizmo_controlled_stop_local_reason() != NULL) {
+            return 0;
+        }
+
+        if(n > 0) {
+            if(!pool.d_cnt) {
+                pool.d_cnt = (int *) gizmo_gpu_alloc_device(sizeof(int), "let_cover_cnt");
+                if(pool.d_cnt) {pool.device_bytes += sizeof(int);}
+            }
+            if(!pool.d_cnt || !pool.reserve_dev(pool.d_part_key, pool.part_key_cap, (size_t) n, "let_cover_part_key")
+               || !pool.reserve_dev(pool.d_part_tl, pool.part_tl_cap, (size_t) n, "let_cover_part_tl")) {
+                return 0;
+            }
+            d_part_key = pool.d_part_key;
+            d_part_tl  = pool.d_part_tl;
+            d_cnt      = pool.d_cnt;
+        }
+
+        /* 1. Owned topleaf union AABB reduction (into device view so bbox + classify share 1 fence). */
+        Kokkos::View<LetBboxAccum, LetDevSpace, LetUnmanaged> d_bbox_v(pool.d_bbox);
         Kokkos::parallel_reduce("gpu_let_cover_bbox",
                                 Kokkos::RangePolicy<LetExSpace>(ex, 0, ntl),
                                 KOKKOS_LAMBDA(const int t, LetBboxAccum &acc) {
@@ -401,11 +515,15 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
             if(cy + half > acc.bmax[1]) {acc.bmax[1] = cy + half;}
             if(cz + half > acc.bmax[2]) {acc.bmax[2] = cz + half;}
             acc.found_any = 1;
-        }, LetBboxReducer(bbox_res));
+        }, LetBboxReducer<LetDevSpace>(d_bbox_v));
 
         if(n == 0) {
+            Kokkos::deep_copy(ex,
+                Kokkos::View<LetBboxAccum, GIZMO_KOKKOS_PINNED_HOST_SPACE, LetUnmanaged>(pool.h_bbox_pin),
+                Kokkos::View<const LetBboxAccum, LetDevSpace, LetUnmanaged>(pool.d_bbox));
             let_device_wait(ex);
             if(gizmo_gpu_check_last_error("gpu_let_cover_bbox", ntl)) {return 0;}
+            const LetBboxAccum bbox_res = *pool.h_bbox_pin;
             memset(out, 0, sizeof(*out));
             if(bbox_res.found_any) {
                 out->has_cover = 1;
@@ -417,20 +535,8 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
             return 1;
         }
 
-        d_part_key = (uint64_t *) gizmo_gpu_alloc_device((size_t) n * sizeof(uint64_t), "let_cover_part_key");
-        if(gizmo_controlled_stop_local_reason() != NULL) {let_device_wait(ex); free_dev_all(); return 0;}
-        d_part_tl  = (int *) gizmo_gpu_alloc_device((size_t) n * sizeof(int), "let_cover_part_tl");
-        if(gizmo_controlled_stop_local_reason() != NULL) {let_device_wait(ex); free_dev_all(); return 0;}
-        d_cnt      = (int *) gizmo_gpu_alloc_device(sizeof(int), "let_cover_cnt");
-        if(gizmo_controlled_stop_local_reason() != NULL) {let_device_wait(ex); free_dev_all(); return 0;}
-        if(!d_part_key || !d_part_tl || !d_cnt) {
-            let_device_wait(ex);
-            free_dev_all();
-            return 0;
-        }
-
-        /* 2. Fused particle classification + whole-rank scalar reduction. */
-        LetRankScalarAccum rsc;
+        /* 2. Fused particle classification + whole-rank scalar reduction (shares single fence with bbox). */
+        Kokkos::View<LetRankScalarAccum, LetDevSpace, LetUnmanaged> d_rsc_v(pool.d_rsc);
         Kokkos::parallel_reduce("gpu_let_cover_classify",
                                 Kokkos::RangePolicy<LetExSpace>(ex, 0, n),
                                 KOKKOS_LAMBDA(const int i, LetRankScalarAccum &acc) {
@@ -497,12 +603,20 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                 acc.n_orphans++;
                 d_part_key[i] = LET_KEY_ORPHAN;
             }
-        }, LetRankScalarReducer(rsc));
+        }, LetRankScalarReducer<LetDevSpace>(d_rsc_v));
+        Kokkos::deep_copy(ex,
+            Kokkos::View<LetBboxAccum, GIZMO_KOKKOS_PINNED_HOST_SPACE, LetUnmanaged>(pool.h_bbox_pin),
+            Kokkos::View<const LetBboxAccum, LetDevSpace, LetUnmanaged>(pool.d_bbox));
+        Kokkos::deep_copy(ex,
+            Kokkos::View<LetRankScalarAccum, GIZMO_KOKKOS_PINNED_HOST_SPACE, LetUnmanaged>(pool.h_rsc_pin),
+            Kokkos::View<const LetRankScalarAccum, LetDevSpace, LetUnmanaged>(pool.d_rsc));
         let_device_wait(ex);
         if(gizmo_gpu_check_last_error("gpu_let_cover_classify", n) != 0) {
             free_dev_all();
             return 0;
         }
+        const LetBboxAccum bbox_res = *pool.h_bbox_pin;
+        const LetRankScalarAccum rsc = *pool.h_rsc_pin;
 
         /* 3. Compact rare drift orphans (if any) and copy D2H in ascending particle_idx order. */
         const int n_orphans = rsc.n_orphans;
@@ -558,15 +672,16 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
         const int n_owned = rsc.n_owned_targets;
         int n_clusters = 0;
         if(n_owned > 0) {
-            d_keys = (uint64_t *) gizmo_gpu_alloc_device((size_t) n_owned * sizeof(uint64_t), "let_cover_keys");
-            if(gizmo_controlled_stop_local_reason() != NULL) {free(h_orphans); free_dev_all(); return 0;}
-            d_pidx = (int *) gizmo_gpu_alloc_device((size_t) n_owned * sizeof(int), "let_cover_pidx");
-            if(gizmo_controlled_stop_local_reason() != NULL) {free(h_orphans); free_dev_all(); return 0;}
-            if(!d_keys || !d_pidx) {
+            if(!pool.reserve_dev(pool.d_keys, pool.keys_cap, (size_t) n_owned, "let_cover_keys")
+               || !pool.reserve_dev(pool.d_pidx, pool.pidx_cap, (size_t) n_owned, "let_cover_pidx")
+               || !pool.reserve_dev(pool.d_seg_id, pool.seg_id_cap, (size_t) n_owned, "let_cover_seg_id")) {
                 free(h_orphans);
                 free_dev_all();
                 return 0;
             }
+            d_keys   = pool.d_keys;
+            d_pidx   = pool.d_pidx;
+            d_seg_id = pool.d_seg_id;
             Kokkos::deep_copy(ex, Kokkos::View<int *, LetDevSpace, LetUnmanaged>(d_cnt, 1), 0);
             Kokkos::parallel_for("gpu_let_cover_compact_owned",
                                  Kokkos::RangePolicy<LetExSpace>(ex, 0, n),
@@ -579,28 +694,10 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                     d_pidx[slot] = i;
                 }
             });
-            let_device_wait(ex);
-            if(gizmo_gpu_check_last_error("gpu_let_cover_compact_owned", n) != 0) {
-                free(h_orphans);
-                free_dev_all();
-                return 0;
-            }
-
-            gizmo_gpu_free_device_unfenced(d_part_key); d_part_key = NULL;
-            gizmo_gpu_free_device_unfenced(d_part_tl);  d_part_tl  = NULL;
-            gizmo_gpu_free_device_unfenced(d_cnt);      d_cnt      = NULL;
 
             Kokkos::View<uint64_t *, LetDevSpace, LetUnmanaged> keys_v(d_keys, (size_t) n_owned);
             Kokkos::View<int *,      LetDevSpace, LetUnmanaged> pidx_v(d_pidx, (size_t) n_owned);
             Kokkos::Experimental::sort_by_key(ex, keys_v, pidx_v);
-
-            d_seg_id = (int *) gizmo_gpu_alloc_device((size_t) n_owned * sizeof(int), "let_cover_seg_id");
-            if(!d_seg_id || gizmo_controlled_stop_local_reason() != NULL) {
-                let_device_wait(ex);
-                free(h_orphans);
-                free_dev_all();
-                return 0;
-            }
 
             Kokkos::parallel_scan("gpu_let_cover_seg_scan",
                                   Kokkos::RangePolicy<LetExSpace>(ex, 0, n_owned),
@@ -611,7 +708,6 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                     d_seg_id[j] = running - 1;
                 }
             }, n_clusters);
-            let_device_wait(ex);
             const int scan_err = gizmo_gpu_check_last_error("gpu_let_cover_seg_scan", n_owned);
             if(scan_err != 0 || n_clusters <= 0) {
                 free(h_orphans);
@@ -619,16 +715,14 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                 return 0;
             }
 
-            d_seg_start = (int *) gizmo_gpu_alloc_device((size_t)(n_clusters + 1) * sizeof(int), "let_cover_seg_start");
-            if(gizmo_controlled_stop_local_reason() != NULL) {free(h_orphans); free_dev_all(); return 0;}
-            d_clusters  = (struct LETClusterWire *) gizmo_gpu_alloc_device(
-                (size_t) n_clusters * sizeof(struct LETClusterWire), "let_cover_clusters");
-            if(gizmo_controlled_stop_local_reason() != NULL) {free(h_orphans); free_dev_all(); return 0;}
-            if(!d_seg_start || !d_clusters) {
+            if(!pool.reserve_dev(pool.d_seg_start, pool.seg_start_cap, (size_t)(n_clusters + 1), "let_cover_seg_start")
+               || !pool.reserve_dev(pool.d_clusters, pool.clusters_cap, (size_t) n_clusters, "let_cover_clusters")) {
                 free(h_orphans);
                 free_dev_all();
                 return 0;
             }
+            d_seg_start = pool.d_seg_start;
+            d_clusters  = pool.d_clusters;
 
             Kokkos::parallel_for("gpu_let_cover_seg_starts",
                                  Kokkos::RangePolicy<LetExSpace>(ex, 0, n_owned),
@@ -682,10 +776,26 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                 free_dev_all();
                 return -1;
             }
-            Kokkos::deep_copy(ex,
-                              Kokkos::View<struct LETClusterWire *, Kokkos::HostSpace, LetUnmanaged>(h_clusters, (size_t) n_clusters),
-                              Kokkos::View<const struct LETClusterWire *, LetDevSpace, LetUnmanaged>(d_clusters, (size_t) n_clusters));
-            let_device_wait(ex);
+            if((size_t) n_clusters > pool.h_clusters_pin_cap) {
+                const size_t pin_bytes = (size_t) n_clusters * sizeof(struct LETClusterWire);
+                auto *pin_fresh = (struct LETClusterWire *) gizmo_gpu_alloc_pinned_host(pin_bytes, "let_cover_clusters_pin");
+                if(pin_fresh) {
+                    if(pool.h_clusters_pin) {gizmo_gpu_free_pinned_host(pool.h_clusters_pin);}
+                    pool.h_clusters_pin = pin_fresh;
+                    pool.h_clusters_pin_cap = (size_t) n_clusters;
+                }
+            }
+            if(pool.h_clusters_pin && (size_t) n_clusters <= pool.h_clusters_pin_cap) {
+                Kokkos::deep_copy(ex,
+                                  Kokkos::View<struct LETClusterWire *, GIZMO_KOKKOS_PINNED_HOST_SPACE, LetUnmanaged>(pool.h_clusters_pin, (size_t) n_clusters),
+                                  Kokkos::View<const struct LETClusterWire *, LetDevSpace, LetUnmanaged>(d_clusters, (size_t) n_clusters));
+                let_device_wait(ex);
+                memcpy(h_clusters, pool.h_clusters_pin, (size_t) n_clusters * sizeof(struct LETClusterWire));
+            } else {
+                Kokkos::deep_copy(ex,
+                                  Kokkos::View<struct LETClusterWire *, Kokkos::HostSpace, LetUnmanaged>(h_clusters, (size_t) n_clusters),
+                                  Kokkos::View<const struct LETClusterWire *, LetDevSpace, LetUnmanaged>(d_clusters, (size_t) n_clusters));
+            }
             if(gizmo_gpu_check_last_error("gpu_let_cover_fold", n_clusters) != 0) {
                 free(h_clusters); h_clusters = NULL;
                 free(h_orphans);  h_orphans  = NULL;
@@ -768,6 +878,9 @@ extern "C" void gpu_let_pack_native_release(uint64_t lease)
 {
     if(lease && lease == let_send_lease) {
         let_send_lease = 0;
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+        let_native_device.clear_leased_flags();
+#endif
         if(let_send_lease_direct) {let_native_trim_above_budget_if_idle();}
         let_send_lease_direct = false;
     }
@@ -800,7 +913,7 @@ static_assert(sizeof(LETSubtreeHeader) == 16, "LET header wire ABI");
 constexpr size_t let_producer_hbm_cap = 1280ULL * 1024 * 1024;
 constexpr size_t let_wire_bytes_cap = 384ULL * 1024 * 1024;
 constexpr int let_task_cap = 1 << 23;
-constexpr int let_level_cap = 1 << 21;
+constexpr int let_level_cap = let_task_cap;
 constexpr int let_record_cap = 1 << 24;
 constexpr double let_producer_hbm_fraction = 0.40;
 using LetPinned = GIZMO_KOKKOS_PINNED_HOST_SPACE;
@@ -1016,7 +1129,7 @@ KOKKOS_INLINE_FUNCTION int let_native_record_peer(const LetNativePeerLayout *pee
 }
 
 struct LetNativeDeviceBuffers {
-    struct Slot {void *ptr = nullptr; size_t bytes = 0;};
+    struct Slot {void *ptr = nullptr; size_t bytes = 0; bool leased = false;};
     std::vector<Slot> slots;
     size_t resident = 0;
 
@@ -1026,17 +1139,56 @@ struct LetNativeDeviceBuffers {
         resident -= slot.bytes;
         slot = {};
     }
+    void clear_leased_flags()
+    {
+        for(auto &slot : slots) {slot.leased = false;}
+    }
     template<class... Ptrs> void keep(Ptrs... ptrs)
     {
         /* Keep slot indices stable. An emptied slot has zero capacity, so
          * the next nonempty allocation at that index must allocate again. */
         for(auto &slot : slots) {
             if(slot.ptr && !((slot.ptr == ptrs) || ...)) {release(slot);}
+            else if(slot.ptr) {slot.leased = true;}
         }
+    }
+    /* Retain leased slots plus non-leased slots up to retain_cap (evicting largest
+     * non-leased slots first so ~18 small metadata slots stay warm across direct builds).
+     * Non-leased slots remain reclaimable by trim_unleased() during an active lease. */
+    template<class... Ptrs> void trim_unkept_to(size_t retain_cap, Ptrs... ptrs)
+    {
+        for(auto &slot : slots) {
+            slot.leased = (slot.ptr && ((slot.ptr == ptrs) || ...));
+        }
+        while(resident > retain_cap) {
+            size_t best_idx = slots.size();
+            size_t best_bytes = 0;
+            for(size_t i = 0; i < slots.size(); ++i) {
+                if(slots[i].ptr && !slots[i].leased && slots[i].bytes > best_bytes) {
+                    best_bytes = slots[i].bytes;
+                    best_idx = i;
+                }
+            }
+            if(best_idx == slots.size()) {break;}
+            release(slots[best_idx]);
+        }
+    }
+    int release_unleased()
+    {
+        int trimmed = 0;
+        for(auto &slot : slots) {
+            if(slot.ptr && !slot.leased) {
+                release(slot);
+                trimmed = 1;
+            }
+        }
+        return trimmed;
     }
     void clear()
     {
-        keep();
+        for(auto &slot : slots) {
+            if(slot.ptr) {release(slot);}
+        }
     }
 };
 static LetNativeDeviceBuffers let_native_device;
@@ -1088,6 +1240,11 @@ struct LetNativeScratch {
     template<class... Ptrs> void keep(Ptrs... ptrs)
     {
         let_native_device.keep(ptrs...);
+        used = let_native_device.resident;
+    }
+    template<class... Ptrs> void trim_unkept_to(size_t retain_cap, Ptrs... ptrs)
+    {
+        let_native_device.trim_unkept_to(retain_cap, ptrs...);
         used = let_native_device.resident;
     }
     void release_last()
@@ -1696,11 +1853,11 @@ static int let_trim_compact_host()
 
 extern "C" size_t gpu_let_pack_native_device_bytes(void)
 {
+    size_t total = let_payload_dev_pool.device_bytes;
 #if GIZMO_GPU_LET_NATIVE_ENABLED
-    return let_native_device.resident;
-#else
-    return 0;
+    total += let_native_device.resident;
 #endif
+    return total;
 }
 
 extern "C" int gpu_let_pack_cover_acquire(size_t ncover, double **real, int **integer)
@@ -1798,13 +1955,20 @@ static int let_native_trim_above_budget_if_idle(void)
 
 extern "C" int gpu_let_pack_native_trim_device_if_idle(void)
 {
+    int trimmed = let_payload_dev_pool.release_all();
 #if GIZMO_GPU_LET_NATIVE_ENABLED
-    if(!let_native_active && !let_send_lease && let_native_device.resident) {
-        let_native_device.clear();
-        return 1;
+    if(!let_native_active && let_native_device.resident) {
+        if(!let_send_lease) {
+            let_native_device.clear();
+            trimmed = 1;
+        } else {
+            /* Even while a direct-mode lease is held, release all non-leased warm slots
+             * so they never block OOM reclamation. */
+            trimmed |= let_native_device.release_unleased();
+        }
     }
 #endif
-    return 0;
+    return trimmed;
 }
 
 #if GIZMO_GPU_LET_NATIVE_ENABLED
@@ -2552,11 +2716,13 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
             plan.kinds = d_kinds;
             plan.offsets = d_offsets;
             plan.failed = d_failed;
-            buffers.keep(plan.selections, plan.kinds, plan.offsets, plan.failed, plan.device_slices
+            const size_t retain_cap = gizmo_device_has_room(1024ULL << 20, 0.5) ? (384ULL << 20)
+                                    : gizmo_device_has_room(512ULL << 20, 0.5) ? (128ULL << 20) : 0ULL;
+            buffers.trim_unkept_to(retain_cap, plan.selections, plan.kinds, plan.offsets, plan.failed, plan.device_slices
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
-                         , plan.device_headers
+                                   , plan.device_headers
 #endif
-                         );
+                                   );
             out->headers = plan.headers.data();
             out->peers = let_send_peers.data();
             out->open_tests = let_send_open_tests.data();

@@ -223,6 +223,8 @@ struct HydroForceSpec
     /* DeviceContext lifecycle (body in hydro_force_loop.cc) */
     static void populate_device_context(const neighbor_loop_args& args,
                                          DeviceContext& ctx);
+    static void prepare_device_context_end(const neighbor_loop_args& args,
+                                           DeviceContext& ctx);
     static void cleanup_device_context (const neighbor_loop_args& args,
                                          DeviceContext& ctx);
 

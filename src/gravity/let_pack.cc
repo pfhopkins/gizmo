@@ -10555,10 +10555,24 @@ static int let_patch_emit_internal_child_from_record(int c, const struct NODE &n
     w.extnode = ex;
     if(w.node.u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED))
     {
-        /* Fold a pending kick only when the node is strictly behind the walk time;
-         * at node_ti == All.Ti_Current, walks keep the pre-kick velocity for jerk
-         * and sink dynamical friction, so fall back to full rebuild. */
-        if(w.extnode.Ti_lastkicked != w.node.Ti_current || w.node.Ti_current == All.Ti_Current) {return 0;}
+        /* Fold a pending kick whenever Ti_lastkicked == Ti_current. Only reject
+         * w.node.Ti_current == All.Ti_Current on builds whose gravity walks read
+         * pre-kick node velocity (vs / sink_vel) at dt_drift == 0; otherwise
+         * folding dp into vs at All.Ti_Current is bit-identical at All.Ti_Current
+         * and exact for all future drift ticks. */
+#if defined(SINK_DYNFRICTION_FROMTREE) || defined(COMPUTE_JERK_IN_GRAVTREE) || \
+    defined(STELLAR_DILATION_LOCAL_FRAME) || defined(SINK_NODE_MOTION_TRACKED) || \
+    (defined(SINK_CALC_DISTANCES) && (defined(SPECIAL_POINT_WEIGHTED_MOTION) || defined(SINGLE_STAR_TIMESTEPPING) || defined(SPECIAL_POINT_MOTION)))
+        if(w.extnode.Ti_lastkicked != w.node.Ti_current || w.node.Ti_current == All.Ti_Current) {
+            if(decline_mask_out) {*decline_mask_out |= (1u << 9);}
+            return 0;
+        }
+#else
+        if(w.extnode.Ti_lastkicked != w.node.Ti_current) {
+            if(decline_mask_out) {*decline_mask_out |= (1u << 9);}
+            return 0;
+        }
+#endif
         const node_motion_in_arrays mnode = {&w.node, &w.extnode, 0};
         node_motion_fold_kick(mnode);
         w.node.u.d.bitflags &= ~(1u << BITFLAG_NODEHASBEENKICKED);

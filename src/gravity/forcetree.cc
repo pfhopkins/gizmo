@@ -6281,12 +6281,16 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
                 return 0;
             }
         } else {
+            static long long s_prev_foreign_hw = 0;
+            if((long long) old_foreign > s_prev_foreign_hw) {s_prev_foreign_hw = (long long) old_foreign;}
             const long long geometric_headroom = IMAX(65536LL, IMIN(foreign_needed / 2LL, 1048576LL));
             const long long pref = req + geometric_headroom;
             const bool is_first_step = All.Ti_Current == 0 && RestartFlag != 1;
             const bool is_first_substantial = (old_foreign < 65536 && req >= 65536);
-            const long long init_target = is_first_substantial ? IMAX(req * 5 / 2, (long long) NumPart * 2LL)
-                                        : (is_first_step ? req * 5 / 2 : 0LL);
+            const long long hw_seed = (old_foreign == 0 && s_prev_foreign_hw > 0) ? s_prev_foreign_hw : 0LL;
+            const long long init_target = IMAX(hw_seed,
+                                          is_first_substantial ? IMAX(req * 5 / 2, (long long) NumPart * 2LL)
+                                        : (is_first_step ? req * 5 / 2 : 0LL));
             const long long local_target = IMAX(req * 7 / 4, init_target);
             const long long targets[] = {piggyback ? IMAX(local_target, global_max_foreign) : local_target,
                                          local_target, req * 7 / 4, req * 27 / 20, req * 5 / 4};
@@ -6294,6 +6298,7 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
                 t = IMIN(cap, IMAX(t, pref));
                 if(t > IMAX((long long) old_foreign, req) && dev_spec_fits(local_slots + t, t)) {target_f = t; break;}
             }
+            if(target_f > s_prev_foreign_hw) {s_prev_foreign_hw = target_f;}
         }
         int n_f = (int) target_f;
         int ok = 0;

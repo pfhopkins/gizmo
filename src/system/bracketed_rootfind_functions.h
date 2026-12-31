@@ -62,6 +62,159 @@ struct RootfindNeverAbort {
 
 } /* namespace detail */
 
+/* Resumable Brent 1973 stepper (SSOT shared by brent_rootfind() and single-eval-site
+ * callers such as DoCooling() on GPU where multiple residual call sites bloat code). */
+struct BrentStepper {
+    double x_a = 0., x_b = 0., f_a = 0., f_b = 0.;
+    double x_c = 0., f_c = 0., x_c_old = 0.;
+    double x_new = 0., f_new = 0.;
+    double rel_tol = 0., abs_tol = 0.;
+    double x_error = 1e100, delta_tol = 0.;
+    int used_bisection = 1;
+    int iter = 0, max_iter = 0;
+    bool done = false;
+    BrentRootfindResult result = {0., 0., 0, 0};
+
+    KOKKOS_INLINE_FUNCTION
+    void init(double xa_in, double xb_in, double fa_in, double fb_in,
+              double rel_tol_in, double abs_tol_in, int max_iter_in)
+    {
+        x_a = xa_in; x_b = xb_in; f_a = fa_in; f_b = fb_in;
+        rel_tol = rel_tol_in; abs_tol = abs_tol_in; max_iter = max_iter_in;
+        if(!isfinite(x_a) || !isfinite(x_b) || !isfinite(f_a) || !isfinite(f_b)) {
+            PRINT_WARNING("ERROR: Non-finite bounds/residuals supplied to brent_rootfind. "
+                          "x_a=%g x_b=%g f_a=%g f_b=%g\n",
+                          x_a, x_b, f_a, f_b);
+            endrun(234528);
+            result = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
+            done = true;
+            return;
+        }
+        /* Convention: 'a' is the bracket with the larger residual, 'b' the smaller. */
+        if(fabs(f_a) < fabs(f_b)) {
+            double tmp = f_a; f_a = f_b; f_b = tmp;
+            tmp = x_a;        x_a = x_b; x_b = tmp;
+        }
+        x_c = x_a; f_c = f_a;
+        used_bisection = 1;
+        iter = 0;
+        x_c_old = x_c;
+        x_new = x_b;
+        f_new = f_c;
+        x_error = 1e100;
+        delta_tol = 0.;
+        done = false;
+        if(f_b == 0) { /* exact zero at an end point (the convention above puts it at b) */
+            result = {x_b, 0., 0, 0};
+            done = true;
+        }
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    bool next_trial(double &x_out)
+    {
+        if(done) { return false; }
+        x_new = 0;
+        if((f_a != f_c) && (f_b != f_c)) {
+            /* inverse quadratic interpolation */
+            x_new += x_a * f_c * f_b / (f_a - f_b) / (f_a - f_c);
+            x_new += x_b * f_c * f_a / (f_b - f_a) / (f_b - f_c);
+            x_new += x_c * f_a * f_b / (f_c - f_a) / (f_c - f_b);
+        } else {
+            /* secant method */
+            x_new = (x_a * f_b - x_b * f_a) / (f_b - f_a);
+        }
+        delta_tol = DMAX(fabs(abs_tol), rel_tol * fabs(x_b)); /* relative to the best estimate, which a bisection below cannot leave stale */
+
+        int do_bisection = 0;
+        double x_midpoint_a = 0.75 * x_a + 0.25 * x_b;
+        if(!isfinite(x_new) || (x_new < DMIN(x_midpoint_a, x_b)) || (x_new > DMAX(x_midpoint_a, x_b))) {
+            do_bisection = 1;
+        } else {
+            /* a proposed step shorter than the tolerance is a minimal step, never convergence: the point has not been evaluated and the bracket may still be wide */
+            if(fabs(x_new - x_b) < delta_tol) { x_new = x_b + ((x_a > x_b) ? 0.9*delta_tol : -0.9*delta_tol); /* just inside the tolerance, so a step across the root closes the bracket */ }
+        }
+        if(used_bisection) {
+            if(fabs(x_new - x_b) >= 0.5 * fabs(x_c - x_b)) { do_bisection = 1; }
+            if(x_b != x_c) {
+                if(fabs(x_b - x_c) < delta_tol) { do_bisection = 1; }
+            }
+        } else {
+            if(fabs(x_new - x_b) >= 0.5 * fabs(x_c_old - x_c)) { do_bisection = 1; }
+            if(x_c_old != x_c) {
+                if(fabs(x_c_old - x_c) < delta_tol) { do_bisection = 1; }
+            }
+        }
+        if(do_bisection) {
+            /* log-space bisection if both endpoints are positive (helps typical use cases) */
+            if((x_b > 0) && (x_a > 0)) {
+                x_new = sqrt(x_b) * sqrt(x_a);
+            } else {
+                x_new = 0.5 * x_b + 0.5 * x_a;
+            }
+            used_bisection = 1;
+        } else {
+            used_bisection = 0;
+        }
+
+        if(!isfinite(x_new)) {
+            PRINT_WARNING("ERROR: Non-finite trial coordinate in brent_rootfind. x_new=%g x_a=%g x_b=%g\n",
+                          x_new, x_a, x_b);
+            endrun(234528);
+            result = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
+            done = true;
+            return false;
+        }
+        x_out = x_new;
+        return true;
+    }
+
+    /* Validate residual finiteness (before caller abort check, matching brent_rootfind order). */
+    KOKKOS_INLINE_FUNCTION
+    bool check_finite(double f_val)
+    {
+        if(!isfinite(f_val)) {
+            PRINT_WARNING("ERROR: Non-finite trial residual in brent_rootfind. x_new=%g f_new=%g x_a=%g x_b=%g\n",
+                          x_new, f_val, x_a, x_b);
+            endrun(234528);
+            result = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
+            done = true;
+            return false;
+        }
+        return true;
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    void consume(double f_val)
+    {
+        f_new = f_val;
+        if(f_new == 0) {
+            result = {x_new, x_error, iter, 0};
+            done = true;
+            return;
+        }
+        x_c_old = x_c;
+        x_c = x_b;
+        f_c = f_b;
+        if((f_a < 0.0) != (f_new < 0.0)) {
+            x_b = x_new; f_b = f_new;
+        } else {
+            x_a = x_new; f_a = f_new;
+        }
+        if(fabs(f_a) < fabs(f_b)) {
+            double tmp = f_a; f_a = f_b; f_b = tmp;
+            tmp = x_a;        x_a = x_b; x_b = tmp;
+        }
+        x_error = fabs(x_b - x_a);
+        iter++;
+        if((iter > max_iter) || !(x_error > delta_tol)) {
+            if((f_new != 0) && (fabs(f_b) < fabs(f_new))) { x_new = x_b; } /* the best evaluated point, not the last one */
+            result = {x_new, x_error, iter, 0};
+            done = true;
+        }
+    }
+};
+
 template <bool AlreadyBracketed = false, typename F, typename Abort = detail::RootfindNeverAbort>
 KOKKOS_INLINE_FUNCTION
 BrentRootfindResult brent_rootfind(F&& func,
@@ -182,111 +335,24 @@ BrentRootfindResult brent_rootfind(F&& func,
         (void)expand_min; (void)expand_max;
     }
 
-    /* Convention: 'a' is the bracket with the larger residual, 'b' the smaller. */
-    if(fabs(f_a) < fabs(f_b)) {
-        double tmp = f_a; f_a = f_b; f_b = tmp;
-        tmp = x_a;        x_a = x_b; x_b = tmp;
-    }
-
-    double x_c = x_a, f_c = f_a;
-    int used_bisection = 1;
-    int do_bisection = 0;
-    int iter = 0;
-    double x_c_old = x_c, x_new, f_new = f_c;
-    double x_error = 1e100, delta_tol = 0.;
-
-    if(f_b == 0) { /* exact zero at an end point (the convention above puts it at b) */
-        BrentRootfindResult r0 = {x_b, 0., 0, 0};
-        return r0;
-    }
-
-    do {
+    BrentStepper s;
+    s.init(x_a, x_b, f_a, f_b, rel_tol, abs_tol, max_iter);
+    while(!s.done) {
         if(abort()) {
-            BrentRootfindResult r_abort = {x_b, fabs(x_b - x_a), iter, 0};
+            BrentRootfindResult r_abort = {s.x_b, fabs(s.x_b - s.x_a), s.iter, 0};
             return r_abort;
         }
-        x_new = 0;
-        if((f_a != f_c) && (f_b != f_c)) {
-            /* inverse quadratic interpolation */
-            x_new += x_a * f_c * f_b / (f_a - f_b) / (f_a - f_c);
-            x_new += x_b * f_c * f_a / (f_b - f_a) / (f_b - f_c);
-            x_new += x_c * f_a * f_b / (f_c - f_a) / (f_c - f_b);
-        } else {
-            /* secant method */
-            x_new = (x_a * f_b - x_b * f_a) / (f_b - f_a);
+        double x_trial = 0.;
+        if(!s.next_trial(x_trial)) { break; }
+        const double f_trial = func(x_trial);
+        if(!s.check_finite(f_trial)) { break; }
+        if(abort()) {
+            BrentRootfindResult r_abort = {s.x_b, fabs(s.x_b - s.x_a), s.iter, 0};
+            return r_abort;
         }
-        delta_tol = DMAX(fabs(abs_tol), rel_tol * fabs(x_b)); /* relative to the best estimate, which a bisection below cannot leave stale */
-
-        do_bisection = 0;
-        double x_midpoint_a = 0.75 * x_a + 0.25 * x_b;
-        if(!isfinite(x_new) || (x_new < DMIN(x_midpoint_a, x_b)) || (x_new > DMAX(x_midpoint_a, x_b))) {
-            do_bisection = 1;
-        } else {
-            /* a proposed step shorter than the tolerance is a minimal step, never convergence: the point has not been evaluated and the bracket may still be wide */
-            if(fabs(x_new - x_b) < delta_tol) { x_new = x_b + ((x_a > x_b) ? 0.9*delta_tol : -0.9*delta_tol); /* just inside the tolerance, so a step across the root closes the bracket */ }
-        }
-        if(used_bisection) {
-            if(fabs(x_new - x_b) >= 0.5 * fabs(x_c - x_b)) { do_bisection = 1; }
-            if(x_b != x_c) {
-                if(fabs(x_b - x_c) < delta_tol) { do_bisection = 1; }
-            }
-        } else {
-            if(fabs(x_new - x_b) >= 0.5 * fabs(x_c_old - x_c)) { do_bisection = 1; }
-            if(x_c_old != x_c) {
-                if(fabs(x_c_old - x_c) < delta_tol) { do_bisection = 1; }
-            }
-        }
-        if(do_bisection) {
-            /* log-space bisection if both endpoints are positive (helps typical use cases) */
-            if((x_b > 0) && (x_a > 0)) {
-                x_new = sqrt(x_b) * sqrt(x_a);
-            } else {
-                x_new = 0.5 * x_b + 0.5 * x_a;
-            }
-            used_bisection = 1;
-        } else {
-            used_bisection = 0;
-        }
-
-        if(!isfinite(x_new)) {
-            PRINT_WARNING("ERROR: Non-finite trial coordinate in brent_rootfind. x_new=%g x_a=%g x_b=%g\n",
-                          x_new, x_a, x_b);
-            endrun(234528);
-            BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
-            return r_fail;
-        }
-        f_new = func(x_new);
-        if(!isfinite(f_new)) {
-            PRINT_WARNING("ERROR: Non-finite trial residual in brent_rootfind. x_new=%g f_new=%g x_a=%g x_b=%g\n",
-                          x_new, f_new, x_a, x_b);
-            endrun(234528);
-            BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
-            return r_fail;
-        }
-        if(abort()) {return {x_b, fabs(x_b - x_a), iter, 0};}
-        if(f_new == 0) { break; }
-
-        x_c_old = x_c;
-        x_c = x_b;
-        f_c = f_b;
-        if((f_a < 0.0) != (f_new < 0.0)) {
-            x_b = x_new; f_b = f_new;
-        } else {
-            x_a = x_new; f_a = f_new;
-        }
-
-        if(fabs(f_a) < fabs(f_b)) {
-            double tmp = f_a; f_a = f_b; f_b = tmp;
-            tmp = x_a;        x_a = x_b; x_b = tmp;
-        }
-        x_error = fabs(x_b - x_a);
-        iter++;
-        if(iter > max_iter) { break; }
-    } while(x_error > delta_tol);
-    if((f_new != 0) && (fabs(f_b) < fabs(f_new))) { x_new = x_b; } /* the best evaluated point, not the last one */
-
-    BrentRootfindResult r = {x_new, x_error, iter, 0};
-    return r;
+        s.consume(f_trial);
+    }
+    return s.result;
 }
 
 #endif /* BRACKETED_ROOTFIND_FUNCTIONS_H */

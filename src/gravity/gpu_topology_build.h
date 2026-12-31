@@ -167,6 +167,7 @@ int gpu_topology_build_had_multi_particle_leaves(void);
 const struct LeafChainRecord *gpu_topology_build_leaf_chain(int *count_out, int *sorted_npart_out);
 /* Release the retained multi-particle leaf chain records once let_run_exchange() finishes. Idempotent. */
 void gpu_topology_build_release_leaf_chain(void);
+int  gpu_topology_build_trim_leaf_chain_if_idle(void);
 
 void gpu_topology_build_release(void);
 

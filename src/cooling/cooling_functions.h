@@ -540,8 +540,10 @@ double convert_temp_to_u_impl(double temp, double rho, int target, double *cv, d
    A zero return after exhausting the budget is consumed only by the caller’s abort path.
    ================================================================ */
 #if defined(EOS_SUBSTELLAR_ISM)
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && !defined(COOLING_ALLOW_HIP_INLINE_CONVERT_U)
 static inline __attribute__((noinline)) KOKKOS_FUNCTION
+#elif defined(__HIPCC__)
+static inline KOKKOS_FUNCTION
 #else
 KOKKOS_INLINE_FUNCTION
 #endif
@@ -639,8 +641,10 @@ void report_temperature_exhaustion(double temp, double temp_old, double u, doubl
     endrun(12);
 }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && !defined(COOLING_ALLOW_HIP_INLINE_CONVERT_U)
 static inline __attribute__((noinline)) KOKKOS_FUNCTION
+#elif defined(__HIPCC__)
+static inline KOKKOS_FUNCTION
 #else
 KOKKOS_INLINE_FUNCTION
 #endif

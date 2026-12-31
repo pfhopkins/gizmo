@@ -516,6 +516,114 @@ template<class T, bool Direct = false> struct SrmBuildBuffer {
 
 static SrmBuildBuffer<SourceReachEntry, true> g_srm_device_outgoing;
 
+using SrmPinnedSpace = GIZMO_KOKKOS_PINNED_HOST_SPACE;
+template<class T>
+using SrmPinnedView = Kokkos::View<T *, SrmPinnedSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+
+static unsigned char *g_srm_pin_slab = nullptr;
+static size_t g_srm_pin_slab_cap = 0;
+static int g_srm_pin_in_flight = 0;
+static constexpr size_t SRM_PIN_SLAB_MAX = 16ULL << 20;
+
+static void srm_pin_slab_release(void)
+{
+    if(g_srm_pin_in_flight == 0 && g_srm_pin_slab) {
+        gizmo_gpu_free_pinned_host(g_srm_pin_slab);
+        g_srm_pin_slab = nullptr;
+        g_srm_pin_slab_cap = 0;
+    }
+}
+
+/* Stream-ordered pinned H2D/D2H staging cursor with RAII flight guard:
+ * any early return, decline, or exception while async DMAs are armed fences
+ * `exec` BEFORE returning (and BEFORE local device buffers are destroyed or
+ * the persistent pinned slab can be reused/freed). */
+struct SrmPinnedCursor {
+    const SrmExec &exec;
+    size_t off = 0;
+    bool armed = false;
+    bool enabled = !gizmo_gpu_default_space_is_host();
+
+    explicit SrmPinnedCursor(const SrmExec &e) : exec(e) { ++g_srm_pin_in_flight; }
+    SrmPinnedCursor(const SrmPinnedCursor &) = delete;
+    SrmPinnedCursor &operator=(const SrmPinnedCursor &) = delete;
+
+    void disarm()
+    {
+        armed = false;
+        off = 0;
+    }
+
+    ~SrmPinnedCursor()
+    {
+        if(armed) {
+            try { exec.fence("srm_pin_guard_cleanup"); }
+            catch(...) { gizmo_fatal_fast_exit(90009201, "SRM pinned staging cleanup fence failed"); }
+            armed = false;
+        }
+        --g_srm_pin_in_flight;
+    }
+
+    bool reserve_total(size_t total_bytes)
+    {
+        if(!enabled || total_bytes == 0 || total_bytes > SRM_PIN_SLAB_MAX) {return false;}
+        if(total_bytes <= g_srm_pin_slab_cap) {return true;}
+        if(off != 0 || armed) {return false;}
+        const size_t grow = std::min(SRM_PIN_SLAB_MAX,
+                                     std::max(total_bytes, std::max(size_t(2ULL << 20), g_srm_pin_slab_cap * 2)));
+        auto *next = static_cast<unsigned char *>(gizmo_gpu_alloc_pinned_host(grow, "srm_pin_slab"));
+        if(!next) {enabled = false; return false;}
+        if(g_srm_pin_slab) {gizmo_gpu_free_pinned_host(g_srm_pin_slab);}
+        g_srm_pin_slab = next;
+        g_srm_pin_slab_cap = grow;
+        return true;
+    }
+
+    template<class T>
+    T *alloc(size_t n)
+    {
+        if(!enabled || n == 0) {return nullptr;}
+        const size_t align = std::max(alignof(T), size_t(16));
+        const size_t start = (off + align - 1) & ~(align - 1);
+        if(n > (SIZE_MAX - start) / sizeof(T)) {return nullptr;}
+        const size_t end = start + n * sizeof(T);
+        if(end > SRM_PIN_SLAB_MAX) {return nullptr;}
+        if(end > g_srm_pin_slab_cap) {
+            if(off != 0 || armed) {return nullptr;}
+            if(!reserve_total(end)) {return nullptr;}
+        }
+        off = end;
+        return reinterpret_cast<T *>(g_srm_pin_slab + start);
+    }
+
+    template<class T>
+    bool upload(T *dst_dev, const T *src_host, size_t n)
+    {
+        if(n == 0) {return true;}
+        T *buf = alloc<T>(n);
+        if(buf) {
+            memcpy(buf, src_host, n * sizeof(T));
+            Kokkos::deep_copy(exec, SrmBuildView<T>(dst_dev, n),
+                              SrmPinnedView<const T>(buf, n));
+            armed = true;
+            return true;
+        }
+        return gizmo_gpu_copy_to_device_staged(dst_dev, src_host, n * sizeof(T)) != 0;
+    }
+
+    template<class T>
+    T *download_async(const T *src_dev, size_t n)
+    {
+        if(n == 0) {return nullptr;}
+        T *buf = alloc<T>(n);
+        if(!buf) {return nullptr;}
+        Kokkos::deep_copy(exec, SrmPinnedView<T>(buf, n),
+                          SrmBuildView<const T>(src_dev, n));
+        armed = true;
+        return buf;
+    }
+};
+
 bool srm_device_build_available()
 {
     return !gizmo_gpu_default_space_is_host() && gizmo_particle_storage_device_reads_in_place();
@@ -1236,6 +1344,7 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
     SrmBuildBuffer<SrmDeviceMember> member;
     SrmBuildBuffer<double> max_test;
     SrmBuildBuffer<int> leaf_counts, leaf_offsets, wide_flags, leaf_visits, status, rank_counts, merge_order, own_leaves;
+    SrmBuildBuffer<int> out_meta, aborted_dev;
     SrmBuildBuffer<unsigned long long> spec_ctrl;
     SrmBuildBuffer<uint64_t> subtasks, pairs_compact;
     SrmWideBounds wide_bounds;
@@ -1244,6 +1353,9 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
     SrmBuildBuffer<long long> tile_offsets;
     SrmBuildBuffer<SourceReachEntry> bounds, retained;
     SrmBuildBuffer<int> dirty_flags, combined_order;
+    /* Declared AFTER device buffers so any early return/exception fences in-flight
+     * async pinned DMAs before local SrmBuildBuffer destructors release HBM. */
+    SrmPinnedCursor pin(exec);
     const SrmBuildCompletion complete{exec, deadline};
     unsigned stage = SRM_DEC_INIT;
     const auto decline = [&]() -> unsigned {return complete.expired() ? SRM_DEC_DEADLINE : stage;};
@@ -1253,7 +1365,8 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
            !member.reserve(np, "srm_members") || !max_test.reserve(nl, "srm_max_test") ||
            !leaf_counts.reserve(nl, "srm_leaf_counts") || !leaf_offsets.reserve(nl, "srm_leaf_offsets") ||
            !wide_flags.reserve(nl, "srm_wide_flags") || !leaf_visits.reserve(nl, "srm_leaf_visits") ||
-           !status.reserve(1, "srm_status") || !rank_counts.reserve(nranks, "srm_rank_counts")) {return decline();}
+           !status.reserve(1, "srm_status") || !rank_counts.reserve(nranks, "srm_rank_counts") ||
+           !out_meta.reserve(2, "srm_out_meta")) {return decline();}
         std::vector<SrmBuildLeaf> leaf_host(nl);
         for(int t = 0; t < nl; ++t) {
             const int off = DomainNodeIndex[t] - All.TreeNodeIndexBase;
@@ -1284,8 +1397,13 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         if(reuse) {
             for(int t = 0; t < nl; ++t) {leaf_host[t].excluded = cache.leaves[t].excluded;}
         }
-        if((!resident_top && !gizmo_gpu_copy_to_device_staged(top.data, g_top_walk.data(), size_t(ntop) * sizeof(TopTreeWalkNode)))
-           || !gizmo_gpu_copy_to_device_staged(leaves.data, leaf_host.data(), size_t(nl) * sizeof(SrmBuildLeaf))) {return decline();}
+        const size_t init_pin_bytes = (!resident_top ? (size_t) ntop * sizeof(TopTreeWalkNode) : 0ULL)
+                                    + (size_t) nl * sizeof(SrmBuildLeaf)
+                                    + g_own.size() * sizeof(int)
+                                    + 6ULL * sizeof(unsigned long long) + sizeof(int) + 256ULL;
+        pin.reserve_total(init_pin_bytes);
+        if((!resident_top && !pin.upload(top.data, g_top_walk.data(), (size_t) ntop))
+           || !pin.upload(leaves.data, leaf_host.data(), (size_t) nl)) {return decline();}
 
         stage = SRM_DEC_MEMBER;
         GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -1371,6 +1489,7 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                     ++sum;
                 }, n_retained);
             if(!complete("srm_filter_contribution_cache", cache.n_entries)) {return decline();}
+            pin.disarm();
             if(!n_retained || 2LL * n_retained < cache.n_entries) {
                 timing.reuse_declined = true;
                 n_retained = 0;
@@ -1390,14 +1509,15 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         std::vector<int> own_leaf_host((size_t) n_own);
         for(int k = 0; k < n_own; ++k) {own_leaf_host[(size_t) k] = g_own[(size_t) k].leaf;}
         if(n_own > 0 && (!own_leaves.reserve((size_t) n_own, "srm_own_leaves") ||
-           !gizmo_gpu_copy_to_device_staged(own_leaves.data, own_leaf_host.data(), (size_t) n_own * sizeof(int)))) {
+           !aborted_dev.reserve((size_t) n_own, "srm_aborted_ids") ||
+           !pin.upload(own_leaves.data, own_leaf_host.data(), (size_t) n_own))) {
             return decline();
         }
-        if(!spec_ctrl.reserve(4, "srm_spec_ctrl")) {return decline();}
+        if(!spec_ctrl.reserve(5, "srm_spec_ctrl")) {return decline();}
         Kokkos::deep_copy(exec, SrmBuildView<int>(d_counts, nl), 0);
         Kokkos::deep_copy(exec, SrmBuildView<int>(d_wide, nl), 0);
         Kokkos::deep_copy(exec, SrmBuildView<int>(d_visits, nl), 0);
-        Kokkos::deep_copy(exec, SrmBuildView<unsigned long long>(spec_ctrl.data, 4), 0ULL);
+        Kokkos::deep_copy(exec, SrmBuildView<unsigned long long>(spec_ctrl.data, 5), 0ULL);
 
         /* Reserve speculative pairs buffer ONCE before Pass 1, admitting its sort workspace
          * up front so the 1-pass fast path never frees/reallocates pairs after Pass 1.
@@ -1641,8 +1761,15 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
             /* Check if Stage 1 spilled heavy-leaf subtrees into Stage 2. */
             if(subtask_cap > 0) {
                 unsigned long long n_sub_ull = 0ULL;
-                if(!complete("srm_count_candidates", n_own) ||
-                   !gizmo_gpu_copy_from_device_staged(&n_sub_ull, d_ctrl + 3, sizeof(n_sub_ull))) {return decline();}
+                unsigned long long *h_nsub_pin = pin.download_async(d_ctrl + 3, 1);
+                if(!complete("srm_count_candidates", n_own)) {return decline();}
+                if(h_nsub_pin) {
+                    n_sub_ull = h_nsub_pin[0];
+                } else if(!gizmo_gpu_copy_from_device_staged(&n_sub_ull, d_ctrl + 3, sizeof(n_sub_ull))) {
+                    pin.disarm();
+                    return decline();
+                }
+                pin.disarm();
                 if(n_sub_ull > subtask_cap) {return decline();}
                 if(n_sub_ull > 0ULL) {
                     const int n_sub = (int) n_sub_ull;
@@ -1833,13 +1960,15 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         // Each field fits in the scan total: both the leaf and destination
         // indices use 21 bits. Fuse wide-leaf normalization (zeroing partial
         // wide counts so srm_write_candidates never overruns) and member range
-        // validation with the normal scan.
+        // validation with the normal scan. Write total into d_ctrl[4] on device
+        // so candidate_totals + d_error + spec_ctrl[0..3] share 1 pinned fence.
         constexpr long long wide_unit = 1LL << (2 * SRM_DEVICE_KEY_BITS);
-        long long candidate_totals = 0;
+        unsigned long long *d_ctrl_all = spec_ctrl.data;
         Kokkos::parallel_scan("srm_scan_candidates", SrmRange(exec, 0, nl),
                               KOKKOS_LAMBDA(int t, long long &sum, bool final) {
             const int is_wide = d_wide[t] != 0 ? 1 : 0;
             const int cnt = is_wide ? 0 : d_counts[t];
+            const long long term = (long long) cnt + (long long) is_wide * wide_unit;
             if(final) {
                 if(is_wide) {
                     d_counts[t] = 0;
@@ -1847,17 +1976,36 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                     Kokkos::atomic_exchange(d_error, 1);
                 }
                 d_offsets[t] = (sum & (wide_unit - 1)) <= INT_MAX ? (int) (sum & (wide_unit - 1)) : 0;
+                if(t == nl - 1) {
+                    d_ctrl_all[4] = (unsigned long long)(sum + term);
+                }
             }
-            sum += (long long) cnt + (long long) is_wide * wide_unit;
-        }, candidate_totals);
+            sum += term;
+        });
+        int error = 0;
+        unsigned long long h_ctrl_all[5] = {0, 0, 0, 0, 0};
+        int *h_err_pin = pin.download_async(d_error, 1);
+        unsigned long long *h_ctrl_pin = pin.download_async(d_ctrl_all, 5);
+        if(!complete("srm_count_candidates", n_own > 0 ? n_own : nl)) {return decline();}
+        if(h_err_pin) {
+            error = h_err_pin[0];
+        } else if(!gizmo_gpu_copy_from_device_staged(&error, d_error, sizeof(error))) {
+            pin.disarm();
+            return decline();
+        }
+        if(h_ctrl_pin) {
+            memcpy(h_ctrl_all, h_ctrl_pin, sizeof(h_ctrl_all));
+        } else if(!gizmo_gpu_copy_from_device_staged(h_ctrl_all, d_ctrl_all, sizeof(h_ctrl_all))) {
+            pin.disarm();
+            return decline();
+        }
+        pin.disarm();
+        if(error) {return decline();}
+        const long long candidate_totals = (long long) h_ctrl_all[4];
+        const unsigned long long *h_ctrl = h_ctrl_all;
         const int n_wide = candidate_totals / wide_unit;
         n_pairs = candidate_totals & (wide_unit - 1);
         const int n_normal = n_pairs <= INT_MAX ? (int) n_pairs : 0;
-        int error = 0;
-        unsigned long long h_ctrl[4] = {0, 0, 0, 0};
-        if(!complete("srm_count_candidates", n_own > 0 ? n_own : nl) ||
-           !gizmo_gpu_copy_from_device_staged(&error, d_error, sizeof(error)) ||
-           !gizmo_gpu_copy_from_device_staged(h_ctrl, spec_ctrl.data, sizeof(h_ctrl)) || error) {return decline();}
         timing.finish(timing.candidate_enum, part_start);
         if(n_pairs > INT_MAX) {return SRM_DEC_PAIRS_CAP;}
         if(complete.expired()) {return SRM_DEC_DEADLINE;}
@@ -2053,7 +2201,8 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                 const long long count = counts[t];
                 sum += (count + SRM_DEVICE_TILE - 1) / SRM_DEVICE_TILE;
             }, n_tiles);
-            if(!complete("srm_scan_tiles", n_normal)) {return decline();}
+            /* Host-scalar parallel_scan already synchronizes exec; avoid redundant 2nd fence. */
+            if(gizmo_gpu_check_last_error("srm_scan_tiles", n_normal, -1, false) != 0 || complete.expired()) {return decline();}
             /* Kokkos HIP requires league_size < maxGridSize[0]. */
             if(n_tiles >= INT_MAX) {return SRM_DEC_TILES_CAP;}
             Kokkos::parallel_for("srm_init_envelopes", SrmRange(exec, 0, n_normal), KOKKOS_LAMBDA(int i) {
@@ -2219,10 +2368,15 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
             const auto &e = bound_at(i);
             if(e.lo[0] <= e.hi[0]) {Kokkos::atomic_inc(&d_counts[e.t_leaf]);}
         });
-        if(n_bounds > n_normal && !complete("srm_leaf_hits", n_bounds)) {return decline();}
+        /* Only fence before tile_offsets.reserve() if tile_offsets must actually grow/free. */
+        if((size_t) n_bounds > tile_offsets.capacity) {
+            if(!complete("srm_leaf_hits", n_bounds)) {return decline();}
+            pin.disarm();
+        }
         if(!tile_offsets.reserve(n_bounds, "srm_pack_offsets")) {return decline();}
         auto *d_pack_offsets = tile_offsets.data;
-        int n_entries = 0;
+        int *d_out_meta = out_meta.data;
+        Kokkos::deep_copy(exec, SrmBuildView<int>(d_out_meta, 2), 0);
         Kokkos::parallel_scan("srm_scan_outgoing", SrmRange(exec, 0, n_bounds),
                               KOKKOS_LAMBDA(int i, int &sum, bool final) {
             const auto &e = bound_at(i);
@@ -2230,19 +2384,75 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
             if(final) {
                 if(keep) {Kokkos::atomic_inc(&d_rank_counts[walk.leaves[e.u_leaf].owner]);}
                 d_pack_offsets[i] = keep ? sum : -1;
+                if(i == n_bounds - 1) {d_out_meta[0] = sum + (keep ? 1 : 0);}
             }
             sum += keep;
-        }, n_entries);
-        if(!complete("srm_scan_outgoing", n_bounds) ||
-           !gizmo_gpu_copy_from_device_staged(&error, d_error, sizeof(error)) || error) {return decline();}
+        });
+        /* Compact aborted OWN leaves directly on device (O(n_own) ~ 4 KB vs 514 KB d_counts[nl] D2H). */
+        int *d_aborted = aborted_dev.data;
+        if(n_own > 0) {
+            const int *d_own = own_leaves.data;
+            Kokkos::parallel_for("srm_compact_aborted_leaves", SrmRange(exec, 0, n_own), KOKKOS_LAMBDA(int k) {
+                const int leaf = d_own[k];
+                if(d_counts[leaf] > SRM_BUILD_MAX_DESTS_PER_LEAF) {
+                    const int slot = Kokkos::atomic_fetch_add(&d_out_meta[1], 1);
+                    if(slot < n_own) {d_aborted[slot] = leaf;}
+                }
+            });
+        }
+        pin.reserve_total((3ULL + (size_t) nranks + (size_t) n_own) * sizeof(int) + 128ULL);
+        int *h_out_err_pin = pin.download_async(d_error, 1);
+        int *h_out_meta_pin = pin.download_async(d_out_meta, 2);
+        int *h_rc_pin = (nranks > 0) ? pin.download_async(d_rank_counts, (size_t) nranks) : nullptr;
+        int *h_ab_pin = (n_own > 0) ? pin.download_async(d_aborted, (size_t) n_own) : nullptr;
+        if(!complete("srm_scan_outgoing", n_bounds)) {return decline();}
+        int n_entries = 0, n_aborted_own = 0;
+        if(h_out_err_pin) {
+            error = h_out_err_pin[0];
+        } else if(!gizmo_gpu_copy_from_device_staged(&error, d_error, sizeof(error))) {
+            pin.disarm();
+            return decline();
+        }
+        if(error) {pin.disarm(); return decline();}
+        if(h_out_meta_pin) {
+            n_entries = h_out_meta_pin[0];
+            n_aborted_own = h_out_meta_pin[1];
+        } else {
+            int h_meta[2] = {0, 0};
+            if(!gizmo_gpu_copy_from_device_staged(h_meta, d_out_meta, sizeof(h_meta))) {
+                pin.disarm();
+                return decline();
+            }
+            n_entries = h_meta[0];
+            n_aborted_own = h_meta[1];
+        }
         timing.finish(timing.route_index, part_start);
         stage = SRM_DEC_OUTPUT;
-        std::vector<int> hit_counts(nl);
-        if(!gizmo_gpu_copy_from_device_staged(hit_counts.data(), d_counts, size_t(nl) * sizeof(int))) {return decline();}
-        timing.finish(timing.d2h_counts, part_start);
-        for(const auto &own : g_own) {
-            if(hit_counts[own.leaf] > SRM_BUILD_MAX_DESTS_PER_LEAF) {aborted_ids.push_back(own.leaf);}
+        if(n_aborted_own < 0 || n_aborted_own > n_own) {pin.disarm(); return decline();}
+        if(nranks > 0) {
+            if(h_rc_pin) {
+                memcpy(send_counts.data(), h_rc_pin, (size_t) nranks * sizeof(int));
+            } else if(!gizmo_gpu_copy_from_device_staged(send_counts.data(), d_rank_counts, (size_t) nranks * sizeof(int))) {
+                pin.disarm();
+                return decline();
+            }
         }
+        if(n_aborted_own > 0) {
+            const size_t prev_ab = aborted_ids.size();
+            if(h_ab_pin) {
+                aborted_ids.insert(aborted_ids.end(), h_ab_pin, h_ab_pin + n_aborted_own);
+            } else {
+                std::vector<int> ab_host((size_t) n_aborted_own);
+                if(!gizmo_gpu_copy_from_device_staged(ab_host.data(), d_aborted, (size_t) n_aborted_own * sizeof(int))) {
+                    pin.disarm();
+                    return decline();
+                }
+                aborted_ids.insert(aborted_ids.end(), ab_host.begin(), ab_host.end());
+            }
+            std::sort(aborted_ids.begin() + (ptrdiff_t) prev_ab, aborted_ids.end());
+        }
+        pin.disarm();
+        timing.finish(timing.d2h_counts, part_start);
         if(n_entries > SRM_MAX_ENTRIES_PER_RANK || n_entries > INT_MAX / (int) sizeof(SourceReachEntry) ||
            !g_srm_device_outgoing.reserve(n_entries, "srm_outgoing")) {return decline();}
         auto *out = g_srm_device_outgoing.data;
@@ -2263,8 +2473,6 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         }
         if(!complete("srm_pack_outgoing", n_entries)) {return decline();}
         timing.finish(timing.route_index, part_start);
-        if(!gizmo_gpu_copy_from_device_staged(send_counts.data(), d_rank_counts, size_t(nranks) * sizeof(int))) {return decline();}
-        timing.finish(timing.d2h_counts, part_start);
         int byte_offset = 0;
         for(int r = 0; r < nranks; ++r) {
             send_offsets[r] = byte_offset;
@@ -2900,6 +3108,7 @@ bool srm_build_top_device(SrmTopWorkspace &w)
         w.growth = static_cast<float *>(gizmo_gpu_alloc_device((size_t) NTopleaves * sizeof(float), "srm_top_growth"));
         if(!w.walk || !w.leaf_index || !w.widen || !w.growth) {return false;}
         const Exec exec;
+        SrmPinnedCursor pin(exec);
         const int base = tree.node_base, ntop = NTopnodes, ntl = NTopleaves;
         const auto walk = w.walk;
         const auto leaf_index = w.leaf_index;
@@ -2909,7 +3118,11 @@ bool srm_build_top_device(SrmTopWorkspace &w)
         const auto next = tree.nodes->nextnode, sibling = tree.nodes->sibling, father = tree.nodes->father;
         const auto vmax = tree.nodes->vmax, divvmax = tree.nodes->divVmax;
         const double drift = g_lifetime_drift;
-        Kokkos::deep_copy(exec, SrmDeviceView<int>(leaf_index, ntl), SrmHostView<const int>(DomainNodeIndex, ntl));
+        const size_t pin_need = (size_t) ntl * sizeof(int)
+                              + (size_t) ntop * sizeof(TopTreeWalkNode)
+                              + 2ULL * (size_t) ntl * sizeof(float) + 256ULL;
+        pin.reserve_total(pin_need);
+        if(!pin.upload(leaf_index, DomainNodeIndex, (size_t) ntl)) {return false;}
         Kokkos::parallel_for("srm_top_seed", Kokkos::RangePolicy<Exec>(exec, 0, ntop), KOKKOS_LAMBDA(int k) {
             auto &row = walk[k];
             for(int d = 0; d < 3; ++d) {row.center[d] = center[k][d];}
@@ -2941,11 +3154,18 @@ bool srm_build_top_device(SrmTopWorkspace &w)
                                                SOURCE_REACH_MAX_WIDEN_LEAF_MULT * len[k]));
             growth[leaf] = float_at_or_below(DMIN((double) divvmax[k] * drift, SOURCE_REACH_MAX_GROWTH_ALLOWANCE));
         });
-        Kokkos::deep_copy(exec, SrmHostView<TopTreeWalkNode>(g_top_walk.data(), ntop),
-                          SrmDeviceView<const TopTreeWalkNode>(walk, ntop));
-        Kokkos::deep_copy(exec, SrmHostView<float>(g_widen_allowed.data(), ntl), SrmDeviceView<const float>(widen, ntl));
-        Kokkos::deep_copy(exec, SrmHostView<float>(g_growth_allowed.data(), ntl), SrmDeviceView<const float>(growth, ntl));
+        TopTreeWalkNode *h_walk_pin = pin.download_async(walk, (size_t) ntop);
+        float *h_widen_pin = pin.download_async(widen, (size_t) ntl);
+        float *h_growth_pin = pin.download_async(growth, (size_t) ntl);
         exec.fence("srm_top_build");
+        if(h_walk_pin) { memcpy(g_top_walk.data(), h_walk_pin, (size_t) ntop * sizeof(TopTreeWalkNode)); }
+        else { Kokkos::deep_copy(exec, SrmHostView<TopTreeWalkNode>(g_top_walk.data(), ntop), SrmDeviceView<const TopTreeWalkNode>(walk, ntop)); }
+        if(h_widen_pin) { memcpy(g_widen_allowed.data(), h_widen_pin, (size_t) ntl * sizeof(float)); }
+        else { Kokkos::deep_copy(exec, SrmHostView<float>(g_widen_allowed.data(), ntl), SrmDeviceView<const float>(widen, ntl)); }
+        if(h_growth_pin) { memcpy(g_growth_allowed.data(), h_growth_pin, (size_t) ntl * sizeof(float)); }
+        else { Kokkos::deep_copy(exec, SrmHostView<float>(g_growth_allowed.data(), ntl), SrmDeviceView<const float>(growth, ntl)); }
+        if(!h_walk_pin || !h_widen_pin || !h_growth_pin) { exec.fence("srm_top_build_fallback"); }
+        pin.disarm();
         return !gizmo_gpu_check_last_error("srm_top_build", ntop, -1, false);
     } catch(...) {
         try {Kokkos::fence("srm_top_recover");} catch(...) {
@@ -3042,13 +3262,13 @@ bool srm_install_device_recv(SrmReceiveWorkspace &w)
         leaves.resize(g_own.size());
         for(size_t i = 0; i < leaves.size(); ++i) {leaves[i] = g_own[i].leaf;}
         const Exec exec;
+        SrmPinnedCursor pin(exec);
         const int n = w.csr.count, nown = (int) leaves.size();
         const auto wire = w.wire, entries = w.csr.entries;
         const auto key = w.key;
         const auto order = w.permutation, offsets = w.csr.offsets, own = w.own_leaves;
-        if(nown) {
-            Kokkos::deep_copy(exec, SrmDeviceView<int>(own, nown), SrmHostView<const int>(leaves.data(), nown));
-        }
+        pin.reserve_total((2ULL * (size_t) nown + 1ULL) * sizeof(int) + 128ULL);
+        if(nown && !pin.upload(own, leaves.data(), (size_t) nown)) {return false;}
         Kokkos::parallel_for("srm_recv_keys", Kokkos::RangePolicy<Exec>(exec, 0, n), KOKKOS_LAMBDA(int i) {
             key[i] = ((uint64_t) wire[i].u_leaf << 32) | (uint32_t) wire[i].t_leaf;
             order[i] = i;
@@ -3069,9 +3289,16 @@ bool srm_install_device_recv(SrmReceiveWorkspace &w)
             }
             offsets[slot] = first;
         });
-        Kokkos::deep_copy(exec, SrmHostView<int>(w.host_offsets.data(), nown + 1),
-                          SrmDeviceView<const int>(offsets, nown + 1));
+        int *h_off_pin = pin.download_async(offsets, (size_t) nown + 1);
         exec.fence("srm_recv_install");
+        if(h_off_pin) {
+            memcpy(w.host_offsets.data(), h_off_pin, ((size_t) nown + 1) * sizeof(int));
+        } else {
+            Kokkos::deep_copy(exec, SrmHostView<int>(w.host_offsets.data(), nown + 1),
+                              SrmDeviceView<const int>(offsets, nown + 1));
+            exec.fence("srm_recv_install_fallback");
+        }
+        pin.disarm();
         return !gizmo_gpu_check_last_error("srm_recv_install", n, -1, false);
     } catch(...) {
         try {Kokkos::fence("srm_recv_install_recover");} catch(...) {
@@ -4903,4 +5130,5 @@ void source_reach_map_release()
     g_split_prep_cache.valid = 0;
     g_srm_device_outgoing.release();
     g_srm_device_incoming.release();
+    srm_pin_slab_release();
 }

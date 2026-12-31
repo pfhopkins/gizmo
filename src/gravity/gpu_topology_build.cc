@@ -2239,13 +2239,25 @@ extern "C" const struct LeafChainRecord *gpu_topology_build_leaf_chain(int *coun
 extern "C" void gpu_topology_build_release_leaf_chain(void)
 {
 #if TREE_LEAF_BUCKET_SIZE > 1
-    if(g_leaf_chain) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_leaf_chain);
-        g_leaf_chain = NULL;
-    }
-    g_leaf_chain_cap   = 0;
+    /* Keep the SharedSpace leaf-chain allocation resident across builds to avoid
+     * per-build kokkos_malloc/kokkos_free unnested fences; consumers gate on
+     * count > 0, and OOM/shutdown trim via gpu_topology_build_trim_leaf_chain_if_idle()
+     * or gpu_topology_build_release(). */
     g_leaf_chain_count = 0;
 #endif
+}
+
+extern "C" int gpu_topology_build_trim_leaf_chain_if_idle(void)
+{
+#if TREE_LEAF_BUCKET_SIZE > 1
+    if(g_leaf_chain && g_leaf_chain_count == 0) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_leaf_chain);
+        g_leaf_chain = NULL;
+        g_leaf_chain_cap = 0;
+        return 1;
+    }
+#endif
+    return 0;
 }
 
 extern "C" int gpu_topology_build_had_multi_particle_leaves(void)

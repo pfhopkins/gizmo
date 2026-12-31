@@ -36,6 +36,7 @@
 #include "let_data.h"   /* ForeignLeaf{Tag,Type,Zeta}[] host sidecar (copied into the SoA below) */
 #include "let_wire_codec.h"   /* the record decoder the device install shares with the host install */
 #include "gpu_pseudo_update.h"
+#include "gpu_topology_build.h"
 #include "gpu_let_pack.h"
 #include "forcetree.h"
 #include "gravtree_moment_kernel.h"
@@ -2826,6 +2827,7 @@ static int let_ring_ensure_slot(int idx, size_t wire_bytes, size_t nblocks, int 
 extern "C" int gpu_let_install_ring_trim_if_idle(void)
 {
     int trimmed = gpu_gravity_tree_trim_top_seed();  // Optional topology storage yields to tree/LET growth.
+    trimmed |= gpu_topology_build_trim_leaf_chain_if_idle();
     trimmed |= gpu_let_pack_trim_if_idle();
     trimmed |= gpu_let_pack_native_trim_if_idle();
     const bool ring_can_trim = !(g_let_ring.acquiring || g_let_ring.slot[0].sync_borrowed)

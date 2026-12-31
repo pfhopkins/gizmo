@@ -398,10 +398,15 @@ struct Chimes_depletion_data_structure *ChimesDepletionData;
 #define COOLING_SOLVE_FUNCTION KOKKOS_FUNCTION
 #define COOLING_SOLVE_INLINE_FUNCTION KOKKOS_FORCEINLINE_FUNCTION
 #endif
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+#if defined(KOKKOS_ENABLE_CUDA)
 #define COOLING_NOINLINE_FUNCTION __noinline__ KOKKOS_FUNCTION
 #else
 #define COOLING_NOINLINE_FUNCTION KOKKOS_FUNCTION
+#endif
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+#define COOLING_MOLEC_NOINLINE_FUNCTION __noinline__ KOKKOS_FUNCTION
+#else
+#define COOLING_MOLEC_NOINLINE_FUNCTION KOKKOS_FUNCTION
 #endif
 struct CoolingShockDebit {
     double energy = 0.;
@@ -482,11 +487,12 @@ static double chimes_heating_rate_conversion(double density_cgs)
 static COOLING_SOLVE_INLINE_FUNCTION int do_the_cooling_for_particle_inline(int i, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon = CoolingAbandonQueue());
 COOLING_SOLVE_FUNCTION int do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon = CoolingAbandonQueue());
 static COOLING_SOLVE_INLINE_FUNCTION int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon);
+static COOLING_SOLVE_INLINE_FUNCTION double DoCooling_inline(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr, int eval_budget = INT_MAX, int *evals_out = nullptr);
 COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr, int eval_budget = INT_MAX, int *evals_out = nullptr);
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
-COOLING_NOINLINE_FUNCTION static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt);
+COOLING_MOLEC_NOINLINE_FUNCTION static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt);
 /* Functions moved to cooling_functions.h for cross-TU GPU callability:
    find_abundances_and_rates, convert_u_to_temp, convert_temp_to_u,
    return_local_gammamultiplier, return_uvb_shieldfac, ThermalProperties.
@@ -502,7 +508,9 @@ COOLING_NOINLINE_FUNCTION static void update_explicit_molecular_fraction_impl(in
 #define KOKKOS_INLINE_FUNCTION
 #endif
 KOKKOS_FUNCTION double return_electron_fraction_from_heavy_ions_cached(int target, double temperature, double density_cgs, double n_elec_HHe, struct particle_data *pp, struct gas_cell_data *cell, double zeta_cr_opt);
+#define COOLING_ALLOW_HIP_INLINE_CONVERT_U
 #include "cooling_functions.h"
+#undef COOLING_ALLOW_HIP_INLINE_CONVERT_U
 
 #if !defined(CHIMES)
 /* Host-facing entry points, and the ones this file's own kernels use.
@@ -1544,8 +1552,13 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
                                     CoolingCRAbandonQueue cr_abandon = CoolingCRAbandonQueue())
 {
     (void)kdt; (void)cr_maps; (void)cr_counts; (void)cr_abandon;
+#if defined(KOKKOS_ENABLE_HIP)
+    using CoolingMainPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>;
+#else
+    using CoolingMainPolicy = Kokkos::RangePolicy<>;
+#endif
     try {
-        Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int j) {
+        Kokkos::parallel_for("cooling_loop", CoolingMainPolicy(ex, 0, count), KOKKOS_LAMBDA(int j) {
             if((packed_count && j >= *packed_count) || gizmo_gpu_device_has_error()) {return;}
             /* a queued cell is finished on the host, after its own tail below would have run: unmark it here */
             const int queued = do_the_cooling_for_particle_inline(kmap ? kmap[j] : j, kp, kc, abandon);
@@ -3384,8 +3397,13 @@ void cooling_parent_routine(void)
                     return 0;
                 }
                 if(!peek_gpu_launch_error("cool_compact_unpack", err_buf, err_cap, failed_tag_out)) {return 0;}
+#if defined(KOKKOS_ENABLE_HIP)
+                using CoolingCompactMainPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>;
+#else
+                using CoolingCompactMainPolicy = Kokkos::RangePolicy<>;
+#endif
                 try {
-                    Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(exec, 0, count), KOKKOS_LAMBDA(int j) {
+                    Kokkos::parallel_for("cooling_loop", CoolingCompactMainPolicy(exec, 0, count), KOKKOS_LAMBDA(int j) {
                         if(gizmo_gpu_device_has_error()) { return; }
                         do_the_cooling_for_particle_inline(j, kp, kc);
                     });
@@ -4026,7 +4044,7 @@ int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *p
 #endif
         while(true) {
             ne_out = ne_in;
-            unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit, &docooling_state, eval_budget,
+            unew = DoCooling_inline(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit, &docooling_state, eval_budget,
                              ((abandon.record_eval_bkt || sample_evals) && eval_budget < INT_MAX) ? &evals_used : nullptr);
             if(unew != COOLING_SOLVE_ABANDONED) {break;}
 #ifdef OTH_P0_SCOREBOARD
@@ -4368,8 +4386,8 @@ static COOLING_NOINLINE_FUNCTION double CoolingRateFromU_cached(double u, double
 /* returns new internal energy per unit mass.
  * Arguments are passed in code units, density is proper density.
  */
-COOLING_SOLVE_FUNCTION
-double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out, int eval_budget, int *evals_out)
+static COOLING_SOLVE_INLINE_FUNCTION
+double DoCooling_inline(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out, int eval_budget, int *evals_out)
 {
     double u, du; u=0; du=0;
     if(evals_out) { *evals_out = 0; }
@@ -4505,8 +4523,20 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 #ifdef RT_INFRARED
     const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve starts from the stored dust temperature and writes its answer back: each trial energy starts it from the start-of-step value, not from the previous trial's */
 #endif
-    CoolingCRHeatCache cr_heat_cache = {};
+    CoolingCRHeatCache cr_heat_cache;
+    cr_heat_cache.valid = 0;
+    cr_heat_cache.evals = 0;
     cr_heat_cache.eval_budget = eval_budget;
+    cr_heat_cache.cell_valid = 0;
+#if defined(COOL_LOW_TEMPERATURES)
+    cr_heat_cache.chem_cache.valid = 0;
+#ifdef SIMPLE_STEADYSTATE_CHEMISTRY
+    cr_heat_cache.chem_cache.sc.valid = 0;
+#endif
+#endif
+#if defined(COOL_METAL_LINES_BY_SPECIES)
+    cr_heat_cache.metal_cache.valid = 0;
+#endif
     if(target >= 0) {
         cr_heat_cache.cell_valid = 1;
         cr_heat_cache.T_cmb_radeff = get_background_radiation_temperature_for_emission_corrections(target, cell);
@@ -4670,138 +4700,143 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         return du - ratefact * CoolingRateFromU_cached(u_trial, rho, ne_guess, ne_eval, target, pp, cell, &cr_heat_cache) * dt;
 #endif
     };
-    double du_net = cooling_residual_u_du(u, u - u_old), du_net_upper = du_net, du_net_lower = du_net;
-    if(over_budget()) {return abandon_solve();}
-
-    /* Net cooling is solved in x = ln(u/u_old), passing u_trial = u_old*exp(x) explicitly
-       (so huge cooling factors never underflow u_old + du to 0) and du = u_old*expm1(x)
-       for accuracy near x = 0. Net heating is solved in x = u - u_old. Bracketing and Brent
-       share the exact same x_residual(x) and energy reconstruction so endpoint signs cannot
-       diverge across a coordinate roundtrip. */
-    const int solve_in_log = (du_net > 0);
-    const double x_min = solve_in_log
-                         ? ((u_min > 0.0) ? ((u_old > u_min) ? log(u_min / u_old) : 0.0) : -700.0)
-                         : (u_min - u_old);
+    /* Single-eval-site bracketing + Brent driver: guarantees CoolingRateFromU_cached /
+       convert_u_to_temp_impl / CoolingRate_cached are inlined at most once on HIP while
+       preserving bit-identical evaluation sequence, tolerances, budgets, shock-debit retries,
+       and post-solve RT/dust/diagnostic resync. */
+    double du_net = 0.0, du_net_upper = 0.0, du_net_lower = 0.0;
+    int solve_in_log = 0;
+    double x_min = 0.0;
     auto u_from_x = [&](double x) {
         if(x <= x_min) { return u_min; }
         return DMAX(u_min, solve_in_log ? (u_old * exp(x)) : (u_old + x));
     };
-    auto x_residual = [&](double x) {
-        const double u_trial = u_from_x(x);
-        const double du_trial = (x <= x_min) ? (u_min - u_old)
-            : (solve_in_log ? (u_old * expm1(x)) : (u_trial - u_old));
-        return cooling_residual_u_du(u_trial, du_trial);
-    };
     double x_upper = 0.0, x_lower = 0.0;
-
-    /* Downhill-first bracketing carrying the tight near end of the bracket:
-       - For net cooling (du_net > 0), step down in x = ln(u/u_old) until bracketing
-         a root or hitting u_min with du_net(u_min) > 0 (clamped to temperature floor).
-       - For net heating (du_net < 0), step up in x = u - u_old, with a defensive
-         downhill fallback if a non-monotonic residual fails to bracket uphill. */
+    double x_prev = 0.0, u_prev = 0.0, f_prev = 0.0;
     double u_step_fac = 1.1;
-    int bracket_iter = 0, skip_rootfind = 0;
-    if(du_net > 0) {
-        if(u_lower <= u_min) {
-            skip_rootfind = 1;
-        } else {
-            int at_floor = 0;
-            while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER && !over_budget()) {
-                if((at_floor || u_lower <= u_min) && isfinite(u_lower) && isfinite(u_upper)
-                   && isfinite(du_net_lower) && isfinite(du_net_upper)
-                   && (du_net_lower > 0) && (du_net_upper > 0)) {
-                    skip_rootfind = 1;
-                    break;
-                }
-                const double x_prev = x_lower, u_prev = u_lower, f_prev = du_net_lower;
-                x_lower = DMAX(x_lower - log(u_step_fac), x_min);
-                at_floor = (x_lower <= x_min);
-                u_lower = u_from_x(x_lower);
-                du_net_lower = x_residual(x_lower);
-                if(over_budget()) {return abandon_solve();}
-                if(du_net * du_net_lower <= 0 || !isfinite(du_net_lower)) {
-                    x_upper = x_prev; u_upper = u_prev; du_net_upper = f_prev;
-                    break;
-                }
-                if(at_floor && isfinite(u_lower) && isfinite(du_net_lower) && du_net_lower > 0) {
-                    x_upper = x_lower; u_upper = u_lower; du_net_upper = du_net_lower;
-                    skip_rootfind = 1;
-                    break;
-                }
-                x_upper = x_lower; u_upper = u_lower; du_net_upper = du_net_lower;
-                u_step_fac *= 1.1;
-                bracket_iter++;
+    int bracket_iter = 0, skip_rootfind = 0, at_floor = 0;
+    double x_a = 0.0, x_b = 0.0;
+    BrentStepper brent;
+#if defined(RADTRANSFER) || defined(RT_INFRARED) || defined(OUTPUT_DUST_TEMPERATURE) || defined(OUTPUT_COOLRATE_DETAIL) || defined(OUTPUT_MOLECULAR_FRACTION)
+    double ne_eval_saved = 0.0;
+#endif
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+    bool retry_unpaid = false;
+#endif
+    enum CoolingSolvePhase {
+        kCoolInit = 0,
+        kCoolBracketCool,
+        kCoolBracketHeat,
+        kCoolBracketFallback,
+        kCoolSelectRoot,
+        kCoolBrent,
+        kCoolBrentDone,
+        kCoolPostSolve,
+        kCoolFinalSync,
+        kCoolDone
+    };
+    CoolingSolvePhase phase = kCoolInit;
+    while(phase != kCoolDone) {
+        bool need_eval = false;
+        bool eval_from_x = false;
+        double eval_x = 0.0, eval_u = 0.0, eval_du = 0.0;
+
+        if(phase == kCoolInit) {
+            eval_u = u;
+            eval_du = u - u_old;
+            need_eval = true;
+        } else if(phase == kCoolBracketCool) {
+            if(!(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER && !over_budget())) {
+                phase = kCoolSelectRoot;
+                continue;
             }
-        }
-    } else if(du_net < 0) {
-        while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER && !over_budget()) {
-            const double x_prev = x_upper, u_prev = u_upper, f_prev = du_net_upper;
+            if((at_floor || u_lower <= u_min) && isfinite(u_lower) && isfinite(u_upper)
+               && isfinite(du_net_lower) && isfinite(du_net_upper)
+               && (du_net_lower > 0) && (du_net_upper > 0)) {
+                skip_rootfind = 1;
+                phase = kCoolSelectRoot;
+                continue;
+            }
+            x_prev = x_lower; u_prev = u_lower; f_prev = du_net_lower;
+            x_lower = DMAX(x_lower - log(u_step_fac), x_min);
+            at_floor = (x_lower <= x_min);
+            u_lower = u_from_x(x_lower);
+            eval_x = x_lower;
+            eval_from_x = true;
+            need_eval = true;
+        } else if(phase == kCoolBracketHeat) {
+            if(!(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER && !over_budget())) {
+                if((du_net_upper * du_net_lower > 0) && isfinite(du_net_upper)) {
+                    /* Defensive downhill fallback for non-monotonic residuals. */
+                    x_upper = 0.0; x_lower = 0.0; u_upper = u_lower = u_old;
+                    du_net_upper = du_net_lower = du_net; u_step_fac = 1.1; bracket_iter = 0;
+                    phase = kCoolBracketFallback;
+                } else {
+                    phase = kCoolSelectRoot;
+                }
+                continue;
+            }
+            x_prev = x_upper; u_prev = u_upper; f_prev = du_net_upper;
             /* When MinGasTemp == 0 allows a cell to sit at u_old == 0, multiplying by
                u_step_fac stays at 0; seed the first uphill probe from -du_net > 0. */
             u_upper = (u_upper > 0.0) ? (u_upper * u_step_fac) : DMAX(-du_net, MIN_REAL_NUMBER);
             x_upper = u_upper - u_old;
             u_upper = u_from_x(x_upper);
-            du_net_upper = x_residual(x_upper);
-            if(over_budget()) {return abandon_solve();}
-            if(du_net * du_net_upper <= 0 || !isfinite(du_net_upper)) {
-                x_lower = x_prev; u_lower = u_prev; du_net_lower = f_prev;
-                break;
+            eval_x = x_upper;
+            eval_from_x = true;
+            need_eval = true;
+        } else if(phase == kCoolBracketFallback) {
+            if(!(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER && !over_budget()) || (u_lower <= u_min)) {
+                phase = kCoolSelectRoot;
+                continue;
             }
-            x_lower = x_upper; u_lower = u_upper; du_net_lower = du_net_upper;
-            u_step_fac *= 1.1;
-            bracket_iter++;
-        }
-        if((du_net_upper * du_net_lower > 0) && isfinite(du_net_upper)) {
-            /* Defensive downhill fallback for non-monotonic residuals. */
-            x_upper = 0.0; x_lower = 0.0; u_upper = u_lower = u_old;
-            du_net_upper = du_net_lower = du_net; u_step_fac = 1.1; bracket_iter = 0;
-            while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER && !over_budget()) {
-                if(u_lower <= u_min) {break;}
-                const double x_prev = x_lower, u_prev = u_lower, f_prev = du_net_lower;
-                u_lower = DMAX(u_lower / u_step_fac, u_min);
-                x_lower = u_lower - u_old;
-                u_lower = u_from_x(x_lower);
-                du_net_lower = x_residual(x_lower);
-                if(over_budget()) {return abandon_solve();}
-                if(du_net * du_net_lower <= 0 || !isfinite(du_net_lower)) {
-                    x_upper = x_prev; u_upper = u_prev; du_net_upper = f_prev;
-                    break;
+            x_prev = x_lower; u_prev = u_lower; f_prev = du_net_lower;
+            u_lower = DMAX(u_lower / u_step_fac, u_min);
+            x_lower = u_lower - u_old;
+            u_lower = u_from_x(x_lower);
+            eval_x = x_lower;
+            eval_from_x = true;
+            need_eval = true;
+        } else if(phase == kCoolSelectRoot) {
+            if(over_budget()) {return abandon_solve();}
+            if(isfinite(du_net_upper) && fabs(du_net_upper) < MIN_REAL_NUMBER && isfinite(u_upper)) {
+                u = u_upper;
+                phase = kCoolPostSolve;
+            } else if(isfinite(du_net_lower) && fabs(du_net_lower) < MIN_REAL_NUMBER && isfinite(u_lower)) {
+                u = u_lower;
+                phase = kCoolPostSolve;
+            } else if(skip_rootfind) {
+                u = u_min;
+                phase = kCoolPostSolve;
+            } else {
+                if((du_net_upper * du_net_lower >= 0) || !isfinite(du_net_lower) || !isfinite(du_net_upper) || !isfinite(u_lower) || !isfinite(u_upper)) {
+                    PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper);
+                    endrun(10);
+                    return DMAX(u_old, u_min) / UNIT_SPECEGY_IN_CGS;
                 }
-                x_upper = x_lower; u_upper = u_lower; du_net_upper = du_net_lower;
-                u_step_fac *= 1.1;
-                bracket_iter++;
+                /* Scaling rel_tol by 1/max(1, |x_b|) keeps the accepted log-width <= 1e-2 even for large cooling
+                   factors while remaining relative to |du| near x = 0. */
+                x_a = x_upper;
+                x_b = x_lower;
+                const double f_a = du_net_upper;
+                const double f_b = du_net_lower;
+                const double rel_tol_use = solve_in_log ? (1e-2 / DMAX(1.0, DMAX(fabs(x_a), fabs(x_b)))) : 1e-2;
+                brent.init(x_a, x_b, f_a, f_b, rel_tol_use, solve_in_log ? 1e-15 : (1e-15 * u_old), MAXITER);
+                phase = brent.done ? kCoolBrentDone : kCoolBrent;
             }
-        }
-    }
-    if(over_budget()) {return abandon_solve();}
-    if(isfinite(du_net_upper) && fabs(du_net_upper) < MIN_REAL_NUMBER && isfinite(u_upper)) {u=u_upper;}
-    else if(isfinite(du_net_lower) && fabs(du_net_lower) < MIN_REAL_NUMBER && isfinite(u_lower)) {u=u_lower;}
-    else {
-        if(!skip_rootfind){ // assuming we're not bouncing off the min temp
-            if((du_net_upper * du_net_lower >= 0) || !isfinite(du_net_lower) || !isfinite(du_net_upper) || !isfinite(u_lower) || !isfinite(u_upper)) {
-                PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper);
-                endrun(10);
-                return DMAX(u_old, u_min) / UNIT_SPECEGY_IN_CGS;
-            }
-            
-            /* Scaling rel_tol by 1/max(1, |x_b|) keeps the accepted log-width <= 1e-2 even for large cooling
-               factors while remaining relative to |du| near x = 0. */
-            const double x_a = x_upper;
-            const double x_b = x_lower;
-            const double f_a = du_net_upper;
-            const double f_b = du_net_lower;
-            const double rel_tol_use = solve_in_log ? (1e-2 / DMAX(1.0, DMAX(fabs(x_a), fabs(x_b)))) : 1e-2;
-            const double x_min_log = (u_min > 0.0 && u_old > 0.0 && isfinite(u_min) && isfinite(u_old))
-                                     ? (log(u_min) - log(u_old)) : DMIN(x_a, x_b);
-            const double x_min_use = DMIN(DMIN(x_a, x_b), solve_in_log ? x_min_log : (u_min - u_old));
-            const double x_max_use = solve_in_log ? DMAX(0.0, DMAX(x_a, x_b)) : DMAX(1e300, DMAX(x_a, x_b)); /* net cooling solves in x = ln(u/u_old) <= 0 */
-            BrentRootfindResult rfr = brent_rootfind<true>(x_residual, x_a, x_b,
-                                                           f_a, f_b,
-                                                           rel_tol_use, solve_in_log ? 1e-15 : (1e-15 * u_old), MAXITER,
-                                                           x_min_use, x_max_use, over_budget);
+            continue;
+        } else if(phase == kCoolBrent) {
             if(over_budget()) {return abandon_solve();}
+            if(!brent.next_trial(eval_x)) {
+                phase = kCoolBrentDone;
+                continue;
+            }
+            eval_from_x = true;
+            need_eval = true;
+        } else if(phase == kCoolBrentDone) {
+            if(over_budget()) {return abandon_solve();}
+            const BrentRootfindResult rfr = brent.result;
             u = u_from_x(rfr.x);
-
             /* crash condition */
             if((rfr.iter >= MAXITER) || isnan(u) || gizmo_gpu_device_has_error()) {
                 if(!gizmo_gpu_device_has_error()) {
@@ -4809,32 +4844,137 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
                 }
                 return DMAX(u_old, u_min) / UNIT_SPECEGY_IN_CGS;
             }
-            u = DMAX(u_min,u);
-        } else {u = u_min;}
-    }
-
+            u = DMAX(u_min, u);
+            phase = kCoolPostSolve;
+            continue;
+        } else if(phase == kCoolPostSolve) {
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
-    if(shock_debit.energy > 0. && u <= u_min) {
-        // Retry without payment before committing the floor-limited thermal state.
-        cell[target].DtInternalEnergy = shock_debit.heating_rate_before_debit;
-        shock_debit.energy = 0.;
-        *ne_eval = ne_guess;
-        continue;
-    }
+            if(shock_debit.energy > 0. && u <= u_min) {
+                // Retry without payment before committing the floor-limited thermal state.
+                cell[target].DtInternalEnergy = shock_debit.heating_rate_before_debit;
+                shock_debit.energy = 0.;
+                *ne_eval = ne_guess;
+                retry_unpaid = true;
+                phase = kCoolDone;
+                continue;
+            }
 #endif
 #if defined(RADTRANSFER) || defined(RT_INFRARED) || defined(OUTPUT_DUST_TEMPERATURE) || defined(OUTPUT_COOLRATE_DETAIL) || defined(OUTPUT_MOLECULAR_FRACTION)
-    /* Ensure RT/dust/diagnostic cooling side effects (Dust_Temperature, Radiation_Temperature_CoolingWeighted,
-       Lambda_RadiativeCooling_toRHDBins[], and optional cooling-rate/molecular diagnostics) correspond to
-       the exact returned energy u when Brent returns a non-latest endpoint or u was clamped to u_min.
-       Preserve *ne_eval so output-only diagnostic flags cannot alter the final chemistry seed. */
-    if(isfinite(u) && u != last_u_eval) {
-        const double ne_eval_saved = *ne_eval;
-        cooling_residual_u_du(u, u - u_old);
-        *ne_eval = ne_eval_saved;
-        if(over_budget()) {return abandon_solve();}
-    }
+            /* Ensure RT/dust/diagnostic cooling side effects (Dust_Temperature, Radiation_Temperature_CoolingWeighted,
+               Lambda_RadiativeCooling_toRHDBins[], and optional cooling-rate/molecular diagnostics) correspond to
+               the exact returned energy u when Brent returns a non-latest endpoint or u was clamped to u_min.
+               Preserve *ne_eval so output-only diagnostic flags cannot alter the final chemistry seed. */
+            if(isfinite(u) && u != last_u_eval) {
+                ne_eval_saved = *ne_eval;
+                eval_u = u;
+                eval_du = u - u_old;
+                need_eval = true;
+                phase = kCoolFinalSync;
+            } else {
+                phase = kCoolDone;
+                continue;
+            }
+#else
+            phase = kCoolDone;
+            continue;
 #endif
+        }
+
+        if(!need_eval) {continue;}
+        if(eval_from_x) {
+            eval_u = u_from_x(eval_x);
+            eval_du = (eval_x <= x_min) ? (u_min - u_old)
+                : (solve_in_log ? (u_old * expm1(eval_x)) : (eval_u - u_old));
+        }
+        const double f_eval = cooling_residual_u_du(eval_u, eval_du);
+
+        if(phase == kCoolInit) {
+            du_net = du_net_upper = du_net_lower = f_eval;
+            if(over_budget()) {return abandon_solve();}
+            /* Net cooling is solved in x = ln(u/u_old), passing u_trial = u_old*exp(x) explicitly
+               (so huge cooling factors never underflow u_old + du to 0) and du = u_old*expm1(x)
+               for accuracy near x = 0. Net heating is solved in x = u - u_old. */
+            solve_in_log = (du_net > 0);
+            x_min = solve_in_log
+                    ? ((u_min > 0.0) ? ((u_old > u_min) ? log(u_min / u_old) : 0.0) : -700.0)
+                    : (u_min - u_old);
+            x_upper = 0.0; x_lower = 0.0;
+            u_step_fac = 1.1;
+            bracket_iter = 0; skip_rootfind = 0; at_floor = 0;
+            if(du_net > 0) {
+                if(u_lower <= u_min) {
+                    skip_rootfind = 1;
+                    phase = kCoolSelectRoot;
+                } else {
+                    phase = kCoolBracketCool;
+                }
+            } else if(du_net < 0) {
+                phase = kCoolBracketHeat;
+            } else {
+                phase = kCoolSelectRoot;
+            }
+        } else if(phase == kCoolBracketCool) {
+            du_net_lower = f_eval;
+            if(over_budget()) {return abandon_solve();}
+            if(du_net * du_net_lower <= 0 || !isfinite(du_net_lower)) {
+                x_upper = x_prev; u_upper = u_prev; du_net_upper = f_prev;
+                phase = kCoolSelectRoot;
+            } else if(at_floor && isfinite(u_lower) && isfinite(du_net_lower) && du_net_lower > 0) {
+                x_upper = x_lower; u_upper = u_lower; du_net_upper = du_net_lower;
+                skip_rootfind = 1;
+                phase = kCoolSelectRoot;
+            } else {
+                x_upper = x_lower; u_upper = u_lower; du_net_upper = du_net_lower;
+                u_step_fac *= 1.1;
+                bracket_iter++;
+            }
+        } else if(phase == kCoolBracketHeat) {
+            du_net_upper = f_eval;
+            if(over_budget()) {return abandon_solve();}
+            if(du_net * du_net_upper <= 0 || !isfinite(du_net_upper)) {
+                x_lower = x_prev; u_lower = u_prev; du_net_lower = f_prev;
+                if((du_net_upper * du_net_lower > 0) && isfinite(du_net_upper)) {
+                    x_upper = 0.0; x_lower = 0.0; u_upper = u_lower = u_old;
+                    du_net_upper = du_net_lower = du_net; u_step_fac = 1.1; bracket_iter = 0;
+                    phase = kCoolBracketFallback;
+                } else {
+                    phase = kCoolSelectRoot;
+                }
+            } else {
+                x_lower = x_upper; u_lower = u_upper; du_net_lower = du_net_upper;
+                u_step_fac *= 1.1;
+                bracket_iter++;
+            }
+        } else if(phase == kCoolBracketFallback) {
+            du_net_lower = f_eval;
+            if(over_budget()) {return abandon_solve();}
+            if(du_net * du_net_lower <= 0 || !isfinite(du_net_lower)) {
+                x_upper = x_prev; u_upper = u_prev; du_net_upper = f_prev;
+                phase = kCoolSelectRoot;
+            } else {
+                x_upper = x_lower; u_upper = u_lower; du_net_upper = du_net_lower;
+                u_step_fac *= 1.1;
+                bracket_iter++;
+            }
+        } else if(phase == kCoolBrent) {
+            if(!brent.check_finite(f_eval)) {
+                phase = kCoolBrentDone;
+            } else if(over_budget()) {
+                return abandon_solve();
+            } else {
+                brent.consume(f_eval);
+                if(brent.done) {phase = kCoolBrentDone;}
+            }
+        } else if(phase == kCoolFinalSync) {
+#if defined(RADTRANSFER) || defined(RT_INFRARED) || defined(OUTPUT_DUST_TEMPERATURE) || defined(OUTPUT_COOLRATE_DETAIL) || defined(OUTPUT_MOLECULAR_FRACTION)
+            *ne_eval = ne_eval_saved;
+            if(over_budget()) {return abandon_solve();}
+#endif
+            phase = kCoolDone;
+        }
+    }
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+    if(retry_unpaid) {continue;}
     break;
     } while(true);
 #endif
@@ -4890,6 +5030,12 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     /* safe return */
     return specific_energy_codeunits_toreturn;
 #endif // CHIMES
+}
+
+COOLING_SOLVE_FUNCTION
+double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out, int eval_budget, int *evals_out)
+{
+    return DoCooling_inline(u_old, rho, dt, ne_guess, ne_eval, target, pp, cell, shock_debit, final_state_out, eval_budget, evals_out);
 }
 
 
@@ -6496,7 +6642,7 @@ static KOKKOS_INLINE_FUNCTION double cooling_log_interp_pos(double f0, double a,
 }
 
 /* subroutine to update the molecular fraction using our implicit solver for a simple --single-species-- network (just H2) */
-COOLING_NOINLINE_FUNCTION
+COOLING_MOLEC_NOINLINE_FUNCTION
 static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt)
 {
     if(dtime_cgs <= 0) {return;}
