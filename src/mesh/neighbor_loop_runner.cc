@@ -8913,7 +8913,8 @@ nlr_stage_external_csr_into_gnl(const nlr_external_csr *ext,
  * by "i-side" or "no ghost writeback" -- so it is an explicit opt-in trait
  * (Spec::mode_a_chunked_active_staging) the Spec author sets after auditing it.
  * Absent -> the Spec always stages the full set (K == N). */
-static constexpr size_t NLR_MODE_A_STAGING_BYTES_CAP = (size_t)128 * 1024 * 1024;
+static constexpr size_t NLR_MODE_A_STAGING_BYTES_CAP        = (size_t)128 * 1024 * 1024;
+static constexpr size_t NLR_MODE_A_DEVICE_STAGING_BYTES_CAP = (size_t)768 * 1024 * 1024;
 
 /* Opt-in Spec trait gating the staging chunker above. Absent -> false. */
 template <typename Spec, typename = void>
@@ -9638,7 +9639,8 @@ static int nlr_mode_a_packed_rows_per_wg(const NlrModeAPackedTeamPairKernel<Spec
 #if defined(KOKKOS_ENABLE_HIP)
 constexpr int nlr_edge_wave = 64;
 constexpr int64_t nlr_edge_min_edges = 256;
-constexpr size_t nlr_edge_partial_cap = 45 * 1024 * 1024;
+constexpr size_t nlr_edge_partial_cap_fallback = 45 * 1024 * 1024;
+constexpr size_t nlr_edge_partial_cap_max      = 128 * 1024 * 1024;
 /* Each team launches one wave. For larger accumulators (>280 B, e.g. M13
  * 648 B HydroForceSpec and TransportGradientsSpec), LaunchBounds<64, 1>
  * unlocks the full gfx90a VGPR+AGPR file (zero VGPR spills; 0 B private for
@@ -9700,8 +9702,17 @@ struct NlrModeAEdgePackedPairKernel {
         const int64_t slice_end  = slice_base_edge + (int64_t)slice_edges;
         const int64_t edge = valid ? (slice_base_edge + (int64_t)local_edge) : wave_start;
         const int first_row = nlr_edge_row(offsets, 0, rows, wave_start);
-        const int row = (valid && edge >= offsets[first_row + 1])
-                      ? nlr_edge_row(offsets, first_row + 1, rows, edge) : first_row;
+        int row = first_row;
+        if(valid && edge >= offsets[first_row + 1]) {
+            const int next_row = first_row + 1;
+            if(next_row + 1 < rows && edge < offsets[next_row + 1]) {
+                row = next_row;
+            } else {
+                const int fast_hi = (first_row + nlr_edge_wave < rows) ? (first_row + nlr_edge_wave) : rows;
+                const int hi = (offsets[fast_hi] > edge) ? fast_hi : rows;
+                row = nlr_edge_row(offsets, next_row, hi, edge);
+            }
+        }
         AccumData accum;
         Spec::zero_accum(accum);
         if(valid) {
@@ -9797,15 +9808,31 @@ static bool nlr_mode_a_launch_edge_packed(const DeviceCtx &ctx, const typename S
     using AccumData = typename Spec::AccumData;
     if(rows < 1 || edges < nlr_edge_min_edges) {return false;}
     if(Kokkos::HIP::hip_device_prop().warpSize != nlr_edge_wave) {return false;}
-    const int max_slice_waves = (int)(nlr_edge_partial_cap / sizeof(AccumData));
-    if(max_slice_waves < 1) {return false;}
-    const int64_t max_slice_edges = (int64_t)max_slice_waves * nlr_edge_wave;
     const int64_t total_waves = (edges + nlr_edge_wave - 1) / nlr_edge_wave;
-    const int alloc_waves = (total_waves < (int64_t)max_slice_waves) ? (int)total_waves : max_slice_waves;
+    const size_t max_int_waves = (size_t)(INT_MAX / nlr_edge_wave);
+    auto waves_for_cap = [&](size_t cap_bytes) -> int {
+        const size_t w = cap_bytes / sizeof(AccumData);
+        return (w > max_int_waves) ? (int)max_int_waves : (int)w;
+    };
+    const int fb_slice_waves = waves_for_cap(nlr_edge_partial_cap_fallback);
+    if(fb_slice_waves < 1) {return false;}
+    const int max_allowed_waves = waves_for_cap(nlr_edge_partial_cap_max);
+    const size_t want_waves = (total_waves < (int64_t)max_allowed_waves) ? (size_t)total_waves : (size_t)max_allowed_waves;
+    const size_t want_bytes = want_waves * sizeof(AccumData);
+    size_t target_cap = nlr_edge_partial_cap_fallback;
+    if(want_bytes > nlr_edge_partial_cap_fallback) {
+        size_t alloc_bytes = want_bytes + (want_bytes >> 2);
+        if(alloc_bytes > nlr_edge_partial_cap_max) {alloc_bytes = nlr_edge_partial_cap_max;}
+        if(want_bytes <= g_nlr_edge_partials_cap || gizmo_device_has_room(alloc_bytes, 0.50)) {
+            target_cap = nlr_edge_partial_cap_max;
+        }
+    }
+    const int desired_slice_waves = waves_for_cap(target_cap);
+    const int alloc_waves = (total_waves < (int64_t)desired_slice_waves) ? (int)total_waves : desired_slice_waves;
     const size_t need_bytes = (size_t)alloc_waves * sizeof(AccumData);
     if(need_bytes > g_nlr_edge_partials_cap) {
         size_t alloc_bytes = need_bytes + (need_bytes >> 2);
-        if(alloc_bytes > nlr_edge_partial_cap) {alloc_bytes = nlr_edge_partial_cap;}
+        if(alloc_bytes > target_cap) {alloc_bytes = target_cap;}
         if(alloc_bytes < need_bytes) {return false;}
         if(g_nlr_edge_partials) {
             Kokkos::fence("nlr_edge_partials_grow");
@@ -9814,9 +9841,23 @@ static bool nlr_mode_a_launch_edge_packed(const DeviceCtx &ctx, const typename S
             g_nlr_edge_partials_cap = 0;
         }
         g_nlr_edge_partials = gizmo_gpu_alloc_device(alloc_bytes, "nlr_edge_partials");
-        if(!g_nlr_edge_partials) {return false;}
-        g_nlr_edge_partials_cap = alloc_bytes;
+        if(g_nlr_edge_partials) {
+            g_nlr_edge_partials_cap = alloc_bytes;
+        } else if(target_cap > nlr_edge_partial_cap_fallback) {
+            const int fb_alloc_waves = (total_waves < (int64_t)fb_slice_waves) ? (int)total_waves : fb_slice_waves;
+            const size_t fb_need = (size_t)fb_alloc_waves * sizeof(AccumData);
+            size_t fb_alloc = fb_need + (fb_need >> 2);
+            if(fb_alloc > nlr_edge_partial_cap_fallback) {fb_alloc = nlr_edge_partial_cap_fallback;}
+            g_nlr_edge_partials = gizmo_gpu_alloc_device(fb_alloc, "nlr_edge_partials");
+            if(!g_nlr_edge_partials) {return false;}
+            g_nlr_edge_partials_cap = fb_alloc;
+        } else {
+            return false;
+        }
     }
+    const int max_slice_waves = waves_for_cap(g_nlr_edge_partials_cap);
+    if(max_slice_waves < 1) {return false;}
+    const int64_t max_slice_edges = (int64_t)max_slice_waves * nlr_edge_wave;
     auto *partials = static_cast<AccumData *>(g_nlr_edge_partials);
     Kokkos::DefaultExecutionSpace exec;
     try {
@@ -9854,7 +9895,7 @@ static bool nlr_mode_a_launch_edge_packed(const DeviceCtx &ctx, const typename S
             }
             edge_off += (int64_t)slice_edges;
         }
-        const bool do_defer = defer_fence && single_slice && !(report && single_slice);
+        const bool do_defer = defer_fence && !(report && single_slice);
         if(launch_err || !do_defer) {
             exec.fence("nlr_edge_pack");
             if(!launch_err) {
@@ -10294,16 +10335,31 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
      * current Spec is NoScatter; the opt-in trait is the real contract). K
      * degrades to 1 if a single record exceeds the cap. K == N reproduces the
      * unchunked path exactly. */
+    bool use_device_writeback = false;
+    if constexpr (nlr_spec_has_device_writeback_v<Spec>) {
+        static_assert(nlr_spec_writeback_writes_only_own_particle_v<Spec>,
+                      "Spec::apply_active_writeback_device requires writeback_writes_only_own_particle = true");
+        if(!gizmo_gpu_default_space_is_host() && Spec::device_writeback_enabled(args, N)) {
+            use_device_writeback = true;
+        }
+    }
     const bool chunk_ok =
         nlr_mode_a_chunked_active_staging_v<Spec>()
         && std::is_same<typename Spec::ScatterData, NoScatter>::value
         && !nlr_uses_ghost_writeback_v<Spec>();
     const size_t rec_bytes = sizeof(ActiveData) + sizeof(AccumData);
     int K = N;
+    bool elevated_device_chunk = false;
     if(chunk_ok && (size_t)N * rec_bytes > NLR_MODE_A_STAGING_BYTES_CAP) {
-        size_t k = NLR_MODE_A_STAGING_BYTES_CAP / rec_bytes;
-        if(k < 1) { k = 1; }
-        if(k < (size_t)N) { K = (int)k; }
+        const size_t full_bytes = (size_t)N * rec_bytes;
+        if(use_device_writeback && full_bytes <= NLR_MODE_A_DEVICE_STAGING_BYTES_CAP
+           && gizmo_device_has_room(full_bytes, 0.50)) {
+            elevated_device_chunk = true;
+        } else {
+            size_t k = NLR_MODE_A_STAGING_BYTES_CAP / rec_bytes;
+            if(k < 1) { k = 1; }
+            if(k < (size_t)N) { K = (int)k; }
+        }
     }
 
     /* Allocate chunk-sized ActiveData[] and AccumData[] arrays, both through
@@ -10313,22 +10369,14 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
      * avoiding per-call SharedSpace alloc/free and tens of thousands of 4 KB
      * device->host page migrations during OpenMP writeback. Coherent APU/unified
      * hosts (Horizon GB200) and CPU backends keep zero-copy SharedSpace directly. */
-    const size_t accum_bytes = (size_t)K * sizeof(AccumData);
+    size_t accum_bytes = (size_t)K * sizeof(AccumData);
     ActiveData *d_actives = (ActiveData *) nlr_active_stage_alloc_bytes((size_t)K * sizeof(ActiveData), "modea_active_data");
     AccumData  *d_accums  = NULL;
     AccumData  *h_accums  = NULL;
-    bool use_device_writeback = false;
     bool accum_in_device_hbm = false;
     bool accum_streamed_hbm  = false;
     void *stream_pin_slots[2] = {nullptr, nullptr};
     size_t stream_pin_slot_bytes = 0;
-    if constexpr (nlr_spec_has_device_writeback_v<Spec>) {
-        static_assert(nlr_spec_writeback_writes_only_own_particle_v<Spec>,
-                      "Spec::apply_active_writeback_device requires writeback_writes_only_own_particle = true");
-        if(!gizmo_gpu_default_space_is_host() && Spec::device_writeback_enabled(args, N)) {
-            use_device_writeback = true;
-        }
-    }
     particle_arena::FieldMask batch_reads = 0, batch_writes = 0;
     double batch_scale = 1.0;
     bool batch_host_result = false;
@@ -10342,10 +10390,23 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
     if(d_actives != NULL && use_device_writeback) {
         const size_t device_bytes = accum_bytes + (batch_host_result ? sizeof(int) : 0);
         d_accums = (AccumData *) gizmo_gpu_alloc_device(device_bytes, "modea_accum_data");
-        if(d_accums == NULL) {
-            /* DeviceSpace HBM pressure: fall back cleanly to host-writeback ladder before stopping. */
-            use_device_writeback = false;
+    }
+    if(elevated_device_chunk && use_device_writeback && (d_actives == NULL || d_accums == NULL)) {
+        if(d_accums != NULL) {gizmo_gpu_free_device_unfenced(d_accums); d_accums = NULL;}
+        if(d_actives != NULL) {nlr_active_stage_free_unfenced(d_actives); d_actives = NULL;}
+        size_t k = NLR_MODE_A_STAGING_BYTES_CAP / rec_bytes;
+        if(k < 1) { k = 1; }
+        if(k < (size_t)N) { K = (int)k; }
+        accum_bytes = (size_t)K * sizeof(AccumData);
+        batch_host_result = false;
+        d_actives = (ActiveData *) nlr_active_stage_alloc_bytes((size_t)K * sizeof(ActiveData), "modea_active_data");
+        if(d_actives != NULL) {
+            d_accums = (AccumData *) gizmo_gpu_alloc_device(accum_bytes, "modea_accum_data");
         }
+    }
+    if(d_actives != NULL && use_device_writeback && d_accums == NULL) {
+        /* DeviceSpace HBM pressure: fall back cleanly to host-writeback ladder before stopping. */
+        use_device_writeback = false;
     }
     if(d_actives != NULL
        && d_accums == NULL
