@@ -1446,12 +1446,20 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
      * mid-build.  The count is reset here rather than where the memory is taken, so that a build
      * which is retried after an overflow starts from an empty list instead of appending to the
      * abandoned attempt's records. */
+    struct LeafChainUseGuard {
+        LeafChainUseGuard()  { g_leaf_chain_in_use = true; }
+        ~LeafChainUseGuard() { g_leaf_chain_in_use = false; }
+    } leaf_chain_guard;
     {
         /* Sized to the particles THIS build covers, which for a subset build is far fewer than the
          * tree's capacity; a recorded leaf holds at least two of them, so half is an exact bound. */
         const int cap_needed = g_sorted_npart / 2 + 1;
         if(g_leaf_chain_cap < cap_needed) {
-            if(g_leaf_chain) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_leaf_chain);}
+            if(g_leaf_chain) {
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_leaf_chain);
+                g_leaf_chain = NULL;
+                g_leaf_chain_cap = 0;
+            }
             g_leaf_chain = (struct LeafChainRecord *) gizmo_gpu_alloc_shared(
                 (long) cap_needed * sizeof(struct LeafChainRecord), "treescratch_build_leaf_chain");
             g_leaf_chain_cap = g_leaf_chain ? cap_needed : 0;
@@ -1466,10 +1474,6 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         g_leaf_chain_count = 0;
         g_last_build_leaf_chain_count = 0;
     }
-    struct LeafChainUseGuard {
-        LeafChainUseGuard()  { g_leaf_chain_in_use = true; }
-        ~LeafChainUseGuard() { g_leaf_chain_in_use = false; }
-    } leaf_chain_guard;
     struct LeafChainRecord *chain_out = g_leaf_chain;
     int *chain_n   = g_counters_dev + TOPO_CTR_LEAF_CHAIN;   /* device memory: see g_counters_dev */
     int  chain_cap = g_leaf_chain_cap;
