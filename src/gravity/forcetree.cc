@@ -677,7 +677,7 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     if(elig_local && NTask > 1) {
         int horizon_only = 0;
         if(!let_can_refresh_direct_ex(npart, Numnodestree, g_force_treebuild_generation, active_bin_mask, &horizon_only)) {
-            if(horizon_only && MaxForeignNodes > 0) {
+            if(MaxForeignNodes > 0) {
                 need_fresh_let_loc = 1;
             } else {
                 elig_local = 0;

@@ -3569,28 +3569,50 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             if(NumPart > 0 && !((double) n_crossed < kZeroChurnMaxCrossedFrac * (double) NumPart)) {zc_post_fail_loc |= (1 << 4);}
             int zc_post_fail_glob = 0;
             MPI_Allreduce(&zc_post_fail_loc, &zc_post_fail_glob, 1, MPI_INT, MPI_BOR, MPI_COMM_WORLD);
-            const int zc_all_ok = (zc_post_fail_glob == 0) ? 1 : 0;
+            const int let_remap_all = ((zc_post_fail_glob & (1 << 3)) == 0) ? 1 : 0;
+            if(!let_remap_all) {zc_diag_post_bits[3]++;}
+            /* Local tree refit + fresh LET does not require direct LET selection remap;
+             * only retained-attachment / crosser failures veto the zero-churn migration skip. */
+            const int zc_all_ok = ((zc_post_fail_glob & ~(1 << 3)) == 0) ? 1 : 0;
             if(zc_all_ok)
             {
                 if(rearrange_changed && zc_maintain_tree_all)
                 {
-                    int commit_ok = gpu_topology_note_nominal_len_rearrange(NumPart, force_treebuild_generation());
-                    if(commit_ok && NTask > 1)
+                    const int nom_ok = gpu_topology_note_nominal_len_rearrange(NumPart, force_treebuild_generation());
+                    if(nom_ok)
                     {
-                        commit_ok = gpu_let_refresh_direct_apply_remap(
-                            zc_summary.orig_keys.empty() ? NULL : zc_summary.orig_keys.data(),
-                            zc_summary.final_vals.empty() ? NULL : zc_summary.final_vals.data(),
-                            (int) zc_summary.orig_keys.size(),
-                            zc_summary.split_parents.empty() ? NULL : zc_summary.split_parents.data(),
-                            zc_summary.split_daughters.empty() ? NULL : zc_summary.split_daughters.data(),
-                            (int) zc_summary.split_parents.size(),
-                            zc_summary.elim_head_keys.empty() ? NULL : zc_summary.elim_head_keys.data(),
-                            zc_summary.elim_head_vals.empty() ? NULL : zc_summary.elim_head_vals.data(),
-                            (int) zc_summary.elim_head_keys.size(),
-                            NumPart);
+                        if(let_remap_all && NTask > 1)
+                        {
+                            const int apply_ok = gpu_let_refresh_direct_apply_remap(
+                                zc_summary.orig_keys.empty() ? NULL : zc_summary.orig_keys.data(),
+                                zc_summary.final_vals.empty() ? NULL : zc_summary.final_vals.data(),
+                                (int) zc_summary.orig_keys.size(),
+                                zc_summary.split_parents.empty() ? NULL : zc_summary.split_parents.data(),
+                                zc_summary.split_daughters.empty() ? NULL : zc_summary.split_daughters.data(),
+                                (int) zc_summary.split_parents.size(),
+                                zc_summary.elim_head_keys.empty() ? NULL : zc_summary.elim_head_keys.data(),
+                                zc_summary.elim_head_vals.empty() ? NULL : zc_summary.elim_head_vals.data(),
+                                (int) zc_summary.elim_head_keys.size(),
+                                NumPart);
+                            if(apply_ok) {let_note_zc_rearrange_verified();}
+                            else {let_invalidate_direct_refresh();}
+                        }
+                        else if(NTask > 1)
+                        {
+                            /* Keep nominal_lens intact so force_tree_try_refit_device() runs
+                             * local GPU tree refit + fresh GPU LET on the standing tree. */
+                            let_invalidate_direct_refresh();
+                        }
+                        else
+                        {
+                            let_note_zc_rearrange_verified();
+                        }
                     }
-                    if(commit_ok) {let_note_zc_rearrange_verified();}
-                    else {let_invalidate_direct_refresh(); gpu_topology_forget_nominal_lens();}
+                    else
+                    {
+                        let_invalidate_direct_refresh();
+                        gpu_topology_forget_nominal_lens();
+                    }
                 }
                 else if(!rearrange_changed && zc_maintain_tree_all && pre_ms_has_nominal_lens
                         && NumPart == pre_ms_numpart
@@ -3636,7 +3658,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 return;
             }
             zc_diag_post_fail++;
-            for(int b = 0; b < 5; ++b) {if(zc_post_fail_glob & (1 << b)) {zc_diag_post_bits[b]++;}}
+            for(int b = 0; b < 5; ++b) {if(b != 3 && (zc_post_fail_glob & (1 << b))) {zc_diag_post_bits[b]++;}}
         }
         if(ThisTask == 0 && (zc_diag_calls % 40 == 0)) {
             printf("..zc_diag (cum=%d, acc=%d, post_fail=%d [chk=%d unrec=%d out=%d let=%d crossed=%d]): pre_fail[fast_c1=%d alltb=%d rearr=%d wrap=%d topo=%d peano=%d consec=%d imbal=%d]\n",

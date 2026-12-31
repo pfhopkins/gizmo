@@ -447,7 +447,12 @@ struct GpuLetFrontierSelect {
 #endif
                 id = ~child;
             } else if(src.is_node(child)) {
-                next = t.sibling[child - in.node_base];
+                const int ci = child - in.node_base;
+                next = t.sibling[ci];
+                if(t.N_part[ci] <= 0 && t.mass[ci] <= 0 && t.nextnode[ci] == next) {
+                    child = next;
+                    continue;
+                }
             } else {
                 const int64_t pseudo = int64_t(child) - in.node_base - in.max_nodes - in.max_foreign;
                 if(pseudo < 0) {fail(in.runs[run].peer, GpuLetReplayTopology); return 0;}

@@ -2633,14 +2633,21 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
         }
         else if(child < node_limit)
         {
-            /* Local internal node -- recurse */
+            /* Local internal node -- skip if emptied by zero-churn merge compaction, else recurse */
             int child_sib = Nodes[child].u.d.sibling;
-            child_wire_idx = *count;
-            pack_recurse(pk, child, child_sib, subtree_root_topleaf_no, buf, count, capacity, my_opener);
-            if(pk->pack_oom || pk->compact_cache_oom) return;   /* recursion hit a realloc OOM: bail */
-            /* If pack_recurse added zero entries (skipped), child_wire_idx == old count;
-             * we need to detect that and not link. */
-            if(*count == child_wire_idx) child_wire_idx = -1;  /* nothing added */
+            if(Nodes[child].N_part <= 0 && Nodes[child].u.d.mass <= 0 && Nodes[child].u.d.nextnode == child_sib)
+            {
+                child_wire_idx = -1;
+            }
+            else
+            {
+                child_wire_idx = *count;
+                pack_recurse(pk, child, child_sib, subtree_root_topleaf_no, buf, count, capacity, my_opener);
+                if(pk->pack_oom || pk->compact_cache_oom) return;   /* recursion hit a realloc OOM: bail */
+                /* If pack_recurse added zero entries (skipped), child_wire_idx == old count;
+                 * we need to detect that and not link. */
+                if(*count == child_wire_idx) child_wire_idx = -1;  /* nothing added */
+            }
             next_child = child_sib;
         }
         else if(child < All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes)
