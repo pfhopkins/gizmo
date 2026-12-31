@@ -378,6 +378,53 @@ struct LetScratchLayout {
     }
 };
 
+/* Bounded 4 MiB pinned host scratch for single-fence async D2H readbacks in pseudo-node
+ * and LET-patch gathers; trimmed when idle and released at shutdown. */
+static unsigned char *g_pseudo_pin_d2h = nullptr;
+static size_t g_pseudo_pin_d2h_cap = 0;
+static bool g_pseudo_pin_d2h_busy = false;
+static constexpr size_t g_pseudo_pin_d2h_max = (size_t)4 * 1024 * 1024;
+
+struct PseudoPinBorrow {
+    bool active = false;
+    unsigned char *ptr = nullptr;
+    explicit PseudoPinBorrow(size_t bytes)
+    {
+        if(bytes == 0 || bytes > g_pseudo_pin_d2h_max || g_pseudo_pin_d2h_busy) {return;}
+        g_pseudo_pin_d2h_busy = true;
+        active = true;
+        if(g_pseudo_pin_d2h && g_pseudo_pin_d2h_cap >= bytes) {ptr = g_pseudo_pin_d2h; return;}
+        if(g_pseudo_pin_d2h) {
+            gizmo_gpu_free_pinned_host(g_pseudo_pin_d2h);
+            g_pseudo_pin_d2h = nullptr;
+            g_pseudo_pin_d2h_cap = 0;
+        }
+        const size_t cap = std::min(g_pseudo_pin_d2h_max, std::max(bytes, (size_t)4096));
+        g_pseudo_pin_d2h = static_cast<unsigned char *>(gizmo_gpu_alloc_pinned_host(cap, "pseudo_small_d2h_pin"));
+        g_pseudo_pin_d2h_cap = g_pseudo_pin_d2h ? cap : 0;
+        ptr = g_pseudo_pin_d2h;
+    }
+    ~PseudoPinBorrow() {if(active) {g_pseudo_pin_d2h_busy = false;}}
+};
+
+static void pseudo_pin_d2h_release(void)
+{
+    if(g_pseudo_pin_d2h) {
+        gizmo_gpu_free_pinned_host(g_pseudo_pin_d2h);
+        g_pseudo_pin_d2h = nullptr;
+        g_pseudo_pin_d2h_cap = 0;
+    }
+}
+
+static inline void pseudo_async_d2h_bytes(const Kokkos::DefaultExecutionSpace &ex,
+                                          unsigned char *pin_dst, const void *dev_src, size_t bytes)
+{
+    Kokkos::deep_copy(ex,
+        Kokkos::View<unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(pin_dst, bytes),
+        Kokkos::View<const unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+            reinterpret_cast<const unsigned char *>(dev_src), bytes));
+}
+
 } // namespace
 
 int gpu_gather_owned_pseudo_nodes(const int *slots, GpuPseudoTopNode *host, int count)
@@ -395,12 +442,16 @@ int gpu_gather_owned_pseudo_nodes(const int *slots, GpuPseudoTopNode *host, int 
     LetScratchLayout layout;
     const auto nodes_off = layout.add<GpuPseudoTopNode>(count);
     const auto slots_off = layout.add<int>(count);
+    const size_t out_bytes = size_t(count) * sizeof(GpuPseudoTopNode);
     try {
         if(!pool.reserve(layout.bytes, "pseudo_top_scratch", false)) {return 1;}
+        PseudoPinBorrow pin_borrow(out_bytes);
         auto *dev = reinterpret_cast<GpuPseudoTopNode *>(pool.data + nodes_off);
         auto *keys = reinterpret_cast<int *>(pool.data + slots_off);
         if(!gizmo_gpu_copy_to_device_staged(keys, slots, size_t(count) * sizeof(int))) {return 1;}
-        Kokkos::parallel_for("pseudo_owned_gather", count, KOKKOS_LAMBDA(int i) {
+        const Kokkos::DefaultExecutionSpace ex;
+        Kokkos::parallel_for("pseudo_owned_gather", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, count),
+            KOKKOS_LAMBDA(int i) {
             const int k = keys[i];
             auto &record = dev[i];
             record.node.center = m.center[k];
@@ -412,9 +463,16 @@ int gpu_gather_owned_pseudo_nodes(const int *slots, GpuPseudoTopNode *host, int 
             gpu_tree_soa_moments_to_aos(m, record.node, record.ext, k);
             for(int t = 0; t < 6; ++t) {record.ext.hmax_per_type[t] = m.hmax_per_type[(size_t)k * 6 + t];}
         });
-        Kokkos::fence("pseudo_owned_gather");
+        if(pin_borrow.ptr) {
+            pseudo_async_d2h_bytes(ex, pin_borrow.ptr, dev, out_bytes);
+            ex.fence("pseudo_owned_gather");
+            if(gizmo_gpu_check_last_error("pseudo_owned_gather", count) != 0) {return 1;}
+            memcpy(host, pin_borrow.ptr, out_bytes);
+            return 0;
+        }
+        ex.fence("pseudo_owned_gather");
         return gizmo_gpu_check_last_error("pseudo_owned_gather", count) ||
-            !gizmo_gpu_copy_from_device_staged(host, dev, size_t(count) * sizeof(*dev));
+            !gizmo_gpu_copy_from_device_staged(host, dev, out_bytes);
     } catch(...) {
         try {Kokkos::fence("pseudo_owned_gather_recover");} catch(...) {}
         return 1;
@@ -432,11 +490,21 @@ int gpu_gather_pseudo_top_geometry(GpuPseudoTopGeometry *host)
     const size_t bytes = size_t(n) * sizeof(GpuPseudoTopGeometry);
     try {
         if(!pool.reserve(bytes, "pseudo_top_scratch", false)) {return 1;}
+        PseudoPinBorrow pin_borrow(bytes);
         auto *dev = reinterpret_cast<GpuPseudoTopGeometry *>(pool.data);
-        Kokkos::parallel_for("pseudo_top_geometry", n, KOKKOS_LAMBDA(int k) {
+        const Kokkos::DefaultExecutionSpace ex;
+        Kokkos::parallel_for("pseudo_top_geometry", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, n),
+            KOKKOS_LAMBDA(int k) {
             dev[k] = {m.center[k], m.len[k]};
         });
-        Kokkos::fence("pseudo_top_geometry");
+        if(pin_borrow.ptr) {
+            pseudo_async_d2h_bytes(ex, pin_borrow.ptr, dev, bytes);
+            ex.fence("pseudo_top_geometry");
+            if(gizmo_gpu_check_last_error("pseudo_top_geometry", n) != 0) {return 1;}
+            memcpy(host, pin_borrow.ptr, bytes);
+            return 0;
+        }
+        ex.fence("pseudo_top_geometry");
         return gizmo_gpu_check_last_error("pseudo_top_geometry", n) ||
             !gizmo_gpu_copy_from_device_staged(host, dev, bytes);
     } catch(...) {
@@ -2758,7 +2826,8 @@ extern "C" int gpu_let_install_ring_trim_if_idle(void)
     const bool direct_can_trim = !let_direct_install_pool.busy && let_direct_install_pool.data;
     const bool pseudo_can_trim = !pseudo_top_pool.busy && pseudo_top_pool.data;
     const bool patch_can_trim  = !let_patch_pool.busy && let_patch_pool.data;
-    if(!ring_can_trim && !async_can_trim && !direct_can_trim && !pseudo_can_trim && !patch_can_trim) {return trimmed;}
+    const bool pin_can_trim    = !g_pseudo_pin_d2h_busy && g_pseudo_pin_d2h;
+    if(!ring_can_trim && !async_can_trim && !direct_can_trim && !pseudo_can_trim && !patch_can_trim && !pin_can_trim) {return trimmed;}
     try {
         Kokkos::DefaultExecutionSpace().fence(g_let_ring_fence_lbl);
     } catch(...) {
@@ -2776,6 +2845,7 @@ extern "C" int gpu_let_install_ring_trim_if_idle(void)
     if(direct_can_trim) {let_direct_install_pool.release(); trimmed = 1;}
     if(pseudo_can_trim) {pseudo_top_pool.release(); trimmed = 1;}
     if(patch_can_trim)  {let_patch_pool.release(); trimmed = 1;}
+    if(pin_can_trim)    {pseudo_pin_d2h_release(); trimmed = 1;}
     return trimmed;
 }
 
@@ -2788,6 +2858,7 @@ extern "C" void gpu_let_install_ring_release(void)
     let_direct_install_pool.release();
     pseudo_top_pool.release();
     let_patch_pool.release();
+    pseudo_pin_d2h_release();
     g_let_ring.closed = 1;
     let_ring_free_slot_bufs_unfenced(g_let_ring.slot[0]);
     for(LetSoaAsyncSlot &s : g_let_soa_async.slots) {
@@ -2808,7 +2879,8 @@ extern "C" size_t gpu_let_install_pinned_bytes(void)
     const auto &arena = g_let_soa_async.arena_pin;
     const auto &slot = g_let_ring.slot[0];
     return arena.slot_stride * (size_t)arena.slot_count
-        + slot.pin_blk_cap * sizeof(let_install_block) + (slot.pin_bad ? sizeof(long long) : 0);
+        + slot.pin_blk_cap * sizeof(let_install_block) + (slot.pin_bad ? sizeof(long long) : 0)
+        + g_pseudo_pin_d2h_cap;
 }
 
 extern "C" size_t gpu_let_install_device_bytes(void)
@@ -3121,12 +3193,16 @@ extern "C" int gpu_let_patch_inspect_shortfalls(const int *local_nodes, int n_lo
     LetScratchLayout layout;
     const size_t nodes_off = layout.add<int>((size_t) n_local);
     const size_t info_off  = layout.add<GpuLetPatchShortfallInfo>((size_t) n_local);
+    const size_t out_bytes = (size_t) n_local * sizeof(GpuLetPatchShortfallInfo);
     try {
         if(!let_patch_pool.reserve(layout.bytes, "let_patch_inspect", false)) {return 1;}
+        PseudoPinBorrow pin_borrow(out_bytes);
         int *d_nodes = reinterpret_cast<int *>(let_patch_pool.data + nodes_off);
         GpuLetPatchShortfallInfo *d_info = reinterpret_cast<GpuLetPatchShortfallInfo *>(let_patch_pool.data + info_off);
         if(!gizmo_gpu_copy_to_device_staged(d_nodes, local_nodes, (size_t) n_local * sizeof(int))) {return 1;}
-        Kokkos::parallel_for("let_patch_inspect_shortfalls", n_local, KOKKOS_LAMBDA(int i) {
+        const Kokkos::DefaultExecutionSpace ex;
+        Kokkos::parallel_for("let_patch_inspect_shortfalls", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, n_local),
+            KOKKOS_LAMBDA(int i) {
             GpuLetPatchShortfallInfo info;
             info.bitflags = 0u;
             info.sibling = -1;
@@ -3154,9 +3230,16 @@ extern "C" int gpu_let_patch_inspect_shortfalls(const int *local_nodes, int n_lo
             }
             d_info[i] = info;
         });
-        Kokkos::fence("let_patch_inspect_shortfalls");
+        if(pin_borrow.ptr) {
+            pseudo_async_d2h_bytes(ex, pin_borrow.ptr, d_info, out_bytes);
+            ex.fence("let_patch_inspect_shortfalls");
+            if(gizmo_gpu_check_last_error("let_patch_inspect_shortfalls", n_local) != 0) {return 1;}
+            memcpy(out_info, pin_borrow.ptr, out_bytes);
+            return 0;
+        }
+        ex.fence("let_patch_inspect_shortfalls");
         return gizmo_gpu_check_last_error("let_patch_inspect_shortfalls", n_local) != 0
-            || !gizmo_gpu_copy_from_device_staged(out_info, d_info, (size_t) n_local * sizeof(GpuLetPatchShortfallInfo));
+            || !gizmo_gpu_copy_from_device_staged(out_info, d_info, out_bytes);
     } catch(...) {
         try {Kokkos::fence("let_patch_inspect_recover");} catch(...) {}
         return 1;
@@ -3181,12 +3264,16 @@ extern "C" int gpu_let_patch_gather_parents(const int *parent_nos, int n_parents
     LetScratchLayout layout;
     const size_t nos_off = layout.add<int>((size_t) n_parents);
     const size_t out_off = layout.add<GpuLetPatchParentInfo>((size_t) n_parents);
+    const size_t out_bytes = (size_t) n_parents * sizeof(GpuLetPatchParentInfo);
     try {
         if(!let_patch_pool.reserve(layout.bytes, "let_patch_parents", false)) {return 1;}
+        PseudoPinBorrow pin_borrow(out_bytes);
         int *d_nos = reinterpret_cast<int *>(let_patch_pool.data + nos_off);
         GpuLetPatchParentInfo *d_out = reinterpret_cast<GpuLetPatchParentInfo *>(let_patch_pool.data + out_off);
         if(!gizmo_gpu_copy_to_device_staged(d_nos, parent_nos, (size_t) n_parents * sizeof(int))) {return 1;}
-        Kokkos::parallel_for("let_patch_gather_parents", n_parents, KOKKOS_LAMBDA(int i) {
+        const Kokkos::DefaultExecutionSpace ex;
+        Kokkos::parallel_for("let_patch_gather_parents", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, n_parents),
+            KOKKOS_LAMBDA(int i) {
             GpuLetPatchParentInfo p;
             p.sibling = -1;
             p.nextnode = -1;
@@ -3203,9 +3290,16 @@ extern "C" int gpu_let_patch_gather_parents(const int *parent_nos, int n_parents
             }
             d_out[i] = p;
         });
-        Kokkos::fence("let_patch_gather_parents");
+        if(pin_borrow.ptr) {
+            pseudo_async_d2h_bytes(ex, pin_borrow.ptr, d_out, out_bytes);
+            ex.fence("let_patch_gather_parents");
+            if(gizmo_gpu_check_last_error("let_patch_gather_parents", n_parents) != 0) {return 1;}
+            memcpy(out_parents, pin_borrow.ptr, out_bytes);
+            return 0;
+        }
+        ex.fence("let_patch_gather_parents");
         return gizmo_gpu_check_last_error("let_patch_gather_parents", n_parents) != 0
-            || !gizmo_gpu_copy_from_device_staged(out_parents, d_out, (size_t) n_parents * sizeof(GpuLetPatchParentInfo));
+            || !gizmo_gpu_copy_from_device_staged(out_parents, d_out, out_bytes);
     } catch(...) {
         try {Kokkos::fence("let_patch_parents_recover");} catch(...) {}
         return 1;
@@ -3235,14 +3329,24 @@ extern "C" int gpu_let_patch_gather_nodes(const int *node_nos, int n_nodes,
     const size_t nodes_off = layout.add<NODE>((size_t) n_nodes);
     const size_t ext_off   = layout.add<extNODE>((size_t) n_nodes);
     const size_t valid_off = layout.add<int>((size_t) n_nodes);
+    LetScratchLayout pin_layout;
+    const size_t pin_nodes_off = pin_layout.add<NODE>((size_t) n_nodes);
+    const size_t pin_ext_off   = pin_layout.add<extNODE>((size_t) n_nodes);
+    const size_t pin_valid_off = pin_layout.add<int>((size_t) n_nodes);
+    const size_t nodes_bytes   = (size_t) n_nodes * sizeof(NODE);
+    const size_t ext_bytes     = (size_t) n_nodes * sizeof(extNODE);
+    const size_t valid_bytes   = (size_t) n_nodes * sizeof(int);
     try {
         if(!let_patch_pool.reserve(layout.bytes, "let_patch_nodes", false)) {return 1;}
+        PseudoPinBorrow pin_borrow(pin_layout.bytes);
         int *d_nos       = reinterpret_cast<int *>(let_patch_pool.data + nos_off);
         NODE *d_nodes    = reinterpret_cast<NODE *>(let_patch_pool.data + nodes_off);
         extNODE *d_ext   = reinterpret_cast<extNODE *>(let_patch_pool.data + ext_off);
         int *d_valid     = reinterpret_cast<int *>(let_patch_pool.data + valid_off);
         if(!gizmo_gpu_copy_to_device_staged(d_nos, node_nos, (size_t) n_nodes * sizeof(int))) {return 1;}
-        Kokkos::parallel_for("let_patch_gather_nodes", n_nodes, KOKKOS_LAMBDA(int i) {
+        const Kokkos::DefaultExecutionSpace ex;
+        Kokkos::parallel_for("let_patch_gather_nodes", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, n_nodes),
+            KOKKOS_LAMBDA(int i) {
             const int no = d_nos[i];
             const int k = no - tree_base;
             if(k >= 0 && k < n_local_nodes) {
@@ -3254,11 +3358,22 @@ extern "C" int gpu_let_patch_gather_nodes(const int *node_nos, int n_nodes,
                 d_valid[i] = 0;
             }
         });
-        Kokkos::fence("let_patch_gather_nodes");
+        if(pin_borrow.ptr) {
+            pseudo_async_d2h_bytes(ex, pin_borrow.ptr + pin_nodes_off, d_nodes, nodes_bytes);
+            pseudo_async_d2h_bytes(ex, pin_borrow.ptr + pin_ext_off, d_ext, ext_bytes);
+            pseudo_async_d2h_bytes(ex, pin_borrow.ptr + pin_valid_off, d_valid, valid_bytes);
+            ex.fence("let_patch_gather_nodes");
+            if(gizmo_gpu_check_last_error("let_patch_gather_nodes", n_nodes) != 0) {return 1;}
+            memcpy(out_nodes, pin_borrow.ptr + pin_nodes_off, nodes_bytes);
+            memcpy(out_ext,   pin_borrow.ptr + pin_ext_off,   ext_bytes);
+            memcpy(out_valid, pin_borrow.ptr + pin_valid_off, valid_bytes);
+            return 0;
+        }
+        ex.fence("let_patch_gather_nodes");
         if(gizmo_gpu_check_last_error("let_patch_gather_nodes", n_nodes) != 0) {return 1;}
-        return !(gizmo_gpu_copy_from_device_staged(out_nodes, d_nodes, (size_t) n_nodes * sizeof(NODE))
-              && gizmo_gpu_copy_from_device_staged(out_ext, d_ext, (size_t) n_nodes * sizeof(extNODE))
-              && gizmo_gpu_copy_from_device_staged(out_valid, d_valid, (size_t) n_nodes * sizeof(int)));
+        return !(gizmo_gpu_copy_from_device_staged(out_nodes, d_nodes, nodes_bytes)
+              && gizmo_gpu_copy_from_device_staged(out_ext, d_ext, ext_bytes)
+              && gizmo_gpu_copy_from_device_staged(out_valid, d_valid, valid_bytes));
     } catch(...) {
         try {Kokkos::fence("let_patch_nodes_recover");} catch(...) {}
         return 1;

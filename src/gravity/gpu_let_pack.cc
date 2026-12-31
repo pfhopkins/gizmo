@@ -2170,7 +2170,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         int levels = 0, end = 0;
         constexpr size_t max_stride = 128 * 1024;
         size_t launch_bound = size_t(roots) * gpu_let_child_visits;
-        for(int base = 0, cur_batch = first_batch_levels;; base += cur_batch, cur_batch = 4) {
+        for(int base = 0, cur_batch = first_batch_levels;; base += cur_batch, cur_batch = 8) {
             for(int level = base; level < base + cur_batch; ++level) {
                 select.cursor = &d_frontier[level + 1].count;
                 const int stride = int(std::max(size_t(1), std::min(launch_bound, max_stride)));

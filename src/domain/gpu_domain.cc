@@ -515,6 +515,9 @@ int gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes, 
     }
     const particle_data *pp = P;
 #endif
+    const size_t pin_touch_off = (pleaf_bytes + alignof(uint32_t) - 1) & ~(size_t(alignof(uint32_t)) - 1);
+    const size_t pin_need_bytes = mark_touched ? (pin_touch_off + touch_bytes) : pleaf_bytes;
+    char *pin_buf = dd_pin_small_reserve(pin_need_bytes);
     try {
         Kokkos::DefaultExecutionSpace ex;
         if(leaf_touched_out) {Kokkos::deep_copy(ex,
@@ -547,13 +550,30 @@ int gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes, 
                     Kokkos::atomic_fetch_or(&d_touched_bits[(unsigned int) leaf >> 5u], bit);
                 }
             });
+        if(pin_buf) {
+            Kokkos::deep_copy(ex,
+                Kokkos::View<unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    reinterpret_cast<unsigned char *>(pin_buf), pleaf_bytes),
+                Kokkos::View<const unsigned char *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    reinterpret_cast<const unsigned char *>(d_pleaf), pleaf_bytes));
+            if(mark_touched) {
+                Kokkos::deep_copy(ex,
+                    Kokkos::View<unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                        reinterpret_cast<unsigned char *>(pin_buf + pin_touch_off), touch_bytes),
+                    Kokkos::View<const unsigned char *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                        reinterpret_cast<const unsigned char *>(d_touched_bits), touch_bytes));
+            }
+        }
         ex.fence("gpu_domain_walk_topleaves");
     } catch(...) {
         dd_recover();
         return 0;
     }
     if(gizmo_gpu_check_last_error("gpu_domain_walk_topleaves", n) != 0) {return 0;}
-    if(!gizmo_gpu_copy_from_device_staged(pleaf_out, d_pleaf, pleaf_bytes)
+    if(pin_buf) {
+        memcpy(pleaf_out, pin_buf, pleaf_bytes);
+        if(mark_touched) {memcpy(h_touched_bits.data(), pin_buf + pin_touch_off, touch_bytes);}
+    } else if(!gizmo_gpu_copy_from_device_staged(pleaf_out, d_pleaf, pleaf_bytes)
        || (mark_touched && !gizmo_gpu_copy_from_device_staged(h_touched_bits.data(), d_touched_bits, touch_bytes))) {
         return 0;
     }
@@ -2776,14 +2796,17 @@ int gpu_domain_rearrange_find_type_swaps(int ngas, int n, int *gas_bad_out, int 
     if(!gas_bad_out || !nongas_gas_out || n_gas_bad > max_swaps || n_ng_gas > max_swaps) {return 2;}
 
     const size_t total_ints = (size_t) n_gas_bad + (size_t) n_ng_gas;
-    int *d_buf = (int *) dd_buf_reserve(g_small, total_ints * sizeof(int), "gpu_domain_small");
+    const size_t total_bytes = total_ints * sizeof(int);
+    int *d_buf = (int *) dd_buf_reserve(g_small, total_bytes, "gpu_domain_small");
     if(!d_buf) {return 0;}
     int *d_gas_bad = d_buf;
     int *d_ng_gas  = d_buf + n_gas_bad;
+    char *pin_buf = dd_pin_small_reserve(total_bytes);
 
     int64_t tot_gb = 0, tot_ng = 0;
     try {
-        Kokkos::parallel_scan("gpu_domain_type_swap_gas", Kokkos::RangePolicy<DdExec>(0, ngas),
+        const DdExec ex;
+        Kokkos::parallel_scan("gpu_domain_type_swap_gas", Kokkos::RangePolicy<DdExec>(ex, 0, ngas),
             KOKKOS_LAMBDA(const int i, int64_t &before, const bool last) {
                 if(pp[i].Type != 0) {
                     if(last && before < (int64_t) n_gas_bad) {d_gas_bad[before] = i;}
@@ -2792,7 +2815,7 @@ int gpu_domain_rearrange_find_type_swaps(int ngas, int n, int *gas_bad_out, int 
             }, tot_gb);
         if(n_ng_gas > 0) {
             const int n_rest = n - ngas;
-            Kokkos::parallel_scan("gpu_domain_type_swap_ng", Kokkos::RangePolicy<DdExec>(0, n_rest),
+            Kokkos::parallel_scan("gpu_domain_type_swap_ng", Kokkos::RangePolicy<DdExec>(ex, 0, n_rest),
                 KOKKOS_LAMBDA(const int s, int64_t &before, const bool last) {
                     const int j = ngas + s;
                     if(pp[j].Type == 0) {
@@ -2801,11 +2824,23 @@ int gpu_domain_rearrange_find_type_swaps(int ngas, int n, int *gas_bad_out, int 
                     }
                 }, tot_ng);
         }
-        Kokkos::fence("gpu_domain_type_swap_scan");
+        if(pin_buf) {
+            Kokkos::deep_copy(ex,
+                Kokkos::View<unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    reinterpret_cast<unsigned char *>(pin_buf), total_bytes),
+                Kokkos::View<const unsigned char *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    reinterpret_cast<const unsigned char *>(d_buf), total_bytes));
+        }
+        ex.fence("gpu_domain_type_swap_scan");
     } catch(...) {dd_recover(); return 0;}
     if(gizmo_gpu_check_last_error("gpu_domain_type_swap_scan", n)) {return 0;}
     if(tot_gb != (int64_t) n_gas_bad || tot_ng != (int64_t) n_ng_gas) {return 0;}
 
+    if(pin_buf) {
+        memcpy(gas_bad_out, pin_buf, (size_t) n_gas_bad * sizeof(int));
+        if(n_ng_gas > 0) {memcpy(nongas_gas_out, pin_buf + (size_t) n_gas_bad * sizeof(int), (size_t) n_ng_gas * sizeof(int));}
+        return 1;
+    }
     if(!gizmo_gpu_copy_from_device_staged(gas_bad_out, d_gas_bad, (size_t) n_gas_bad * sizeof(int))) {return 0;}
     if(n_ng_gas > 0 && !gizmo_gpu_copy_from_device_staged(nongas_gas_out, d_ng_gas, (size_t) n_ng_gas * sizeof(int))) {return 0;}
     return 1;
@@ -2903,12 +2938,29 @@ int gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char *
     if(!d_buf) {return 0;}
     int *d_cand = (int *) d_buf;
     unsigned char *d_keep = (unsigned char *) (d_buf + keep_off);
+    const size_t keep_bytes = (size_t) n_cand * sizeof(unsigned char);
+    char *pin_buf = dd_pin_small_reserve(keep_bytes);
     if(!gizmo_gpu_copy_to_device_staged(d_cand, cand, idx_bytes)) {return 0;}
     const struct particle_data *pp = P;
-    if(!dd_for("gpu_domain_filter_positive_mass", Kokkos::RangePolicy<DdExec>(0, n_cand), KOKKOS_LAMBDA(const int k) {
-        d_keep[k] = (pp[d_cand[k]].Mass > 0) ? (unsigned char) 1 : (unsigned char) 0;
-    }, n_cand)) {return 0;}
-    return gizmo_gpu_copy_from_device_staged(keep_out, d_keep, (size_t) n_cand * sizeof(unsigned char)) ? 1 : 0;
+    try {
+        const DdExec ex;
+        Kokkos::parallel_for("gpu_domain_filter_positive_mass", Kokkos::RangePolicy<DdExec>(ex, 0, n_cand), KOKKOS_LAMBDA(const int k) {
+            d_keep[k] = (pp[d_cand[k]].Mass > 0) ? (unsigned char) 1 : (unsigned char) 0;
+        });
+        if(pin_buf) {
+            Kokkos::deep_copy(ex,
+                Kokkos::View<unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    reinterpret_cast<unsigned char *>(pin_buf), keep_bytes),
+                Kokkos::View<const unsigned char *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_keep, keep_bytes));
+        }
+        ex.fence("gpu_domain_filter_positive_mass");
+    } catch(...) {dd_recover(); return 0;}
+    if(gizmo_gpu_check_last_error("gpu_domain_filter_positive_mass", n_cand) != 0) {return 0;}
+    if(pin_buf) {
+        memcpy(keep_out, pin_buf, keep_bytes);
+        return 1;
+    }
+    return gizmo_gpu_copy_from_device_staged(keep_out, d_keep, keep_bytes) ? 1 : 0;
 }
 
 #ifdef SINK_PARTICLES

@@ -874,7 +874,7 @@ static bool force_kick_prepare_children(int base, int n, int ntop, const int *pa
             c.slot[i] = child;
         }
     });
-    Kokkos::fence("gpu_force_kick_order_children");
+    Kokkos::DefaultExecutionSpace{}.fence("gpu_force_kick_order_children");
     if(gizmo_gpu_check_last_error("gpu_force_kick_order_children", n, -1, false) != 0) {
         throw std::runtime_error("kick child-table ordering failed");
     }
@@ -2281,7 +2281,7 @@ extern "C" void gpu_force_update_tree(void)
                     no = No[no].u.d.father;
                 }
             });
-        Kokkos::fence();
+        Kokkos::DefaultExecutionSpace{}.fence();
         gizmo_gpu_check_last_error("gpu_force_kick", num_active);
         if(flags_dev[2]) {
             printf("Task=%d gpu_force_update_tree: a node on a kick chain was not current at the kick time; its kick would be folded over the wrong interval\n", ThisTask);
@@ -2996,7 +2996,7 @@ bool gpu_source_reach_gather_particles(GpuSourceReachParticle *result, int count
                     d_out[j].behind = (pp[p].Ti_current != ti_now) ? 1 : 0;
                 }
             });
-            Kokkos::fence("gpu_source_reach_pack");
+            Kokkos::DefaultExecutionSpace{}.fence("gpu_source_reach_pack");
         } catch(...) {
             scan_recover("gpu_source_reach_pack");
             release_if_transient();
@@ -5661,7 +5661,7 @@ int gpu_compute_all_force_softening(int mode)
                                  KOKKOS_LAMBDA(const int i) {
                                      pp[i].ForceSoftening = compute_force_softening_kernel_radius_P(pp[i]);
                                  });
-            Kokkos::fence("gpu_compute_all_force_softening_all");
+            Kokkos::DefaultExecutionSpace{}.fence("gpu_compute_all_force_softening_all");
         } catch(...) {
             try {Kokkos::fence();} catch(...) {}
             return 0;
@@ -5715,7 +5715,7 @@ int gpu_compute_all_force_softening(int mode)
                                  const int i = d_idx[ii];
                                  pp[i].ForceSoftening = compute_force_softening_kernel_radius_P(pp[i]);
                              });
-        Kokkos::fence("gpu_compute_all_force_softening_active");
+        Kokkos::DefaultExecutionSpace{}.fence("gpu_compute_all_force_softening_active");
     } catch(...) {
         cleanup();
         return 0;
@@ -8036,7 +8036,7 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
             exec.fence("gpu_pm_prepare_d2h");
             if(gizmo_gpu_check_last_error("gpu_pm_prepare_d2h", count)) {return nullptr;}
         } else {
-            Kokkos::fence("gpu_pm_compact_density");
+            Kokkos::DefaultExecutionSpace{}.fence("gpu_pm_compact_density");
             if(gizmo_gpu_check_last_error("gpu_pm_compact_density", count)) {return nullptr;}
             if(!gizmo_gpu_copy_from_device_staged(mesh->host_idx, gidx_dev, idx_bytes) ||
                !gizmo_gpu_copy_from_device_staged(mesh->host_rho, compact, rho_bytes)) {return nullptr;}
@@ -8172,7 +8172,7 @@ void gpu_pm_mesh_readout(const GpuPmMesh *mesh, const void *field, int ncomp, in
 #endif
             }
         });
-        Kokkos::fence("gpu_pm_readout");
+        Kokkos::DefaultExecutionSpace{}.fence("gpu_pm_readout");
         gizmo_gpu_check_last_error("gpu_pm_readout", n_iter);
     } catch(...) {
         scan_recover("gpu_pm_readout");
@@ -8200,7 +8200,7 @@ int gpu_pm_reset_fields(void)
                 }
 #endif
             });
-        Kokkos::fence("gpu_pm_reset_fields");
+        Kokkos::DefaultExecutionSpace{}.fence("gpu_pm_reset_fields");
     } catch(...) {
         scan_recover("gpu_pm_reset_fields");
         return 0;
@@ -8228,7 +8228,7 @@ int gpu_pm_add_background_accel(double fac)
 #endif
                 }
             });
-        Kokkos::fence("gpu_pm_bg_accel");
+        Kokkos::DefaultExecutionSpace{}.fence("gpu_pm_bg_accel");
     } catch(...) {
         scan_recover("gpu_pm_bg_accel");
         return 0;
