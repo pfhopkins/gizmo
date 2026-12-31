@@ -655,11 +655,14 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     (void)npart; (void)mp; (void)skipped_migration;
     return 0;
 #else
-    constexpr int    kTreeRefitMaxConsec   = 6;
-    constexpr double kTreeRefitMaxLenBloat = 1.5;
+    constexpr int    kTreeRefitMaxConsec      = 6;
+    constexpr double kTreeRefitMaxMeanBloat   = 1.10;
+    constexpr double kTreeRefitMaxFracGt2     = 0.02;
+    constexpr double kTreeRefitMaxTopBloat    = 2.0;
+    constexpr double kTreeRefitMaxLeafOutlier = 64.0;
     static long long refit_diag_calls = 0, refit_diag_ok_direct = 0, refit_diag_ok_fresh = 0;
     static long long refit_diag_fail_elig = 0, refit_diag_fail_bloat = 0, refit_diag_fail_let = 0;
-    static double    refit_diag_max_bloat = 1.0;
+    static double    refit_diag_max_mean = 1.0, refit_diag_max_top = 1.0, refit_diag_max_bloat = 1.0;
     uint64_t active_bin_mask = 0ULL;
     for(int b = 0; b < TIMEBINS && b < 64; b++) {
         if(TimeBinActive[b]) {active_bin_mask |= (1ULL << b);}
@@ -692,9 +695,10 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     const int need_fresh_let = (red_elig_out[1] == 0) ? 1 : 0;
     auto log_refit_diag = [&](bool force_print) {
         if(ThisTask == 0 && (force_print || (refit_diag_calls > 0 && (refit_diag_calls % 20 == 0)))) {
-            printf(" ..refit_diag (rank0, cum=%lld): ok[direct=%lld fresh_let=%lld] fail[elig=%lld bloat=%lld let=%lld] max_bloat=%.2f\n",
+            printf(" ..refit_diag (rank0, cum=%lld): ok[direct=%lld fresh_let=%lld] fail[elig=%lld bloat=%lld let=%lld] bloat[mean=%.3f top=%.2f max=%.2f]\n",
                    refit_diag_calls, refit_diag_ok_direct, refit_diag_ok_fresh,
-                   refit_diag_fail_elig, refit_diag_fail_bloat, refit_diag_fail_let, refit_diag_max_bloat);
+                   refit_diag_fail_elig, refit_diag_fail_bloat, refit_diag_fail_let,
+                   refit_diag_max_mean, refit_diag_max_top, refit_diag_max_bloat);
             fflush(stdout);
         }
     };
@@ -705,14 +709,29 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     }
 
     const double t_ref_total = my_second();
-    double max_bloat = 999.0;
-    const int len_rc = gpu_topology_refit_node_lens(npart, Numnodestree, g_force_treebuild_generation, &max_bloat);
-    double bloat_loc[2] = {(len_rc == 0) ? max_bloat : 999.0, (len_rc == 0) ? 0.0 : 1.0};
-    double bloat_max[2] = {999.0, 1.0};
-    MPI_Allreduce(bloat_loc, bloat_max, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    double mean_bloat = 999.0, frac_gt2 = 1.0, top_max_bloat = 999.0, max_bloat = 999.0;
+    const int len_rc = gpu_topology_refit_node_lens(npart, Numnodestree, g_force_treebuild_generation,
+                                                    &mean_bloat, &frac_gt2, &top_max_bloat, &max_bloat);
+    double bloat_loc[5] = {
+        (len_rc == 0) ? mean_bloat : 999.0,
+        (len_rc == 0) ? frac_gt2 : 1.0,
+        (len_rc == 0) ? top_max_bloat : 999.0,
+        (len_rc == 0) ? max_bloat : 999.0,
+        (len_rc == 0) ? 0.0 : 1.0
+    };
+    double bloat_max[5] = {999.0, 1.0, 999.0, 999.0, 1.0};
+    MPI_Allreduce(bloat_loc, bloat_max, 5, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     const double len_s = timediff(t_ref_total, my_second());
-    if(bloat_max[1] < 0.5 && bloat_max[0] > refit_diag_max_bloat) {refit_diag_max_bloat = bloat_max[0];}
-    if(bloat_max[1] > 0.5 || bloat_max[0] >= kTreeRefitMaxLenBloat) {
+    if(bloat_max[4] < 0.5) {
+        if(bloat_max[0] > refit_diag_max_mean)  {refit_diag_max_mean  = bloat_max[0];}
+        if(bloat_max[2] > refit_diag_max_top)   {refit_diag_max_top   = bloat_max[2];}
+        if(bloat_max[3] > refit_diag_max_bloat) {refit_diag_max_bloat = bloat_max[3];}
+    }
+    if(bloat_max[4] > 0.5
+       || bloat_max[0] >= kTreeRefitMaxMeanBloat
+       || bloat_max[1] >= kTreeRefitMaxFracGt2
+       || bloat_max[2] >= kTreeRefitMaxTopBloat
+       || bloat_max[3] >= kTreeRefitMaxLeafOutlier) {
         refit_diag_fail_bloat++;
         log_refit_diag(false);
         return 0;
@@ -849,9 +868,9 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
         static double refit_cum_s = 0.0;
         refit_count++;
         refit_cum_s += tot_s;
-        printf(" ..Tree refit (rank0, s): len %.3f mom_hmax %.3f let %.3f pub %.3f total %.3f (cum %lld=%.2fs) | mode=%s max_bloat=%.2f consec=%d\n",
+        printf(" ..Tree refit (rank0, s): len %.3f mom_hmax %.3f let %.3f pub %.3f total %.3f (cum %lld=%.2fs) | mode=%s bloat[mean=%.3f top=%.2f max=%.2f] consec=%d\n",
                len_s, mom_s, let_s, pub_s, tot_s, refit_count, refit_cum_s,
-               need_fresh_let ? "fresh_let" : "direct", bloat_max[0], g_consecutive_tree_refits);
+               need_fresh_let ? "fresh_let" : "direct", bloat_max[0], bloat_max[2], bloat_max[3], g_consecutive_tree_refits);
         fflush(stdout);
     }
     log_refit_diag(false);

@@ -162,7 +162,9 @@ int gpu_topology_note_nominal_len_rearrange(int new_npart, long expected_gen);
 int gpu_topology_retag_nominal_len_generation(long expected_gen, long new_gen);
 int gpu_topology_refresh_particle_topleaf_from_tree(int npart);
 void gpu_topology_forget_nominal_lens(void);
-int gpu_topology_refit_node_lens(int npart, int numnodes, long expected_gen, double *max_bloat_out);
+int gpu_topology_refit_node_lens(int npart, int numnodes, long expected_gen,
+                                 double *mean_bloat_out, double *frac_gt2_out,
+                                 double *top_max_bloat_out, double *max_bloat_out);
 
 /* Drop a prepared plan, so a build the stage above does not cover cannot consume keys and attachments
  * computed for a different set of particles. */

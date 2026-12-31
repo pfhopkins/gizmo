@@ -1322,9 +1322,43 @@ extern "C" int gpu_topology_snapshot_nominal_lens(int npart, int numnodes, long 
     }
 }
 
-extern "C" int gpu_topology_refit_node_lens(int npart, int numnodes, long expected_gen, double *max_bloat_out)
+struct TopoRefitBloatStats {
+    double sum_ratio;
+    double top_max_ratio;
+    double max_ratio;
+    long long count_gt2;
+};
+
+struct TopoRefitBloatReducer {
+    using reducer = TopoRefitBloatReducer;
+    using value_type = TopoRefitBloatStats;
+    using result_view_type = Kokkos::View<value_type, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    value_type *val_;
+    explicit TopoRefitBloatReducer(value_type &v) : val_(&v) {}
+    KOKKOS_INLINE_FUNCTION void join(value_type &dst, const value_type &src) const {
+        dst.sum_ratio += src.sum_ratio;
+        if(src.top_max_ratio > dst.top_max_ratio) {dst.top_max_ratio = src.top_max_ratio;}
+        if(src.max_ratio > dst.max_ratio) {dst.max_ratio = src.max_ratio;}
+        dst.count_gt2 += src.count_gt2;
+    }
+    KOKKOS_INLINE_FUNCTION void init(value_type &v) const {
+        v.sum_ratio = 0.0;
+        v.top_max_ratio = 1.0;
+        v.max_ratio = 1.0;
+        v.count_gt2 = 0;
+    }
+    KOKKOS_INLINE_FUNCTION value_type &reference() const {return *val_;}
+    KOKKOS_INLINE_FUNCTION result_view_type view() const {return result_view_type(val_);}
+};
+
+extern "C" int gpu_topology_refit_node_lens(int npart, int numnodes, long expected_gen,
+                                            double *mean_bloat_out, double *frac_gt2_out,
+                                            double *top_max_bloat_out, double *max_bloat_out)
 {
-    if(max_bloat_out) {*max_bloat_out = 999.0;}
+    if(mean_bloat_out)    {*mean_bloat_out = 999.0;}
+    if(frac_gt2_out)      {*frac_gt2_out = 1.0;}
+    if(top_max_bloat_out) {*top_max_bloat_out = 999.0;}
+    if(max_bloat_out)     {*max_bloat_out = 999.0;}
     if(!gpu_topology_has_nominal_lens(npart, numnodes, expected_gen) || npart < 0) {return 1;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !soa->center || !soa->len || !soa->father || !Father
@@ -1336,6 +1370,7 @@ extern "C" int gpu_topology_refit_node_lens(int npart, int numnodes, long expect
     if(npart > 0 && !P_dev) {return 1;}
 
     const int tbase = All.TreeNodeIndexBase;
+    const int ntop  = NTopnodes;
     const int *father = Father;
     const Vec3<MyFloat> *soa_center = soa->center;
     MyFloat *soa_len = soa->len;
@@ -1371,21 +1406,27 @@ extern "C" int gpu_topology_refit_node_lens(int npart, int numnodes, long expect
                 if(overflow > ovf) {ovf = overflow;}
             }, Kokkos::Max<int>(depth_overflow));
         }
-        double max_bloat = 1.0;
+        TopoRefitBloatStats stats = {0.0, 1.0, 1.0, 0};
         if(depth_overflow <= 0) {
-            Kokkos::parallel_reduce("topo_refit_max_bloat", Kokkos::RangePolicy<>(ex, 0, numnodes),
-                KOKKOS_LAMBDA(int k, double &mx) {
+            Kokkos::parallel_reduce("topo_refit_bloat_stats", Kokkos::RangePolicy<>(ex, 0, numnodes),
+                KOKKOS_LAMBDA(int k, TopoRefitBloatStats &st) {
                     const double nl = (double) nom_len[k];
                     const double cl = (double) soa_len[k];
-                    if(nl > 0.0) {
-                        const double r = cl / nl;
-                        if(r > mx) {mx = r;}
-                    }
-                }, Kokkos::Max<double>(max_bloat));
+                    const double r = (nl > 0.0) ? (cl / nl) : 1.0;
+                    st.sum_ratio += r;
+                    if(r > st.max_ratio) {st.max_ratio = r;}
+                    if(k < ntop && r > st.top_max_ratio) {st.top_max_ratio = r;}
+                    if(r > 2.0) {st.count_gt2 += 1;}
+                }, TopoRefitBloatReducer(stats));
         }
         ex.fence("topo_refit_node_lens");
         if(depth_overflow > 0 || gizmo_gpu_check_last_error("topo_refit_node_lens", npart) != 0) {return 1;}
-        if(max_bloat_out) {*max_bloat_out = max_bloat;}
+        const double mean_b = (numnodes > 0) ? (stats.sum_ratio / (double) numnodes) : 1.0;
+        const double frac_2 = (numnodes > 0) ? ((double) stats.count_gt2 / (double) numnodes) : 0.0;
+        if(mean_bloat_out)    {*mean_bloat_out = mean_b;}
+        if(frac_gt2_out)      {*frac_gt2_out = frac_2;}
+        if(top_max_bloat_out) {*top_max_bloat_out = stats.top_max_ratio;}
+        if(max_bloat_out)     {*max_bloat_out = stats.max_ratio;}
         return 0;
     } catch(...) {
         topo_drain_or_abort(ex, g_lbl_topo_retained_grow_recover, "topo_refit_node_lens");
