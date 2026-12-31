@@ -1075,6 +1075,9 @@ bool gpu_timestep_readonly_bins(int count, double dt_displacement, double dt_tur
     host_fallback_idx.clear();
     if(out_max_bin) {*out_max_bin = 0;}
 #ifdef GIZMO_TIMESTEP_DEVICE_SUPPORTED
+#ifdef IO_GRADUAL_SNAPSHOT_RESTART
+    if(RestartFlag == 2 && All.Ti_Current == 0) {return false;}
+#endif
     if(count <= 0) {return true;}
     if(!d_bins_out || !d_ti_out || !P) {return false;}
     const size_t flg_b = (size_t)count * sizeof(unsigned char);
