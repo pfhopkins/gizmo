@@ -5166,9 +5166,11 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
     if(!need_train) {return;}
 
     const int n_act = (int)active_idx.size();
+    const integertime pot_accum_max_dt = (ref_dti_ceil <= TIMEBASE / 2) ? (2 * ref_dti_ceil) : TIMEBASE;
     if(g_wss.l1_pot_accum_rows > 0 && g_wss.l1_pot_accum_ti0 >= 0 &&
-       ref_dti_ceil > 0 && (All.Ti_Current - g_wss.l1_pot_accum_ti0) > ref_dti_ceil) {
-        if(g_wss.l1_pot_accum_rows >= 16) {
+       pot_accum_max_dt > 0 && (All.Ti_Current - g_wss.l1_pot_accum_ti0) > pot_accum_max_dt) {
+        /* 20% holdout requires >= 8 holdout rows (>= 40 total); 48 gives safe margin before resetting. */
+        if(g_wss.l1_pot_accum_rows >= 48) {
             long long dc_exp = 0, rr_exp = 0;
             ghost_exchange_topology_stamp(&dc_exp, &rr_exp);
             const uint64_t topo_exp = ml_engine_pack_topology_epoch(dc_exp, rr_exp);
@@ -5179,7 +5181,6 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
             g_wss.l1_pot_accum_ti0  = -1;
             if(trig_glob) {
                 g_wss.l1_pot_last_freeze_rows   = g_wss.l1_pot_rows_submitted;
-                g_wss.l1_pot_retrain_needed     = false;
                 g_wss.l1_pot_retrain_min_n      = 0;
                 g_wss.l1_pot_retrain_wait_skips = 0;
                 return;
@@ -5486,7 +5487,6 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
         MPI_Allreduce(&trig_loc, &trig_glob, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
         if(trig_glob) {
             g_wss.l1_pot_last_freeze_rows = g_wss.l1_pot_rows_submitted;
-            g_wss.l1_pot_retrain_needed   = false;
             g_wss.l1_pot_accum_rows       = 0;
             g_wss.l1_pot_accum_ti0        = -1;
             g_wss.l1_pot_retrain_min_n    = 0;
