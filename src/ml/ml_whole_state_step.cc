@@ -70,7 +70,7 @@ static constexpr int WS_OUT_DIM = 13; /* 4 (dx) + 4 (dv) + 1 (dxi) + 4 (dB) */
 static constexpr int WS_OUT_DIM = 9;  /* 4 (dx) + 4 (dv) + 1 (dxi) */
 #endif
 static constexpr int WS_H_DIM = 64;
-static constexpr int WS_N_STRATA = 4; /* (collisionless vs gas) x (top-bin dti_i>=dti_top vs sub-bin dti_i<dti_top) */
+static constexpr int WS_N_STRATA = 16; /* 2 classes (collisionless/gas) x 8 log2(dti_top/dti_i) buckets [0..7] */
 static constexpr uint64_t WS_GLOB_CAP = 16384ULL;
 static constexpr int WS_TILE_N = 65536;
 static constexpr double WS_EPS_R = 1.0e-6;
@@ -312,6 +312,7 @@ struct WsStepState {
     long long    last_freeze_rows[WS_NK_ALL]{};
     uint64_t     last_pub_gen[WS_NK_ALL]{};
     uint64_t     last_cert_mask[WS_NK_ALL]{};
+    uint64_t     last_req_strata = 0ULL;
     long long    next_audit_commit[WS_NK_ALL] = {16, 32, 64, 128};
     uint64_t     audit_retired_gen[WS_NK_ALL]{}; /* rank-uniform: retired while pub_gen <= audit_retired_gen */
     long long    audit_pass_cnt[WS_NK_ALL]{};
@@ -1521,16 +1522,24 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, bool cl
     return (all_ok_glob != 0);
 }
 
-/* Single-source-of-truth 4-stratum regime mapping shared by capture, discard gate, and deployment:
- * bit 1 = gas (Type==0), bit 0 = sub-bin (dti_i < dti_top). Separates coarse-bin from sub-bin
- * regimes so well-predicted coarse particles cannot dilute sub-bin certification or discard checks. */
+/* Single-source-of-truth 16-stratum regime mapping shared by capture, discard gate, and deployment:
+ * 2 particle classes (collisionless 0..7, gas 8..15) x 8 fixed log2(dti_top / dti_i) depth buckets
+ * [0..7]. Keeps every sub-bin depth (dti_top/2, /4, /8, /16, /32, /64, <=/128) strictly separate
+ * across certification, discard checks, and deployment coverage without j_max_glob drift across steps. */
 static inline int ws_particle_stratum(int i, integertime dti_top)
 {
     const int is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
     const integertime dti_i = ((size_t)i < g_wss.h_ro_ti.size() && g_wss.h_ro_ti[(size_t)i] > 0)
                             ? g_wss.h_ro_ti[(size_t)i] : dti_top;
-    const int is_sub = (dti_top > 0 && dti_i < dti_top) ? 1 : 0;
-    return (is_gas << 1) | is_sub;
+    int jb = 0;
+    if(dti_top > dti_i && dti_i > 0) {
+        integertime ratio = dti_top / dti_i;
+        while(ratio > 1 && jb < (WS_N_STRATA / 2 - 1)) {
+            ratio >>= 1;
+            jb++;
+        }
+    }
+    return (is_gas ? (WS_N_STRATA / 2) : 0) + jb;
 }
 
 static uint64_t ws_compute_required_strata_mask(integertime dti_top)
@@ -1726,7 +1735,7 @@ static void ws_open_capture_slots(double dt_disp)
                        (uint64_t)P[i].ID_generation, (int32_t)P[i].Type,
                        (int32_t)ThisTask, (int32_t)slot.rows.size(), 0};
             rec.stratum  = ws_particle_stratum(i, dti_top);
-            rec.has_cell = ((rec.stratum & 2) != 0) ? 1 : 0;
+            rec.has_cell = (rec.stratum >= (WS_N_STRATA / 2)) ? 1 : 0;
             const integertime dti_i = (g_wss.h_ro_ti[(size_t)i] > 0) ? g_wss.h_ro_ti[(size_t)i] : dti_top;
             if(!ws_extract_features(i, P, CellP, dti_macro, dti_i,
                                     g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
@@ -2023,11 +2032,12 @@ static void ws_emit_summary(const char *tag)
         printf("[ML_WS_STEP] super_timestep_diffusion_skips=%lld\n", g_wss.sts_skip_cnt);
 #endif
         for(int k = 0; k < WS_NK_ALL; ++k) {
-            printf("  K=%2d: cap_win=%lld cap_rows=%lld preimg(ok=%lld dis=%lld) pub_gen=%llu cm=0x%llx | macro(att=%lld com=%lld rej_pre=%lld rej_it1=%lld rej_post=%lld boff=%lld defer=%lld aud=%lld pass=%lld fail=%lld drop=%lld)\n",
+            printf("  K=%2d: cap_win=%lld cap_rows=%lld preimg(ok=%lld dis=%lld) pub_gen=%llu cm=0x%llx req=0x%llx | macro(att=%lld com=%lld rej_pre=%lld rej_it1=%lld rej_post=%lld boff=%lld defer=%lld aud=%lld pass=%lld fail=%lld drop=%lld)\n",
                    WS_K_LIST[k], g_wss.captured_windows[k], g_wss.captured_rows_submitted[k],
                    glob_ok[k], glob_dis[k],
                    (unsigned long long)g_wss.last_pub_gen[k],
                    (unsigned long long)g_wss.last_cert_mask[k],
+                   (unsigned long long)g_wss.last_req_strata,
                    g_wss.n_macro_attempts[k], g_wss.n_macro_commits[k],
                    g_wss.n_macro_rej_pre[k], g_wss.n_macro_rej_item1[k],
                    g_wss.n_macro_rej_post[k], g_wss.backoff_skips[k],
@@ -2175,6 +2185,7 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
     /* Exact collective bitmask of strata present in this step's inference particles so Mode 2
      * NEVER deploys a partially certified model onto an uncertified stratum. */
     const uint64_t req_strata_glob = classical_mode ? 0ULL : ws_compute_required_strata_mask(dti_top);
+    if(!classical_mode) {g_wss.last_req_strata = req_strata_glob;}
     for(int k = WS_NK_ALL - 1; k >= 0; --k) {
         const int K = WS_K_LIST[k];
         if(classical_mode && K > 4) {continue;}
