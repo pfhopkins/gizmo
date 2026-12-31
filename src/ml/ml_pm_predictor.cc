@@ -2039,6 +2039,13 @@ void ml_pm_reset_anchors_after_init(void)
     }
 }
 
+static bool g_pm_native_only_override = false;
+
+void ml_pm_set_native_only_override(bool force_native)
+{
+    g_pm_native_only_override = force_native;
+}
+
 void ml_pm_note_split_inherited(long long count)
 {
     g_pm.n_split_inherited += count;
@@ -2046,7 +2053,7 @@ void ml_pm_note_split_inherited(long long count)
 
 bool ml_pm_before_native(void)
 {
-    if(g_ml_pm_mode_param == 0 || g_ml_pm_mode_param == 4) {return false;}
+    if(g_ml_pm_mode_param == 0 || g_ml_pm_mode_param == 4 || g_pm_native_only_override) {return false;}
     if(!g_pm.inited) {(void)ml_pm_init();}
     const auto t0 = std::chrono::steady_clock::now();
     g_pm.n_calls_total++;
@@ -2347,6 +2354,7 @@ bool ml_pm_init(void)
     return true;
 }
 void ml_pm_reset_anchors_after_init(void) {}
+void ml_pm_set_native_only_override(bool force_native) {(void)force_native;}
 void ml_pm_note_split_inherited(long long) {}
 void ml_pm_finalize(void) {}
 

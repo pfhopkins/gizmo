@@ -75,6 +75,12 @@ static uint64_t cool_next_pow2(uint64_t v)
 }
 
 int g_ml_cooling_op_mode_param = 0;
+static bool g_cool_native_only_override = false;
+
+void ml_op_cooling_set_native_only_override(bool force_native)
+{
+    g_cool_native_only_override = force_native;
+}
 
 namespace {
 
@@ -3560,7 +3566,7 @@ struct reduction_identity<MlCoolOodHist> {
 
 bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_out)
 {
-    if(!ml_op_cooling_standalone_enabled() || !d_map || n_active <= 0 || !n_ood_out) {return false;}
+    if(!ml_op_cooling_standalone_enabled() || g_cool_native_only_override || !d_map || n_active <= 0 || !n_ood_out) {return false;}
     if(!gizmo_particle_storage_device_reads_in_place()) {return false;}
     *n_ood_out = n_active;
     if(!g_cool_ctx.published_sa || !g_cool_ctx.live_sa_use_schema || g_cool_ctx.live_sa_schema_op < 0) {return false;}
@@ -4048,7 +4054,7 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
 
 bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_ood_out)
 {
-    if(!ml_op_cooling_standalone_enabled() || !h_indices || n_active <= 0 || !n_ood_out) {return false;}
+    if(!ml_op_cooling_standalone_enabled() || g_cool_native_only_override || !h_indices || n_active <= 0 || !n_ood_out) {return false;}
     *n_ood_out = n_active;
     if(!g_cool_ctx.published_sa || !g_cool_ctx.live_sa_use_schema || g_cool_ctx.live_sa_schema_op < 0) {return false;}
     /* Interleave 1 exact native step every 12th step to prevent secular drift across long runs */
@@ -5291,7 +5297,7 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                         bool all_comp_ok = true;
                         for(int c = 0; c < n_comp; c++) {
                             double se = 0.0, sdf2 = 0.0, sum_e = 0.0, max_e = 0.0;
-                            double lse = 0.0, max_le = 0.0;
+                            double lse = 0.0, sum_le = 0.0, max_le = 0.0;
                             for(int s = 0; s < nv; s++) {
                                 const double *rec = &g_rtchem_ctx.val_recs[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
                                 double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
@@ -5315,16 +5321,18 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                                 const double err = fp - ft;
                                 const double lerr = rtchem_logit(fp) - rtchem_logit(ft);
                                 const double df  = ft - f0;
-                                se    += err * err;
-                                lse   += lerr * lerr;
-                                sdf2  += df * df;
-                                sum_e += err;
+                                se     += err * err;
+                                lse    += lerr * lerr;
+                                sum_le += lerr;
+                                sdf2   += df * df;
+                                sum_e  += err;
                                 if(fabs(err)  > max_e)  {max_e  = fabs(err);}
                                 if(fabs(lerr) > max_le) {max_le = fabs(lerr);}
                             }
                             if(!all_comp_ok) {break;}
                             const double rmse       = sqrt(se / (double)nv);
                             const double logit_rmse = sqrt(lse / (double)nv);
+                            const double mean_lerr  = sum_le / (double)nv;
                             const double rms_df     = sqrt(sdf2 / (double)nv);
                             const double mean_e     = sum_e / (double)nv;
                             const double rmse_lim   = std::min(0.012, 0.25 * rms_df + 0.0025);
@@ -5333,16 +5341,16 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                             diag_lrmse = std::max(diag_lrmse, logit_rmse);
                             diag_maxle = std::max(diag_maxle, max_le);
                             if(!std::isfinite(rmse) || rmse > rmse_lim || max_e > 0.08 ||
-                               fabs(mean_e) > bias_lim ||
+                               fabs(mean_e) > bias_lim || fabs(mean_lerr) > 0.005 ||
                                !std::isfinite(logit_rmse) || logit_rmse > 0.20 || max_le > 1.0) {
                                 all_comp_ok = false;
                                 reject_reason = "holdout_gate";
                                 break;
                             }
                         }
-                        /* 8-step repeated-map rollout stability check against the single-source native
+                        /* 64-step repeated-map rollout stability check against the single-source native
                          * semi-implicit photoionization helper rt_chem_semi_implicit_step() (proto.h),
-                         * using deployed OOD fallback & decode/closure (no low-variance bypass!). */
+                         * catching secular logit bias in neutral gas before deployment. */
                         if(all_comp_ok) {
 #ifdef RT_CHEM_PHOTOION_HE
                             const double y_fac_he = (1.0 - HYDROGEN_MASSFRAC) / 4.0 / HYDROGEN_MASSFRAC;
@@ -5373,7 +5381,7 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                             };
 
                             double roll_se = 0.0, roll_max = 0.0;
-                            double roll_lse = 0.0, roll_lmax = 0.0;
+                            double roll_lse = 0.0, roll_sum_le = 0.0, roll_lmax = 0.0;
                             long long roll_cnt = 0LL, roll_step_total = 0LL, ml_step_cnt = 0LL;
                             const int r_stride = std::max(1, (nv + 127) / 128);
                             for(int s = 0; s < nv && all_comp_ok; s += r_stride) {
@@ -5396,7 +5404,7 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                                 for(int c = 0; c < ML_RTCHEM_OUT_DIM; c++) {
                                     f_ml[c] = f_nat[c] = g_rtchem_ctx.val_x0_lin[(size_t)s * (size_t)ML_RTCHEM_OUT_DIM + (size_t)c];
                                 }
-                                for(int step = 0; step < 8; step++) {
+                                for(int step = 0; step < 64; step++) {
                                     if(!run_native_ssot(f_nat, nH, temp, k_hi, k_he1, k_he2, dtime)) {
                                         all_comp_ok = false;
                                         break;
@@ -5455,10 +5463,12 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                                     }
                                     /* Score EVERY completed step (both ML and post-ML native fallback steps) */
                                     for(int c = 0; c < n_comp; c++) {
-                                        const double e_r  = fabs(f_ml[c] - f_nat[c]);
-                                        const double le_r = fabs(rtchem_logit(f_ml[c]) - rtchem_logit(f_nat[c]));
-                                        roll_se  += e_r * e_r;
-                                        roll_lse += le_r * le_r;
+                                        const double e_r   = fabs(f_ml[c] - f_nat[c]);
+                                        const double le_sg = rtchem_logit(f_ml[c]) - rtchem_logit(f_nat[c]);
+                                        const double le_r  = fabs(le_sg);
+                                        roll_se     += e_r * e_r;
+                                        roll_lse    += le_r * le_r;
+                                        roll_sum_le += le_sg;
                                         if(e_r  > roll_max)  {roll_max  = e_r;}
                                         if(le_r > roll_lmax) {roll_lmax = le_r;}
                                         roll_cnt++;
@@ -5472,11 +5482,13 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                             } else {
                                 const double roll_rmse       = sqrt(roll_se / (double)roll_cnt);
                                 const double roll_logit_rmse = sqrt(roll_lse / (double)roll_cnt);
+                                const double roll_mean_le    = roll_sum_le / (double)roll_cnt;
                                 diag_rmse  = roll_rmse;
                                 diag_lrmse = roll_logit_rmse;
                                 diag_maxle = roll_lmax;
                                 if(!std::isfinite(roll_rmse) || roll_rmse > 0.025 || roll_max > 0.10 ||
-                                   !std::isfinite(roll_logit_rmse) || roll_logit_rmse > 0.35 || roll_lmax > 1.5) {
+                                   !std::isfinite(roll_logit_rmse) || roll_logit_rmse > 0.25 ||
+                                   fabs(roll_mean_le) > 0.05 || roll_lmax > 1.0) {
                                     all_comp_ok = false;
                                     reject_reason = "rollout_gate";
                                 }
@@ -5899,7 +5911,7 @@ void ml_op_rtchem_live_capture_end(void)
 
 bool ml_op_rtchem_apply_standalone_device(int *d_indices, int n_active, int *n_ood_out)
 {
-    if(!ml_op_cooling_standalone_enabled() || !d_indices || n_active <= 0 || !n_ood_out) {return false;}
+    if(!ml_op_cooling_standalone_enabled() || g_cool_native_only_override || !d_indices || n_active <= 0 || !n_ood_out) {return false;}
     *n_ood_out = n_active;
     if(!g_rtchem_ctx.published || g_rtchem_ctx.op_id < 0 || (g_rtchem_ctx.poll_tick % 12) == 0) {return false;}
 
@@ -6004,7 +6016,7 @@ bool ml_op_rtchem_apply_standalone_device(int *d_indices, int n_active, int *n_o
 
 bool ml_op_rtchem_apply_standalone_host(int *h_indices, int n_active, int *n_ood_out)
 {
-    if(!ml_op_cooling_standalone_enabled() || !h_indices || n_active <= 0 || !n_ood_out) {return false;}
+    if(!ml_op_cooling_standalone_enabled() || g_cool_native_only_override || !h_indices || n_active <= 0 || !n_ood_out) {return false;}
     *n_ood_out = n_active;
     if(!g_rtchem_ctx.published || g_rtchem_ctx.op_id < 0 || (g_rtchem_ctx.poll_tick % 12) == 0) {return false;}
     MlModelIdentity id{};

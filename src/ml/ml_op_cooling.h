@@ -48,6 +48,7 @@ void ml_op_cooling_set_mode(int mode);
 int  ml_op_cooling_get_mode(void);
 bool ml_op_cooling_init(void);
 void ml_op_cooling_reset_published(void);
+void ml_op_cooling_set_native_only_override(bool force_native);
 void ml_op_cooling_finalize(void);
 
 /* Standalone thermochemistry admission (Law 1 Zero-Refusal: ONLY off if master switch is off

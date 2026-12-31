@@ -26,6 +26,7 @@ void ml_pm_set_mode(int mode);
 int  ml_pm_get_mode(void);
 bool ml_pm_init(void);
 void ml_pm_reset_anchors_after_init(void);
+void ml_pm_set_native_only_override(bool force_native);
 void ml_pm_note_split_inherited(long long count);
 void ml_pm_finalize(void);
 
