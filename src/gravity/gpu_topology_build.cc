@@ -1269,11 +1269,12 @@ extern "C" int gpu_topology_refit_node_lens(int npart, int numnodes, long expect
                     if(need > nom_len[k]) {Kokkos::atomic_max(&soa_len[k], need);}
                     no = soa_father[k];
                 }
-                if(no >= tbase && no < tbase + numnodes) {ovf = 1;}
+                const int overflow = (no >= tbase && no < tbase + numnodes) ? 1 : 0;
+                if(overflow > ovf) {ovf = overflow;}
             }, Kokkos::Max<int>(depth_overflow));
         }
         double max_bloat = 1.0;
-        if(!depth_overflow) {
+        if(depth_overflow <= 0) {
             Kokkos::parallel_reduce("topo_refit_max_bloat", Kokkos::RangePolicy<>(ex, 0, numnodes),
                 KOKKOS_LAMBDA(int k, double &mx) {
                     const double nl = (double) nom_len[k];
@@ -1285,7 +1286,7 @@ extern "C" int gpu_topology_refit_node_lens(int npart, int numnodes, long expect
                 }, Kokkos::Max<double>(max_bloat));
         }
         ex.fence("topo_refit_node_lens");
-        if(depth_overflow || gizmo_gpu_check_last_error("topo_refit_node_lens", npart) != 0) {return 1;}
+        if(depth_overflow > 0 || gizmo_gpu_check_last_error("topo_refit_node_lens", npart) != 0) {return 1;}
         if(max_bloat_out) {*max_bloat_out = max_bloat;}
         return 0;
     } catch(...) {
