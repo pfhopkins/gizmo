@@ -445,6 +445,7 @@ int gpu_device_node_list_bring_current_device(const int *list, int n, integertim
 struct ForceKickClaims {
     int count, top_count, invalid, overflow, rows, validated, drifted, drift_failed;
     int modeb_counts[2];
+    int modeb_inline;
 
     KOKKOS_INLINE_FUNCTION bool claimed(int nactive) const
     {

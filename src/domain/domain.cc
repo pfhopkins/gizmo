@@ -772,10 +772,8 @@ static long long GasTimeBinCountGlobal[TIMEBINS];
 
 /* Select the coarsest populated gas timebin (>= 1% of global gas, fallback largest non-empty)
  * as the scale-invariant frequency reference bin shared by subcycle and cooling balancing. */
-static int domain_select_gas_ref_bin(void)
+static int domain_select_gas_ref_bin_from_global(const long long tot_count_gas[TIMEBINS])
 {
-    long long tot_count_gas[TIMEBINS];
-    sumup_large_ints(TIMEBINS, TimeBinCountGas, tot_count_gas);
     long long tot_gas = 0;
     for(int b = 0; b < TIMEBINS; b++) {
         GasTimeBinCountGlobal[b] = tot_count_gas[b];
@@ -793,6 +791,13 @@ static int domain_select_gas_ref_bin(void)
         }
     }
     return (ref_bin >= 0) ? ref_bin : max_nonempty;
+}
+
+static int domain_select_gas_ref_bin(void)
+{
+    long long tot_count_gas[TIMEBINS];
+    sumup_large_ints(TIMEBINS, TimeBinCountGas, tot_count_gas);
+    return domain_select_gas_ref_bin_from_global(tot_count_gas);
 }
 
 #if !(DOMAIN_TIMEBINS == 1)
@@ -2441,22 +2446,18 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 
     double t_tmp2 = my_second();
     drift_particles_batch(NULL, NumPart, All.Ti_Current);
-    gizmo_exit_bad_stop_if_requested("domain:light_drift");
     gizmo_mark_kernel_radius_dirty_range(0, NumPart);
     t_light_drift = timediff(t_tmp2, my_second());
 
     long long n_wrapped_local = 0;
 #ifdef BOX_PERIODIC
     t_tmp2 = my_second();
-    do_box_wrapping(true, &n_wrapped_local);
+    if(gizmo_controlled_stop_local_reason() == NULL) {
+        do_box_wrapping(true, &n_wrapped_local);
+    }
     t_light_boxwrap = timediff(t_tmp2, my_second());
 #endif
 
-    t_tmp2 = my_second();
-    /* This poll is itself an all-rank reduction, so it synchronizes like the barrier it replaces
-     * and drains any stop raised by drift/box-wrapping before extent checks or key generation. */
-    gizmo_exit_bad_stop_if_requested("domain:light_boxwrap");
-    t_light_barrier = timediff(t_tmp2, my_second());
     const double t_light_end = my_second();
     double t_light_total = cpu_minus_children(timediff(t_light_start, t_light_end), child0_light);
     cpu_charge(CPU_DRIFT, t_light_total);
@@ -2464,16 +2465,34 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     PRINT_STATUS("  domain_light drift breakdown: mergesplit=%.4f rearrange=%.4f drift_loop=%.4f boxwrap=%.4f barrier=%.4f total=%.4f",
                  t_light_mergesplit, t_light_rearrange, t_light_drift, t_light_boxwrap, t_light_barrier, t_light_total);
 
-    /* The lightweight repartition reuses the extent the last full decomposition measured, and the
-       Peano key is only meaningful for a particle inside it: the key is read from the mantissa of
-       (Pos-DomainCorner)/DomainLen + 1.0 (domain_key_functions.h), which encodes the position only
-       while that value stays in [1,2).  A particle outside the extent leaves that range, and the
-       key it gets is a valid-looking key for somewhere else -- the top tree spans every Peano cell,
-       so nothing downstream can notice.  Only a full decomposition re-measures the extent, so check it here,
-       after this step's drift and wrapping have settled the positions the keys will be built from,
-       and before anything has been freed or rebuilt.  The test is the exact validity condition
-       rather than a padded one, so it fires only when a key would actually be wrong. */
+    /* Grow PersistentKey BEFORE the fused extent+keys pass so any local realloc failure is
+     * reduced alongside extent_outgrown, stop state, wrap flag, gas bin counts, and zc_inc_loc. */
+    int key_grow_failed = 0;
+    if(PersistentKeySize < All.MaxPart) {
+        peanokey *next_key = (peanokey *) malloc((size_t) All.MaxPart * sizeof(peanokey));
+        if(next_key) {
+            if(PersistentKey) {free(PersistentKey);}
+            PersistentKey = next_key;
+            PersistentKeySize = All.MaxPart;
+        } else {
+            key_grow_failed = 1;
+        }
+    }
+
     int extent_outgrown_local = 0;
+    bool fused_keys_built_device = false;
+#if !(defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS))
+    const bool allow_fused_dev_keys = (gizmo_controlled_stop_local_reason() == NULL) && !key_grow_failed
+#ifdef SUBFIND
+                                      && (GrNr < 0)
+#endif
+                                      ;
+    if(allow_fused_dev_keys && gpu_domain_build_keys_and_check_extent(NumPart, &extent_outgrown_local))
+    {
+        fused_keys_built_device = (extent_outgrown_local == 0);
+    }
+    else
+#endif
     if(gpu_domain_extent_outgrown(NumPart, &extent_outgrown_local)) {}   /* on the device, where the positions live */
     else if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart))
     {   /* on all threads: only whether any particle fails the test matters, so there is no early exit to keep */
@@ -2494,28 +2513,54 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 {extent_outgrown_local = 1; break;}
         }
     }
-    int key_grow_failed = 0;
-    if(PersistentKeySize < All.MaxPart) {
-        peanokey *next_key = (peanokey *) malloc((size_t) All.MaxPart * sizeof(peanokey));
-        if(next_key) {
-            if(PersistentKey) {free(PersistentKey);}
-            PersistentKey = next_key;
-            PersistentKeySize = All.MaxPart;
-        } else {
-            key_grow_failed = 1;
-        }
+
+#if !(DOMAIN_TIMEBINS == 1)
+    static int g_consecutive_incumbent_bypass = 0;
+#endif
+    /* Fused post-drift/boxwrap collective (C3): combines light_drift/boxwrap stop poll,
+     * light_abort[3], zc_inc_loc (pre-wrap), and (when needed) TimeBinCountGas[TIMEBINS]. */
+#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) || defined(DOMAIN_COOLING_WORK_BALANCED)
+    constexpr int kLightC3GasLen = TIMEBINS;
+#else
+    constexpr int kLightC3GasLen = 0;
+#endif
+    constexpr int kLightC3Len = 5 + kLightC3GasLen;
+    long long c3_pack[kLightC3Len];
+    c3_pack[0] = (gizmo_controlled_stop_local_reason() != NULL) ? 1LL : 0LL;
+    c3_pack[1] = extent_outgrown_local ? 1LL : 0LL;
+    c3_pack[2] = key_grow_failed ? 1LL : 0LL;
+    c3_pack[3] = (n_wrapped_local > 0) ? 1LL : 0LL;
+#if !(DOMAIN_TIMEBINS == 1) && !(defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS))
+    const int zc_inc_loc_pre_wrap = (UseAllTimeBins == 0 && !preserve_work_history
+                                     && force_tree_global_topology_valid()
+                                     && DomainCallsSincePeanoOrder < MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS
+                                     && g_consecutive_zero_churn_light < kZeroChurnMaxConsec
+                                     && g_consecutive_incumbent_bypass < kZeroChurnMaxConsec
+                                     && (!rearrange_changed || (zc_maintain_tree_all && zc_summary_ok))) ? 1 : 0;
+    c3_pack[4] = zc_inc_loc_pre_wrap ? 0LL : 1LL;
+#else
+    c3_pack[4] = 1LL;
+#endif
+#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) || defined(DOMAIN_COOLING_WORK_BALANCED)
+    for(int b = 0; b < TIMEBINS; b++) {c3_pack[5 + b] = (long long) TimeBinCountGas[b];}
+#endif
+    MPI_Allreduce(MPI_IN_PLACE, c3_pack, kLightC3Len, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(c3_pack[0] > 0LL) {
+        if(fused_keys_built_device) {gpu_domain_invalidate_keys();}
+        gizmo_exit_bad_stop_if_requested("domain:light_boxwrap");
     }
-    int light_abort_loc[3] = {extent_outgrown_local, key_grow_failed, (n_wrapped_local > 0) ? 1 : 0};
-    int light_abort_all[3] = {0, 0, 0};
-    MPI_Allreduce(light_abort_loc, light_abort_all, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    const int any_wrapped_global = light_abort_all[2];
-    if(light_abort_all[0] || light_abort_all[1])
+    const int any_wrapped_global = (c3_pack[3] > 0LL) ? 1 : 0;
+#if !(DOMAIN_TIMEBINS == 1)
+    const int zc_incumbent_elig_all_fused = (c3_pack[4] == 0LL && !any_wrapped_global) ? 1 : 0;
+#endif
+    if(c3_pack[1] > 0LL || c3_pack[2] > 0LL)
     {
+        if(fused_keys_built_device) {gpu_domain_invalidate_keys();}
         if(rearrange_changed && zc_maintain_tree_all) {
             let_invalidate_direct_refresh();
             gpu_topology_forget_nominal_lens();
         }
-        if(ThisTask == 0 && light_abort_all[0]) {printf("Domain: the particles have moved outside the bounds the domain was built on, so the Peano keys the lightweight repartition reuses are no longer valid there; forcing a full decomposition. If this fires often, widen the margin domain_findExtent() puts around the particles.\n"); fflush(stdout);}
+        if(ThisTask == 0 && c3_pack[1] > 0LL) {printf("Domain: the particles have moved outside the bounds the domain was built on, so the Peano keys the lightweight repartition reuses are no longer valid there; forcing a full decomposition. If this fires often, widen the margin domain_findExtent() puts around the particles.\n"); fflush(stdout);}
         /* This call re-measures the extent and rebuilds the top tree from it.  Merging and
            splitting is skipped either way: if this call was asked for it, that pass already ran at
            the top of this routine and running it twice in one step would refine twice; if it was
@@ -2540,6 +2585,12 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     /* recompute keys for particles that may have drifted across cell boundaries */
     Key = PersistentKey; /* reuse persistent key storage directly */
     domain_keys_host_read = false;
+    if(fused_keys_built_device)
+    {
+        domain_keys_device_only = true;
+    }
+    else
+    {
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
     if(!gpu_domain_peano_keys(Key, NumPart))
 #else
@@ -2561,6 +2612,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             Key[k] = domain_peano_key(k);
         }
     }
+    }
 
     /* Lightweight repartition keeps the existing global TopNodes untouched: domain_toptree_leaf()
        walks the compact persistent TopNodes directly when topNodes == NULL, avoiding a ~37 MB
@@ -2575,7 +2627,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     g_domain_gpu_light_host_touched = 0;
     g_domain_gpu_light_subcycle_local = 0.0;
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) || defined(DOMAIN_COOLING_WORK_BALANCED)
-    GasWorkRefBin = domain_select_gas_ref_bin();
+    GasWorkRefBin = domain_select_gas_ref_bin_from_global(c3_pack + 5);
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     SubcycleWorkRefBin = GasWorkRefBin;
@@ -2872,28 +2924,40 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             const int n_q_raw = 4 + nsub_fast + ncool_fast;
             std::vector<double> seg_raw;
             int seg_gpu_ok = 0;
-            gpu_leaves_dev_ok = gpu_domain_sumcost_leaves_device(&sp);
-            if(gpu_leaves_dev_ok)
+            /* Defer the device fence in leaves_device so reduce_to_segments chains on the
+             * same execution space stream and completes both passes in a single fence. */
+            gpu_leaves_dev_ok = gpu_domain_sumcost_leaves_device(&sp, /*defer_fence=*/true);
+            try
             {
-                try
+                /* Append 1 sentinel slot (seg_gpu_ok ? 0.0 : 1.0) so seg_gpu_all_ok and seg_raw
+                 * reduce in ONE MPI_Allreduce (C5). */
+                seg_raw.assign((size_t) n_segments_light * (size_t) n_q_raw + 1u, 0.0);
+                if(gpu_leaves_dev_ok)
                 {
-                    seg_raw.resize((size_t) n_segments_light * (size_t) n_q_raw, 0.0);
                     seg_gpu_ok = gpu_domain_sumcost_reduce_to_segments(
                         NTopleaves, n_segments_light,
                         fast_prev_start.data(), fast_prev_end.data(),
                         nsub_fast, ncool_fast, seg_raw.data());
                 }
-                catch(const std::bad_alloc &)
-                {
-                    seg_gpu_ok = 0;
-                }
             }
-            int seg_gpu_all_ok = 0;
-            MPI_Allreduce(&seg_gpu_ok, &seg_gpu_all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            catch(const std::bad_alloc &)
+            {
+                seg_gpu_ok = 0;
+            }
+            if(!seg_gpu_ok)
+            {
+                if(seg_raw.size() != (size_t) n_segments_light * (size_t) n_q_raw + 1u) {
+                    seg_raw.assign((size_t) n_segments_light * (size_t) n_q_raw + 1u, 0.0);
+                } else {
+                    std::fill(seg_raw.begin(), seg_raw.end(), 0.0);
+                }
+                seg_raw.back() = 1.0;
+            }
+            MPI_Allreduce(MPI_IN_PLACE, seg_raw.data(), n_segments_light * n_q_raw + 1,
+                          MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            const int seg_gpu_all_ok = (seg_raw.back() == 0.0) ? 1 : 0;
             if(seg_gpu_all_ok)
             {
-                MPI_Allreduce(MPI_IN_PLACE, seg_raw.data(), n_segments_light * n_q_raw,
-                              MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
                 t_dl_sum = timediff(t_dl_s0, my_second());
                 t_dl_p0 = my_second();
                 const double fast_c1_t0 = (ThisTask == 0) ? t_dl_p0 : 0.0;
@@ -2951,21 +3015,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 const int has_cool_fast = 0;
 #endif
                 const int n_q_fast = 4 + has_sub_fast + has_cool_fast;
-                static int g_consecutive_incumbent_bypass = 0;
                 int fast_cand1_from_incumbent = 0;
-                int zc_incumbent_elig_all = 0;
-#if !(defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS))
-                {
-                    int zc_inc_loc = (UseAllTimeBins == 0 && !preserve_work_history
-                                      && force_tree_global_topology_valid()
-                                      && !any_wrapped_global
-                                      && DomainCallsSincePeanoOrder < MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS
-                                      && g_consecutive_zero_churn_light < kZeroChurnMaxConsec
-                                      && g_consecutive_incumbent_bypass < kZeroChurnMaxConsec
-                                      && (!rearrange_changed || (zc_maintain_tree_all && zc_summary_ok))) ? 1 : 0;
-                    MPI_Allreduce(&zc_inc_loc, &zc_incumbent_elig_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-                }
-#endif
+                const int zc_incumbent_elig_all = zc_incumbent_elig_all_fused;
                 int fast_solve_ok = 1;
                 std::vector<double> fast_seg_tbl, fast_bound, fast_roundoff, fast_prev_bytes;
                 std::vector<int> fast_cand1_owner, per_task_inst;
@@ -3696,10 +3747,41 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     t_dl_split = timediff(t_dl_p0, my_second());
     double t_dl_e0 = my_second();
     int flag_exports_on_device = 0;
+    int precounted_first_pass = 0;
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
     b0_finish_light();
 #endif
-    domain_flagged_export_bytes = domain_flag_exports(/*grnr=*/-1, &flag_exports_on_device);
+    const size_t exchange_overhead = NTask * (24 * sizeof(int) + 16 * sizeof(MPI_Request));
+    const size_t exchange_min_package = sizeof(struct particle_data) + sizeof(struct gas_cell_data) + sizeof(peanokey);
+    {
+        const size_t first_limit = (FreeBytes > exchange_overhead + exchange_min_package)
+                                   ? (FreeBytes - exchange_overhead) : exchange_min_package;
+        const uint64_t p_bytes = (uint64_t)(sizeof(struct particle_data) + sizeof(peanokey));
+        const uint64_t g_bytes = (uint64_t) sizeof(struct gas_cell_data);
+        const uint64_t max_b16 = (first_limit > exchange_min_package) ? (uint64_t)(first_limit - exchange_min_package) : 0ULL;
+        const bool have_leaf_dev = (g_domain_particle_leaf_on_device && g_domain_particle_leaf_n == NumPart);
+        uint64_t fused_bytes = 0;
+        int fused_rc = 0;
+        if(have_leaf_dev)
+        {
+            domain_records_drop();
+            domain_dest_forget();
+            fused_rc = gpu_domain_dest_flag_and_count_togo(
+                DomainTask, NTopleaves, NumPart, ThisTask, NTask, /*grnr=*/-1,
+                p_bytes, g_bytes, max_b16, &fused_bytes, toGo, toGoGas);
+        }
+        if(fused_rc == 1 || fused_rc == 2)
+        {
+            g_domain_dest_on_device = 1;
+            flag_exports_on_device = 1;
+            domain_flagged_export_bytes = fused_bytes;
+            precounted_first_pass = (fused_rc == 1) ? 1 : 0;
+        }
+        else
+        {
+            domain_flagged_export_bytes = domain_flag_exports(/*grnr=*/-1, &flag_exports_on_device);
+        }
+    }
     if(!flag_exports_on_device) {light_host_touched_particles = 1;}
     domain_flagged_bytes_valid = 1;
     g_domain_phase_diag.total_mig_mb += (double) domain_flagged_export_bytes / 1.0e6;
@@ -3715,8 +3797,6 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     int ret; size_t exchange_limit;
     DomainExchangePrefetchInfo exch_info = {0, 0, 0, 0, 0, 0};
     int exchange_gpu_survived = 1, exchange_device_written = 1;
-    const size_t exchange_overhead = NTask * (24 * sizeof(int) + 16 * sizeof(MPI_Request));
-    const size_t exchange_min_package = sizeof(struct particle_data) + sizeof(struct gas_cell_data) + sizeof(peanokey);
     do
     {
         /* arena-capacity guard. FreeBytes is size_t, so the old `FreeBytes - overhead`
@@ -3730,7 +3810,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         } else {
             exchange_limit = FreeBytes - exchange_overhead;
         }
-        ret = domain_countToGo(exchange_limit);
+        int post_cap_checked = 0;
+        ret = domain_countToGo(exchange_limit, precounted_first_pass != 0, &post_cap_checked);
+        precounted_first_pass = 0;
         /* predicted post-exchange occupancy from the toGo/toGet just computed -- guard
          * BEFORE domain_exchange() receives into P[]/CellP[] so an overflow never overruns
          * the arrays (per-rank condition, drained at the all-rank poll). */
@@ -3738,10 +3820,14 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             int n; long long ng_out = 0, ng_in = 0, gas_out = 0, gas_in = 0;
             for(n = 0; n < NTask; n++) {ng_out += toGo[n]; ng_in += toGet[n]; gas_out += toGoGas[n]; gas_in += toGetGas[n];}
             dl_togo_local += ng_out;
-            if((long long)NumPart - ng_out + ng_in > All.MaxPart)    {endrun(90000015);}
-            if((long long)N_gas   - gas_out + gas_in > All.MaxPartGas) {endrun(90000016);}
+            if(!post_cap_checked) {
+                if((long long)NumPart - ng_out + ng_in > All.MaxPart)    {endrun(90000015);}
+                if((long long)N_gas   - gas_out + gas_in > All.MaxPartGas) {endrun(90000016);}
+            }
         }
-        gizmo_exit_bad_stop_if_requested("domain:exchange_capacity");
+        if(!post_cap_checked) {
+            gizmo_exit_bad_stop_if_requested("domain:exchange_capacity");
+        }
         DomainExchangePrefetchInfo pass_info = {0, 0, 0, 0, 0, 0, 0};
         domain_exchange_with_prefetch(&pass_info);
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
@@ -10627,32 +10713,44 @@ void domain_findSplit_load_balanced(int ncpu, int ndomain)
  *  on the local CPU have to be moved off according to the domain
  *  decomposition.
  */
-int domain_countToGo(size_t nlimit)
+int domain_countToGo(size_t nlimit, bool precounted_togo, int *post_capacity_checked_out)
 {
     int n, no, ret, retsum; size_t package;
-
-    for(n = 0; n < NTask; n++)
-    {
-        toGo[n] = 0;
-        toGoGas[n] = 0;
-    }
+    if(post_capacity_checked_out) {*post_capacity_checked_out = 0;}
 
     package = (sizeof(struct particle_data) + sizeof(struct gas_cell_data) + sizeof(peanokey));
     /* cannot pack even one particle into the exchange budget. Soft bad-stop: the
      * packing loop below no-ops (package>=nlimit => 0 iterations, toGo stays zero so the
      * Alltoalls move nothing and stay matched) and the caller's exchange-capacity poll
      * drains it. The caller's arena guard normally catches this first. */
-    if(package >= nlimit) {endrun(90000017);}
+    if(package >= nlimit) {
+        endrun(90000017);
+        precounted_togo = false;
+    }
 
     int parallel_done = 0;
-    if(package < nlimit && domain_flagged_bytes_valid && domain_flagged_export_bytes < (uint64_t)(nlimit - package))
-    {   /* everything flagged fits: count and flag on the device where it holds the destinations (integer counts, exact) */
+    if(precounted_togo && package < nlimit && domain_flagged_bytes_valid
+       && domain_flagged_export_bytes < (uint64_t)(nlimit - package))
+    {
+        /* Pass-1 fused GPU kernel already wrote dest[], Type|=(32|16), toGo[], and toGoGas[]. */
+        parallel_done = 1;
+    }
+    else
+    {
+        for(n = 0; n < NTask; n++)
+        {
+            toGo[n] = 0;
+            toGoGas[n] = 0;
+        }
+        if(package < nlimit && domain_flagged_bytes_valid && domain_flagged_export_bytes < (uint64_t)(nlimit - package))
+        {   /* everything flagged fits: count and flag on the device where it holds the destinations (integer counts, exact) */
 #ifdef SUBFIND
-        const int grnr = GrNr;
+            const int grnr = GrNr;
 #else
-        const int grnr = -1;
+            const int grnr = -1;
 #endif
-        parallel_done = gpu_domain_count_togo(NumPart, ThisTask, NTask, grnr, toGo, toGoGas);
+            parallel_done = gpu_domain_count_togo(NumPart, ThisTask, NTask, grnr, toGo, toGoGas);
+        }
     }
     if(!parallel_done) {domain_ensure_host_particle_leaf();}
 #ifdef _OPENMP
@@ -10756,16 +10854,32 @@ int domain_countToGo(size_t nlimit)
     }
 
     if(package >= nlimit) {ret = 1;} else {ret = 0;}
-    /* Also carry the direct exchange admission and total-fit vote. */
-    int vote[6] = {ret, 0, 0, -INT_MAX, 0, 0};
+    int cap_over = 0;
+    if(post_capacity_checked_out && ret == 0) {
+        long long ng_out = 0, ng_in = 0, gas_out = 0, gas_in = 0;
+        for(int peer = 0; peer < NTask; ++peer) {
+            ng_out += toGo[peer]; ng_in += toGet[peer];
+            gas_out += toGoGas[peer]; gas_in += toGetGas[peer];
+        }
+        if((long long)NumPart - ng_out + ng_in > All.MaxPart)      {cap_over |= 1;}
+        if((long long)N_gas   - gas_out + gas_in > All.MaxPartGas) {cap_over |= 2;}
+    }
+    /* Also carry the direct exchange admission, total-fit vote, and (when retsum==0) stop/capacity check. */
+    int vote[7] = {ret, 0, 0, -INT_MAX, 0, 0, (post_capacity_checked_out && (cap_over != 0 || gizmo_controlled_stop_local_reason() != NULL)) ? 1 : 0};
 #if !defined(CHIMES) && !defined(GALSF_RESOLVEDISM_RECORDS)
     domain_direct_vote_local(vote + 1);
 #endif
-    MPI_Allreduce(MPI_IN_PLACE, vote, 6, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, vote, 7, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     retsum = vote[0];
 #if !defined(CHIMES) && !defined(GALSF_RESOLVEDISM_RECORDS)
     g_domain_direct_vote = domain_direct_voted(vote + 1);
 #endif
+    if(post_capacity_checked_out && retsum == 0) {
+        if(cap_over & 1) {endrun(90000015);}
+        if(cap_over & 2) {endrun(90000016);}
+        if(vote[6] != 0) {gizmo_exit_bad_stop_if_requested("domain:exchange_capacity");}
+        *post_capacity_checked_out = 1;
+    }
 
     if(retsum)
     {

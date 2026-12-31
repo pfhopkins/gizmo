@@ -325,6 +325,7 @@ struct ForceKickModeB {
     unsigned char *drifted = nullptr;
     ModeBHostNode *inline_nodes = nullptr;
     int inline_num_nodes = 0;
+    bool dynamic_inline = false;
 
     void copy_counts(const Kokkos::DefaultExecutionSpace &exec, int (&host)[2]) const
     {
@@ -596,6 +597,7 @@ force_kick_load_claims_atomic(const ForceKickClaims *src, const int *modeb_count
     out.validated    = Kokkos::atomic_load(&src->validated);
     out.drifted      = Kokkos::atomic_load(&src->drifted);
     out.drift_failed = Kokkos::atomic_load(&src->drift_failed);
+    out.modeb_inline = Kokkos::atomic_load(&src->modeb_inline);
     if(modeb_counts_dev) {
         out.modeb_counts[0] = Kokkos::atomic_load(&modeb_counts_dev[0]);
         out.modeb_counts[1] = Kokkos::atomic_load(&modeb_counts_dev[1]);
@@ -648,26 +650,27 @@ hmax_publish_remote_receipt_atomic(const RemoteHmaxReceipt *src, RemoteHmaxRecei
 static ForceKickModeB force_kick_modeb_prepare(int n, bool drift, bool zero_counts = true,
                                                bool allow_inline = false,
                                                const struct gpu_gravity_tree_soa_t *mirror = nullptr,
-                                               int base = 0)
+                                               int base = 0, bool allow_dynamic_inline = false)
 {
     if(!mode_b_host_tree_has_pinned_nodes() || n == 0) {return {};}
     try {
-        if(allow_inline && mirror && n <= kModeBInlineNodeLimit) {
-            int inline_num = 0;
-            ModeBHostNode *const inline_nodes = gpu_force_modeb_inline_nodes_if_ready(*mirror, base, inline_num);
-            if(inline_nodes) {
-                ForceKickModeB out;
-                out.inline_nodes = inline_nodes;
-                out.inline_num_nodes = inline_num;
-                if(drift) {
-                    if(!kick_modeb.reserve((size_t)n, "force_kick_modeb")) {
-                        mode_b_host_tree_invalidate();
-                        return {};
-                    }
-                    out.drifted = kick_modeb.data;
+        int inline_num = 0;
+        ModeBHostNode *const inline_nodes =
+            (allow_inline && mirror && (n <= kModeBInlineNodeLimit || allow_dynamic_inline))
+                ? gpu_force_modeb_inline_nodes_if_ready(*mirror, base, inline_num)
+                : nullptr;
+        if(inline_nodes && n <= kModeBInlineNodeLimit) {
+            ForceKickModeB out;
+            out.inline_nodes = inline_nodes;
+            out.inline_num_nodes = inline_num;
+            if(drift) {
+                if(!kick_modeb.reserve((size_t)n, "force_kick_modeb")) {
+                    mode_b_host_tree_invalidate();
+                    return {};
                 }
-                return out;
+                out.drifted = kick_modeb.data;
             }
+            return out;
         }
         const size_t patch_bytes = (size_t)n * sizeof(ModeBNodeKickPatch);
         const size_t index_bytes = sizeof(int) * ((size_t)n + 2);
@@ -677,6 +680,11 @@ static ForceKickModeB force_kick_modeb_prepare(int n, bool drift, bool zero_coun
             out.counts = reinterpret_cast<int *>(kick_modeb.data + patch_bytes);
             out.full = out.counts + 2;
             if(drift) {out.drifted = kick_modeb.data + patch_bytes + index_bytes;}
+            if(inline_nodes && allow_dynamic_inline) {
+                out.inline_nodes = inline_nodes;
+                out.inline_num_nodes = inline_num;
+                out.dynamic_inline = true;
+            }
             if(zero_counts) {
                 using Counters = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
                 Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(), Counters(out.counts, 2), 0);
@@ -1100,7 +1108,7 @@ static bool force_update_tree_wave65a(const StepActiveDeviceView *previous, bool
         if(receipt) {
             begin_kick_phase();
             publication = force_kick_modeb_prepare(claim_capacity, !certified, /*zero_counts=*/!fused_local,
-                                                   in_mirror, &mirror, base);
+                                                   in_mirror, &mirror, base, /*allow_dynamic_inline=*/fused_local);
         }
         if(fused_local) {
             /* receipt already requires kick_claim_epoch != UINT_MAX. */
@@ -1193,11 +1201,23 @@ static bool force_update_tree_wave65a(const StepActiveDeviceView *previous, bool
                         if(!go) {return;}
                     }
 
+                    /* Decide ModeB inline vs patch/count using the ACTUAL device-known unique count
+                     * nuniq_d (keeping the proven kModeBInlineNodeLimit = 512 PCIe scatter cap while
+                     * avoiding false fallbacks when claim_capacity = 48*nactive > 512). */
+                    ForceKickModeB pub_apply = publication;
+                    if(pub_apply.dynamic_inline) {
+                        if(nuniq_d <= kModeBInlineNodeLimit) {
+                            if(tid == 0) {Kokkos::atomic_store(&claims->modeb_inline, 1);}
+                        } else {
+                            pub_apply.inline_nodes = nullptr;
+                        }
+                    }
+
                     const int apply_n = (nuniq_d > nactive) ? nuniq_d : nactive;
                     Kokkos::parallel_for(Kokkos::TeamThreadRange(team, apply_n), [&](int i) {
                         if(i < nuniq_d) {
                             const int no = list[i], k = no - base;
-                            force_kick_apply_one_mirror(i, no, k, payload[k], mirror, ti, publication,
+                            force_kick_apply_one_mirror(i, no, k, payload[k], mirror, ti, pub_apply,
                                                         k < ntop ? &send[direct[k]] : nullptr);
                         }
                         if(i < nactive) {particles[ids[i]].dp = {};}
@@ -1261,7 +1281,11 @@ static bool force_update_tree_wave65a(const StepActiveDeviceView *previous, bool
             const double modeb_start = my_second();
             kick_diag.fused_local_s += timediff(start, modeb_start);
             if(nuniq > 0) {
-                force_kick_modeb_publish(publication, modeb_counts, false, nullptr, nuniq);
+                ForceKickModeB pub_done = publication;
+                if(pub_done.dynamic_inline && !completed.modeb_inline) {
+                    pub_done.inline_nodes = nullptr;
+                }
+                force_kick_modeb_publish(pub_done, modeb_counts, false, nullptr, nuniq);
             }
             if(grav_host_tree_is_active()) {
                 grav_host_tree_invalidate();

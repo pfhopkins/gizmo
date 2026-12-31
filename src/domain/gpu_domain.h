@@ -14,9 +14,19 @@ constexpr int DOMAIN_MAX_COOLING_BANDS = 5;
 
 /* Generate resident keys, with explicit publication for a host consumer. */
 int gpu_domain_build_keys(int n);
+int gpu_domain_build_keys_and_check_extent(int n, int *outgrown_out);
+void gpu_domain_invalidate_keys(void);
 int gpu_domain_copy_keys(peanokey *key_out, int n);
 int gpu_domain_copy_leaves_to_host(int *pleaf_out, int n);
 int gpu_domain_dest_from_leaves(const int *owners, int nleaves, int n);
+/* Fused 1-fence dest_from_leaves + flag_exports + count_togo. Returns:
+ *  1 = dest, Type|=(32|16), *bytes_out, togo[], togo_gas[] all ready;
+ *  2 = dest, Type|=32, *bytes_out ready (exceeded max_bytes_for_bit16; bit 16 cleared for serial loop);
+ *  0 = declined (fall back to unfused path). */
+int gpu_domain_dest_flag_and_count_togo(const int *owners, int nleaves, int n, int this_task, int ntask,
+                                        int grnr, uint64_t p_bytes, uint64_t g_bytes,
+                                        uint64_t max_bytes_for_bit16, uint64_t *bytes_out,
+                                        int *togo, int *togo_gas);
 
 /* Device-resident costing and fused top-leaf histogramming (OTH-05). */
 struct GpuDomainCostTotals {
@@ -65,7 +75,7 @@ struct GpuDomainSumCostParams {
     const int *last_k_for_bin;
 };
 int gpu_domain_sumcost_fits(int n, int n_topnodes, int n_topleaves, int ntb, int n_sub_bands, int n_cool_bands);
-int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params);
+int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params, bool defer_fence = false);
 int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
                                           const int *seg_start, const int *seg_end,
                                           int n_sub_bands, int n_cool_bands,

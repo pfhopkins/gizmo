@@ -85,6 +85,9 @@ static DdBuf g_pack;    /* staged export records (non-direct sends) */
 static DdBuf g_xkeys;   /* direct exchange: send keys (export order), then received keys */
 static DdBuf g_xdesc;   /* direct exchange: per-round send/recv slice tables and word prefixes */
 static DdBuf g_hist;    /* device leaf histograms (GPU sumCost) */
+static DdBuf g_seg_bounds; /* cached device copy of DomainStartList/DomainEndList (shadow-verified) */
+static std::vector<int> g_seg_bounds_shadow;
+static bool g_hist_fence_pending = false;
 struct GpuDomainHistState {
     bool valid = false;
     int n = 0;
@@ -410,6 +413,36 @@ int gpu_domain_build_keys(int n)
     return 1;
 }
 
+void gpu_domain_invalidate_keys(void)
+{
+    g_keys_n = g_walk_n = -1;
+}
+
+int gpu_domain_build_keys_and_check_extent(int n, int *outgrown_out)
+{
+    g_keys_n = g_walk_n = -1;
+    if(!outgrown_out || !gpu_domain_takes(n)) {return 0;}
+    peanokey *keys = (peanokey *) dd_buf_reserve(g_keys, (size_t) n * sizeof(peanokey), "gpu_domain_keys");
+    if(!keys) {return 0;}
+    const struct particle_data *pp = P;
+    const double c0 = DomainCorner[0], c1 = DomainCorner[1], c2 = DomainCorner[2], len = DomainLen;
+    int any = 0;
+    if(!dd_reduce("gpu_domain_keys_and_extent", n, KOKKOS_LAMBDA(const int i, int &acc) {
+        const double x = pp[i].Pos[0], y = pp[i].Pos[1], z = pp[i].Pos[2];
+        if(position_outside_domain_extent(x, y, z, c0, c1, c2, len)) {
+            acc |= 1;
+            return;
+        }
+        uint64_t c[3];
+        domain_key_integer_coordinates(x, y, z, c0, c1, c2, len, BITS_PER_DIMENSION, c);
+        Morton128 m;
+        keys[i] = gpu_peano_and_morton_key(c[0], c[1], c[2], BITS_PER_DIMENSION, &m);
+    }, Kokkos::BOr<int>(any))) {return 0;}
+    *outgrown_out = any;
+    g_keys_n = any ? -1 : n;
+    return 1;
+}
+
 int gpu_domain_copy_keys(peanokey *key_out, int n)
 {
     return key_out && n > 0 && g_keys_n == n &&
@@ -424,6 +457,8 @@ int gpu_domain_peano_keys(peanokey *key_out, int n)
 void gpu_domain_topnodes_invalidate(void)
 {
     dd_buf_free(g_topwalk);
+    dd_buf_free(g_seg_bounds);
+    g_seg_bounds_shadow.clear();
     g_topwalk_valid = 0;
     g_topwalk_ntop  = 0;
     g_walk_n = -1;
@@ -991,9 +1026,10 @@ int gpu_domain_sumcost_fits(int n, int n_topnodes, int n_topleaves, int ntb, int
     return 1;
 }
 
-int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params)
+int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params, bool defer_fence)
 {
     g_hist_state.valid = false;
+    g_hist_fence_pending = false;
     if(!params || params->n <= 0 || params->n_topnodes <= 0 || params->n_topleaves <= 0) {return 0;}
     const int n = params->n;
     const int ntl = params->n_topleaves;
@@ -1469,12 +1505,20 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
 #endif
             });
 #endif
-        ex.fence("gpu_domain_sumcost_leaves_device");
+        if(defer_fence) {
+            if(gizmo_gpu_check_launch_error("gpu_domain_sumcost_leaves_device", n) != 0) {
+                dd_recover();
+                return 0;
+            }
+            g_hist_fence_pending = true;
+        } else {
+            ex.fence("gpu_domain_sumcost_leaves_device");
+        }
     } catch(...) {
         dd_recover();
         return 0;
     }
-    if(gizmo_gpu_check_last_error("gpu_domain_sumcost_leaves_device", n) != 0) {return 0;}
+    if(!defer_fence && gizmo_gpu_check_last_error("gpu_domain_sumcost_leaves_device", n) != 0) {return 0;}
     (void) d_flt;
     g_walk_n = n;
     g_hist_state.valid = true;
@@ -1515,31 +1559,53 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
                                           int n_sub_bands, int n_cool_bands,
                                           double *seg_out)
 {
-    if(!g_hist_state.valid || !g_hist.p || n_topleaves <= 0 || n_segments <= 0 || !seg_start || !seg_end || !seg_out) {return 0;}
+    auto drain_pending_hist = [&]() {
+        if(g_hist_fence_pending) {
+            g_hist_fence_pending = false;
+            try {Kokkos::DefaultExecutionSpace().fence("gpu_domain_sumcost_leaves_drain");}
+            catch(...) {dd_recover();}
+        }
+    };
+    if(!g_hist_state.valid || !g_hist.p || n_topleaves <= 0 || n_segments <= 0 || !seg_start || !seg_end || !seg_out) {drain_pending_hist(); return 0;}
     if(g_hist_state.ntl != n_topleaves || g_hist_state.nsub != n_sub_bands ||
-       g_hist_state.ncool != n_cool_bands || g_hist_state.ntb != 0) {return 0;}
+       g_hist_state.ncool != n_cool_bands || g_hist_state.ntb != 0) {drain_pending_hist(); return 0;}
     constexpr int MAX_SEG_Q = 4 + DOMAIN_MAX_SUBCYCLE_BANDS + DOMAIN_MAX_COOLING_BANDS;
     const int n_q = 4 + n_sub_bands + n_cool_bands;
-    if(n_q > MAX_SEG_Q) {return 0;}
+    if(n_q > MAX_SEG_Q) {drain_pending_hist(); return 0;}
     for(int s = 0; s < n_segments; s++) {
-        if(seg_start[s] < 0 || seg_end[s] < seg_start[s] || seg_end[s] >= n_topleaves) {return 0;}
+        if(seg_start[s] < 0 || seg_end[s] < seg_start[s] || seg_end[s] >= n_topleaves) {drain_pending_hist(); return 0;}
     }
 
-    const size_t bounds_bytes = 2 * (size_t) n_segments * sizeof(int);
-    const size_t out_off = (bounds_bytes + 15ULL) & ~15ULL;
+    const size_t bounds_elems = 2 * (size_t) n_segments;
+    const size_t bounds_bytes = bounds_elems * sizeof(int);
     const size_t out_elems = (size_t) n_segments * (size_t) n_q;
     const size_t out_bytes = out_elems * sizeof(double);
-    const size_t total_bytes = out_off + out_bytes;
-    char *d_raw = static_cast<char *>(dd_buf_reserve(g_small, total_bytes, "gpu_domain_small"));
-    if(!d_raw) {return 0;}
-    int *d_bounds = reinterpret_cast<int *>(d_raw);
-    double *d_seg_out = reinterpret_cast<double *>(d_raw + out_off);
+    double *d_seg_out = static_cast<double *>(dd_buf_reserve(g_small, out_bytes, "gpu_domain_small"));
+    if(!d_seg_out) {drain_pending_hist(); return 0;}
 
-    std::vector<int> h_bounds;
-    try {h_bounds.resize(2 * (size_t) n_segments);} catch(const std::bad_alloc &) {return 0;}
-    memcpy(h_bounds.data(),              seg_start, (size_t) n_segments * sizeof(int));
-    memcpy(h_bounds.data() + n_segments, seg_end,   (size_t) n_segments * sizeof(int));
-    if(!gizmo_gpu_copy_to_device_staged(d_bounds, h_bounds.data(), bounds_bytes)) {return 0;}
+    /* Host-shadow verified device cache for DomainStartList/DomainEndList: O(n_segments) memcmp
+     * avoids per-call H2D copy and staging fence on every zero-churn / unchanged-segment call. */
+    const bool shadow_hit = (g_seg_bounds.p != nullptr && g_seg_bounds.cap >= bounds_bytes
+                             && g_seg_bounds_shadow.size() == bounds_elems
+                             && memcmp(g_seg_bounds_shadow.data(), seg_start, (size_t) n_segments * sizeof(int)) == 0
+                             && memcmp(g_seg_bounds_shadow.data() + n_segments, seg_end, (size_t) n_segments * sizeof(int)) == 0);
+    int *d_bounds = nullptr;
+    if(shadow_hit) {
+        d_bounds = static_cast<int *>(g_seg_bounds.p);
+    } else {
+        d_bounds = static_cast<int *>(dd_buf_reserve(g_seg_bounds, bounds_bytes, "gpu_domain_seg_bounds"));
+        if(!d_bounds) {g_seg_bounds_shadow.clear(); drain_pending_hist(); return 0;}
+        try {g_seg_bounds_shadow.resize(bounds_elems);}
+        catch(const std::bad_alloc &) {g_seg_bounds_shadow.clear(); drain_pending_hist(); return 0;}
+        memcpy(g_seg_bounds_shadow.data(),              seg_start, (size_t) n_segments * sizeof(int));
+        memcpy(g_seg_bounds_shadow.data() + n_segments, seg_end,   (size_t) n_segments * sizeof(int));
+        if(!gizmo_gpu_copy_to_device_staged(d_bounds, g_seg_bounds_shadow.data(), bounds_bytes)) {
+            g_seg_bounds_shadow.clear();
+            drain_pending_hist();
+            return 0;
+        }
+        g_hist_fence_pending = false;
+    }
 
     const char *d_hist_raw = static_cast<const char *>(g_hist.p);
     const double *d_dbl = reinterpret_cast<const double *>(d_hist_raw);
@@ -1627,7 +1693,9 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
             pin_seg_copied = true;
         }
         ex.fence("gpu_domain_reduce_leaves_to_segments");
+        g_hist_fence_pending = false;
     } catch(...) {
+        g_hist_fence_pending = false;
         dd_recover();
         return 0;
     }
@@ -1645,6 +1713,11 @@ int gpu_domain_sumcost_leaves_copy_d2h(const struct GpuDomainSumCostParams *para
                                        int *local_count_out, int *local_count_gas_out,
                                        float *bin_grav_out, float *bin_hydro_out)
 {
+    if(g_hist_fence_pending) {
+        g_hist_fence_pending = false;
+        try {Kokkos::DefaultExecutionSpace().fence("gpu_domain_sumcost_leaves_copy_drain");}
+        catch(...) {dd_recover(); return 0;}
+    }
     if(!g_hist_state.valid || !g_hist.p || !params) {return 0;}
     if(!local_work_out || !local_work_gas_out || !local_count_out || !local_count_gas_out) {return 0;}
     const int ntl = params->n_topleaves;
@@ -1929,6 +2002,100 @@ int gpu_domain_count_togo(int n, int this_task, int ntask, int grnr, int *togo, 
     if(!gizmo_gpu_copy_from_device_staged(h.data(), cnt, 2 * (size_t) ntask * sizeof(int))) {return 0;}
     for(int t = 0; t < ntask; t++) {togo[t] = h[(size_t) t]; togo_gas[t] = h[(size_t) ntask + t];}
     return 1;
+}
+
+int gpu_domain_dest_flag_and_count_togo(const int *owners, int nleaves, int n, int this_task, int ntask,
+                                        int grnr, uint64_t p_bytes, uint64_t g_bytes,
+                                        uint64_t max_bytes_for_bit16, uint64_t *bytes_out,
+                                        int *togo, int *togo_gas)
+{
+    gpu_domain_dest_invalidate();
+    if(!owners || !bytes_out || !togo || !togo_gas || nleaves <= 0 || ntask <= 0 || ntask > INT_MAX / 2
+       || g_walk_n != n || !gpu_domain_takes(n)) {return 0;}
+    const size_t cnt_bytes    = 2 * (size_t) ntask * sizeof(int);
+    const size_t owners_off   = (cnt_bytes + 255ULL) & ~255ULL;
+    const size_t owners_bytes = (size_t) nleaves * sizeof(int);
+    const size_t small_bytes  = owners_off + owners_bytes;
+    const size_t dest_bytes   = (size_t) n * sizeof(int);
+    const size_t ranks        = (size_t) std::max(1, GizmoRanksPerGpu);
+    const size_t growth = (g_small.cap < small_bytes ? std::max((size_t) 64 << 10, dd_cache_rounded_bytes(small_bytes)) : 0)
+                        + (g_dest.cap < dest_bytes ? std::max((size_t) 64 << 10, dd_cache_rounded_bytes(dest_bytes)) : 0);
+    if(std::max((size_t) 64 << 10, dd_cache_rounded_bytes(small_bytes)) > (16ULL << 20) / ranks ||
+       (growth && !gizmo_gpu_let_hbm_fits(growth))) {return 0;}
+    char *small_raw = static_cast<char *>(dd_buf_reserve(g_small, small_bytes, "gpu_domain_small"));
+    int  *dest      = static_cast<int *>(dd_buf_reserve(g_dest, dest_bytes, "gpu_domain_dest"));
+    if(!small_raw || !dest) {return 0;}
+    int *cnt      = reinterpret_cast<int *>(small_raw);
+    int *d_owners = reinterpret_cast<int *>(small_raw + owners_off);
+    if(!gizmo_gpu_copy_to_device_staged(d_owners, owners, owners_bytes)) {return 0;}
+    char *pin_cnt = dd_pin_small_reserve(cnt_bytes);
+    const auto *leaf = static_cast<const int *>(g_bulk.p);
+    struct particle_data *pp = P;
+    const DdExec exec;
+    bool pin_copied = false;
+    try {
+        Kokkos::parallel_for("gpu_domain_togo_zero", Kokkos::RangePolicy<DdExec>(exec, 0, 2 * ntask),
+            KOKKOS_LAMBDA(const int t) {cnt[t] = 0;});
+        Kokkos::parallel_for("gpu_domain_dest_flag_count_togo", Kokkos::RangePolicy<DdExec>(exec, 0, n),
+            KOKKOS_LAMBDA(const int k) {
+                const int l = leaf[k];
+                const int d = (l >= 0 && l < nleaves) ? d_owners[l] : -1;
+                dest[k] = d;
+#ifdef SUBFIND
+                if(grnr >= 0 && pp[k].GrNr != grnr) {return;}
+#endif
+                if(d >= 0 && d != this_task) {
+                    pp[k].Type |= (32 | 16);
+                    Kokkos::atomic_add(&cnt[d], 1);
+                    if((pp[k].Type & 15) == 0) {Kokkos::atomic_add(&cnt[ntask + d], 1);}
+                }
+            });
+        if(pin_cnt) {
+            using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+            Kokkos::deep_copy(exec,
+                Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(reinterpret_cast<int *>(pin_cnt), 2 * (size_t) ntask),
+                Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(cnt, 2 * (size_t) ntask));
+            pin_copied = true;
+        }
+        exec.fence("gpu_domain_dest_flag_count_togo");
+    } catch(...) {
+        dd_recover();
+        return 0;
+    }
+    if(gizmo_gpu_check_last_error("gpu_domain_dest_flag_count_togo", n) != 0) {return 0;}
+    (void) grnr;
+    g_dest_n = n;
+    const int *h_cnt = nullptr;
+    std::vector<int> h_fallback;
+    if(pin_copied) {
+        h_cnt = reinterpret_cast<const int *>(pin_cnt);
+    } else {
+        try {h_fallback.resize(2 * (size_t) ntask);} catch(const std::bad_alloc &) {return 0;}
+        if(!gizmo_gpu_copy_from_device_staged(h_fallback.data(), cnt, cnt_bytes)) {return 0;}
+        h_cnt = h_fallback.data();
+    }
+    uint64_t total_p = 0, total_g = 0;
+    for(int t = 0; t < ntask; t++) {
+        togo[t]     = h_cnt[t];
+        togo_gas[t] = h_cnt[ntask + t];
+        total_p += (uint64_t) togo[t];
+        total_g += (uint64_t) togo_gas[t];
+    }
+    const uint64_t flagged_bytes = total_p * p_bytes + total_g * g_bytes;
+    *bytes_out = flagged_bytes;
+    if(flagged_bytes < max_bytes_for_bit16) {
+        return 1;
+    }
+    /* Exceeded single-pass arena budget: clear bit 16 on every particle we flagged so domain_countToGo's
+     * serial budget loop chooses the exact subset that fits without overrun. */
+    if(!dd_for("gpu_domain_clear_bit16", Kokkos::RangePolicy<DdExec>(exec, 0, n), KOKKOS_LAMBDA(const int k) {
+#ifdef SUBFIND
+        if(grnr >= 0 && pp[k].GrNr != grnr) {return;}
+#endif
+        if(pp[k].Type & 16) {pp[k].Type &= ~16;}
+    }, n)) {return 0;}
+    for(int t = 0; t < ntask; t++) {togo[t] = 0; togo_gas[t] = 0;}
+    return 2;
 }
 
 /* Persistent page-locked host send staging, outside the mymalloc LIFO arena. */
@@ -3973,7 +4140,7 @@ static void dd_release_pinned_host_buffers(void)
 void gpu_domain_retire_light(void)
 {
     const size_t retain_limit = GPU_DOMAIN_SCRATCH_RETAIN_CAP;
-    DdBuf *buffers[] = {&g_bulk, &g_small, &g_pack, &g_dest, &g_keys, &g_xkeys, &g_xdesc, &g_topwalk, &g_hist};
+    DdBuf *buffers[] = {&g_bulk, &g_small, &g_pack, &g_dest, &g_keys, &g_xkeys, &g_xdesc, &g_topwalk, &g_hist, &g_seg_bounds};
     constexpr int nbuf = (int) (sizeof(buffers) / sizeof(buffers[0]));
     bool release[nbuf] = {};
     size_t retained = 0;
@@ -3996,11 +4163,13 @@ void gpu_domain_retire_light(void)
     }
     bool need_fence = false;
     for(bool selected : release) {need_fence = need_fence || selected;}
-    if(need_fence) {
+    if(need_fence || g_hist_fence_pending) {
         Kokkos::fence("gpu_domain_retire_light");
+        g_hist_fence_pending = false;
         for(int i = 0; i < nbuf; i++) {if(release[i]) {dd_buf_free_unfenced(*buffers[i]);}}
         if(!g_topwalk.p) {g_topwalk_valid = 0; g_topwalk_ntop = 0;}
         if(!g_hist.p) {g_hist_state.valid = false;}
+        if(!g_seg_bounds.p) {g_seg_bounds_shadow.clear();}
     }
     g_hist_state.valid = false;
     if(g_pin_send_part_cap + g_pin_send_gas_cap > g_pin_send_retain_cap) {
@@ -4023,17 +4192,19 @@ void gpu_domain_retire_full(void)
 extern "C" int gpu_domain_trim_if_idle(void)
 {
     if(!g_domain_scratch_idle) {return 0;}
-    const bool have_dev = g_bulk.p || g_dest.p || g_small.p || g_pack.p || g_keys.p || g_xkeys.p || g_xdesc.p || g_topwalk.p || g_hist.p;
+    const bool have_dev = g_bulk.p || g_dest.p || g_small.p || g_pack.p || g_keys.p || g_xkeys.p || g_xdesc.p || g_topwalk.p || g_hist.p || g_seg_bounds.p;
     const bool have_pin = g_pin_send_part || g_pin_send_gas || g_xdesc_pin
                        || g_pin_small_d2h
                        || g_pin_wakeup_extract || g_pin_home_wakeups || !g_host_home_wakeups.empty();
-    if(!have_dev && !have_pin) {return 0;}
-    if(have_dev) {
+    if(!have_dev && !have_pin && !g_hist_fence_pending) {return 0;}
+    if(have_dev || g_hist_fence_pending) {
         try {Kokkos::fence("gpu_domain_trim_if_idle");}
         catch(...) {return 0;}
-        for(DdBuf *buf : {&g_bulk, &g_dest, &g_small, &g_pack, &g_keys, &g_xkeys, &g_xdesc, &g_topwalk, &g_hist}) {
+        g_hist_fence_pending = false;
+        for(DdBuf *buf : {&g_bulk, &g_dest, &g_small, &g_pack, &g_keys, &g_xkeys, &g_xdesc, &g_topwalk, &g_hist, &g_seg_bounds}) {
             dd_buf_free_unfenced(*buf);
         }
+        g_seg_bounds_shadow.clear();
         g_topwalk_valid = 0;
         g_topwalk_ntop = 0;
         g_hist_state.valid = false;
@@ -4046,8 +4217,8 @@ extern "C" int gpu_domain_trim_if_idle(void)
 
 void gpu_domain_release(void)
 {
-    const bool have_scratch = g_bulk.p || g_keys.p || g_dest.p || g_small.p || g_pack.p || g_xkeys.p || g_xdesc.p || g_topwalk.p || g_hist.p;
-    if(have_scratch) {Kokkos::fence("gpu_domain_release");}
+    const bool have_scratch = g_bulk.p || g_keys.p || g_dest.p || g_small.p || g_pack.p || g_xkeys.p || g_xdesc.p || g_topwalk.p || g_hist.p || g_seg_bounds.p || g_hist_fence_pending;
+    if(have_scratch) {Kokkos::fence("gpu_domain_release"); g_hist_fence_pending = false;}
     dd_buf_free_unfenced(g_bulk);
     dd_buf_free_unfenced(g_keys);
     dd_buf_free_unfenced(g_dest);
@@ -4057,6 +4228,8 @@ void gpu_domain_release(void)
     dd_buf_free_unfenced(g_xdesc);
     dd_buf_free_unfenced(g_topwalk);
     dd_buf_free_unfenced(g_hist);
+    dd_buf_free_unfenced(g_seg_bounds);
+    g_seg_bounds_shadow.clear();
     g_topwalk_valid = 0;
     g_topwalk_ntop = 0;
     g_hist_state.valid = false;
