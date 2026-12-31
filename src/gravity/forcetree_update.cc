@@ -1039,6 +1039,7 @@ void gravity_note_inserted_motion_bound(int i)
         gpu_top_bounds_drain_async();
         struct gpu_gravity_tree_soa_t *tree = gpu_gravity_tree_soa();
         if(tree && tree->vmax && tree->father && tree->bitflags) {
+            gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
             pending_topnodes_ensure();
             const MyGravFloat v = (MyGravFloat) particle_motion_speed_bound(i, P, CellP);
             const int base = All.TreeNodeIndexBase;
@@ -1106,6 +1107,7 @@ void gravity_note_retyped(int i)
 #endif
     if(gpu_gravity_tree_mirror_canonical()) {
         gpu_top_bounds_drain_async();
+        gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
         auto &tree = *gpu_gravity_tree_soa();
         const int base = All.TreeNodeIndexBase;
         bool top_leaf_listed = false;
@@ -1155,7 +1157,10 @@ void gravity_note_set_positions(const int *idx, int n)
 {
     if(n <= 0 || !idx || !force_tree_is_allocated() || !Father || !Nodes) {return;}
     const bool mirror = gpu_gravity_tree_mirror_canonical();
-    if(mirror) {gpu_top_bounds_drain_async();}
+    if(mirror) {
+        gpu_top_bounds_drain_async();
+        gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
+    }
     if(!mirror && !gpu_gravity_tree_ensure_host_aos("gravity_note_set_positions")) {return;}
     auto *tree = mirror ? gpu_gravity_tree_soa() : nullptr;
     const int base = All.TreeNodeIndexBase;

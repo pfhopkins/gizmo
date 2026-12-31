@@ -2889,6 +2889,7 @@ void force_tree_note_type_presence(int particle)
         const int has_mirror = (soa && soa->bitflags && k_soa >= 0);
         if(mirror_only && !has_mirror) {TypePresenceMaskTrusted = 0; return;}
         if(!mirror_only && !(Nodes[no].u.d.bitflags & bit)) {Nodes[no].u.d.bitflags |= bit;}
+        if(has_mirror) {gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);}
         if(has_mirror && !(soa->bitflags[k_soa] & bit)) {soa->bitflags[k_soa] |= bit;}
         mode_b_host_tree_sync_node(no);
         no = mirror_only ? soa->father[k_soa] : Nodes[no].u.d.father;
@@ -3670,6 +3671,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
     struct NODE *nop = 0;
     const int foreign_lazy = let_foreign_aos_is_lazy();
     const struct gpu_gravity_tree_soa_t *const foreign_soa = foreign_lazy ? gpu_gravity_tree_soa() : NULL;
+    if(foreign_soa) {gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_FOREIGN);}
     int no, nexp, task, treeBase = All.TreeNodeIndexBase, treeSlots = All.TreeParticleSlots;
     long bunchSize = All.BunchSize; int maxNodes = MaxNodes; int maxForeignNodes = MaxForeignNodes; integertime ti_Current = All.Ti_Current;    /* maxForeignNodes shifts pseudo-particle range above the foreign-node range */
     const DriftKickTableView drift_tables = drift_kick_table_view_host();

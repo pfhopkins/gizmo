@@ -2404,6 +2404,7 @@ extern "C" int gpu_set_soa_nextnode(int abs_idx, int new_nextnode)
     if(!soa || !soa->nextnode) {return 1;}
     const int k = gpu_gravity_tree_mirror_slot(abs_idx);
     if(k < 0) {return 1;}
+    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
     soa->nextnode[k] = new_nextnode;
     if(k >= MaxNodes) {gpu_tree_note_foreign_mutation();}
     else {gpu_tree_note_local_static_mutation();}
@@ -2421,6 +2422,7 @@ extern "C" int gpu_set_soa_sibling(int abs_idx, int new_sibling)
     if(!soa || !soa->sibling) {return 1;}
     const int k = gpu_gravity_tree_mirror_slot(abs_idx);
     if(k < 0) {return 1;}
+    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
     soa->sibling[k] = new_sibling;
     if(k >= MaxNodes) {gpu_tree_note_foreign_mutation();}
     else {gpu_tree_note_local_static_mutation();}
@@ -2436,6 +2438,7 @@ extern "C" int gpu_set_soa_bitflags(int abs_idx, unsigned int new_bitflags)
     if(!soa || !soa->bitflags) {return 1;}
     const int k = gpu_gravity_tree_mirror_slot(abs_idx);
     if(k < 0) {return 1;}
+    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
     soa->bitflags[k] = new_bitflags;
     if(k >= MaxNodes) {gpu_tree_note_foreign_mutation();}
     return 0;
@@ -2448,6 +2451,7 @@ extern "C" int gpu_set_soa_foreign_leaf_tag(int abs_idx, int new_tag)
     if(!soa || !soa->foreign_leaf_tag) {return 1;}
     const int fs = abs_idx - (All.TreeNodeIndexBase + MaxNodes);
     if(fs < 0 || fs >= soa->foreign_leaf_cap) {return 1;}
+    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_FOREIGN);
     soa->foreign_leaf_tag[fs] = new_tag;
     gpu_tree_note_foreign_mutation();
     return 0;

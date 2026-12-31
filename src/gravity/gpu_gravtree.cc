@@ -6263,7 +6263,7 @@ struct GravS3State {
     int            active_assigned;
     int            active_walk_mode;
     int            active_warm_predicted;
-    int            active_did_prefetch;
+    unsigned int   active_prefetched_mask;
     int            active_forced_lp;
     int            active_forced_lp_npart;
     int            active_dev_sliced;
@@ -6311,10 +6311,6 @@ struct GravS3State {
 
     /* Helper peer IPC handle cache indexed by donor_node_rank */
     GravS3PeerCacheEntry peer_cache[GRAV_S3_MAX_NODE_RANKS];
-
-    /* Last treebuild generation + slab base for which donor bulk-prefetched SharedSpace tree slabs */
-    long        last_prefetched_tree_gen;
-    const void *last_prefetched_walk_slab;
 
     /* Window telemetry */
     unsigned long long win_leased_calls;
@@ -6913,7 +6909,7 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
         int n_loc_o = 0, n_for_o = 0;
         grav_s3_compute_live_node_counts(offer_desc, MaxNodes, &n_loc_o, &n_for_o);
         const long cur_tgen_o = force_treebuild_generation();
-        will_prefetch = (s3_pf_mask_pred != 0u);
+        will_prefetch = ((s3_pf_mask_pred & (GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_FOREIGN)) != 0u);
         cm_pred = grav_s3_tree_cache_match(offer_desc, MaxNodes, n_loc_o, n_for_o,
                                            All.TreeParticleSlots, off_walk_o, off_foreign_o, off_nextnode_o);
         const int topleaf_hi_o = gpu_tree_topleaf_patch_hi_for_gen(cur_tgen_o);
@@ -6932,7 +6928,6 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
      * uncalibrated copy surcharge (without corrupting measured EWMA state) so recovery from
      * transient contention/faults naturally re-calibrates copy_work_per_byte. */
     const bool explore_probe = (can_donor != 0 && g_s3.consec_cost_declines >= 64);
-    if(explore_probe) {g_s3.consec_cost_declines = 0;}
     double est_prep_work = explore_probe ? 0.0 : g_s3.prep_work;
     if(!explore_probe && est_copy_bytes > 0 && g_s3.copy_work_per_byte > 0.0) {
         /* Separate once-per-treebuild SharedSpace XNACK prefetch cost from pure HBM D2D copy rate. */
@@ -7050,6 +7045,7 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
         g_s3.win_declined_offers += can_donor;
         return;
     }
+    if(explore_probe && is_donor[my_nr]) {g_s3.consec_cost_declines = 0;}
 
     std::sort(donors, donors + n_donors, [&](int a, int b) {
         return (offers[a].est_work != offers[b].est_work) ? (offers[a].est_work > offers[b].est_work) : (a < b);
@@ -7493,7 +7489,7 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
 
     bool prep_ok = false;
     GravS3CacheMatch cm{false, false, false};
-    int did_prefetch = 0;
+    unsigned int prefetched_mask = 0u;
     size_t copied_bytes = 0;
     double alloc_dt = 0.0;
     double prefetch_dt = 0.0;
@@ -7570,10 +7566,8 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
                         gpu_gravity_tree_note_slabs_device_migrated(migrated_bits);
                     }
                     prefetch_dt = timediff(t_pf0, my_second());
-                    did_prefetch = 1;
+                    prefetched_mask = migrated_bits;
                 }
-                g_s3.last_prefetched_tree_gen  = cur_tree_gen;
-                g_s3.last_prefetched_walk_slab = desc.walk_slab;
             }
             const double t_copy0 = my_second();
             copy_t0_recorded = t_copy0;
@@ -7767,7 +7761,7 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
         };
     }
     g_s3.active_copied_bytes = copied_bytes;
-    g_s3.active_did_prefetch = did_prefetch;
+    g_s3.active_prefetched_mask = prefetched_mask;
     g_s3.active_dev_sliced = dev_sliced_ok ? 1 : 0;
     g_s3.active_alloc_s = alloc_dt;
     g_s3.active_prefetch_s = prefetch_dt;
@@ -8005,8 +7999,14 @@ static void gpu_gravtree_s3_donor_collect(const gpu_grav_walk_ctx_t &ctx, const 
             const double rate = g_s3.active_kept_work / kept_s;
             const double prep_work = rate * g_s3.active_prep_s;
             const double result_work = rate * timediff(t_commit0, my_second());
+            const bool copy_is_pure = (!g_s3.active_forced_lp || g_s3.active_dev_sliced);
+            /* Self-healing unprefetched XNACK fault detector: if a pure D2D slab copy without
+             * WALK prefetch ran at <5 GB/s for >15 ms, an untracked host access migrated
+             * SharedSpace pages back to host DRAM. Re-arm bulk prefetch immediately and do not
+             * poison EWMA estimators; prefetched copies always update EWMA honestly. */
             const bool unprefetched_xnack_spike =
-                (!g_s3.active_did_prefetch && g_s3.active_copy_s > 0.015
+                (copy_is_pure && (g_s3.active_prefetched_mask & GIZMO_TREE_S3_PF_WALK) == 0u
+                 && g_s3.active_copy_s > 0.015
                  && g_s3.active_copied_bytes > 0
                  && ((double) g_s3.active_copied_bytes / g_s3.active_copy_s) < 5.0e9);
             if(unprefetched_xnack_spike) {
@@ -8019,12 +8019,12 @@ static void gpu_gravtree_s3_donor_collect(const gpu_grav_walk_ctx_t &ctx, const 
                 g_s3.prep_work = (g_s3.prep_work > 0.0) ? (0.75 * g_s3.prep_work + 0.25 * prep_work) : prep_work;
             }
             g_s3.result_work = (g_s3.result_work > 0.0) ? (0.75 * g_s3.result_work + 0.25 * result_work) : result_work;
-            if(g_s3.active_did_prefetch && g_s3.active_prefetch_s > 0.0) {
+            if((g_s3.active_prefetched_mask & (GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_FOREIGN)) != 0u
+               && g_s3.active_prefetch_s > 0.0) {
                 const double pf_w = rate * g_s3.active_prefetch_s;
                 g_s3.prefetch_work = (g_s3.prefetch_work > 0.0)
                     ? (0.75 * g_s3.prefetch_work + 0.25 * pf_w) : pf_w;
             }
-            const bool copy_is_pure = (!g_s3.active_forced_lp || g_s3.active_dev_sliced);
             if(copy_is_pure && !unprefetched_xnack_spike && g_s3.active_copied_bytes > 0 && g_s3.active_copy_s > 0.0) {
                 const double wpb = (rate * g_s3.active_copy_s) / (double) g_s3.active_copied_bytes;
                 const double non_fixed = g_s3.active_copy_s + g_s3.active_prefetch_s;
@@ -8037,7 +8037,7 @@ static void gpu_gravtree_s3_donor_collect(const gpu_grav_walk_ctx_t &ctx, const 
                         ? (0.75 * g_s3.prep_fixed_work + 0.25 * fixed_w) : fixed_w;
                 }
             }
-            if(g_s3.active_forced_lp && g_s3.active_forced_lp_npart > 0 && g_s3.active_forced_lp_t0 > 0.0) {
+            if(!unprefetched_xnack_spike && g_s3.active_forced_lp && g_s3.active_forced_lp_npart > 0 && g_s3.active_forced_lp_t0 > 0.0) {
                 /* Measure full incremental forced eager source + leaf-pack cost separately from slab D2D copy.
                  * When dev_sliced fenced before t_copy0, active_copy_t0 already marks eager-prep completion. */
                 double flp_s = 0.0;

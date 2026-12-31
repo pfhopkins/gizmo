@@ -719,6 +719,8 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     const int n_loc  = live_split ? local_live : n_old;
     const int n_fgn0 = live_split ? MaxNodes : n_old;
 
+    /* Save host-touch residency bits before alloc_arrays_ so any rollback restores them. */
+    const unsigned int old_s3_touched = g_s3_slabs_host_touched.load(std::memory_order_relaxed);
     /* Hand alloc_arrays_ a BLANK set and NULL slabs to fill so any rollback only frees
      * slabs newly allocated by this call, leaving old_soa and old slabs completely intact. */
     {
@@ -757,6 +759,7 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
         if(build_adopted) {soa_build_slab_ = NULL;}
         free_arrays_(/*invalidate_stamps=*/false);
         soa_build_bytes_ = old_build_bytes;
+        g_s3_slabs_host_touched.fetch_or(old_s3_touched, std::memory_order_relaxed);
     };
     if(!alloc_ok)
     {
@@ -1171,9 +1174,7 @@ extern "C" unsigned int gpu_gravity_tree_slabs_need_s3_prefetch(void)
 {
 #if GPU_TREE_STORAGE_PLACEMENT == GRAV_TREE_PLACEMENT_DEVICE
     if(!gpu_gravity_tree_host_aos_stale()) {return GIZMO_TREE_S3_PF_ALL;}
-    unsigned int mask = g_s3_slabs_host_touched.load(std::memory_order_relaxed) & GIZMO_TREE_S3_PF_ALL;
-    if(gpu_tree_storage_on_device() == 0) {mask |= GIZMO_TREE_S3_PF_NEXTNODE;}
-    return mask;
+    return g_s3_slabs_host_touched.load(std::memory_order_relaxed) & GIZMO_TREE_S3_PF_ALL;
 #else
     return GIZMO_TREE_S3_PF_ALL;
 #endif
@@ -1422,6 +1423,9 @@ extern "C" void gpu_gravity_tree_alias_nextnode(int *Nextnode_host, int n)
     /* Alias soa->nextnode_aux to the SharedSpace Nextnode[] owned
      * by force_treeallocate.  No separate buffer, no per-walk memcpy.  Called
      * once per (allocate / free) cycle from forcetree.cc. */
+    if(Nextnode_host != NULL && Nextnode_host != soa_.nextnode_aux) {
+        gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_NEXTNODE);
+    }
     soa_.nextnode_aux      = Nextnode_host;
     soa_.nextnode_aux_size = n;
 }

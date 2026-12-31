@@ -20,6 +20,8 @@
 #include <Kokkos_Core.hpp>
 #if defined(KOKKOS_ENABLE_HIP)
 #include <hip/hip_runtime.h>   /* hipMemPrefetchAsync, for the release path below */
+#elif defined(KOKKOS_ENABLE_CUDA)
+#include <cuda_runtime.h>      /* cudaMemPrefetchAsync, for discrete CUDA S3 prefetch */
 #endif
 #include <exception>
 #include <new>
@@ -593,40 +595,42 @@ extern "C" unsigned int gizmo_gpu_prefetch_shared_to_device_mask(int n, void *co
             }
         }
     }
-#elif defined(KOKKOS_ENABLE_CUDA)
-    int dev = 0;
-    const cudaStream_t stream = Kokkos::DefaultExecutionSpace().cuda_stream();
-    cudaError_t refusal = cudaGetDevice(&dev);
-    int attempted = 0;
-    if(refusal != cudaSuccess) {(void) cudaGetLastError();}
-    else {
-        for(int i = 0; i < n; i++) {
-            if(!ptrs[i] || bytes[i] == 0) {continue;}
-            if(!shared_tracked_covers(ptrs[i], bytes[i])) {continue;}
+#elif defined(__CUDACC__) && defined(KOKKOS_ENABLE_CUDA)
+    if(!gizmo_gpu_memory_is_host_coherent()) {
+        int dev = 0;
+        const cudaStream_t stream = Kokkos::DefaultExecutionSpace().cuda_stream();
+        cudaError_t refusal = cudaGetDevice(&dev);
+        int attempted = 0;
+        if(refusal != cudaSuccess) {(void) cudaGetLastError();}
+        else {
+            for(int i = 0; i < n; i++) {
+                if(!ptrs[i] || bytes[i] == 0) {continue;}
+                if(!shared_tracked_covers(ptrs[i], bytes[i])) {continue;}
 #if CUDART_VERSION >= 13000
-            const cudaMemLocation loc{cudaMemLocationTypeDevice, dev};
-            const cudaError_t rc = cudaMemPrefetchAsync(ptrs[i], bytes[i], loc, 0, stream);
+                const cudaMemLocation loc{cudaMemLocationTypeDevice, dev};
+                const cudaError_t rc = cudaMemPrefetchAsync(ptrs[i], bytes[i], loc, 0, stream);
 #else
-            const cudaError_t rc = cudaMemPrefetchAsync(ptrs[i], bytes[i], dev, stream);
+                const cudaError_t rc = cudaMemPrefetchAsync(ptrs[i], bytes[i], dev, stream);
 #endif
-            attempted = 1;
-            if(rc == cudaSuccess) {
-                if(i < 32) {ok_mask |= (1u << i);}
-            } else {
-                (void) cudaGetLastError();
+                attempted = 1;
+                if(rc == cudaSuccess) {
+                    if(i < 32) {ok_mask |= (1u << i);}
+                } else {
+                    (void) cudaGetLastError();
+                }
             }
         }
-    }
-    if(attempted) {
-        const cudaError_t sync_rc = cudaStreamSynchronize(stream);
-        if(sync_rc != cudaSuccess) {
-            ok_mask = 0u;
-            if(!gizmo_gpu_check_last_error("earlier asynchronous device work (reported while moving shared memory to the device)", 0)) {
-                char reason[512];
-                snprintf(reason, sizeof(reason),
-                         "earlier asynchronous device work (reported while moving shared memory to the device): %s",
-                         cudaGetErrorString(sync_rc));
-                gizmo_request_controlled_stop(90009001, reason, __FILE__, __LINE__, __func__);
+        if(attempted) {
+            const cudaError_t sync_rc = cudaStreamSynchronize(stream);
+            if(sync_rc != cudaSuccess) {
+                ok_mask = 0u;
+                if(!gizmo_gpu_check_last_error("earlier asynchronous device work (reported while moving shared memory to the device)", 0)) {
+                    char reason[512];
+                    snprintf(reason, sizeof(reason),
+                             "earlier asynchronous device work (reported while moving shared memory to the device): %s",
+                             cudaGetErrorString(sync_rc));
+                    gizmo_request_controlled_stop(90009001, reason, __FILE__, __LINE__, __func__);
+                }
             }
         }
     }
@@ -639,7 +643,11 @@ extern "C" unsigned int gizmo_gpu_prefetch_shared_to_device_mask(int n, void *co
 
 extern "C" void gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, const size_t *bytes, const char *what)
 {
+#if defined(KOKKOS_ENABLE_HIP)
     (void) gizmo_gpu_prefetch_shared_to_device_mask(n, ptrs, bytes, what);
+#else
+    (void) n; (void) ptrs; (void) bytes; (void) what;
+#endif
 }
 
 extern "C" void *gpu_tree_alloc_bytes(size_t bytes, const char *label)
@@ -902,6 +910,7 @@ extern "C" void gpu_mode_b_read_node_soa(struct ModeBHostNode *out, int slot)
 #endif
         gpu_top_bounds_drain_async();
     }
+    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_NEXTNODE);
     gpu_mode_b_pack_one_node_soa(*out, *gpu_gravity_tree_soa(), slot);
 }
 
