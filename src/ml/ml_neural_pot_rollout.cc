@@ -516,65 +516,69 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
     }
 
     /* Canonical single-star binary super-stepping (flag >= 2): COM opening kick with COM_GravAccel,
-     * COM drift with super_timestepped_sink_com_velocity, internal binary orbit update via canonical
-     * core/ helper, and COM closing kick using pure-ML Neural Potential evaluated at the evolved COM. */
+     * COM drift with PM-kicked COM velocity (vx + fm * comp_dv), internal binary orbit update via
+     * canonical core/ helper, and COM closing kick using pure-ML Neural Potential at the evolved COM. */
     if(ok_loc && cfg.single_star_binary && cfg.hooks.eval_binary_superstep && n_loc > 0) {
         std::vector<int> bin_idx;
         std::vector<double> b_cx, b_cy, b_cz, b_acx, b_acy, b_acz;
-        for(int i = 0; i < n_loc; ++i) {
-            if(is_binary_superstep_particle(cfg, in, i) &&
-               in.ax_com0 && in.ay_com0 && in.az_com0 &&
-               in.com_vx0 && in.com_vy0 && in.com_vz0 &&
-               in.comp_dx0 && in.comp_dy0 && in.comp_dz0 &&
-               in.comp_dvx0 && in.comp_dvy0 && in.comp_dvz0 &&
-               in.comp_mass_frac) {
-                const double dt_tot = cfg.hooks.get_phys_dt(cfg.hooks.user_ctx, i, cfg.ti_start, cfg.ti_end);
-                const double dtd    = cfg.hooks.get_drift_factor(cfg.hooks.user_ctx, i, cfg.ti_start, cfg.ti_end);
-                const double dtk1   = cfg.hooks.get_gravkick_factor(cfg.hooks.user_ctx, i, cfg.ti_start, cfg.ti_start + cfg.dti_l1 / 2);
-                const double acom0[3] = {in.ax_com0[i], in.ay_com0[i], in.az_com0[i]};
-                double v_com[3] = {in.com_vx0[i] + dtk1 * acom0[0],
-                                   in.com_vy0[i] + dtk1 * acom0[1],
-                                   in.com_vz0[i] + dtk1 * acom0[2]};
-                double p3[3]    = {px[i] + dtd * v_com[0], py[i] + dtd * v_com[1], pz[i] + dtd * v_com[2]};
-                double v3[3]    = {vx[i] + dtk1 * acom0[0], vy[i] + dtk1 * acom0[1], vz[i] + dtk1 * acom0[2]};
-                double cdx[3]   = {in.comp_dx0[i],  in.comp_dy0[i],  in.comp_dz0[i]};
-                double cdv[3]   = {in.comp_dvx0[i], in.comp_dvy0[i], in.comp_dvz0[i]};
-                double acom_dummy[3] = {acom0[0], acom0[1], acom0[2]};
-                if(!cfg.hooks.eval_binary_superstep(cfg.hooks.user_ctx, i, dt_tot, p3, v3, cdx, cdv, acom_dummy)) {
+        try {
+            for(int i = 0; i < n_loc; ++i) {
+                if(is_binary_superstep_particle(cfg, in, i) &&
+                   in.ax_com0 && in.ay_com0 && in.az_com0 &&
+                   in.comp_dx0 && in.comp_dy0 && in.comp_dz0 &&
+                   in.comp_dvx0 && in.comp_dvy0 && in.comp_dvz0 &&
+                   in.comp_mass_frac) {
+                    const double dt_tot = cfg.hooks.get_phys_dt(cfg.hooks.user_ctx, i, cfg.ti_start, cfg.ti_end);
+                    const double dtd    = cfg.hooks.get_drift_factor(cfg.hooks.user_ctx, i, cfg.ti_start, cfg.ti_end);
+                    const double dtk1   = cfg.hooks.get_gravkick_factor(cfg.hooks.user_ctx, i, cfg.ti_start, cfg.ti_start + cfg.dti_l1 / 2);
+                    const double acom0[3] = {in.ax_com0[i], in.ay_com0[i], in.az_com0[i]};
+                    const double fm = in.comp_mass_frac[i];
+                    /* Construct COM velocity from PM-kicked vx/vy/vz + companion relative contribution. */
+                    double v_com[3] = {vx[i] + fm * in.comp_dvx0[i] + dtk1 * acom0[0],
+                                       vy[i] + fm * in.comp_dvy0[i] + dtk1 * acom0[1],
+                                       vz[i] + fm * in.comp_dvz0[i] + dtk1 * acom0[2]};
+                    double p3[3]    = {px[i] + dtd * v_com[0], py[i] + dtd * v_com[1], pz[i] + dtd * v_com[2]};
+                    double v3[3]    = {vx[i] + dtk1 * acom0[0], vy[i] + dtk1 * acom0[1], vz[i] + dtk1 * acom0[2]};
+                    double cdx[3]   = {in.comp_dx0[i],  in.comp_dy0[i],  in.comp_dz0[i]};
+                    double cdv[3]   = {in.comp_dvx0[i], in.comp_dvy0[i], in.comp_dvz0[i]};
+                    double acom_dummy[3] = {acom0[0], acom0[1], acom0[2]};
+                    if(!cfg.hooks.eval_binary_superstep(cfg.hooks.user_ctx, i, dt_tot, p3, v3, cdx, cdv, acom_dummy)) {
+                        ok_loc = 0;
+                        break;
+                    }
+                    wrap_periodic_pos(p3, cfg.periodic, cfg.BoxSize);
+                    px[i] = p3[0]; py[i] = p3[1]; pz[i] = p3[2];
+                    vx[i] = v3[0]; vy[i] = v3[1]; vz[i] = v3[2];
+                    cdx1[i] = cdx[0]; cdy1[i] = cdx[1]; cdz1[i] = cdx[2];
+                    cdvx1[i] = cdv[0]; cdvy1[i] = cdv[1]; cdvz1[i] = cdv[2];
+                    /* Evolved COM position = p3 + (comp_Mass / (Mass + comp_Mass)) * comp_dx1 */
+                    double pc[3] = {p3[0] + fm * cdx[0], p3[1] + fm * cdx[1], p3[2] + fm * cdx[2]};
+                    wrap_periodic_pos(pc, cfg.periodic, cfg.BoxSize);
+                    bin_idx.push_back(i);
+                    b_cx.push_back(pc[0]); b_cy.push_back(pc[1]); b_cz.push_back(pc[2]);
+                }
+            }
+            if(ok_loc && !bin_idx.empty()) {
+                const int nb = (int)bin_idx.size();
+                b_acx.assign(nb, 0.0); b_acy.assign(nb, 0.0); b_acz.assign(nb, 0.0);
+                if(!eval_neural_accel_batch(cfg, b_cx.data(), b_cy.data(), b_cz.data(), nb,
+                                            b_acx.data(), b_acy.data(), b_acz.data(),
+                                            diag.ood_rejects, diag.nonfinite_rejects)) {
                     ok_loc = 0;
-                    break;
-                }
-                wrap_periodic_pos(p3, cfg.periodic, cfg.BoxSize);
-                px[i] = p3[0]; py[i] = p3[1]; pz[i] = p3[2];
-                vx[i] = v3[0]; vy[i] = v3[1]; vz[i] = v3[2];
-                cdx1[i] = cdx[0]; cdy1[i] = cdx[1]; cdz1[i] = cdx[2];
-                cdvx1[i] = cdv[0]; cdvy1[i] = cdv[1]; cdvz1[i] = cdv[2];
-                /* Evolved COM position = p3 + (comp_Mass / (Mass + comp_Mass)) * comp_dx1 */
-                const double fm = in.comp_mass_frac[i];
-                double pc[3] = {p3[0] + fm * cdx[0], p3[1] + fm * cdx[1], p3[2] + fm * cdx[2]};
-                wrap_periodic_pos(pc, cfg.periodic, cfg.BoxSize);
-                bin_idx.push_back(i);
-                b_cx.push_back(pc[0]); b_cy.push_back(pc[1]); b_cz.push_back(pc[2]);
-            }
-        }
-        if(ok_loc && !bin_idx.empty()) {
-            const int nb = (int)bin_idx.size();
-            b_acx.assign(nb, 0.0); b_acy.assign(nb, 0.0); b_acz.assign(nb, 0.0);
-            if(!eval_neural_accel_batch(cfg, b_cx.data(), b_cy.data(), b_cz.data(), nb,
-                                        b_acx.data(), b_acy.data(), b_acz.data(),
-                                        diag.ood_rejects, diag.nonfinite_rejects)) {
-                ok_loc = 0;
-            } else {
-                for(int k = 0; k < nb; ++k) {
-                    const int i = bin_idx[(size_t)k];
-                    const double dtk2 = cfg.hooks.get_gravkick_factor(cfg.hooks.user_ctx, i, cfg.ti_start + cfg.dti_l1 / 2, cfg.ti_end);
-                    vx[i] += dtk2 * b_acx[(size_t)k];
-                    vy[i] += dtk2 * b_acy[(size_t)k];
-                    vz[i] += dtk2 * b_acz[(size_t)k];
-                    ax_cur[i] = b_acx[(size_t)k]; ay_cur[i] = b_acy[(size_t)k]; az_cur[i] = b_acz[(size_t)k];
-                    com_ax[i] = b_acx[(size_t)k]; com_ay[i] = b_acy[(size_t)k]; com_az[i] = b_acz[(size_t)k];
+                } else {
+                    for(int k = 0; k < nb; ++k) {
+                        const int i = bin_idx[(size_t)k];
+                        const double dtk2 = cfg.hooks.get_gravkick_factor(cfg.hooks.user_ctx, i, cfg.ti_start + cfg.dti_l1 / 2, cfg.ti_end);
+                        vx[i] += dtk2 * b_acx[(size_t)k];
+                        vy[i] += dtk2 * b_acy[(size_t)k];
+                        vz[i] += dtk2 * b_acz[(size_t)k];
+                        ax_cur[i] = b_acx[(size_t)k]; ay_cur[i] = b_acy[(size_t)k]; az_cur[i] = b_acz[(size_t)k];
+                        com_ax[i] = b_acx[(size_t)k]; com_ay[i] = b_acy[(size_t)k]; com_az[i] = b_acz[(size_t)k];
+                    }
                 }
             }
+        } catch(...) {
+            ok_loc = 0;
         }
     }
 
