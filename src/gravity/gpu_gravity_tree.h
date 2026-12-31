@@ -206,9 +206,16 @@ int  gpu_gravity_tree_aos_canonical_retired(void);
 unsigned long long gpu_gravity_tree_aos_retired_builds(void);
 /* 1 while the CURRENT tree's AoS has not been materialized (the mirror is canonical). */
 int  gpu_gravity_tree_host_aos_stale(void);
-/* 1 if S3 donor launch should prefetch walk/foreign/nextnode slabs from SharedSpace to HBM;
- * 0 when all three slabs are already device-placed and GPU-populated without host AoS writeback. */
-int  gpu_gravity_tree_slabs_need_s3_prefetch(void);
+/* Bitmask of tree SharedSpace ranges that may hold host-resident pages and need S3 bulk prefetch. */
+#define GIZMO_TREE_S3_PF_WALK     1u
+#define GIZMO_TREE_S3_PF_FOREIGN  2u
+#define GIZMO_TREE_S3_PF_NEXTNODE 4u
+#define GIZMO_TREE_S3_PF_ALL      (GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_FOREIGN | GIZMO_TREE_S3_PF_NEXTNODE)
+/* Returns bitmask of GIZMO_TREE_S3_PF_* slabs that require SharedSpace->HBM bulk prefetch before S3 copy;
+ * 0 when all tracked slabs are device-placed and untouched on host since GPU residency/prefetch. */
+unsigned int gpu_gravity_tree_slabs_need_s3_prefetch(void);
+void gpu_gravity_tree_note_slabs_host_touched(unsigned int mask);
+void gpu_gravity_tree_note_slabs_device_migrated(unsigned int mask);
 /* 1 while the device kick/drift passes must update the LOCAL tree in the mirror alone: the AoS is
  * stale and the mirror carries the local pending-kick arrays for every local node. */
 int  gpu_gravity_tree_mirror_canonical(void);

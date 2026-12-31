@@ -437,7 +437,7 @@ static size_t shared_tracked_take(void *ptr)
     return 0;
 }
 
-#if defined(KOKKOS_ENABLE_HIP)
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
 /* Whether [ptr, ptr + bytes) lies inside one recorded block, so a migration can never reach
  * past the allocation it was asked about.  The entry is left in place.  Compared as integer
  * addresses: ordering pointers into unrelated allocations is not defined. */
@@ -451,6 +451,9 @@ static int shared_tracked_covers(const void *ptr, size_t bytes)
     }
     return 0;
 }
+#endif
+
+#if defined(KOKKOS_ENABLE_HIP)
 
 /* The one driver call that moves part of a shared-space block, in either direction.  It returns
  * the driver's answer with the error already cleared: a refusal only costs speed, and a sticky
@@ -545,8 +548,9 @@ extern "C" int gizmo_gpu_register_let_pool_cleanup(void (*release)())
  *  moved is said once and the caller carries on.
  *  On HIP only: the stall was measured there, and on a GPU whose host access does not migrate
  *  pages there is no measurement to say a prefetch would help rather than cost. */
-extern "C" void gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, const size_t *bytes, const char *what)
+extern "C" unsigned int gizmo_gpu_prefetch_shared_to_device_mask(int n, void *const *ptrs, const size_t *bytes, const char *what)
 {
+    unsigned int ok_mask = 0u;
 #if defined(KOKKOS_ENABLE_HIP)
     int dev = 0;
     const hipStream_t stream = Kokkos::DefaultExecutionSpace().hip_stream();
@@ -559,7 +563,11 @@ extern "C" void gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, co
             if(!shared_tracked_covers(ptrs[i], bytes[i])) {outside_record = 1; continue;}
             const hipError_t rc = shared_prefetch_async(ptrs[i], bytes[i], dev, stream);
             attempted = 1;
-            if(rc != hipSuccess) {refusal = rc;}
+            if(rc == hipSuccess) {
+                if(i < 32) {ok_mask |= (1u << i);}
+            } else {
+                refusal = rc;
+            }
         }
     }
     if(refusal != hipSuccess || outside_record) {
@@ -572,13 +580,66 @@ extern "C" void gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, co
             fflush(stdout);
         }
     }
-    /* Waits for the migration, and after any call at all -- a refused one included, whose error was
-       cleared -- reports an earlier asynchronous device error through the check every kernel launch
-       uses, rather than leaving it to surface later against an innocent kernel. */
-    if(attempted) {shared_prefetch_sync(stream, "earlier asynchronous device work (reported while moving shared memory to the device)");}
+    if(attempted) {
+        const hipError_t sync_rc = hipStreamSynchronize(stream);
+        if(sync_rc != hipSuccess) {
+            ok_mask = 0u;
+            if(!gizmo_gpu_check_last_error("earlier asynchronous device work (reported while moving shared memory to the device)", 0)) {
+                char reason[512];
+                snprintf(reason, sizeof(reason),
+                         "earlier asynchronous device work (reported while moving shared memory to the device): %s",
+                         hipGetErrorString(sync_rc));
+                gizmo_request_controlled_stop(90009001, reason, __FILE__, __LINE__, __func__);
+            }
+        }
+    }
+#elif defined(KOKKOS_ENABLE_CUDA)
+    int dev = 0;
+    const cudaStream_t stream = Kokkos::DefaultExecutionSpace().cuda_stream();
+    cudaError_t refusal = cudaGetDevice(&dev);
+    int attempted = 0;
+    if(refusal != cudaSuccess) {(void) cudaGetLastError();}
+    else {
+        for(int i = 0; i < n; i++) {
+            if(!ptrs[i] || bytes[i] == 0) {continue;}
+            if(!shared_tracked_covers(ptrs[i], bytes[i])) {continue;}
+#if CUDART_VERSION >= 13000
+            const cudaMemLocation loc{cudaMemLocationTypeDevice, dev};
+            const cudaError_t rc = cudaMemPrefetchAsync(ptrs[i], bytes[i], loc, 0, stream);
+#else
+            const cudaError_t rc = cudaMemPrefetchAsync(ptrs[i], bytes[i], dev, stream);
+#endif
+            attempted = 1;
+            if(rc == cudaSuccess) {
+                if(i < 32) {ok_mask |= (1u << i);}
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
+    if(attempted) {
+        const cudaError_t sync_rc = cudaStreamSynchronize(stream);
+        if(sync_rc != cudaSuccess) {
+            ok_mask = 0u;
+            if(!gizmo_gpu_check_last_error("earlier asynchronous device work (reported while moving shared memory to the device)", 0)) {
+                char reason[512];
+                snprintf(reason, sizeof(reason),
+                         "earlier asynchronous device work (reported while moving shared memory to the device): %s",
+                         cudaGetErrorString(sync_rc));
+                gizmo_request_controlled_stop(90009001, reason, __FILE__, __LINE__, __func__);
+            }
+        }
+    }
+    (void) what;
 #else
     (void) n; (void) ptrs; (void) bytes; (void) what;
 #endif
+    return ok_mask;
+}
+
+extern "C" void gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, const size_t *bytes, const char *what)
+{
+    (void) gizmo_gpu_prefetch_shared_to_device_mask(n, ptrs, bytes, what);
 }
 
 extern "C" void *gpu_tree_alloc_bytes(size_t bytes, const char *label)

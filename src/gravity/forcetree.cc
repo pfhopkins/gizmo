@@ -2976,6 +2976,7 @@ void force_add_element_to_tree(int iparent, int ichild)
     const double htmp = force_hmax_per_type_particle_radius(iparent);
     if(mirror_only)
     {
+        gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);
         const MyFloat cur_hmax = (MyFloat) soa->hmax[k_soa];
         const MyFloat new_hmax = DMAX(cur_hmax, parent_hmax);
         soa->hmax[k_soa] = (MyGravFloat) new_hmax;

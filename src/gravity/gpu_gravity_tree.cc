@@ -221,8 +221,9 @@ static void tree_soa_prefetch_sync(void)
 #endif
 }
 
-static void *tree_soa_alloc(size_t bytes, bool sync_stream = true)
+static void *tree_soa_alloc(size_t bytes, bool sync_stream = true, bool *prefetched_ok_out = NULL)
 {
+    if(prefetched_ok_out) {*prefetched_ok_out = false;}
     /* The mirror is about half the shared-space bytes a tree build releases, so it takes
      * the same treatment as the node arrays: its length is recorded here and used to
      * migrate it home before it is released, and allocation routes through
@@ -243,9 +244,10 @@ static void *tree_soa_alloc(size_t bytes, bool sync_stream = true)
     {
         (void) hipGetLastError();
     }
-    else if(sync_stream)
+    else
     {
-        tree_soa_prefetch_sync();
+        if(sync_stream) {tree_soa_prefetch_sync();}
+        if(prefetched_ok_out) {*prefetched_ok_out = true;}
     }
 #elif defined(__CUDACC__) && defined(KOKKOS_ENABLE_CUDA)
     int device;
@@ -263,7 +265,11 @@ static void *tree_soa_alloc(size_t bytes, bool sync_stream = true)
         const auto status = cudaMemPrefetchAsync(ptr, bytes, device, stream);
 #endif
         if(status != cudaSuccess) {(void) cudaGetLastError();}
-        else if(sync_stream) {tree_soa_prefetch_sync();}
+        else
+        {
+            if(sync_stream) {tree_soa_prefetch_sync();}
+            if(prefetched_ok_out) {*prefetched_ok_out = true;}
+        }
     }
 #else
     (void) sync_stream;
@@ -298,12 +304,28 @@ static std::atomic<uint64_t> g_tree_nextnode_mut_gen{0};
 static long                  g_tree_topleaf_patch_gen = -1;
 static int                   g_tree_topleaf_patch_hi = -1;
 
+static std::atomic<unsigned int> g_s3_slabs_host_touched{GIZMO_TREE_S3_PF_ALL};
+
+extern "C" void gpu_gravity_tree_note_slabs_host_touched(unsigned int mask)
+{
+    g_s3_slabs_host_touched.fetch_or(mask & GIZMO_TREE_S3_PF_ALL, std::memory_order_relaxed);
+}
+
+extern "C" void gpu_gravity_tree_note_slabs_device_migrated(unsigned int mask)
+{
+    g_s3_slabs_host_touched.fetch_and(~(mask & GIZMO_TREE_S3_PF_ALL), std::memory_order_relaxed);
+}
+
 extern "C" uint64_t gpu_tree_foreign_mutation_generation(void) {return g_tree_foreign_mut_gen.load(std::memory_order_relaxed);}
 extern "C" void gpu_tree_note_foreign_mutation(void) {g_tree_foreign_mut_gen.fetch_add(1, std::memory_order_relaxed);}
 extern "C" uint64_t gpu_tree_local_static_mutation_generation(void) {return g_tree_local_static_mut_gen.load(std::memory_order_relaxed);}
 extern "C" void gpu_tree_note_local_static_mutation(void) {g_tree_local_static_mut_gen.fetch_add(1, std::memory_order_relaxed);}
 extern "C" uint64_t gpu_tree_nextnode_mutation_generation(void) {return g_tree_nextnode_mut_gen.load(std::memory_order_relaxed);}
-extern "C" void gpu_tree_note_nextnode_mutation(void) {g_tree_nextnode_mut_gen.fetch_add(1, std::memory_order_relaxed);}
+extern "C" void gpu_tree_note_nextnode_mutation(void)
+{
+    g_tree_nextnode_mut_gen.fetch_add(1, std::memory_order_relaxed);
+    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_NEXTNODE);
+}
 extern "C" void gpu_tree_note_topleaf_patch(int mirror_slot)
 {
     const long gen = force_treebuild_generation();
@@ -512,11 +534,12 @@ static int alloc_arrays_(int n, int quiet = 0, int *suns_cap_out = NULL,
     }
 
     const bool adopt_build = keep_build_slab && keep_suns_cap == suns_cap && keep_build_bytes == b_bytes;
-    soa_walk_slab_    = tree_soa_alloc(w_bytes, /*sync_stream=*/false);
+    bool walk_pf_ok = false, foreign_pf_ok = false;
+    soa_walk_slab_    = tree_soa_alloc(w_bytes, /*sync_stream=*/false, &walk_pf_ok);
     soa_build_slab_   = soa_walk_slab_ ? (adopt_build ? keep_build_slab : tree_soa_alloc(b_bytes, /*sync_stream=*/false)) : NULL;
     if(soa_build_slab_) {soa_build_bytes_ = b_bytes;}
     if(adopted_out && soa_build_slab_ && adopt_build) {*adopted_out = 1;}
-    soa_foreign_slab_ = (soa_walk_slab_ && soa_build_slab_ && f_bytes > 0) ? tree_soa_alloc(f_bytes, /*sync_stream=*/false) : NULL;
+    soa_foreign_slab_ = (soa_walk_slab_ && soa_build_slab_ && f_bytes > 0) ? tree_soa_alloc(f_bytes, /*sync_stream=*/false, &foreign_pf_ok) : NULL;
     if(!soa_walk_slab_ || !soa_build_slab_ || (f_bytes > 0 && !soa_foreign_slab_)) {
         tree_soa_prefetch_sync();
         if(!quiet) {
@@ -526,6 +549,10 @@ static int alloc_arrays_(int n, int quiet = 0, int *suns_cap_out = NULL,
         return 0;
     }
     tree_soa_prefetch_sync();
+    if(walk_pf_ok) {gpu_gravity_tree_note_slabs_device_migrated(GIZMO_TREE_S3_PF_WALK);}
+    else {gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK);}
+    if(f_bytes == 0 || foreign_pf_ok) {gpu_gravity_tree_note_slabs_device_migrated(GIZMO_TREE_S3_PF_FOREIGN);}
+    else {gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_FOREIGN);}
     tree_soa_layout_(n, suns_cap, foreign_cap, NULL, NULL, NULL, &soa_, soa_walk_slab_, soa_build_slab_, soa_foreign_slab_);
     return 1;
 }
@@ -1140,12 +1167,15 @@ extern "C" int gpu_gravity_tree_aos_canonical_retired(void)
 #endif
 }
 
-extern "C" int gpu_gravity_tree_slabs_need_s3_prefetch(void)
+extern "C" unsigned int gpu_gravity_tree_slabs_need_s3_prefetch(void)
 {
 #if GPU_TREE_STORAGE_PLACEMENT == GRAV_TREE_PLACEMENT_DEVICE
-    return gpu_gravity_tree_host_aos_stale() ? 0 : 1;
+    if(!gpu_gravity_tree_host_aos_stale()) {return GIZMO_TREE_S3_PF_ALL;}
+    unsigned int mask = g_s3_slabs_host_touched.load(std::memory_order_relaxed) & GIZMO_TREE_S3_PF_ALL;
+    if(gpu_tree_storage_on_device() == 0) {mask |= GIZMO_TREE_S3_PF_NEXTNODE;}
+    return mask;
 #else
-    return 1;
+    return GIZMO_TREE_S3_PF_ALL;
 #endif
 }
 
@@ -1177,8 +1207,8 @@ static void host_aos_forget_(void) {g_host_aos_stale = 0;}
 extern "C" void gpu_gravity_tree_mark_host_aos_stale(void)
 {
     if(!gpu_gravity_tree_aos_canonical_retired()) {return;}
-    /* The build's deferred (complete=0) kernels finish here, as they did inside the writeback this replaces. */
-    try {Kokkos::fence("gpu_gravity_tree_mark_host_aos_stale");} catch(...) {
+    /* The build's deferred (complete=0) kernels finish here on the default stream, as they did inside the writeback this replaces. */
+    try {Kokkos::DefaultExecutionSpace{}.fence("gpu_gravity_tree_mark_host_aos_stale");} catch(...) {
         gizmo_request_controlled_stop(913122, "tree build kernels failed before retiring the host AoS", __FILE__, __LINE__, __FUNCTION__);
         return;
     }
@@ -1246,6 +1276,7 @@ extern "C" int gpu_gravity_tree_ensure_host_aos(const char *site)
         return 0;
     }
     g_host_aos_stale = 0;   /* from here to the next build the AoS is canonical and the legacy paths own it */
+    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_FOREIGN);
     host_aos_count_site_(site, timediff(t0, my_second()));
     return 1;
 }

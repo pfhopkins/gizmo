@@ -662,6 +662,10 @@ void force_kick_top_shadow_on_treebuild(void)
      * the new generation or topology validity. */
     gpu_force_kick_prepare_treebuild();
     if(!kick_top_shadow_prepare_for_gen(force_treebuild_generation() + 1L)) {return;}
+    /* When the host AoS is retired, tree updates run on GPU; defer populating the host
+     * top-tree shadow from the mirror to force_finish_kick_nodes()'s lazy fill-or-lease
+     * path so device-only steps skip two D2H copies and fences on every treebuild. */
+    if(gpu_gravity_tree_host_aos_stale()) {return;}
     /* Populate the top-tree topology shadow in parallel while Nodes[] are hot in host DRAM at
      * treebuild time so the first force_finish_kick_nodes() does not pay cold per-node fetches. */
     const int ntop = g_kick_top_shadow_n;

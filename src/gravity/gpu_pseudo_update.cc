@@ -1870,6 +1870,7 @@ extern "C" void gpu_mirror_publish_imported_batch(struct gpu_gravity_tree_soa_t 
                                                   const struct LETNodeWire *recs, int n)
 {
     if(!m || !recs || n <= 0) {return;}
+    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_FOREIGN);
     const long k0 = (long)(no_first - All.TreeNodeIndexBase);
     const int fs0 = no_first - (All.TreeNodeIndexBase + MaxNodes);
 
@@ -2267,6 +2268,7 @@ static KOKKOS_INLINE_FUNCTION bool let_install_decode(int kind, LetInstallReader
 
 extern "C" void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *m, int no, const struct LETNodeWire *rec)
 {
+    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_FOREIGN);
     mirror_put_imported_node(m, no, rec, All.TreeNodeIndexBase, MaxNodes);
 }
 

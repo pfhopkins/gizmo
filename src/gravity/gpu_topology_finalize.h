@@ -91,7 +91,8 @@ void  gizmo_gpu_prepare_shared_for_free(void *ptr);
 int   gizmo_gpu_prepare_shared_for_free_async(void *ptr);
 void  gizmo_gpu_prepare_shared_for_free_sync(void);
 /*! Move `n` ranges of recorded shared blocks to the device and wait, before a kernel that touches
- *  all of them; a no-op except on HIP.  See the definition for the measurement behind it. */
+ *  all of them; returns a bitmask (bit i for i < 32) of ranges that successfully migrated. */
+unsigned int gizmo_gpu_prefetch_shared_to_device_mask(int n, void *const *ptrs, const size_t *bytes, const char *what);
 void  gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, const size_t *bytes, const char *what);
 /*! Tell the driver which side a shared block belongs to: 0 none / 1 host / 2 device, the
  *  three values the particle-storage knob already uses.  An unhinted managed block settles

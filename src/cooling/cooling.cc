@@ -2862,7 +2862,7 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
     }
 #endif
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) if(n_elig > 1)
 #endif
     for(int j = 0; j < n_elig; ++j) {
 #if defined(_OPENMP) && defined(CRFLUID_EVOLVE_SPECTRUM)
