@@ -7916,6 +7916,11 @@ static void ws_l1_before_find_timesteps(double dt_disp)
                 g_wss.modeb.cohort_ro_bins.push_back((a < (int)g_wss.l1_ro_bins.size()) ? g_wss.l1_ro_bins[(size_t)a] : (int)P[i].TimeBin);
                 g_wss.modeb.cohort_dti.push_back(dti_i);
                 g_wss.modeb.cohort_has_gas.push_back((uint8_t)cls);
+#ifdef HERMITE_INTEGRATION
+                g_wss.modeb.cohort_hermite_elig.push_back(eligible_for_hermite(i, P) ? 1u : 0u);
+#else
+                g_wss.modeb.cohort_hermite_elig.push_back(0u);
+#endif
                 n_coh_loc++;
             }
         } catch(...) {
@@ -12016,6 +12021,9 @@ void ml_whole_state_step_finalize(void)
     if(g_wss.finalized) {return;}
     g_wss.finalized = true;
     ml_neural_pot::release_workspace();
+#ifdef BOX_SHEARING
+    g_wss.pre_coriolis_grav.clear();
+#endif
     if(g_wss.d_ro_bins)      {gizmo_gpu_free_device(g_wss.d_ro_bins);      g_wss.d_ro_bins      = nullptr;}
     if(g_wss.d_ro_ti)        {gizmo_gpu_free_device(g_wss.d_ro_ti);        g_wss.d_ro_ti        = nullptr;}
     if(g_wss.d_dk_tables)    {gizmo_gpu_free_shared(g_wss.d_dk_tables);    g_wss.d_dk_tables    = nullptr;}
