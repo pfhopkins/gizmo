@@ -3225,9 +3225,9 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
         && dev_home_fast_check && dev_home_written_slots == total_recv_slots
         && !gizmo_gpu_memory_is_host_coherent();
     if(can_defer_unpack_sync) {
-        g_deferred_unpack_owner = unpack_event_owner;
         g_deferred_unpack_check_home_bad = true;
         ++g_ghost_mpi_buffers_in_use;
+        __atomic_store_n(&g_deferred_unpack_owner, unpack_event_owner, __ATOMIC_RELEASE);
         unpack_event_pending = false;
     } else if(unpack_event_pending) {
         unpack_event_pending = false;
@@ -3523,7 +3523,7 @@ static void gx_walk_export_discover(
     int walk_alloc_ok = tree_ok_local ? 1 : 0;
     const ModeBTopleafMap *map_ptr = nullptr;
     const SourceReachSplitPrep *split_prep_ptr = nullptr;
-    if(walk_alloc_ok && n_local_queries > 0 && search_mode != NGB_SEARCH_ONEWAY) {
+    if(walk_alloc_ok && search_mode != NGB_SEARCH_ONEWAY) {
         source_reach_map_prepare();
     }
     const int nthr = n_local_queries == 0 ? 0 :

@@ -483,6 +483,9 @@ struct CoolingFinalState {
     double nHeIII = 0.;
     double lgm = -1.;
     double uold_pre = 0.;
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+    double estep_u_in_pre = 0.;
+#endif
     int has_uold_pre = 0;
     int valid = 0;
 };
@@ -1592,7 +1595,11 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
 {
     (void)kdt; (void)cr_maps; (void)cr_counts; (void)cr_abandon;
     /* Abandonment requires an eligibility mask so post_cooling_molec and post_cooling_tail skip queued cells. */
-    if(abandon.records != nullptr && eligible == nullptr) {abandon = CoolingAbandonQueue();}
+    if(abandon.records != nullptr && eligible == nullptr) {
+        if(failed_tag_out) {*failed_tag_out = "cooling_loop";}
+        snprintf(err_buf, err_cap, "cooling: abandon queue requires eligibility mask");
+        return 0;
+    }
 #if COOLING_SPLIT_MOLEC_SUPPORTED
     constexpr bool kSplitMolec = true;
     struct CoolingFinalState *final_states = (count > 0) ? cooling_reserve_final_states(count) : nullptr;
@@ -1616,6 +1623,9 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
 #endif
             if((dtime > 0) && (kc[i].Mass > 0) && (kp[i].Type == 0)) {
                 final_states[j].uold_pre = DMAX(All.MinEgySpec, kc[i].InternalEnergy);
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+                final_states[j].estep_u_in_pre = kc[i].InternalEnergy;
+#endif
                 final_states[j].has_uold_pre = 1;
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING) && !(GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
                 if(kc[i].DelayTimeHII < 0) {
@@ -3551,6 +3561,9 @@ void cooling_parent_routine(void)
 #endif
                         if((dtime > 0) && (kc[j].Mass > 0) && (kp[j].Type == 0)) {
                             compact_final_states[j].uold_pre = DMAX(All.MinEgySpec, kc[j].InternalEnergy);
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+                            compact_final_states[j].estep_u_in_pre = kc[j].InternalEnergy;
+#endif
                             compact_final_states[j].has_uold_pre = 1;
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING) && !(GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
                             if(kc[j].DelayTimeHII < 0) {
@@ -4118,7 +4131,13 @@ int do_the_cooling_for_particle_inline(int i, struct particle_data *pp, struct g
             uold = DMAX(All.MinEgySpec, cell[i].InternalEnergy);
         }
 #ifdef OUTPUT_ENERGY_STEP_TRACE
-        entry.estep_u_in = cell[i].InternalEnergy;
+        if constexpr (SplitMolec) {
+            entry.estep_u_in = (split_final_state_out && split_final_state_out->has_uold_pre)
+                ? split_final_state_out->estep_u_in_pre
+                : cell[i].InternalEnergy;
+        } else {
+            entry.estep_u_in = cell[i].InternalEnergy;
+        }
         entry.estep_du_hydro = 0;
 #endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
