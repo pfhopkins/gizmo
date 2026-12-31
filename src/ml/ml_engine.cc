@@ -292,6 +292,7 @@ static int          g_loaded_n_use = 0;
  * with closed-loop per-phase adaptive quantum caps that halve immediately on window overrun. */
 constexpr int ML_PHASE_HIST = 32;
 static double g_phase_t0[ML_IDLE_N_PHASES] = {0};
+static double g_phase_last_tick_t[ML_IDLE_N_PHASES] = {0};
 static bool   g_phase_open[ML_IDLE_N_PHASES] = {false};
 static double g_phase_dur_ms[ML_IDLE_N_PHASES][ML_PHASE_HIST] = {{0}};
 static int    g_phase_dur_cnt[ML_IDLE_N_PHASES] = {0};
@@ -446,7 +447,7 @@ static inline double ml_phase_max_cap_ms(int phase_id)
         return 48.00;
     }
     if(phase_id == ML_IDLE_PHASE_TREEWAIT || phase_id == ML_IDLE_PHASE_NLR_WAIT) {
-        return 2.00;
+        return 4.00;
     }
     return 0.10;
 }
@@ -806,8 +807,10 @@ void ml_engine_idle_window_begin(int phase_id)
 {
     if(phase_id < 0 || phase_id >= ML_IDLE_N_PHASES) {return;}
     if(!g_stream_inited && !g_inited) {return;}
-    g_phase_t0[phase_id] = MPI_Wtime();
-    g_phase_open[phase_id] = true;
+    const double now = MPI_Wtime();
+    g_phase_t0[phase_id]          = now;
+    g_phase_last_tick_t[phase_id] = now;
+    g_phase_open[phase_id]        = true;
 }
 
 void ml_engine_idle_window_end(int phase_id)
@@ -974,6 +977,37 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
                                               int n_adam_steps, double lr, double holdout_tol,
                                               bool warm_start, int loss_kind, int opt_kind, uint64_t task_id,
                                               bool is_final_chunk, bool is_continuation, bool orig_warm_start);
+
+bool ml_engine_idle_tick_if_ready(int phase_id)
+{
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+    (void)phase_id;
+    return false;
+#else
+    if(phase_id < 0 || phase_id >= ML_IDLE_N_PHASES || !g_phase_open[phase_id]) {return false;}
+    if(g_phase_dur_cnt[phase_id] < 3) {return false;}
+    if(!g_dag_has_work && !ml_schema_dag::has_runnable_work() &&
+       !g_bg_stream_quarantined && !ml_schema_dag::any_slot_quarantined()) {return false;}
+    const double now = MPI_Wtime();
+    if((now - g_phase_last_tick_t[phase_id]) < 2.0e-3) {return false;}
+    g_phase_last_tick_t[phase_id] = now;
+    if(ml_schema_dag::has_transport_work()) {
+        ml_schema_dag::progress_transport_and_staging();
+    }
+    if(g_job_inflight) {ml_engine_poll_and_publish();}
+    (void)ml_engine_dag_poll();
+    if(g_job_inflight || ml_engine_dag_is_inflight() || g_bg_stream_quarantined) {return false;}
+    const double elapsed_ms = std::max(0.0, (now - g_phase_t0[phase_id]) * 1000.0);
+    const double rem_ms     = ml_phase_p10_ms(phase_id) - elapsed_ms;
+    if(rem_ms < 4.0) {return false;}
+    if((ml_engine_num_operators() > 0 || ml_schema_dag::total_schema_slots() > 0) &&
+       ml_engine_dag_dispatch(phase_id, false, rem_ms)) {
+        g_stat_idle_dispatches++;
+        return true;
+    }
+    return false;
+#endif
+}
 
 bool ml_engine_dispatch_idle_tasks(int phase_id)
 {
@@ -5319,7 +5353,7 @@ static bool ml_dag_eval_all_admissions(int phase_id, bool check_budget, bool for
     return needs_idle_check;
 }
 
-bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
+bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget, double max_rem_ms)
 {
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
     ML_SMOKE_PROF_DECL(sp_d, 1);
@@ -5356,7 +5390,9 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     const bool check_budget = (!ignore_budget && !is_explicit);
     const bool phase_valid  = (phase_id >= 0 && phase_id < ML_IDLE_N_PHASES);
     const bool phase_warm   = check_budget && phase_valid && (g_phase_dur_cnt[phase_id] >= 3);
-    const double raw_avail_ms  = check_budget ? (phase_warm ? ml_phase_p10_ms(phase_id) : ml_phase_p25_ms(phase_id)) : 1.0e30;
+    const double raw_avail_ms  = check_budget
+        ? std::min(max_rem_ms, (phase_warm ? ml_phase_p10_ms(phase_id) : ml_phase_p25_ms(phase_id)))
+        : 1.0e30;
     const double half_avail_ms = check_budget ? (0.50 * raw_avail_ms) : 1.0e30;
     const bool lp_preempt = g_bg_stream.low_priority_active;
     const double avail_frac = ml_phase_p10_frac();

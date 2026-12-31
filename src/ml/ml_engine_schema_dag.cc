@@ -367,6 +367,8 @@ struct SchemaSlotState {
     std::unique_ptr<SchemaArenaBacking> active_backing;
     std::vector<std::unique_ptr<SchemaArenaBacking>> retired_backings;
     uint64_t next_resource_gen = 1;
+    uint32_t credit_backoff_calls = 1u;
+    uint32_t credit_skip_rem      = 0u;
 
     /* Double-buffered Kokkos freeze_dev_stage[0..1] + R_ev=16 event ring */
     StageBuffer   stage[2]{};
@@ -2160,6 +2162,20 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
         Kokkos::RangePolicy<ExecSpace>(bg_exec, 0, 1),
         KOKKOS_LAMBDA(const int64_t) { *d_fault = 0u; });
 
+    /* Upload optional per-output training loss weights (default 1.0 when unset or non-positive). */
+    const bool use_out_w = (!is_potential && !sl.slot_out_gates.empty() &&
+                            bk.pin_out_gates.extent(0) >= D_out && bk.dev_out_gates.extent(0) >= D_out);
+    if(use_out_w) {
+        for(uint64_t o = 0; o < D_out; o++) {
+            OutputGateSpec g{};
+            if(o < sl.slot_out_gates.size()) {g = sl.slot_out_gates[static_cast<size_t>(o)];}
+            if(!std::isfinite(g.loss_weight) || g.loss_weight <= 0.0) {g.loss_weight = 1.0;}
+            bk.pin_out_gates(o) = g;
+        }
+        Kokkos::deep_copy(bg_exec, bk.dev_out_gates, bk.pin_out_gates);
+    }
+    const OutputGateSpec *d_out_w = use_out_w ? bk.dev_out_gates.data() : nullptr;
+
     using TeamPol = Kokkos::TeamPolicy<ExecSpace>;
     using TeamMem = typename TeamPol::member_type;
     const double batch_scale = static_cast<double>(n_train) / static_cast<double>(batch_rows);
@@ -2321,7 +2337,8 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                     const double tgt_raw = d_train[r_b[bi] * stride + D_in + o];
                                     const double tgt_eff = std_on ? ((tgt_raw - mu_o) * inv_s) : tgt_raw;
                                     const auto ld = ml_schema::math::huber(yp, tgt_eff, huber_delta, 1.0);
-                                    adj_cur[bi][o] = w_b[bi] * ld.derivative;
+                                    const double ow = (use_out_w && d_out_w) ? d_out_w[o].loss_weight : 1.0;
+                                    adj_cur[bi][o] = w_b[bi] * ow * ld.derivative;
                                 }
                             }
                         });
@@ -3627,6 +3644,10 @@ static void owner_try_issue_credits(SchemaSlotState &sl, const SchemaOpState &op
                                    sl.freeze_sub == FreezeSubstate::Begin);
     if(sl.quarantined || sl.sealing || (sl.dag_active && !waiting_pre_seal)) {return;}
     if(!sl.collecting_train && sl.stage[sl.fill_idx].reserved >= op.agreed_n_global_target) {return;}
+    if(!waiting_pre_seal && sl.credit_skip_rem > 0u) {
+        sl.credit_skip_rem--;
+        return;
+    }
     int free_p = -1;
     for(int p = 0; p < 2; p++) {
         if(!sl.recv_pool[p].in_use && !sl.recv_pool[p].h2d_busy) {free_p = p; break;}
@@ -3741,8 +3762,12 @@ static void owner_ingest_completed_recv_pool(SchemaSlotState &sl, const SchemaOp
     if(batch_meta.empty()) {
         rp.in_use   = false;
         rp.h2d_busy = false;
+        sl.credit_backoff_calls = std::min<uint32_t>(32u, sl.credit_backoff_calls * 2u);
+        sl.credit_skip_rem      = sl.credit_backoff_calls;
         return;
     }
+    sl.credit_backoff_calls = 1u;
+    sl.credit_skip_rem      = 0u;
 
     if(sl.collecting_train) {
         /* Copy bounded batch into dedicated collecting_train_staging and release recv_pool[p] immediately */
@@ -5155,6 +5180,8 @@ bool trigger_freeze_attempt(int op_id, int slot_id, int total_train_steps,
     sl.train_steps_total        = std::max(1, total_train_steps);
     sl.train_steps_done         = 0;
     sl.freeze_wait_remote_polls = 0;
+    sl.credit_backoff_calls     = 1u;
+    sl.credit_skip_rem          = 0u;
     sl.freeze_ev_pending = sl.split_ev_pending = sl.train_ev_pending = sl.val_ev_pending = sl.pub_ev_pending = false;
     return true;
 }
@@ -5530,7 +5557,7 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                 /* Cap single-dispatch GPU training burst while trusting ml_engine's closed-loop
                  * p10-bounded q_budget_ms/q_hard_ms so larger models train cleanly inside roomy
                  * idle phases (TREEBUILD/DOMAIN/GHOST) without starving or spilling into tiny phases. */
-                constexpr double kMaxSchemaSingleLaunchMs = 4.00;
+                const double kMaxSchemaSingleLaunchMs = (sl.train_lat_measured && q_budget_ms >= 8.00) ? 8.00 : 4.00;
                 const double eff_budget_ms = std::min(q_budget_ms, kMaxSchemaSingleLaunchMs);
                 const double eff_hard_ms   = std::min(q_hard_ms,   kMaxSchemaSingleLaunchMs);
                 const double per_step = std::max(0.02, sl.est_stage_ms[ML_DAG_TRAIN_QUANTUM]);
@@ -6479,7 +6506,7 @@ static bool try_eval_potential_fast_reverse_device(
     if(sv.spec.head != ml_schema::Head::Potential ||
        sv.spec.input != 3ULL || sv.spec.output != 1ULL || sv.spec.derivative_inputs != 3ULL ||
        nl < 2 || nl > MAX_L || sv.max_width > static_cast<uint64_t>(MAX_H) ||
-       sv.parameters > 3072ULL || sv.auxiliary > 256ULL) {
+       sv.parameters > 5120ULL || sv.auxiliary > 256ULL) {
         return false;
     }
 

@@ -1366,7 +1366,7 @@ endif
 # Device-resident asynchronous Kokkos ML engine (gated strictly on real ML flags)
 ifneq (,$(filter ML_NEURAL_POTENTIAL,$(CONFIGVARS)))
 OBJS     += ml/ml_owner_identity.o ml/ml_engine_schema.o ml/ml_whole_state_census.o
-GPU_OBJS += ml/ml_engine.o ml/ml_engine_schema_dag.o ml/ml_deploy_engine.o ml/ml_op_cooling.o ml/ml_op_rt.o ml/ml_state_registry.o ml/ml_boundary_ledger.o ml/ml_native_publisher.o ml/ml_engine_freeze.o ml/ml_pm_predictor.o ml/ml_deep_rollout_grav.o ml/ml_whole_state_step.o
+GPU_OBJS += ml/ml_engine.o ml/ml_engine_schema_dag.o ml/ml_deploy_engine.o ml/ml_op_cooling.o ml/ml_op_rt.o ml/ml_state_registry.o ml/ml_boundary_ledger.o ml/ml_native_publisher.o ml/ml_engine_freeze.o ml/ml_pm_predictor.o ml/ml_neural_pot_rollout.o ml/ml_whole_state_step.o
 INCL     += ml/ml_engine.h ml/ml_engine_schema_dag.h ml/ml_deploy_engine.h ml/ml_op_cooling.h ml/ml_op_rt.h ml/ml_solvers.h ml/ml_backend.h ml/ml_device_arena.h ml/ml_owner_identity.h ml/ml_state_registry.h ml/ml_boundary_ledger.h ml/ml_engine_schema.h ml/ml_native_publisher.h ml/ml_engine_freeze.h ml/ml_pm_predictor.h ml/ml_whole_state_census.h ml/ml_whole_state_step.h
 endif
 
@@ -1717,9 +1717,9 @@ ml/ml_engine_freeze.o: ml/ml_engine_freeze.cc ml/ml_engine_freeze.h ml/ml_engine
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_pm_predictor.o: ml/ml_pm_predictor.cc ml/ml_pm_predictor.h ml/ml_engine.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-ml/ml_deep_rollout_grav.o: ml/ml_deep_rollout_grav.cc ml/ml_deep_rollout_grav.h ml/ml_engine_schema_dag.h $(INCL) $(CONFIG) compile_time_info.cc
+ml/ml_neural_pot_rollout.o: ml/ml_neural_pot_rollout.cc ml/ml_neural_pot_rollout.h ml/ml_engine_schema_dag.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-ml/ml_whole_state_step.o: ml/ml_whole_state_step.cc ml/ml_whole_state_step.h ml/ml_deep_rollout_grav.h ml/ml_engine_schema_dag.h ml/ml_state_registry.h ml/ml_pm_predictor.h ml/ml_op_cooling.h $(INCL) $(CONFIG) compile_time_info.cc
+ml/ml_whole_state_step.o: ml/ml_whole_state_step.cc ml/ml_whole_state_step.h ml/ml_neural_pot_rollout.h ml/ml_engine_schema_dag.h ml/ml_state_registry.h ml/ml_pm_predictor.h ml/ml_op_cooling.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_op_cooling.o: ml/ml_op_cooling.cc ml/ml_op_cooling.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

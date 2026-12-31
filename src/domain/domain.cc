@@ -1041,6 +1041,9 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
       report_memory_usage(&HighMark_domain, "DOMAIN");
 
       ret = domain_decompose();
+#ifdef ML_NEURAL_POTENTIAL
+      ml_engine_idle_tick_if_ready(ML_IDLE_PHASE_DOMAIN);
+#endif
         
       /* copy what we need for the topnodes */
       for(i = 0; i < NTopnodes; i++)

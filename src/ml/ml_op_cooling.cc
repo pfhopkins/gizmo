@@ -2408,8 +2408,52 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     box.ood_box               = 1.15;
     box.hi_log_mode           = 1;
     box.hi_floor              = 1.0e-10;
-    box.dxi_asinh_scale       = 0.02;
-    box.dne_asinh_scale       = -1.0e-6; /* scale-free log-ratio dlog(Ne + 1e-6) */
+    /* Scale-free empirical IQR compression scales for dxi and dNe computed via a single
+     * 256-bin log-magnitude histogram MPI_Allreduce(SUM) (zero hardcoded temperature/species cutoffs). */
+    {
+        constexpr int kScaleBins = 256;
+        constexpr double kLogMin = -12.0; /* exp(-12) ~ 6.1e-6 */
+        constexpr double kLogMax =   3.0; /* exp(  3) ~ 20.1   */
+        long long loc_sh[2 * kScaleBins]{}, glob_sh[2 * kScaleBins]{};
+        for(const auto &r : g_cool_ctx.live_cap_samples) {
+            const double u_post = std::max(box.u_min, r.u0 + r.duh);
+            const double adxi   = fabs(cool_u_to_xi(r.u1, box.u_min) - cool_u_to_xi(u_post, box.u_min));
+            if(std::isfinite(adxi) && adxi > 0.0 && adxi <= 12.0) {
+                const double t = (log(std::max(1.0e-6, adxi)) - kLogMin) / (kLogMax - kLogMin);
+                int b = (int)floor(t * (double)kScaleBins);
+                if(b < 0) {b = 0;} else if(b >= kScaleBins) {b = kScaleBins - 1;}
+                loc_sh[b]++;
+            }
+            const double adne = fabs(std::max(0.0, r.ne1) - std::max(0.0, r.ne0));
+            if(std::isfinite(adne) && adne > 0.0) {
+                const double t = (log(std::max(1.0e-6, adne)) - kLogMin) / (kLogMax - kLogMin);
+                int b = (int)floor(t * (double)kScaleBins);
+                if(b < 0) {b = 0;} else if(b >= kScaleBins) {b = kScaleBins - 1;}
+                loc_sh[kScaleBins + b]++;
+            }
+        }
+        MPI_Allreduce(loc_sh, glob_sh, 2 * kScaleBins, MPI_LONG_LONG, MPI_SUM, comm);
+        auto extract_iqr = [&](const long long *h, double fallback) -> double {
+            long long tot = 0;
+            for(int b = 0; b < kScaleBins; b++) {tot += h[b];}
+            if(tot < 16) {return fallback;}
+            long long acc = 0;
+            double q25 = fallback, q75 = fallback;
+            bool got25 = false, got75 = false;
+            for(int b = 0; b < kScaleBins; b++) {
+                acc += h[b];
+                const double val = exp(kLogMin + ((double)b + 0.5) / (double)kScaleBins * (kLogMax - kLogMin));
+                if(!got25 && acc * 4 >= tot)     {q25 = val; got25 = true;}
+                if(!got75 && acc * 4 >= 3 * tot) {q75 = val; got75 = true; break;}
+            }
+            const double iqr = q75 - q25;
+            return (std::isfinite(iqr) && iqr > 0.0) ? iqr : ((std::isfinite(q75) && q75 > 0.0) ? q75 : fallback);
+        };
+        const double iqr_dxi = extract_iqr(glob_sh, 0.50);
+        const double iqr_dne = extract_iqr(glob_sh + kScaleBins, 0.02);
+        box.dxi_asinh_scale  = std::max(1.0e-3, 0.5 * iqr_dxi);
+        box.dne_asinh_scale  = std::max(1.0e-4, iqr_dne);
+    }
     box.use_strata_gate       = 1;
     box.certified_strata_mask = 0u;
     box.aux_strata_mask       = 0xFFFFu;
@@ -2889,6 +2933,15 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
             ogates[2].tol_rms  = 0.080;
             ogates[2].tol_bias = 0.020;
             ogates[2].tol_max  = 0.35;
+        }
+        /* Balanced 50/50 primary-vs-aux training loss weights (mean weight === 1.0) so large
+         * multi-species/radiation auxiliary vectors cannot dilute dxi/dNe/dlogHI gradients. */
+        if(n_out > 3u) {
+            const double n_d = static_cast<double>(n_out);
+            const double w_pri = (0.5 * n_d) / 3.0;
+            const double w_aux = (0.5 * n_d) / static_cast<double>(n_out - 3u);
+            for(size_t o = 0; o < 3u; o++)     {ogates[o].loss_weight = w_pri;}
+            for(size_t o = 3u; o < n_out; o++) {ogates[o].loss_weight = w_aux;}
         }
         ml_schema_dag::set_slot_output_gates(g_cool_ctx.schema_op_id, target_schema_slot,
                                              ogates.data(), n_out);
@@ -6412,7 +6465,7 @@ bool ml_op_cooling_register_schema_full_output(int n_aux_all, MPI_Comm comm)
     spec.n_slots            = 2; /* ping-pong shadow retraining slots */
     spec.n_strata           = ML_COOL_STRATA_N;
     spec.topology_invariant = 1;
-    spec.priority           = 6.0;
+    spec.priority           = 8.0;
     spec.learning_rate      = 0.003;
     spec.weight_decay       = 1.0e-5;
     spec.grad_clip_norm     = 10.0;

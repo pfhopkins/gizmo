@@ -357,6 +357,7 @@ struct OutputGateSpec {
     int32_t slope_in_col   = -1;
     double  tol_slope      = 0.0;
     double  slope_min_var  = 1.0e-4;
+    double  loss_weight    = 1.0;
 };
 
 /* ---- ONE-DAG Integration Hooks (called from ml_engine.cc's DAG scheduler) ---- */

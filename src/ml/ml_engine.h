@@ -285,6 +285,7 @@ enum MlIdlePhase : int {
  * are sized to complete within typical host-bound intervals without stalling foreground fences. */
 void ml_engine_idle_window_begin(int phase_id);
 void ml_engine_idle_window_end(int phase_id);
+bool ml_engine_idle_tick_if_ready(int phase_id);
 
 /* Enqueue a bounded potential-MLP training task for slot_id (0..ML_ENGINE_MAX_SLOTS-1) without
  * launching any GPU kernel. Overwrites any older stale queued task for the same slot. */
@@ -1399,7 +1400,7 @@ bool ml_engine_dag_poll(void);
 
 /* Dispatch at most one eligible DAG quantum onto the secondary execution space (or synchronously on CPU/OpenMP).
  * Respects priority+aging, foreground idle check, and p25 idle-window duration budget. */
-bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget = false);
+bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget = false, double max_rem_ms = 1.0e30);
 
 /* Query DAG slot state, local-only committed state, and global runtime stats */
 bool ml_engine_dag_get_slot_status(int op_id, int slot_id, MlDagSlotStatus &out);

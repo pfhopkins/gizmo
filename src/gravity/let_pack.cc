@@ -4717,6 +4717,9 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                     win_reqs[cur].clear();
                 }
                 force_exchange_pseudodata_progress();
+#ifdef ML_NEURAL_POTENTIAL
+    ml_engine_idle_tick_if_ready(ML_IDLE_PHASE_TREEBUILD);
+#endif
                 if(unpack_status == LET_OK && !win_peers[cur].empty())
                 {
                     let_exchange_status_t st = let_unpack_and_install_peers(
@@ -4726,6 +4729,9 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                     if(st != LET_OK) {unpack_status = st;}
                 }
                 force_exchange_pseudodata_progress();
+#ifdef ML_NEURAL_POTENTIAL
+    ml_engine_idle_tick_if_ready(ML_IDLE_PHASE_TREEBUILD);
+#endif
             }
 
             myfree(flat_hdr_recv);
@@ -6077,7 +6083,12 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         struct LETPackContext *pk = &g_pack_ctx[worker];
         for(;;)
         {
-            if(worker == 0) {force_exchange_pseudodata_progress();}
+            if(worker == 0) {
+                force_exchange_pseudodata_progress();
+#ifdef ML_NEURAL_POTENTIAL
+                ml_engine_idle_tick_if_ready(ML_IDLE_PHASE_TREEBUILD);
+#endif
+            }
             const int ord = next_ord.fetch_add(1, std::memory_order_relaxed);
             if(ord >= NTask) {break;}
 #ifdef _OPENMP
@@ -6090,6 +6101,9 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         }
     }
     force_exchange_pseudodata_progress();
+#ifdef ML_NEURAL_POTENTIAL
+    ml_engine_idle_tick_if_ready(ML_IDLE_PHASE_TREEBUILD);
+#endif
 #ifdef _OPENMP
     if(par_dest)
     {
