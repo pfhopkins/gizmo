@@ -401,6 +401,8 @@ struct WsStepState {
     double v_com[3] = {0.0, 0.0, 0.0};
     double v_rms_type[6] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
     double h_med_type[6] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    double rho_med_gas   = 1.0;
+    double u_med_gas     = 1.0;
 
     /* Active macro-step state */
     bool        macro_active         = false;
@@ -931,6 +933,7 @@ static inline bool ws_extract_features(int i, const particle_data *pp, const gas
                                        integertime dti_macro, integertime dt_nat_i,
                                        const double v_com[3], const double v_rms_type[6],
                                        const double h_med_type[6],
+                                       double rho_med_gas, double u_med_gas,
                                        double x_in[WS_IN_DIM], WsBasis &basis)
 {
     const int tp = pp[i].Type;
@@ -1073,16 +1076,19 @@ static inline bool ws_extract_features(int i, const particle_data *pp, const gas
     x_in[c++] = is_gas ? bnd(log(grho_mag + 1.0e-6)) : bnd(-13.8155);
     /* Time-translation invariance: physical inputs (h_i, rho_i, a_grav, v/a, dt_phys) and
      * ws_eval_macro_base_with_tables() already absorb the scale factor a; never put monotonic
-     * simulation clock log(a) inside the OOD bounding box (multi-window captures span da~1e-6
-     * and would immediately OOD-reject 100% of particles on the next step). */
-    x_in[c++] = 0.0;
+     * simulation clock log(a) inside the OOD bounding box. For gas ONLY, encode scale-free
+     * dimensionless log(rho/rho_med_gas) and log(u/u_med_gas) for radiative cooling (strictly
+     * 0.0 for collisionless particles; zero code units, Law 1 compliant). */
+    x_in[c++] = is_gas ? bnd(log(rho_i / DMAX(rho_med_gas, 1.0e-30) + 1.0e-6)) : 0.0;
     const double dloga_dimless = All.ComovingIntegrationOn ? ((double)dti_macro * All.Timebase_interval) : 0.0;
-    /* Only encode macroscopic expansion (dloga >= 1e-3); sub-steps with dloga << 1e-3 share
-     * exact zero so tiny sub-bin dloga spans (~1e-7) never trigger spurious cross-bin OOD. */
-    x_in[c++] = (All.ComovingIntegrationOn && dloga_dimless >= 1.0e-3) ? bnd(log(dloga_dimless)) : 0.0;
-    /* Particle-type-agnostic (Law 1): all collisionless types obey identical gravitational
-     * equations of motion, so never encode integer P[i].Type labels into the feature vector. */
-    x_in[c++] = 0.0;
+    /* Smooth continuous macroscopic expansion encoding: exactly 0.0 for sub-1e-3 steps
+     * (preventing tiny cross-bin dloga spans from causing spurious OOD) and continuously
+     * rising via log1p(dloga/1e-3 - 1) above 1e-3 (zero discontinuity at 1e-3). */
+    x_in[c++] = (All.ComovingIntegrationOn && dloga_dimless >= 1.0e-3)
+              ? bnd(log1p(dloga_dimless / 1.0e-3 - 1.0)) : 0.0;
+    /* Scale-free gas internal energy for thermochemistry; strictly 0.0 for collisionless
+     * particles (Law 1: zero integer P[i].Type labels). */
+    x_in[c++] = is_gas ? bnd(log(DMAX((double)cell[i].InternalEnergy, 1.0e-30) / DMAX(u_med_gas, 1.0e-30) + 1.0e-6)) : 0.0;
     for(int d = 0; d < WS_IN_DIM; ++d) {if(!isfinite(x_in[d])) {return false;}}
     return true;
 }
@@ -1092,14 +1098,17 @@ static void ws_compute_global_kinematics(void)
     gizmo_gpu_sync_all();
     double loc_m = 0.0, loc_mv0 = 0.0, loc_mv1 = 0.0, loc_mv2 = 0.0;
     double loc_v2[6]{}, loc_hsum[6]{};
-    long long loc_cnt[6]{};
+    double loc_lrho_g = 0.0, loc_lu_g = 0.0;
+    long long loc_cnt[6]{}, loc_cnt_g_th = 0;
     const double inv_a = (All.cf_atime > 0.0) ? (1.0 / All.cf_atime) : 1.0;
+    const double a3inv = (All.cf_a3inv > 0.0) ? All.cf_a3inv : 1.0;
 #ifdef _OPENMP
 #pragma omp parallel
     {
         double tm = 0.0, tmv0 = 0.0, tmv1 = 0.0, tmv2 = 0.0;
         double tv2[6]{}, th[6]{};
-        long long tc[6]{};
+        double tlrho = 0.0, tlu = 0.0;
+        long long tc[6]{}, tcg = 0;
 #pragma omp for schedule(static) nowait
         for(int i = 0; i < NumPart; ++i) {
             const int tp = P[i].Type;
@@ -1113,11 +1122,21 @@ static void ws_compute_global_kinematics(void)
             const double h = (tp == 0) ? (double)P[i].KernelRadius : ForceSoftening_KernelRadius_P(i, P);
             th[tp] += (h > 0.0) ? h : 0.0;
             tc[tp]++;
+            if(tp == 0 && CellP != nullptr && i < N_gas) {
+                const double rg = (double)CellP[i].Density * a3inv;
+                const double ug = (double)CellP[i].InternalEnergy;
+                if(rg > 0.0 && ug > 0.0 && isfinite(rg) && isfinite(ug)) {
+                    tlrho += log(rg);
+                    tlu   += log(ug);
+                    tcg++;
+                }
+            }
         }
 #pragma omp critical
         {
             loc_m += tm; loc_mv0 += tmv0; loc_mv1 += tmv1; loc_mv2 += tmv2;
             for(int t = 0; t < 6; ++t) {loc_v2[t] += tv2[t]; loc_hsum[t] += th[t]; loc_cnt[t] += tc[t];}
+            loc_lrho_g += tlrho; loc_lu_g += tlu; loc_cnt_g_th += tcg;
         }
     }
 #else
@@ -1133,26 +1152,45 @@ static void ws_compute_global_kinematics(void)
         const double h = (tp == 0) ? (double)P[i].KernelRadius : ForceSoftening_KernelRadius_P(i, P);
         loc_hsum[tp] += (h > 0.0) ? h : 0.0;
         loc_cnt[tp]++;
+        if(tp == 0 && CellP != nullptr && i < N_gas) {
+            const double rg = (double)CellP[i].Density * a3inv;
+            const double ug = (double)CellP[i].InternalEnergy;
+            if(rg > 0.0 && ug > 0.0 && isfinite(rg) && isfinite(ug)) {
+                loc_lrho_g += log(rg);
+                loc_lu_g   += log(ug);
+                loc_cnt_g_th++;
+            }
+        }
     }
 #endif
-    double loc_mv[3] = {loc_mv0, loc_mv1, loc_mv2};
-    double glob_m = 0.0, glob_mv[3]{}, glob_v2[6]{}, glob_hsum[6]{};
-    long long glob_cnt[6]{};
-    MPI_Allreduce(&loc_m, &glob_m, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(loc_mv, glob_mv, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(loc_v2, glob_v2, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(loc_hsum, glob_hsum, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(loc_cnt, glob_cnt, 6, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    double loc_d[18] = {
+        loc_m, loc_mv0, loc_mv1, loc_mv2,
+        loc_v2[0], loc_v2[1], loc_v2[2], loc_v2[3], loc_v2[4], loc_v2[5],
+        loc_hsum[0], loc_hsum[1], loc_hsum[2], loc_hsum[3], loc_hsum[4], loc_hsum[5],
+        loc_lrho_g, loc_lu_g
+    };
+    double glob_d[18]{};
+    long long loc_c7[7] = {loc_cnt[0], loc_cnt[1], loc_cnt[2], loc_cnt[3], loc_cnt[4], loc_cnt[5], loc_cnt_g_th};
+    long long glob_c7[7]{};
+    MPI_Allreduce(loc_d, glob_d, 18, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(loc_c7, glob_c7, 7, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    const double glob_m = glob_d[0];
     if(glob_m > 0.0) {
-        for(int d = 0; d < 3; ++d) {g_wss.v_com[d] = glob_mv[d] / glob_m;}
+        for(int d = 0; d < 3; ++d) {g_wss.v_com[d] = glob_d[1 + d] / glob_m;}
     }
     for(int tp = 0; tp < 6; ++tp) {
-        if(glob_cnt[tp] > 0) {
-            const double vr = sqrt(glob_v2[tp] / (double)glob_cnt[tp]);
-            const double hm = glob_hsum[tp] / (double)glob_cnt[tp];
+        if(glob_c7[tp] > 0) {
+            const double vr = sqrt(glob_d[4 + tp] / (double)glob_c7[tp]);
+            const double hm = glob_d[10 + tp] / (double)glob_c7[tp];
             g_wss.v_rms_type[tp] = (vr > 1.0e-30) ? vr : 1.0;
             g_wss.h_med_type[tp] = (hm > 1.0e-30) ? hm : 1.0;
         }
+    }
+    if(glob_c7[6] > 0) {
+        const double rmg = exp(glob_d[16] / (double)glob_c7[6]);
+        const double umg = exp(glob_d[17] / (double)glob_c7[6]);
+        if(isfinite(rmg) && rmg > 1.0e-30) {g_wss.rho_med_gas = rmg;}
+        if(isfinite(umg) && umg > 1.0e-30) {g_wss.u_med_gas   = umg;}
     }
     g_wss.kin_valid_this_step = true;
     g_wss.kin_last_full_step  = g_wss.n_full_steps_seen;
@@ -2196,6 +2234,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                     const int i = idx_vec[(size_t)(base + t)];
                     if(ws_extract_features(i, P, CellP, dti_macro, g_wss.h_ro_ti[(size_t)i],
                                            g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
+                                           g_wss.rho_med_gas, g_wss.u_med_gas,
                                            &h_x[(size_t)t * WS_IN_DIM], h_b[(size_t)t])) {
                         h_feat_ok[(size_t)t] = 1u;
                     } else {
@@ -2797,6 +2836,7 @@ static void ws_open_capture_slots(double dt_disp)
             const integertime dti_i = (g_wss.h_ro_ti[(size_t)i] > 0) ? g_wss.h_ro_ti[(size_t)i] : dti_top;
             if(!ws_extract_features(i, P, CellP, dti_macro, dti_i,
                                     g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
+                                    g_wss.rho_med_gas, g_wss.u_med_gas,
                                     rec.x_in, rec.basis)) {
                 continue;
             }
@@ -3139,7 +3179,7 @@ static void ws_harvest_due_capture_slots(void)
                  * For K=1, op_sub IS the primary operator and triggers immediately. */
                 const bool allow_freeze = is_top || (WS_K_LIST[k] == 1) || top_cert_cls[cls];
                 const long long min_rows = is_top ? 2048LL : 512LL;
-                const int n_steps_train  = is_top ? 320 : 256;
+                const int n_steps_train  = is_top ? 256 : 256;
                 if(allow_freeze && need_train &&
                    (g_wss.captured_rows_submitted[op][k] - g_wss.last_freeze_rows[op][k]) >= min_rows &&
                    !ml_schema_dag::slot_has_pending_work(g_wss.op_id[op], sl)) {
@@ -3707,6 +3747,7 @@ static void ws_l1_open_capture_slots(double dt_disp)
             rec.has_cell = is_gas;
             if(!ws_extract_features(i, P, CellP, dti_l1, dti_i,
                                     g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
+                                    g_wss.rho_med_gas, g_wss.u_med_gas,
                                     rec.x_in, rec.basis)) {continue;}
             particle_data p_base{};
             gas_cell_data c_base{};
@@ -4139,6 +4180,7 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, integertime dti_l1, integer
                     const int i   = g_wss.l1_active_idx[(size_t)pos];
                     if(ws_extract_features(i, P, CellP, dti_l1, pos_dti[(size_t)pos],
                                            g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
+                                           g_wss.rho_med_gas, g_wss.u_med_gas,
                                            &h_x[(size_t)t * WS_IN_DIM], h_b[(size_t)t])) {
                         h_feat_ok[(size_t)t] = 1u;
                     } else {
@@ -5608,7 +5650,7 @@ void ml_whole_state_step_register(void)
         spec.shape_spec.input         = (uint64_t)WS_IN_DIM;
         spec.shape_spec.output        = (uint64_t)d_out;
         spec.shape_spec.value_targets = (uint64_t)d_out;
-        spec.shape_spec.schema        = (220ULL + (uint64_t)op) +
+        spec.shape_spec.schema        = (230ULL + (uint64_t)op) +
                                         ((uint64_t)WS_IN_DIM << 8) + ((uint64_t)d_out << 16);
         spec.shape_spec.units         = 1ULL;
         spec.shape_spec.context       = 1ULL;
@@ -5625,10 +5667,12 @@ void ml_whole_state_step_register(void)
                                             : (is_l1 ? ((cls == 0) ? 8.5 : 8.3)
                                                      : ((cls == 0) ? 4.5 : 4.3));
         spec.holdout_fraction      = 0.20;
-        spec.learning_rate         = 0.004;
-        spec.weight_decay          = 1.0e-4;
+        spec.learning_rate         = 0.008;
+        spec.weight_decay          = 0.0;
         spec.grad_clip_norm        = 10.0;
-        spec.huber_delta           = 0.5;
+        /* Use wide Huber transition (delta=4.0) so squared-error gradients actively suppress
+         * worst-case max-error outliers (gate k=3 <= 0.25/0.08) instead of clipping to L1. */
+        spec.huber_delta           = 4.0;
         /* Enable per-stratum componentwise certification (tol_med > 0 && tol_p95 <= 0) with exact
          * physical asinh_s decoding so every output independently enforces RMS/bias/max. */
         spec.gate_tol_med          = 0.04;

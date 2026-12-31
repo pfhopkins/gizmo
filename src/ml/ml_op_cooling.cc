@@ -402,9 +402,19 @@ struct MlCoolNormBox {
     int      use_strata_gate;
     uint16_t certified_strata_mask;
     uint16_t aux_strata_mask;
+    double   strata_q_rho[3] = {-0.5, 0.0, 0.5};
+    double   strata_q_xi[3]  = {-0.5, 0.0, 0.5};
     double   strata_x_min[ML_COOL_STRATA_N][ML_COOL_IN_DIM];
     double   strata_x_max[ML_COOL_STRATA_N][ML_COOL_IN_DIM];
 };
+
+KOKKOS_INLINE_FUNCTION
+static int cool_strata_bin_box(double x_norm_rho, double x_norm_xi, const MlCoolNormBox &box)
+{
+    const int ir = (x_norm_rho >= box.strata_q_rho[0]) + (x_norm_rho >= box.strata_q_rho[1]) + (x_norm_rho >= box.strata_q_rho[2]);
+    const int iu = (x_norm_xi  >= box.strata_q_xi[0])  + (x_norm_xi  >= box.strata_q_xi[1])  + (x_norm_xi  >= box.strata_q_xi[2]);
+    return (ir << 2) | iu;
+}
 
 KOKKOS_INLINE_FUNCTION
 static double cool_encode_dxi(double dxi, const MlCoolNormBox &box)
@@ -1291,7 +1301,7 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                         n_eval_loc++;
                         const double *xin_q = &as.val_recs[q * d_in_c];
                         const double *yo_q  = &h_out[q * d_out_c];
-                        const int sb = cool_strata_bin(xin_q[0], xin_q[1]);
+                        const int sb = cool_strata_bin_box(xin_q[0], xin_q[1], as.box);
                         double eres_pred_sum = 0.0;
                         if(chk_a) {
                             const double *ar = &as.val_aux_raw[q * 3u * (size_t)n_aux_chk];
@@ -1535,7 +1545,7 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                             const int tb = (lr < 1.0) ? 0 : ((lr < 2.0) ? 1 : ((lr < 3.0) ? 2 : ((lr < 4.0) ? 3 : 4)));
                             bin_sq[tb] += e * e;
                             bin_nv[tb]++;
-                            const int sb = cool_strata_bin(rec[0], rec[1]);
+                            const int sb = cool_strata_bin_box(rec[0], rec[1], as.box);
                             st_sq_u[sb]    += e * e;
                             st_sum_u[sb]   += e;
                             st_sq_dxi[sb]  += dxi_t * dxi_t;
@@ -2491,6 +2501,50 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
         box.ctx_mid[c]  = 0.5 * (glob_cmin[c] + glob_cmax[c]);
         box.ctx_half[c] = std::max(0.25, 0.5 * (glob_cmax[c] - glob_cmin[c]));
     }
+    /* Compute scale-free empirical 25th/50th/75th-percentile quantile strata edges on normalized
+     * (log_rho, xi) via a single 256-bin MPI_Allreduce(SUM) histogram so extreme hot/dense outliers
+     * never collapse 99% of gas cells into 1 of 16 strata (Law 1: zero hardcoded T/rho cutoffs). */
+    {
+        constexpr int kQHistBins = 256;
+        long long loc_qh[2 * kQHistBins]{}, glob_qh[2 * kQHistBins]{};
+        for(const auto &r : g_cool_ctx.live_cap_samples) {
+            const double u_post = std::max(box.u_min, r.u0 + r.duh);
+            const double dxi    = cool_u_to_xi(r.u1, box.u_min) - cool_u_to_xi(u_post, box.u_min);
+            if(!std::isfinite(dxi) || fabs(dxi) > 12.0) {continue;}
+            const double xr = (log(r.rho_p / box.ref_rho) - box.mid[0]) / box.half[0];
+            const double xu = (cool_u_to_xi(r.u0, box.u_min) - box.mid[1]) / box.half[1];
+            if(!std::isfinite(xr) || !std::isfinite(xu)) {continue;}
+            int br = (int)floor(0.5 * (xr + 1.0) * (double)kQHistBins);
+            int bu = (int)floor(0.5 * (xu + 1.0) * (double)kQHistBins);
+            if(br < 0) {br = 0;} else if(br >= kQHistBins) {br = kQHistBins - 1;}
+            if(bu < 0) {bu = 0;} else if(bu >= kQHistBins) {bu = kQHistBins - 1;}
+            loc_qh[br]++;
+            loc_qh[kQHistBins + bu]++;
+        }
+        MPI_Allreduce(loc_qh, glob_qh, 2 * kQHistBins, MPI_LONG_LONG, MPI_SUM, comm);
+        auto extract_quartiles = [&](const long long *h, double q_out[3]) {
+            long long tot = 0;
+            for(int b = 0; b < kQHistBins; ++b) {tot += h[b];}
+            if(tot < 64) {q_out[0] = -0.5; q_out[1] = 0.0; q_out[2] = 0.5; return;}
+            const long long targets[3] = {tot / 4, tot / 2, (3 * tot) / 4};
+            long long acc = 0;
+            int qi = 0;
+            for(int b = 0; b < kQHistBins && qi < 3; ++b) {
+                acc += h[b];
+                while(qi < 3 && acc >= targets[qi]) {
+                    q_out[qi] = -1.0 + 2.0 * ((double)(b + 1) / (double)kQHistBins);
+                    qi++;
+                }
+            }
+            for(; qi < 3; ++qi) {q_out[qi] = 1.0;}
+            /* Guarantee strict monotonicity so all 4 quartiles remain distinct even on flat distributions. */
+            if(!(q_out[0] < q_out[1] && q_out[1] < q_out[2])) {
+                q_out[0] = -0.5; q_out[1] = 0.0; q_out[2] = 0.5;
+            }
+        };
+        extract_quartiles(&glob_qh[0],          box.strata_q_rho);
+        extract_quartiles(&glob_qh[kQHistBins], box.strata_q_xi);
+    }
 
     if(n_aux > 0) {
         MPI_Allreduce(loc_aux_max.data(), glob_aux_max.data(), n_aux, MPI_DOUBLE, MPI_MAX, comm);
@@ -2597,7 +2651,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                 row[(size_t)(ML_COOL_IN_DIM + c)] = (r.ctx[c] - box.ctx_mid[c]) / box.ctx_half[c];
             }
             if(!ok) {continue;}
-            const int sb = cool_strata_bin(row[0], row[1]);
+            const int sb = cool_strata_bin_box(row[0], row[1], box);
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {
                 if(row[(size_t)d] < loc_st_min[sb][d]) {loc_st_min[sb][d] = row[(size_t)d];}
                 if(row[(size_t)d] > loc_st_max[sb][d]) {loc_st_max[sb][d] = row[(size_t)d];}
@@ -2729,6 +2783,8 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     hash_bytes(&box.u_min,   sizeof(box.u_min));
     hash_bytes(box.mid,      sizeof(box.mid));
     hash_bytes(box.half,     sizeof(box.half));
+    hash_bytes(box.strata_q_rho, sizeof(box.strata_q_rho));
+    hash_bytes(box.strata_q_xi,  sizeof(box.strata_q_xi));
     hash_bytes(box.ctx_mid,  sizeof(box.ctx_mid));
     hash_bytes(box.ctx_half, sizeof(box.ctx_half));
     hash_bytes(box.y_scale,  sizeof(box.y_scale));
@@ -3081,7 +3137,7 @@ void ml_op_cooling_live_capture_end(void)
                         if(!std::isfinite(x0_ctx[c]) || fabs(x0_ctx[c]) > norm.ood_box) {in_box = false; break;}
                     }
                     if(!in_box) {continue;}
-                    const int sb = cool_strata_bin(x0_11[0], x0_11[1]);
+                    const int sb = cool_strata_bin_box(x0_11[0], x0_11[1], norm);
                     if(norm.use_strata_gate && !(norm.certified_strata_mask & (uint16_t)(1u << sb))) {continue;}
                     valid_k.push_back(k);
                     valid_sb.push_back(sb);
@@ -3680,7 +3736,7 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
             if(!isfinite(x1) || fabs(x1) > norm.ood_box) {d_ood[k] = 17u; return;}
             int b_pre = 0;
             if(norm.use_strata_gate) {
-                b_pre = cool_strata_bin(x0, x1);
+                b_pre = cool_strata_bin_box(x0, x1, norm);
                 if(!(norm.certified_strata_mask & (uint16_t)(1u << b_pre))) {
                     d_ood[k] = 4u; return;
                 }
@@ -3856,7 +3912,7 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                 }
                 if(norm.use_strata_gate) {
                     const double xi1_norm = (xi1 - norm.mid[1]) / norm.half[1];
-                    const int b_post = cool_strata_bin(xin[0], xi1_norm);
+                    const int b_post = cool_strata_bin_box(xin[0], xi1_norm, norm);
                     if(!isfinite(xi1_norm) || fabs(xi1_norm) > norm.ood_box ||
                        !(norm.certified_strata_mask & (uint16_t)(1u << b_post))) {
                         d_ood[k] = 4u; return;
@@ -4107,7 +4163,7 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
         if(!std::isfinite(x1) || fabs(x1) > norm.ood_box) {is_ood[(size_t)k] = 17u; continue;}
         int b_pre = 0;
         if(norm.use_strata_gate) {
-            b_pre = cool_strata_bin(x0, x1);
+            b_pre = cool_strata_bin_box(x0, x1, norm);
             if(!(norm.certified_strata_mask & (uint16_t)(1u << b_pre))) {
                 is_ood[(size_t)k] = 4u; continue;
             }
@@ -4205,7 +4261,7 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
         }
         if(norm.use_strata_gate) {
             const double xi1_norm = (xi1 - norm.mid[1]) / norm.half[1];
-            const int b_post = cool_strata_bin(xin[0], xi1_norm);
+            const int b_post = cool_strata_bin_box(xin[0], xi1_norm, norm);
             if(!std::isfinite(xi1_norm) || fabs(xi1_norm) > norm.ood_box ||
                !(norm.certified_strata_mask & (uint16_t)(1u << b_post))) {
                 is_ood[(size_t)k] = 4u; continue;
