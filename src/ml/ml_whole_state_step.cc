@@ -5170,7 +5170,7 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
         if(src_rank_glob >= NTask) {return;}
         MPI_Bcast(anchor_loc, 3, MPI_DOUBLE, src_rank_glob, MPI_COMM_WORLD);
 
-        double com_loc[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+        double com_loc[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         for(int a = 0; a < n_act; ++a) {
             const int i = active_idx[(size_t)a];
             if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
@@ -5182,14 +5182,30 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
             com_loc[0] += m * dx; com_loc[1] += m * dy; com_loc[2] += m * dz;
             com_loc[3] += m;
             com_loc[4] += 1.0;
+            double ag[3];
+            const gas_cell_data *ci = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? &CellP[i] : nullptr;
+            if(ws_extract_grav_sr_part(P[i], ci, ag)) {
+                const double wa2 = m * (ag[0] * ag[0] + ag[1] * ag[1] + ag[2] * ag[2]);
+                if(std::isfinite(wa2) && wa2 > 0.0) {
+                    com_loc[5] += wa2 * dx; com_loc[6] += wa2 * dy; com_loc[7] += wa2 * dz;
+                    com_loc[8] += wa2;
+                }
+            }
         }
-        double com_glob[5]{};
-        MPI_Allreduce(com_loc, com_glob, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        double com_glob[9]{};
+        MPI_Allreduce(com_loc, com_glob, 9, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         if(!(com_glob[3] > 0.0) || com_glob[4] < 2.0) {return;}
 
-        x0[0] = anchor_loc[0] + com_glob[0] / com_glob[3];
-        x0[1] = anchor_loc[1] + com_glob[1] / com_glob[3];
-        x0[2] = anchor_loc[2] + com_glob[2] / com_glob[3];
+        /* Scale-free Galilean |a|^2-weighted potential center (cohort-radius invariant across S=2..32). */
+        if(com_glob[8] > 0.0 && std::isfinite(com_glob[8])) {
+            x0[0] = anchor_loc[0] + com_glob[5] / com_glob[8];
+            x0[1] = anchor_loc[1] + com_glob[6] / com_glob[8];
+            x0[2] = anchor_loc[2] + com_glob[7] / com_glob[8];
+        } else {
+            x0[0] = anchor_loc[0] + com_glob[0] / com_glob[3];
+            x0[1] = anchor_loc[1] + com_glob[1] / com_glob[3];
+            x0[2] = anchor_loc[2] + com_glob[2] / com_glob[3];
+        }
 #ifdef BOX_PERIODIC
         for(int d = 0; d < 3; ++d) {
             while(x0[d] < 0.0)          {x0[d] += All.BoxSize;}
@@ -5223,7 +5239,8 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
         a0 = sqrt(asq_glob[0] / (3.0 * asq_glob[1]));
         if(!(a0 > 1.0e-30) || !std::isfinite(a0)) {return;}
 
-        /* Compute purely empirical r_25 quantile via a 128-bin log(r/rmax) histogram (100% scale-free). */
+        /* Compute purely empirical r_05 quantile via a 128-bin log(r/rmax) histogram (100% scale-free)
+         * so AsinhRadial enters logarithmic scaling right at the inner cusp where |a|^2 peaks. */
         constexpr int kRHistBins = 128;
         constexpr double kLogRMin = -10.0;
         long long rhist_loc[kRHistBins]{}, rhist_glob[kRHistBins]{};
@@ -5243,19 +5260,19 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
         MPI_Allreduce(rhist_loc, rhist_glob, kRHistBins, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         long long rtot = 0;
         for(int hb = 0; hb < kRHistBins; ++hb) {rtot += rhist_glob[hb];}
-        r0 = 0.25 * rmax_glob;
+        r0 = 0.05 * rmax_glob;
         if(rtot > 0) {
             long long acc = 0;
             for(int hb = 0; hb < kRHistBins; ++hb) {
                 acc += rhist_glob[hb];
-                if(acc * 4 >= rtot) {
-                    const double lr25 = kLogRMin + ((double)hb + 0.5) / (double)kRHistBins * (-kLogRMin);
-                    r0 = rmax_glob * exp(lr25);
+                if(acc * 20 >= rtot) {
+                    const double lr05 = kLogRMin + ((double)hb + 0.5) / (double)kRHistBins * (-kLogRMin);
+                    r0 = rmax_glob * exp(lr05);
                     break;
                 }
             }
         }
-        if(!(r0 > 0.0) || !std::isfinite(r0)) {r0 = 0.25 * rmax_glob;}
+        if(!(r0 > 0.0) || !std::isfinite(r0)) {r0 = 0.05 * rmax_glob;}
     }
     const double inv_r0 = 1.0 / r0;
     const double inv_a0 = 1.0 / a0;
@@ -5334,9 +5351,9 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
             const double gx = ag[0] * inv_a0, gy = ag[1] * inv_a0, gz = ag[2] * inv_a0;
             if(!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz) ||
                !std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(gz)) {continue;}
-            /* Relative-accuracy row weighting w = 1 / (|g| + 0.1)^1.25 balances inner BH cusps and outer cohort. */
+            /* Relative-accuracy row weighting w = 1 / (|g| + 0.1) balances inner cusps and outer cohort. */
             const double gnorm = sqrt(gx * gx + gy * gy + gz * gz);
-            const double w_row = 1.0 / pow(gnorm + 0.1, 1.25);
+            const double w_row = 1.0 / (gnorm + 0.1);
             /* 7 doubles/row: [x, y, z, gx, gy, gz, weight] matching value_targets=0, gradient_targets=3 */
             pot_vals.push_back(tx); pot_vals.push_back(ty); pot_vals.push_back(tz);
             pot_vals.push_back(gx); pot_vals.push_back(gy); pot_vals.push_back(gz);
@@ -5605,9 +5622,42 @@ static bool ws_run_neural_pot_rollout_collective(
 #if defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)
     cfg.single_star_binary = true;
 #endif
-    cfg.ood_pad_frac  = 0.25;
+    /* Live Galilean |a|^2-weighted center x0_a2(t0) tracks moving cores/galaxies across windows
+     * while keeping r0 and a0 fixed and preserving exact curl-free -grad_x Phi_theta((x - x0)/r0). */
+    ml_neural_pot::NeuralPotFrame live_frame = g_wss.l1_pot_frame_active;
+    {
+        double a2_loc[4] = {0.0, 0.0, 0.0, 0.0};
+        for(int a = 0; a < n_loc; ++a) {
+            const double m = (double)P_t0[(size_t)a].Mass;
+            if(!(m > 0.0)) {continue;}
+            const double wa2 = m * (ax0[(size_t)a] * ax0[(size_t)a] +
+                                    ay0[(size_t)a] * ay0[(size_t)a] +
+                                    az0[(size_t)a] * az0[(size_t)a]);
+            if(!std::isfinite(wa2) || !(wa2 > 0.0)) {continue;}
+            double dx = x0[(size_t)a] - live_frame.x0[0];
+            double dy = y0[(size_t)a] - live_frame.x0[1];
+            double dz = z0[(size_t)a] - live_frame.x0[2];
+            NEAREST_XYZ(dx, dy, dz, -1);
+            a2_loc[0] += wa2 * dx; a2_loc[1] += wa2 * dy; a2_loc[2] += wa2 * dz;
+            a2_loc[3] += wa2;
+        }
+        double a2_glob[4]{};
+        MPI_Allreduce(a2_loc, a2_glob, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        if(a2_glob[3] > 0.0 && std::isfinite(a2_glob[3])) {
+            live_frame.x0[0] += a2_glob[0] / a2_glob[3];
+            live_frame.x0[1] += a2_glob[1] / a2_glob[3];
+            live_frame.x0[2] += a2_glob[2] / a2_glob[3];
+#ifdef BOX_PERIODIC
+            for(int d = 0; d < 3; ++d) {
+                while(live_frame.x0[d] < 0.0)          {live_frame.x0[d] += All.BoxSize;}
+                while(live_frame.x0[d] >= All.BoxSize) {live_frame.x0[d] -= All.BoxSize;}
+            }
+#endif
+        }
+    }
+    cfg.ood_pad_frac  = 0.10;
     cfg.max_da_t0_rms = 0.08;
-    cfg.frame         = g_wss.l1_pot_frame_active;
+    cfg.frame         = live_frame;
     cfg.pot_lease     = &pot_lease;
 
     cfg.hooks.user_ctx                    = &hctx;
@@ -5935,13 +5985,11 @@ static void ws_l1_open_capture_slots(double dt_disp)
 #if ML_ANY_GRAVITY_ACTIVE
     {
         const int b_pot_dom = (b_dom > 0) ? b_dom : b_hi;
-        integertime pot_dti_ceil = (b_pot_dom > 0)
-            ? ((integertime)WS_L1_S_LIST[WS_NL1 - 1] * GET_INTEGERTIME_FROM_TIMEBIN(b_pot_dom)) : 0;
-        /* On full sync steps (b_hi > b_dom), strictly exclude the top static outer-halo bin b_hi
-         * (dti_i < dti(b_hi)) so Freeze #1 captures the deep L1 hierarchy without outer-box dilution. */
-        if(b_hi > b_pot_dom && pot_dti_ceil > 0) {
-            const integertime dti_top_excl = GET_INTEGERTIME_FROM_TIMEBIN(b_hi);
-            if(pot_dti_ceil > dti_top_excl) {pot_dti_ceil = dti_top_excl;}
+        integertime pot_dti_ceil = 0;
+        if(b_pot_dom > 0) {
+            const integertime dti_p = GET_INTEGERTIME_FROM_TIMEBIN(b_pot_dom);
+            const integertime smax  = (integertime)WS_L1_S_LIST[WS_NL1 - 1];
+            pot_dti_ceil = (dti_p <= TIMEBASE / smax) ? (smax * dti_p) : TIMEBASE;
         }
         if(pot_dti_ceil > 0) {
             std::vector<int> pot_idx;

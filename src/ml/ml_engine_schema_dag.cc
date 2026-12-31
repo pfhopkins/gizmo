@@ -1899,9 +1899,12 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
             }
         });
 
-    /* Parallel per-dimension OOD [lower, upper] + optional leading Affine (mean, inv_std) over train rows */
+    /* Parallel per-dimension OOD [lower, upper] + optional leading Affine (mean, inv_std).
+     * For Head::Potential, span [lower, upper] across train U holdout so cohort bbox extrema
+     * assigned to holdout never drop out of the published spatial envelope (zero target leakage). */
     const bool keep_warm_aux = (sl.active_warm_start && sl.keep_adam &&
                                 sl.work_adam_step > 0ULL && sl.dev_work_ready);
+    const bool is_pot_bounds = (sv.spec.head == ml_schema::Head::Potential);
     const bool has_lead_affine = (!keep_warm_aux && sv.layers.count > 0 &&
                                   sv.layers.data[0].spec.kind == ml_schema::LayerKind::Affine &&
                                   work_aux != nullptr &&
@@ -1912,6 +1915,7 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
         KOKKOS_LAMBDA(const int64_t d) {
             const uint64_t ud = static_cast<uint64_t>(d);
             const uint64_t nt = d_rcpt->n_train < max_rows ? d_rcpt->n_train : max_rows;
+            const uint64_t nh = d_rcpt->n_hold  < max_rows ? d_rcpt->n_hold  : max_rows;
             const double w_tot = *d_wsum;
             if(ud == 0ULL) {d_rcpt->w_sum = w_tot;}
             if(nt == 0ULL) {return;}
@@ -1924,6 +1928,13 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
                 if(v < lo) {lo = v;}
                 if(v > hi) {hi = v;}
                 sw += w * v;
+            }
+            if(is_pot_bounds) {
+                for(uint64_t r = 0; r < nh; r++) {
+                    const double v = dst_hold[r * stride + ud];
+                    if(v < lo) {lo = v;}
+                    if(v > hi) {hi = v;}
+                }
             }
             work_lo[ud] = lo;
             work_hi[ud] = hi;
