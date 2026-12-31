@@ -2541,6 +2541,12 @@ struct TreeRearrangeBatch {
         if(have_hmv_tail) {mode_b_host_tree_note_bound_change();}
         slots.clear();
     }
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    ~TreeRearrangeBatch()
+    {
+        if(mfv_dead_removed) {let_note_particle_slots_rearranged();}
+    }
+#endif
 };
 
 } /* anonymous namespace */
@@ -3713,6 +3719,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     }
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     if(tree_batch.mfv_dead_removed) {
+        tree_batch.mfv_dead_removed = false;
         if(zc_out && zc_out->ok) {let_note_particle_slots_rearranged_zc();}
         else {let_note_particle_slots_rearranged();}
     }
