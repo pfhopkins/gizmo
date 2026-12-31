@@ -2478,7 +2478,12 @@ bool ml_whole_state_particle_is_promoted(int i)
 }
 bool ml_whole_state_skip_hermite_particle(int i)
 {
-    return g_wss.macro_active && ml_whole_state_particle_is_promoted(i) &&
+    /* All macro-step K values are >= 2 (macro_bin > ro_top_bin strictly), so at t_0 NO
+     * unpromoted native particle can receive (TimeBin == macro_bin && Ti_begstep == macro_t0).
+     * Checking P[i] directly is therefore exact and invariant across endpoint domain_Decomposition,
+     * Peano reordering, and MPI migration between Item-1 (run.cc) and Hermite (run.cc). */
+    return g_wss.macro_active && (g_wss.macro_K >= 2) &&
+           (i >= 0) && (i < NumPart) &&
            (P[i].TimeBin == g_wss.macro_bin) && (P[i].Ti_begstep == g_wss.macro_t0);
 }
 bool ml_whole_state_skip_hermite_pass(void)
@@ -2859,6 +2864,7 @@ bool ml_whole_state_after_drift_apply_item1(void)
     int ok_all = 0;
     MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     g_wss.y_res_host.clear();
+    g_wss.promoted_mask.clear();
     g_wss.wall_item1_s += (MPI_Wtime() - t_start);
 
     if(!ok_all) {

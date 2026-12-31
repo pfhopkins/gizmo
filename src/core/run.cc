@@ -1592,6 +1592,14 @@ void find_next_sync_point_and_drift(void)
 	}
     }
 
+#if defined(PMGRID) && defined(ML_NEURAL_POTENTIAL)
+  /* When certified-stratum macro mode preserves native PM cadence (macro_override_pm == false),
+   * never let promoted coarse bins step past a pending native PM endpoint. */
+  if(ml_whole_state_is_macro_active() &&
+     All.PM_Ti_endstep > All.Ti_Current && All.PM_Ti_endstep < ti_next_kick)
+    ti_next_kick = All.PM_Ti_endstep;
+#endif
+
   MPI_Allreduce(&ti_next_kick, &ti_next_kick_global, 1, MPI_TYPE_TIME, MPI_MIN, MPI_COMM_WORLD);
 
   while(ti_next_kick_global >= All.Ti_nextoutput && All.Ti_nextoutput >= 0)
