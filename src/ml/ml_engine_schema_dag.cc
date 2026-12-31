@@ -5659,7 +5659,7 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                                     ? (0.8 + 0.5 * static_cast<double>(sl.train_steps_done) /
                                                    static_cast<double>(sl.train_steps_total))
                                     : 0.0;
-        const double age_bonus = std::min(0.25, 0.01 * static_cast<double>(sl.age_dispatches));
+        const double age_bonus = 0.005 * static_cast<double>(sl.age_dispatches);
         const double score     = op.spec.priority + prog_bonus + age_bonus;
         double est = sl.est_stage_ms[stg];
         int q_steps = 1;
