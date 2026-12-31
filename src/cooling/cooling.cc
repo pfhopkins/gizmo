@@ -855,7 +855,7 @@ static const int *cooling_bucket_active(const Kokkos::DefaultExecutionSpace &exe
                                         const int *src_map, int capacity, const int *device_count,
                                         const gas_cell_data *kc_b)
 {
-    constexpr int min_rows = 4096;
+    constexpr int min_rows = 2048;
     if(capacity < min_rows || gizmo_gpu_default_space_is_host()
        || !gizmo_particle_storage_device_reads_in_place()) {return src_map;}
     if(g_cool_bkt_cap < capacity
@@ -1919,10 +1919,10 @@ static void cooling_native_launch(const StepActiveDeviceView &active, double ent
                     });
             }
             const bool compact_ok = peek_gpu_launch_error("cool_native_compact", error, sizeof(error), &failed_tag);
-            if(compact_ok && !compact_small && abandon.records != nullptr) {
+            if(compact_ok && abandon.records != nullptr) {
                 abandon.record_eval_bkt = 1;
             }
-            const int *solve_ids = compact_ok && !compact_small
+            const int *solve_ids = compact_ok && active.count >= 2048
                 ? cooling_bucket_active(exec, packed_ids, active.count, packed_count, kc) : packed_ids;
             if(!compact_ok
                || !launch_cooling_pair_async(exec, active.count, kp, kc, solve_ids, nullptr, eos,
@@ -9090,8 +9090,9 @@ static int  g_kick_dev_int_tile_base = 0;
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
 static int *g_kick_dev_tile_to_row = nullptr;
 static int  g_kick_dev_tile_to_row_cap = 0;
-static int *g_kick_dev_bucket_hist = nullptr; /* [2 * 17 * 4]: side (0=exp,1=int), seg 0..16, bucket 0..3 */
-static constexpr int GIZMO_KICK_STIFF_HIST_INTS = 2 * 17 * 4;
+static int *g_kick_dev_bucket_hist = nullptr; /* [2 * 17 * 16]: side (0=exp,1=int), seg 0..16, bucket 0..15 */
+static constexpr int GIZMO_KICK_STIFF_BUCKETS = 16;
+static constexpr int GIZMO_KICK_STIFF_HIST_INTS = 2 * 17 * GIZMO_KICK_STIFF_BUCKETS;
 struct TsubKickStiffBounds {
     int n_segs;
     int exp_end[17];
@@ -9099,10 +9100,24 @@ struct TsubKickStiffBounds {
 };
 KOKKOS_INLINE_FUNCTION int tsub_kick_stiff_bucket(uint8_t hint)
 {
-    if(hint == 255u || hint == 0u) {return 3;}
-    if(hint >= 128u) {return 0;}
-    if(hint >= 32u) {return 1;}
-    return 2;
+    /* Sentinel-first dispatch: unhinted (255) -> bucket 14, proven fast (0) -> bucket 15;
+     * positive hints map stiffest-first into 14 fine log-spaced buckets [0..13]. */
+    if(hint == 255u) {return 14;}
+    if(hint == 0u)   {return 15;}
+    if(hint >= 240u) {return 0;}
+    if(hint >= 200u) {return 1;}
+    if(hint >= 160u) {return 2;}
+    if(hint >= 128u) {return 3;}
+    if(hint >= 96u)  {return 4;}
+    if(hint >= 64u)  {return 5;}
+    if(hint >= 48u)  {return 6;}
+    if(hint >= 32u)  {return 7;}
+    if(hint >= 24u)  {return 8;}
+    if(hint >= 16u)  {return 9;}
+    if(hint >= 12u)  {return 10;}
+    if(hint >= 8u)   {return 11;}
+    if(hint >= 4u)   {return 12;}
+    return 13;
 }
 #endif
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
@@ -11699,7 +11714,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                         const int i = d_act[aa];
                         const uint8_t hint = (i >= 0 && i < n_gas_k) ? CellP_d[i].KickStiffnessHint : (uint8_t)255u;
                         const int b = tsub_kick_stiff_bucket(hint);
-                        Kokkos::atomic_inc(&d_hist[(side * 17 + seg) * 4 + b]);
+                        Kokkos::atomic_inc(&d_hist[(side * 17 + seg) * GIZMO_KICK_STIFF_BUCKETS + b]);
                     });
                 Kokkos::parallel_for("tsub_kick_stiff_prefix",
                     Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, 1),
@@ -11707,8 +11722,8 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                         for(int side = 0; side < 2; ++side) {
                             int cur = (side == 0) ? 0 : int_base_k;
                             for(int s = 0; s < sb.n_segs; ++s) {
-                                for(int b = 0; b < 4; ++b) {
-                                    const int slot = (side * 17 + s) * 4 + b;
+                                for(int b = 0; b < GIZMO_KICK_STIFF_BUCKETS; ++b) {
+                                    const int slot = (side * 17 + s) * GIZMO_KICK_STIFF_BUCKETS + b;
                                     const int c = d_hist[slot];
                                     d_hist[slot] = cur;
                                     cur += c;
@@ -11734,7 +11749,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                         const int i = d_act[aa];
                         const uint8_t hint = (i >= 0 && i < n_gas_k) ? CellP_d[i].KickStiffnessHint : (uint8_t)255u;
                         const int b = tsub_kick_stiff_bucket(hint);
-                        const int pos = Kokkos::atomic_fetch_add(&d_hist[(side * 17 + seg) * 4 + b], 1);
+                        const int pos = Kokkos::atomic_fetch_add(&d_hist[(side * 17 + seg) * GIZMO_KICK_STIFF_BUCKETS + b], 1);
                         d_tile_to_row[pos] = aa;
                         if(side == 0) {d_r2e_out[aa] = pos;}
                     });
@@ -13146,7 +13161,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
     struct transport_substep_cell_compact *kcells = (struct transport_substep_cell_compact *)dev_cells_v;
     struct transport_substep_kick_ghost_export *kexp_buf = (n_exp_now > 0) ? g_kick_dev_exp_buf : nullptr;
     const int k_update_cells = (!is_last_round) ? 1 : 0;
-    const bool k_record_stiff = (g_kick_hbm_dirty != 0);
+    const bool k_record_stiff = true;
 
     /* The first round has already evaluated all fluxes and finished wakeup
      * writeback. Later cached rounds can keep compact inputs immutable until

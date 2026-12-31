@@ -496,6 +496,7 @@ struct dust_dEdt_context {
     double Zfac;
 #ifdef COOLING
     double gdh_base_T_Z;
+    double gdh_prefac;
     double gdh_sputter;
 #if !defined(RT_INFRARED)
     double column;
@@ -512,8 +513,12 @@ struct dust_dEdt_context dust_dEdt_make_context_vals(double density_code, double
     ctx.Zfac = Zfac;
 #ifdef COOLING
     ctx.gdh_base_T_Z = 0.0;
+    ctx.gdh_prefac = 0.0;
     ctx.gdh_sputter = 1.0;
-    if(T > 0) {ctx.gdh_base_T_Z = gas_dust_heating_coeff_T_Z_vals(Zfac, T, &ctx.gdh_sputter);}
+    if(T > 0) {
+        ctx.gdh_base_T_Z = gas_dust_heating_coeff_T_Z_vals(Zfac, T, &ctx.gdh_sputter);
+        ctx.gdh_prefac = (ctx.gdh_base_T_Z * ctx.nHcgs * ctx.nHcgs) / (UNIT_PRESSURE_IN_CGS / UNIT_TIME_IN_CGS);
+    }
 #if !defined(RT_INFRARED)
     ctx.column = column_val;
 #else
@@ -553,7 +558,7 @@ double dust_dEdt_with_context(int i, double T, double Tdust, double dust_absorpt
 #if !defined(GALSF_ISMDUSTCHEM_MODEL)
         if(T > 3.e5) {fdust *= ctx.gdh_sputter;}
 #endif
-        LambdaDust_fac = (ctx.gdh_base_T_Z * fdust) * ctx.nHcgs * ctx.nHcgs / (UNIT_PRESSURE_IN_CGS / UNIT_TIME_IN_CGS);
+        LambdaDust_fac = ctx.gdh_prefac * fdust;
     }
 #endif
     double kappa_emission = rt_kappa_dust_abs_with_fdust(Tdust, Tdust, ctx.Zfac, fdust_ratio);
@@ -705,7 +710,7 @@ double dust_dEdt_from_context_pure(double T, double Tdust, double dust_absorptio
     if(T > 0) {
         double fdust = fdust_ratio;
         if(T > 3.e5) {fdust *= ctx.gdh_sputter;}
-        LambdaDust_fac = (ctx.gdh_base_T_Z * fdust) * ctx.nHcgs * ctx.nHcgs / (UNIT_PRESSURE_IN_CGS / UNIT_TIME_IN_CGS);
+        LambdaDust_fac = ctx.gdh_prefac * fdust;
     }
 #endif
     const double kappa_emission = rt_kappa_dust_abs_with_fdust(Tdust, Tdust, ctx.Zfac, fdust_ratio);
