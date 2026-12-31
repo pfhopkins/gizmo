@@ -385,6 +385,8 @@ struct WsStepState {
     long long    preimage_ok_stratum[WS_NK_ALL][WS_N_STRATA]{};
     long long    preimage_discard_stratum[WS_NK_ALL][WS_N_STRATA]{};
     long long    captured_windows[WS_NK_ALL]{};
+    long long    cap_open_attempts[WS_NK_ALL]{};
+    uint64_t     cap_retire_retry_sig[WS_NK_ALL]{};
     long long    captured_rows_submitted[WS_N_OPS][WS_NK_ALL]{};
     long long    last_freeze_rows[WS_N_OPS][WS_NK_ALL]{};
     uint64_t     last_pub_gen[WS_N_OPS][WS_NK_ALL]{};
@@ -2125,6 +2127,7 @@ static void ws_open_capture_slots(double dt_disp)
 #endif
         bool need_any_cls = false;
         bool any_retired  = false;
+        uint64_t ret_sig  = 0ULL;
         for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
             if(cls == 1 && sts_block_gas) {continue;}
             const uint64_t req_c = ws_class_req_mask(req_strata_glob, cls);
@@ -2136,19 +2139,24 @@ static void ws_open_capture_slots(double dt_disp)
             uint64_t pgen = 0, pcm = 0, ptok = 0;
             (void)ml_schema_dag::get_slot_published_info(g_wss.op_id[op], sl, pgen, pcm, ptok);
             const bool ret = ws_slot_is_retired(op, k, pgen);
-            if(ret) {any_retired = true;}
+            if(ret) {
+                any_retired = true;
+                ret_sig ^= (g_wss.audit_retired_gen[op][k] + 0x9e3779b97f4a7c15ULL * (uint64_t)(op + 1));
+            }
             if(pgen == 0 || (pcm & req_op) != req_op || ret) {
                 need_any_cls = true;
             }
         }
         if(!need_any_cls) {continue;}
-        if(g_wss.captured_windows[k] > 0) {
-            if(!any_retired && g_wss.n_full_steps_seen < g_wss.next_cap_full_step[k]) {
+        const bool init_exempt = (g_wss.cap_open_attempts[k] == 0);
+        const bool ret_exempt  = any_retired && (ret_sig != 0ULL) && (ret_sig != g_wss.cap_retire_retry_sig[k]);
+        if(!init_exempt && !ret_exempt) {
+            if(g_wss.n_full_steps_seen < g_wss.next_cap_full_step[k]) {
                 continue;
             }
             const double est_total = cap_t_glob[0] +
                                      (double)(n_active_slots + n_new_admitted + 1) * est_slot_cap_s;
-            if(!any_retired && est_total > 0.004 * cap_t_glob[1]) {
+            if(est_total > 0.004 * cap_t_glob[1]) {
                 continue;
             }
         }
@@ -2168,12 +2176,19 @@ static void ws_open_capture_slots(double dt_disp)
             if(ti_pm_nat < dti_top || ti_pm_nat > dti_macro || (dti_macro % ti_pm_nat) != 0) {continue;}
 #endif
         }
+        /* Consume single initial / per-retirement exemption immediately upon admission so
+         * zero-row or discarded attempts never retain unbounded exemptions. */
+        g_wss.cap_open_attempts[k]++;
+        if(ret_exempt) {g_wss.cap_retire_retry_sig[k] = ret_sig;}
         want_open[k] = true;
         any_open = true;
         if(K >= 2) {any_open_kge1 = true;}
         n_new_admitted++;
     }
-    if(!any_open) {return;}
+    if(!any_open) {
+        g_wss.wall_capture_s += (MPI_Wtime() - t_start);
+        return;
+    }
     ws_ensure_global_kinematics();
 
     const uint64_t loc_quota = std::max<uint64_t>(64ULL, WS_GLOB_CAP / (uint64_t)std::max(1, NTask));
@@ -2272,7 +2287,16 @@ static void ws_open_capture_slots(double dt_disp)
     MPI_Allgather(&n_loc_b, 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
     int tot_b = 0;
     for(int r = 0; r < NTask; ++r) {rdisp[r] = tot_b; tot_b += rcnt[r];}
-    if(tot_b <= 0) {return;}
+    if(tot_b <= 0) {
+        for(int k = 0; k < WS_NK_ALL; ++k) {
+            if(want_open[k]) {
+                g_wss.cap_backoff_gap[k] = std::min(64, std::max(1, g_wss.cap_backoff_gap[k] * 2));
+                g_wss.next_cap_full_step[k] = g_wss.n_full_steps_seen + (long long)g_wss.cap_backoff_gap[k];
+            }
+        }
+        g_wss.wall_capture_s += (MPI_Wtime() - t_start);
+        return;
+    }
     std::vector<WsCaptureKey> all_keys((size_t)tot_b / sizeof(WsCaptureKey));
     MPI_Allgatherv(loc_keys.empty() ? nullptr : loc_keys.data(), n_loc_b, MPI_BYTE,
                    all_keys.data(), rcnt.data(), rdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
@@ -2372,7 +2396,13 @@ static void ws_open_capture_slots(double dt_disp)
         MPI_Allgather(&fn_b, 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
         tot_b = 0;
         for(int r = 0; r < NTask; ++r) {rdisp[r] = tot_b; tot_b += rcnt[r];}
-        if(tot_b <= 0) {slot.rows.clear(); slot.global_keys.clear(); continue;}
+        if(tot_b <= 0) {
+            g_wss.cap_backoff_gap[k] = std::min(64, std::max(1, g_wss.cap_backoff_gap[k] * 2));
+            g_wss.next_cap_full_step[k] = g_wss.n_full_steps_seen + (long long)g_wss.cap_backoff_gap[k];
+            slot.rows.clear();
+            slot.global_keys.clear();
+            continue;
+        }
         slot.global_keys.resize((size_t)tot_b / sizeof(WsCaptureKey));
         MPI_Allgatherv(final_loc_keys.empty() ? nullptr : final_loc_keys.data(), fn_b, MPI_BYTE,
                        slot.global_keys.data(), rcnt.data(), rdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
@@ -2415,6 +2445,8 @@ static void ws_harvest_due_capture_slots(void)
         int valid_loc = valid_win ? 1 : 0;
         MPI_Allreduce(&valid_loc, &valid_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
         if(!valid_glob) {
+            g_wss.cap_backoff_gap[k] = std::min(64, std::max(1, g_wss.cap_backoff_gap[k] * 2));
+            g_wss.next_cap_full_step[k] = g_wss.n_full_steps_seen + (long long)g_wss.cap_backoff_gap[k];
             slot.active = false;
             slot.rows.clear();
             slot.global_keys.clear();
@@ -2522,6 +2554,8 @@ static void ws_harvest_due_capture_slots(void)
         int harv_fit_all = 0;
         MPI_Allreduce(&harv_fit_loc, &harv_fit_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
         if(!harv_fit_all) {
+            g_wss.cap_backoff_gap[k] = std::min(64, std::max(1, g_wss.cap_backoff_gap[k] * 2));
+            g_wss.next_cap_full_step[k] = g_wss.n_full_steps_seen + (long long)g_wss.cap_backoff_gap[k];
             slot.active = false;
             slot.rows.clear();
             slot.global_keys.clear();
@@ -2692,6 +2726,9 @@ static void ws_harvest_due_capture_slots(void)
                 g_wss.cap_backoff_gap[k] = 0;
                 g_wss.next_cap_full_step[k] = 0;
             }
+        } else if(g_ml_whole_state_mode_param == 2) {
+            g_wss.cap_backoff_gap[k] = std::min(64, std::max(1, g_wss.cap_backoff_gap[k] * 2));
+            g_wss.next_cap_full_step[k] = g_wss.n_full_steps_seen + (long long)g_wss.cap_backoff_gap[k];
         }
         slot.active = false;
         slot.rows.clear();
