@@ -689,6 +689,20 @@ void force_kick_top_shadow_on_treebuild(void)
         }
     }
 }
+
+void force_kick_top_shadow_on_refit(void)
+{
+    /* In-place tree refit keeps force_treebuild_generation() and top-tree topology
+     * (father, BITFLAG_DEPENDS_ON_LOCAL_ELEMENT, NTopnodes, TreeNodeIndexBase)
+     * unchanged. Only invalidate host shadow slots if host AoS is materialized and
+     * could be touched; GPU kick_children checks generation + soa->father lazily. */
+    if(!gpu_gravity_tree_host_aos_stale()) {
+        if(++g_kick_top_valid_gen == 0u) {
+            std::fill(g_kick_top_valid.begin(), g_kick_top_valid.end(), 0u);
+            g_kick_top_valid_gen = 1u;
+        }
+    }
+}
 namespace {
 
 static inline void kick_top_shadow_fetch(int idx, int base, unsigned int vgen,

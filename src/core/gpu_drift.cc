@@ -2584,6 +2584,11 @@ void step_materialize_active()
 #if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
     selfshield_finish_async();
 #endif
+    particle_arena::wait_host_ready(
+        particle_arena::fields(particle_arena::FG_GEOM)
+        | particle_arena::fields(particle_arena::FG_TIDAL)
+        | particle_arena::fields(particle_arena::FG_RT),
+        "step_materialize_active");
     if(active_on_host) {return;}
     if(active_layout.generation != particle_arena::layout_stamp().generation) {
         gizmo_fatal_fast_exit(7726, "active list used after particle layout change");
@@ -4805,8 +4810,9 @@ int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, MyIDT
 #endif
 }
 
-int gizmo_gpu_do_box_wrapping(void)
+int gizmo_gpu_do_box_wrapping(long long *n_wrapped_out)
 {
+    if(n_wrapped_out) {*n_wrapped_out = 0;}
 #if defined(BOX_PERIODIC) && !defined(BOX_SHEARING)
     if(NumPart <= 0 || !P) {return 0;}
     if(gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_is_device_resident()) {return 0;}
@@ -4816,23 +4822,41 @@ int gizmo_gpu_do_box_wrapping(void)
     struct particle_data *kp = P;
     bool ok = false;
     bool launched = false;
+    long long n_wrapped = 0;
     try {
         GIZMO_GPU_ENSURE_ALL_FRESH();
         launched = true;
-        Kokkos::parallel_for("gpu_do_box_wrapping", Kokkos::RangePolicy<>(exec, 0, NumPart),
-            KOKKOS_LAMBDA(const int i) {
-                const Vec3<MyDouble> pos_before_wrap = kp[i].Pos;
-                struct box_wrap_x_folds folds = box_wrap_position_to_primary_image(kp[i].Pos);
+        if(n_wrapped_out) {
+            Kokkos::parallel_reduce("gpu_do_box_wrapping", Kokkos::RangePolicy<>(exec, 0, NumPart),
+                KOKKOS_LAMBDA(const int i, long long &wrapped) {
+                    const Vec3<MyDouble> pos_before_wrap = kp[i].Pos;
+                    struct box_wrap_x_folds folds = box_wrap_position_to_primary_image(kp[i].Pos);
 #if defined(HERMITE_INTEGRATION)
-                if((1 << kp[i].Type) & HERMITE_INTEGRATION) {kp[i].OldPos += kp[i].Pos - pos_before_wrap;}
-#else
-                (void)pos_before_wrap;
+                    if((1 << kp[i].Type) & HERMITE_INTEGRATION) {kp[i].OldPos += kp[i].Pos - pos_before_wrap;}
 #endif
-                (void)folds;
-            });
-        exec.fence("gpu_do_box_wrapping");
+                    if(folds.up_from_below || folds.down_from_above ||
+                       kp[i].Pos[0] != pos_before_wrap[0] || kp[i].Pos[1] != pos_before_wrap[1] || kp[i].Pos[2] != pos_before_wrap[2]) {
+                        wrapped += 1;
+                    }
+                }, n_wrapped);
+            exec.fence("gpu_do_box_wrapping");
+        } else {
+            Kokkos::parallel_for("gpu_do_box_wrapping", Kokkos::RangePolicy<>(exec, 0, NumPart),
+                KOKKOS_LAMBDA(const int i) {
+                    const Vec3<MyDouble> pos_before_wrap = kp[i].Pos;
+                    struct box_wrap_x_folds folds = box_wrap_position_to_primary_image(kp[i].Pos);
+#if defined(HERMITE_INTEGRATION)
+                    if((1 << kp[i].Type) & HERMITE_INTEGRATION) {kp[i].OldPos += kp[i].Pos - pos_before_wrap;}
+#else
+                    (void)pos_before_wrap;
+#endif
+                    (void)folds;
+                });
+            exec.fence("gpu_do_box_wrapping");
+        }
         if(!gizmo_gpu_check_last_error("gpu_do_box_wrapping", NumPart, 0)) {
             ok = true;
+            if(n_wrapped_out) {*n_wrapped_out = n_wrapped;}
         }
     } catch(const std::exception &) {
         try {
@@ -4851,6 +4875,7 @@ int gizmo_gpu_do_box_wrapping(void)
          * re-run host wrapping on partially mutated state. Drain cleanly via controlled stop. */
         gizmo_request_controlled_stop(90001013, "gizmo_gpu_do_box_wrapping: post-launch failure",
                                       __FILE__, __LINE__, __FUNCTION__);
+        if(n_wrapped_out) {*n_wrapped_out = 1;}
         return 1;
     }
     return ok ? 1 : 0;

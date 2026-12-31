@@ -198,6 +198,11 @@ void do_second_halfstep_kick(bool defer_completion)
 #else
     OTH_HOST_ACQ_SITE(SecondKickActiveHost, !ActiveParticleList.empty());
 #endif
+    particle_arena::wait_host_ready(
+        particle_arena::fields(particle_arena::FG_GEOM)
+        | particle_arena::fields(particle_arena::FG_TIDAL)
+        | particle_arena::fields(particle_arena::FG_RT),
+        "do_second_halfstep_kick_host");
 #ifdef _OPENMP
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     const int kick_chunk = gizmo_omp_particle_chunk((long long) NumPart);
@@ -299,6 +304,10 @@ void do_hermite_prediction(void)
 
 void do_hermite_correction(void) // corrector step
 {
+    particle_arena::wait_host_ready(
+        particle_arena::fields(particle_arena::FG_GEOM)
+        | particle_arena::fields(particle_arena::FG_TIDAL),
+        "do_hermite_correction");
     int i; integertime ti_step, tstart=0, tend=0;
     int gas_corrected = 0; /* the corrector writes positions, which the kept gas neighbour index must see */
 #ifdef _OPENMP

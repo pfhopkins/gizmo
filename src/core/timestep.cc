@@ -318,7 +318,10 @@ integertime find_timesteps(void)
              * Sink_TimeBinGasNeighbor/Sink_dr_to_NearestGasNeighbor (FG_TIMEBIN). */
             particle_arena::wait_host_ready(
                 particle_arena::fields(particle_arena::FG_GRAD)
-                | particle_arena::fields(particle_arena::FG_TIMEBIN),
+                | particle_arena::fields(particle_arena::FG_TIMEBIN)
+                | particle_arena::fields(particle_arena::FG_GEOM)
+                | particle_arena::fields(particle_arena::FG_TIDAL)
+                | particle_arena::fields(particle_arena::FG_RT),
                 "find_timesteps_host");
         }
         OTH_HOST_ACQ_SITE(TimestepHost, n_steps > 0);

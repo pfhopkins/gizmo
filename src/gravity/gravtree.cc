@@ -287,6 +287,7 @@ void refresh_old_acceleration_for_tree_opening(void)
     if(header.flag_ic_info == FLAG_SECOND_ORDER_ICS && All.Ti_Current == 0 && RestartFlag == 0) {return;}
     if(gpu_gravtree_promote_old_acceleration()) {return;}
     if(gpu_refresh_old_acc()) {return;}
+    particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_GEOM), "refresh_old_acc_host");
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -1643,6 +1644,12 @@ gravity_walk_attempt:
     cpu_charge(CPU_TREEWALK1, timeall - timewait2);
     cpu_charge(CPU_TREEWAIT2, timewait2);
     double gravwork_new = 0.0;
+    const bool want_gravwork_check =
+#ifdef OUTPUT_ADDITIONAL_RUNINFO
+        (All.HighestActiveTimeBin == All.HighestOccupiedTimeBin);
+#else
+        false;
+#endif
 #ifndef SELFGRAVITY_OFF
     {
         StepActiveDeviceView work_active;
@@ -1653,7 +1660,8 @@ gravity_walk_attempt:
             step_materialize_active();
         }
         gravity_last_ninter_note_active_means(work_resident ? NULL : ActiveParticleList.data(), n_work,
-                                              prewalk_work_device_only ? NULL : grav_work_at_call_start.data(), &gravwork_new);
+                                              prewalk_work_device_only ? NULL : grav_work_at_call_start.data(),
+                                              want_gravwork_check ? &gravwork_new : NULL);
     }
 #endif
 #if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
@@ -1873,7 +1881,7 @@ gravity_walk_attempt:
             }} fprintf(FdTimings, "\n");
         fflush(FdTimings);
     }
-    if(sum_costtotal > 0) {
+    if(want_gravwork_check && sum_costtotal > 0) {
         PRINT_STATUS(" ..relative error in the total number of tree-gravity interactions = %g", (sum_costtotal - sum_costtotal_new) / sum_costtotal);
     }
 #endif

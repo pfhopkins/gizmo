@@ -1096,6 +1096,38 @@ struct LetNativeDirectPack {
 };
 static LetNativeDirectPack let_direct_pack;
 
+/* Persistent direct-LET refresh descriptor (OTH-04 Option A1): remembers the
+ * shipped per-peer selections & peer layout from the last full direct LET build
+ * so an in-place tree refit can re-classify & re-encode refreshed moments without
+ * re-running cover build, BVH walk, BFS selection, or header/link placement.
+ * Automatically invalidated whenever let_native_device evicts any kept pointer. */
+struct LetDirectRefreshState {
+    bool valid = false;
+    int nranks = 0;
+    int npart = 0;
+    int live_nodes = 0;
+    int total_records = 0;
+    int total_headers = 0;
+    int min_chunk_records = 0;
+    GpuLetSelection *selections = nullptr;
+    unsigned char *kinds = nullptr;
+    uint64_t *offsets = nullptr;
+    int *failed = nullptr;
+    LetEncodeSlice *device_slices = nullptr;
+    std::vector<LetNativePeerLayout> peer;
+};
+static LetDirectRefreshState let_direct_refresh;
+
+static inline void let_direct_refresh_note_freed(const void *ptr)
+{
+    if(!let_direct_refresh.valid || !ptr) {return;}
+    if(ptr == let_direct_refresh.selections || ptr == let_direct_refresh.kinds ||
+       ptr == let_direct_refresh.offsets || ptr == let_direct_refresh.failed ||
+       ptr == let_direct_refresh.device_slices) {
+        let_direct_refresh.valid = false;
+    }
+}
+
 /* Header prefixes fit in the low 23 bits. The remaining bits hold a sum
  * over disjoint subtrees, including saturated counts from oversized packs. */
 constexpr int let_header_bits = 23;
@@ -1142,7 +1174,10 @@ struct LetNativeDeviceBuffers {
 
     void release(Slot &slot)
     {
-        if(slot.ptr) {Kokkos::kokkos_free<LetDevSpace>(slot.ptr);}
+        if(slot.ptr) {
+            let_direct_refresh_note_freed(slot.ptr);
+            Kokkos::kokkos_free<LetDevSpace>(slot.ptr);
+        }
         resident -= slot.bytes;
         slot = {};
     }
@@ -2747,6 +2782,19 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
             if(++let_send_next_lease == 0) {++let_send_next_lease;}
             out->lease = let_send_lease = let_send_next_lease;
             let_send_lease_direct = true;
+            let_direct_refresh.valid = true;
+            let_direct_refresh.nranks = input.nranks;
+            let_direct_refresh.npart = NumPart;
+            let_direct_refresh.live_nodes = Numnodestree;
+            let_direct_refresh.total_records = records;
+            let_direct_refresh.total_headers = headers;
+            let_direct_refresh.min_chunk_records = min_chunk_records;
+            let_direct_refresh.selections = plan.selections;
+            let_direct_refresh.kinds = plan.kinds;
+            let_direct_refresh.offsets = plan.offsets;
+            let_direct_refresh.failed = plan.failed;
+            let_direct_refresh.device_slices = plan.device_slices;
+            let_direct_refresh.peer = peer;
             out->encode_s = timediff(t_encode, my_second());
             out->decline = GpuLetDeclineNone;
             return 1;
@@ -2848,7 +2896,221 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
 
 int gpu_let_pack_direct(const GpuLetPackInput *in, GpuLetPackOutput *out, bool refreshed)
 {
+    let_direct_refresh.valid = false;
     return let_pack_native(in, out, true, refreshed);
+}
+
+extern "C" void gpu_let_refresh_direct_invalidate(void)
+{
+    let_direct_refresh.valid = false;
+}
+
+extern "C" int gpu_let_refresh_direct_available(int npart, int live_nodes)
+{
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    if(!let_direct_refresh.valid || let_send_lease || gizmo_gpu_default_space_is_host()) {return 0;}
+    if(let_direct_refresh.nranks != NTask || let_direct_refresh.npart != npart ||
+       let_direct_refresh.live_nodes != live_nodes) {return 0;}
+    if(let_direct_refresh.total_records == 0) {return 1;}
+    const auto *tree = gpu_gravity_tree_soa();
+    if(!tree || !tree->center || live_nodes > gpu_gravity_tree_capacity() ||
+       let_direct_pack.projection.source.particles != gpu_particles_arena_P() ||
+       let_direct_pack.projection.source.cells != gpu_particles_arena_CellP()) {return 0;}
+    auto has_slot = [](const void *p) {
+        if(!p) {return false;}
+        for(const auto &s : let_native_device.slots) {if(s.ptr == p) {return true;}}
+        return false;
+    };
+    if(!has_slot(let_direct_refresh.selections) || !has_slot(let_direct_refresh.kinds) ||
+       !has_slot(let_direct_refresh.offsets) || !has_slot(let_direct_refresh.failed) ||
+       !has_slot(let_direct_refresh.device_slices)) {
+        let_direct_refresh.valid = false;
+        return 0;
+    }
+    return 1;
+#else
+    (void)npart; (void)live_nodes;
+    return 0;
+#endif
+}
+
+extern "C" int gpu_let_refresh_direct(integertime ti_build, double lifetime_drift, integertime lifetime_dti,
+                                      GpuLetPackOutput *out)
+{
+    *out = {};
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    if(!gpu_let_refresh_direct_available(NumPart, Numnodestree)) {return 0;}
+    auto &ref = let_direct_refresh;
+    auto &plan = let_direct_pack;
+    const int nranks = ref.nranks;
+    const int records = ref.total_records;
+    if(records == 0) {
+        let_send_peers.assign((size_t) nranks, {});
+        out->headers = plan.headers.data();
+        out->peers = let_send_peers.data();
+        out->lease = 0;
+        out->decline = GpuLetDeclineNone;
+        return 1;
+    }
+    const auto *tree = gpu_gravity_tree_soa();
+    if(!tree || !tree->center || ref.live_nodes > gpu_gravity_tree_capacity()) {return 0;}
+    auto projection = plan.projection;
+    projection.source.tree = *tree;
+    projection.source.ti_build = ti_build;
+    projection.source.lifetime_drift = lifetime_drift;
+    projection.source.lifetime_dti = lifetime_dti;
+    if(projection.precomputed.valid) {
+        projection.precomputed = gpu_moment_refresh_precomputed_view();
+        if(!projection.precomputed.valid || projection.precomputed.npart != projection.source.npart) {return 0;}
+    }
+
+    struct ActiveGuard {
+        bool prev;
+        ActiveGuard() : prev(let_native_active) {let_native_active = true;}
+        ~ActiveGuard() {let_native_active = prev;}
+    } active_guard;
+
+    for(auto &s : let_native_device.slots) {
+        s.leased = (s.ptr && (s.ptr == ref.selections || s.ptr == ref.kinds ||
+                              s.ptr == ref.offsets || s.ptr == ref.failed ||
+                              s.ptr == ref.device_slices));
+    }
+
+    LetExSpace ex;
+    const double t_encode = my_second();
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        std::vector<LetNativePeerLayout> peer = ref.peer;
+        const size_t n_peer = peer.size();
+        const size_t n_cp = plan.chunk_prefix.size();
+        const size_t n_ch = plan.chunks.size();
+        Kokkos::View<LetNativePeerLayout *, LetDevSpace> v_peer(
+            Kokkos::view_alloc(ex, Kokkos::WithoutInitializing, "let_ref_peer"), n_peer);
+        Kokkos::View<LetLeafKindCounts *, LetDevSpace> v_lc(
+            Kokkos::view_alloc(ex, Kokkos::WithoutInitializing, "let_ref_lc"), 1);
+        Kokkos::View<int *, LetDevSpace> v_cp(
+            Kokkos::view_alloc(ex, Kokkos::WithoutInitializing, "let_ref_cp"), n_cp);
+        Kokkos::View<int *, LetDevSpace> v_ch(
+            Kokkos::view_alloc(ex, Kokkos::WithoutInitializing, "let_ref_ch"), n_ch);
+        auto *d_peer = v_peer.data();
+        auto *d_chunk_prefix = v_cp.data();
+        auto *d_chunks = v_ch.data();
+        auto *d_selections = ref.selections;
+        auto *d_kinds = ref.kinds;
+        auto *d_offsets = ref.offsets;
+        auto *d_failed = ref.failed;
+        const auto sizes = plan.sizes;
+        const auto source = projection.source;
+        const int min_chunk_records = ref.min_chunk_records;
+
+        Kokkos::deep_copy(ex, Kokkos::View<int *, LetDevSpace, LetUnmanaged>(d_failed, 1), 0);
+        let_native_upload(ex, d_peer, peer.data(), n_peer);
+        let_native_upload(ex, d_chunk_prefix, plan.chunk_prefix.data(), n_cp);
+        Kokkos::deep_copy(ex, v_ch, 0);
+
+        Kokkos::View<LetLeafKindCounts, LetDevSpace, LetUnmanaged> d_leaf_counts_view(v_lc.data());
+        Kokkos::parallel_reduce("gpu_let_refresh_classify", LetProjectionRange(ex, 0, records),
+            KOKKOS_LAMBDA(int i, LetLeafKindCounts &acc) {
+            if(*d_failed) {d_kinds[i] = 0; return;}
+            const GpuLetSelection s = d_selections[i];
+            if((s.source < 0 && s.aux >= 0) || (s.source >= 0 && s.aux != LET_LEAF_TAG_REAL_LEAF)) {
+                d_kinds[i] = (unsigned char) source.classify_node_selection(s);
+                return;
+            }
+            const int fast_kind = projection.classify_leaf_selection(s);
+            if(fast_kind >= 0) {
+                d_kinds[i] = (unsigned char) fast_kind;
+                acc.plain += (fast_kind == LET_WIRE_KIND_LEAF_PLAIN);
+                return;
+            }
+            LETNodeWire wire;
+            if(!projection.materialize(s, wire)) {
+                Kokkos::atomic_exchange(d_failed, 1);
+                d_kinds[i] = 0;
+                return;
+            }
+            const int kind = source.classify(wire);
+            d_kinds[i] = (unsigned char) kind;
+            if(wire.leaf_tag == LET_LEAF_TAG_REAL_LEAF) {
+                acc.plain += kind == LET_WIRE_KIND_LEAF_PLAIN;
+                acc.rt += kind == LET_WIRE_KIND_LEAF_RT;
+                acc.compact += kind == LET_WIRE_KIND_LEAF;
+                acc.full += kind == LET_WIRE_KIND_FULL;
+            }
+        }, d_leaf_counts_view);
+        Kokkos::parallel_scan("gpu_let_refresh_offsets", LetNativeRange(ex, 0, records + 1),
+            KOKKOS_LAMBDA(int i, uint64_t &sum, bool final) {
+                if(final) {d_offsets[i] = sum;}
+                if(i < records) {sum += (*d_failed) ? 0ULL : (uint64_t)sizes.bytes[d_kinds[i]];}
+            });
+        Kokkos::parallel_for("gpu_let_refresh_peer_sizes", LetNativeRange(ex, 0, nranks + 1), KOKKOS_LAMBDA(int p) {
+            d_peer[p].payload_prefix = (*d_failed) ? 0ULL : d_offsets[d_peer[p].global_record];
+        });
+        Kokkos::parallel_for("gpu_let_refresh_chunks", LetNativeRange(ex, 0, nranks), KOKKOS_LAMBDA(int p) {
+            if(*d_failed) {return;}
+            const int base = d_peer[p].global_record, end = d_peer[p + 1].global_record;
+            int chunk = d_chunk_prefix[p];
+            const int chunk_end = d_chunk_prefix[p + 1];
+            for(int first = base; first < end;) {
+                if(chunk >= chunk_end) {Kokkos::atomic_exchange(d_failed, 1); return;}
+                int lo = end, hi = end;
+                if(d_offsets[end] - d_offsets[first] + uint64_t(end - first) > GIZMO_LET_WINDOW_BYTES) {
+                    lo = end - first < min_chunk_records ? end : first + min_chunk_records;
+                }
+                while(lo < hi) {
+                    const int mid = lo + (hi - lo + 1) / 2;
+                    if(d_offsets[mid] - d_offsets[first] + uint64_t(mid - first) <= GIZMO_LET_WINDOW_BYTES)
+                        {lo = mid;}
+                    else {hi = mid - 1;}
+                }
+                const uint64_t bytes = d_offsets[lo] - d_offsets[first] + uint64_t(lo - first);
+                if(bytes > GIZMO_LET_WINDOW_BYTES) {Kokkos::atomic_exchange(d_failed, 1); return;}
+                d_chunks[2 * chunk] = lo - base;
+                d_chunks[2 * chunk + 1] = int((bytes + LET_WIRE_UNIT_BYTES - 1) /
+                                              LET_WIRE_UNIT_BYTES * LET_WIRE_UNIT_BYTES);
+                ++chunk;
+                first = lo;
+            }
+        });
+        int projection_failed = 0;
+        let_native_read(ex, peer.data(), d_peer, n_peer);
+        let_native_read(ex, plan.chunks.data(), d_chunks, n_ch);
+        let_native_read(ex, &projection_failed, d_failed, 1);
+        let_device_wait(ex);
+        if(let_native_check_error("gpu_let_refresh_direct") || projection_failed) {
+            let_native_device.clear_leased_flags();
+            return 0;
+        }
+        size_t stream_bytes = 0;
+        for(int p = 0; p < nranks; ++p) {
+            auto &s = peer[p].stream;
+            const uint64_t bytes = (uint64_t)s.records + peer[p + 1].payload_prefix - peer[p].payload_prefix;
+            const uint64_t units = (bytes + LET_WIRE_UNIT_BYTES - 1) / LET_WIRE_UNIT_BYTES;
+            if(units > INT_MAX) {let_native_device.clear_leased_flags(); return 0;}
+            s.units = (int)units;
+            s.stream_offset = stream_bytes;
+            stream_bytes += (size_t)units * LET_WIRE_UNIT_BYTES;
+            let_send_peers[p] = s;
+        }
+        plan.projection = projection;
+        if(++let_send_next_lease == 0) {++let_send_next_lease;}
+        out->lease = let_send_lease = let_send_next_lease;
+        let_send_lease_direct = true;
+        out->headers = plan.headers.data();
+        out->peers = let_send_peers.data();
+        out->encode_s = timediff(t_encode, my_second());
+        out->decline = GpuLetDeclineNone;
+        return 1;
+    } catch(...) {
+        let_dev_fence_recover(ex, g_lbl_let_cover_recover);
+        (void) let_native_check_error("gpu_let_refresh_direct_recover");
+        let_native_device.clear_leased_flags();
+        return 0;
+    }
+#else
+    (void)ti_build; (void)lifetime_drift; (void)lifetime_dti;
+    return 0;
+#endif
 }
 
 int gpu_let_direct_chunks(int peer, const int **chunks)

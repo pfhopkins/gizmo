@@ -2292,8 +2292,10 @@ void remove_particle_from_treewalk(int i){
     'deletion', the standard procedure should be to set the deleted particle mass to zero, and then let this routine
     (when it is called in standard sequence) do its job and 'clean up' the particle
  */
-void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_appended_at_tail, bool prefer_host)
+void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_appended_at_tail,
+                                 bool prefer_host, int *changed_out)
 {
+    if(changed_out) {*changed_out = 1;} /* conservative default if early-aborted */
     /* Under MAINTAIN_TREE_IN_REARRANGE every slot move repairs the standing tree's walk links, and finding the links into
        one slot means walking the whole tree -- so a call that moves many particles costs that many full-tree walks. When
        the caller frees or rebuilds the tree before anything walks it again, those repairs are discarded unread, and only
@@ -2308,8 +2310,6 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
        "eliminate" zero-mass ghost copies and shrink NumPart under the pool. */
     if(ghost_require_no_live_pool_for_layout_change("rearrange_particle_sequence")) {return;}
     particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_COLD_ALL), "rearrange_particle_sequence");
-    gravity_last_ninter_invalidate();
-    sync_point_invalidate_active_gas_receipt();
     int i, j, flag = 0, flag_sum, j_next;
     int count_elim, count_gaselim, count_sink_elim;
     long long tot_elim, tot_gaselim, tot_sink_elim;   /* summed over ranks */
@@ -3027,8 +3027,20 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         host_walk_shadow_invalidate();
     }
 
-    MPI_Allreduce(&flag, &flag_sum, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    mg_free_kept_amg_hierarchy(1); /* every task is here: before the domain or tree that follows a rearrange is built */
+    const int local_mutated = (flag || identity_changed || shadow_overflow || post_launch_gpu_err
+                               || tree_batch.failed || orig_numpart != NumPart || orig_ngas != N_gas) ? 1 : 0;
+    if(local_mutated) {
+        gravity_last_ninter_invalidate();
+    }
+    int red_in[2] = {flag, local_mutated}, red_out[2] = {0, 0};
+    MPI_Allreduce(red_in, red_out, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    flag_sum = red_out[0];
+    const int global_mutated = (red_out[1] > 0 || tot_elim > 0) ? 1 : 0;
+    if(global_mutated) {
+        sync_point_invalidate_active_gas_receipt();
+        mg_free_kept_amg_hierarchy(1);
+    }
+    if(changed_out) {*changed_out = global_mutated;}
     int skip_particle_prefetch = gpu_loop_handled && gpu_scanned_dead && count_elim == 0 &&
                                  !had_grains_promoted && !post_launch_gpu_err && !tree_batch.failed;
     if(flag_sum) {reconstruct_timebins();

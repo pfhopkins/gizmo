@@ -144,6 +144,23 @@ int gpu_topology_prepare_retained_attachment(int npart, int topology_valid,
                                              long *n_crossed_out, long *n_unrecovered_out,
                                              long *n_outside_extent_out);
 
+/* Read-only variant of gpu_topology_prepare_retained_attachment(): counts particles that
+ * drifted into another rank's top-leaf, particles whose Father[] cannot recover an owned
+ * top-leaf, and particles outside [DomainCorner, DomainCorner + DomainLen), WITHOUT mutating
+ * g_prepared_npart, g_retained_*, g_particle_topleaf, keys, or stage scratch. */
+int gpu_topology_check_retained_attachment(int npart, int topology_valid,
+                                           long *n_crossed_out, long *n_unrecovered_out,
+                                           long *n_outside_extent_out);
+
+/* Persistent nominal node-length snapshot for OTH-04 in-place GPU tree refit.
+ * Snapshot runs once at the end of a full whole-tree build; refit copies nominal
+ * lengths back to soa->len, grows every ancestor cube to enclose drifted particle
+ * positions via nearest_xyz, and reports the maximum bloat ratio len / nominal_len. */
+int gpu_topology_snapshot_nominal_lens(int numnodes, long gen);
+int gpu_topology_has_nominal_lens(int numnodes, long gen);
+void gpu_topology_forget_nominal_lens(void);
+int gpu_topology_refit_node_lens(int npart, int numnodes, long expected_gen, double *max_bloat_out);
+
 /* Drop a prepared plan, so a build the stage above does not cover cannot consume keys and attachments
  * computed for a different set of particles. */
 void gpu_topology_forget_prepared(void);

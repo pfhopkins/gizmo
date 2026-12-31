@@ -36,6 +36,7 @@
 #include "gpu_gravity_tree.h"
 #include "gpu_peano_walk.h"
 #include "gpu_topology_build.h"
+#include "../domain/domain.h"
 #include "gpu_topology_finalize.h"
 #include "gpu_pseudo_update.h"
 #include "../system/gpu_particles_arena.h"
@@ -636,8 +637,139 @@ const GpuPseudoTopGeometry *force_exchange_pseudodata_top_geometry()
     return pseudo_top_geometry.data();
 }
 
+static int g_consecutive_tree_refits = 0;
+
+/* OTH-04 Persistent Device Tree Refit + Option A1 In-Place Foreign LET Moment Refresh:
+ * When domain_Decomposition_light skipped migration (0 moved segments, <1% crossers,
+ * 0 wraps, 0 rearranges) and the standing tree + direct LET refresh cache are intact,
+ * refit soa->len, local moments, per-type hmax, pseudo-particles, topnode resum, and
+ * foreign LET moments in place on GPU at the same force_treebuild_generation().
+ * Returns Numnodestree on success, or 0 to fall through cleanly to full force_treebuild(). */
+static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
+{
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+    (void)npart; (void)mp;
+    return 0;
+#else
+    uint64_t active_bin_mask = 0ULL;
+    for(int b = 0; b < TIMEBINS && b < 64; b++) {
+        if(TimeBinActive[b]) {active_bin_mask |= (1ULL << b);}
+    }
+    int elig_local = (mp == NULL && npart == NumPart && building_gravity_tree != 0
+                      && !g_let_force_full_horizon
+                      && domain_light_last_skipped_migration()
+                      && g_force_global_topology_valid && tree_allocated_flag && Numnodestree > 0
+                      && gpu_gravity_tree_aos_canonical_retired() && gpu_gravity_tree_mirror_canonical()
+                      && gizmo_full_drift_ti() == All.Ti_Current
+                      && g_consecutive_tree_refits < 6
+                      && gpu_topology_has_nominal_lens(Numnodestree, g_force_treebuild_generation)) ? 1 : 0;
+#ifdef TREE_IMPORTS_FOREIGN_SUBTREES
+    if(elig_local && NTask > 1 && !let_can_refresh_direct(npart, Numnodestree, g_force_treebuild_generation, active_bin_mask)) {
+        elig_local = 0;
+    }
+#endif
+    int elig_all = 0;
+    MPI_Allreduce(&elig_local, &elig_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!elig_all) {return 0;}
+
+    const double t_ref_total = my_second();
+    double max_bloat = 999.0;
+    const int len_rc = gpu_topology_refit_node_lens(npart, Numnodestree, g_force_treebuild_generation, &max_bloat);
+    double bloat_loc[2] = {(len_rc == 0) ? max_bloat : 999.0, (len_rc == 0) ? 0.0 : 1.0};
+    double bloat_max[2] = {999.0, 1.0};
+    MPI_Allreduce(bloat_loc, bloat_max, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    const double len_s = timediff(t_ref_total, my_second());
+    if(bloat_max[1] > 0.5 || bloat_max[0] >= 2.5) {return 0;}
+
+    const double t_mom = my_second();
+    if(gpu_moment_refresh_ex(-1, 0, /*complete=*/0) != 0) {endrun(90000068);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_refresh_hmax_per_type_soa_device_only(Numnodestree, /*complete=*/0) != 0) {endrun(90000068);}
+    if(!gizmo_controlled_stop_local_reason()) {gpu_gravity_tree_mark_host_aos_stale_same_gen();}
+    if(!gizmo_controlled_stop_local_reason() && gpu_force_flag_localnodes() != 0) {endrun(90000071);}
+    if(!gizmo_controlled_stop_local_reason()) {
+        (void) force_exchange_pseudodata_preflight_local(force_exchange_pseudodata_total_leaves(All.DomainSegmentsPerRank));
+    }
+    gizmo_exit_bad_stop_if_requested("tree_refit:after_moments");
+    const double mom_s = timediff(t_mom, my_second());
+
+    const double t_let = my_second();
+    force_exchange_pseudodata_issue();
+    long long foreign_needed = 0;
+    int let_ref_rc = 1;
+#ifdef TREE_IMPORTS_FOREIGN_SUBTREES
+    if(NTask > 1) {let_ref_rc = let_try_refresh_direct(&foreign_needed);}
+#endif
+    const double let_s = timediff(t_let, my_second());
+
+    const double t_pub = my_second();
+    const bool mirror_pub = gpu_gravity_tree_host_aos_stale() && NTask > 1 && NTopnodes > 1;
+    const int pseudo_status = force_exchange_pseudodata_complete(mirror_pub);
+    int fail_loc[2] = {(let_ref_rc < 0 || pseudo_status != 0) ? 1 : 0, (let_ref_rc == 0) ? 1 : 0};
+    int fail_any[2] = {0, 0};
+    MPI_Allreduce(fail_loc, fail_any, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if((fail_any[0] || fail_any[1]) && mirror_pub && gpu_pseudo_publication_drain()) {endrun(90000073);}
+    if(fail_any[0]) {
+        endrun(90000072);
+        gizmo_exit_bad_stop_if_requested("tree_refit:hardfail");
+        return 0;
+    }
+    if(fail_any[1]) {
+        /* LET direct refresh declined cleanly; fall back to full force_treebuild. */
+        return 0;
+    }
+
+    int pseudo_ok = 1;
+    if(NTask > 1 && NTopnodes > 1) {
+        if(!mirror_pub && gpu_scatter_pseudo_to_soa() != 0) {endrun(90000074); pseudo_ok = 0;}
+        long long in_tree = 0;
+        if(pseudo_ok && gpu_topnode_moment_resum(&in_tree, /*finalize=*/false) != 0) {endrun(90000076); pseudo_ok = 0;}
+        if(pseudo_ok && in_tree != All.TotNumPart) {
+            if(ThisTask == 0) {
+                printf("STOP: tree refit integrity check failed: root node holds %lld particles, expected %lld.\n",
+                       in_tree, (long long) All.TotNumPart);
+                fflush(stdout);
+            }
+            endrun(90000102);
+        }
+    }
+    if(pseudo_ok && !gizmo_controlled_stop_local_reason()) {
+        force_kick_top_shadow_on_refit();
+    }
+    gizmo_exit_bad_stop_if_requested("tree_refit:before_publish");
+    force_bump_hmax_refresh_generation();
+    gpu_tree_note_local_static_mutation();
+    gpu_tree_note_foreign_mutation();
+    grav_host_tree_invalidate();
+    mode_b_host_tree_invalidate(false);
+    host_walk_shadow_invalidate();
+    source_reach_map_invalidate();
+    source_reach_map_build(pseudo_ok);
+    TimeOfLastTreeConstruction = All.Time;
+    g_gpu_publication_ti = All.Ti_Current;
+    g_gpu_publication_generation = g_force_treebuild_generation;
+    g_gpu_publication_membership_valid = true;
+    g_consecutive_tree_refits++;
+    const double pub_s = timediff(t_pub, my_second());
+    const double tot_s = timediff(t_ref_total, my_second());
+    if(ThisTask == 0) {
+        static long long refit_count = 0;
+        static double refit_cum_s = 0.0;
+        refit_count++;
+        refit_cum_s += tot_s;
+        printf(" ..Tree refit (rank0, s): len %.3f mom_hmax %.3f let %.3f pub %.3f total %.3f (cum %lld=%.2fs) | max_bloat=%.2f consec=%d\n",
+               len_s, mom_s, let_s, pub_s, tot_s, refit_count, refit_cum_s, bloat_max[0], g_consecutive_tree_refits);
+        fflush(stdout);
+    }
+    return Numnodestree;
+#endif
+}
+
 int force_treebuild(int npart, struct unbind_data *mp)
 {
+    if(const int refit_nodes = force_tree_try_refit_device(npart, mp)) {
+        return refit_nodes;
+    }
+    g_consecutive_tree_refits = 0;
     int flag;
     const bool preserve_shadow = (building_gravity_tree != 0 && mp == NULL && npart == NumPart);
     double host_topo_s = 0.0, gpu_fin_s = 0.0, aos_hmax_s = 0.0, pub_s = 0.0;
@@ -1228,6 +1360,7 @@ let_build_attempt:
         g_gpu_publication_ti = All.Ti_Current;
         g_gpu_publication_generation = g_force_treebuild_generation;
         g_gpu_publication_membership_valid = true;
+        (void) gpu_topology_snapshot_nominal_lens(Numnodestree, g_force_treebuild_generation);
     }
     static double tree_phase_cum[4] = {0, 0, 0, 0};
     tree_phase_cum[0] += host_topo_s;
@@ -6607,11 +6740,16 @@ void force_tree_retire_for_repartition(void)
     node_arrays_foreign_slots = 0;
     tree_allocated_flag = 0;
     g_force_global_topology_valid = 0;
+    g_consecutive_tree_refits = 0;
+    gpu_topology_forget_nominal_lens();
+    let_invalidate_direct_refresh();
     gizmo_mem_account_set(GIZMO_MEM_TREE_NODES, retained_pool_bytes(&g_retained_tree_pool));
 }
 
 void force_treefree(void)
 {
+    g_consecutive_tree_refits = 0;
+    gpu_topology_forget_nominal_lens();
     let_release_foreign_receive_buffer();
     source_reach_map_invalidate();   /* the map describes the tree being freed */
     host_walk_shadow_invalidate();

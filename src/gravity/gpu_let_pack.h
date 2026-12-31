@@ -300,6 +300,10 @@ void gpu_let_pack_native_shutdown(void);
 /* 1 leases a complete stream, 0 declines to the CPU, -1 reports invalid source data. */
 int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out);
 void gpu_let_pack_native_release(uint64_t lease);
+void gpu_let_refresh_direct_invalidate(void);
+int  gpu_let_refresh_direct_available(int npart, int live_nodes);
+int  gpu_let_refresh_direct(integertime ti_build, double lifetime_drift, integertime lifetime_dti,
+                            GpuLetPackOutput *out);
 void gpu_let_pack_release(void);
 int gpu_let_pack_trim_if_idle(void);
 size_t let_mpi_recv_pinned_bytes(void);

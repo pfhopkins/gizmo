@@ -920,7 +920,16 @@ void run(void)
 #endif
             {domain_Decomposition(0, 0, 1, 1);}  /* full decomposition needed */
             domain_arm_step_prepay(0);
-            sync_point_invalidate_active_gas_receipt();
+#ifdef DOMAIN_LIGHTWEIGHT_REPARTITION
+            if(domain_light_last_skipped_migration()) {
+                /* Zero-churn light skip preserved particle slots & standing tree topology;
+                 * rebuild ActiveParticleList (reconstruct_timebins was skipped) and request
+                 * an exact tree refresh (device tree refit + LET refresh when eligible). */
+                make_list_of_active_particles();
+                TreeReconstructFlag = 1;
+            } else
+#endif
+            {sync_point_invalidate_active_gas_receipt();}
             /* Cleared here rather than inside the decomposition, because the request is made to
                this loop: group finding raises it and then runs decompositions of its own, which
                would otherwise consume it and leave the tree storage it later frees unclaimed. */
@@ -2608,6 +2617,7 @@ void put_symbol(double t0, double t1, char c)
  */
 void energy_statistics(void)
 {
+  particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_GEOM), "energy_statistics");
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
   compute_global_quantities_of_system();
 

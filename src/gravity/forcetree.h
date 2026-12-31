@@ -118,6 +118,9 @@ int let_ensure_foreign_aos_materialized(void);
 unsigned long long let_foreign_aos_mat_count(void);
 unsigned long long let_host_fallbacks(void);
 void let_release_foreign_receive_buffer(void);
+int  let_can_refresh_direct(int npart, int live_nodes, long expected_gen, uint64_t active_bin_mask);
+int  let_try_refresh_direct(long long *foreign_needed_out);
+void let_invalidate_direct_refresh(void);
 
 /*! Time at which a host lazy node drift was last actually performed on this rank
  *  (-1 = never). The device node-drift sweep skips nodes already at its target time, so
@@ -134,6 +137,7 @@ void force_dynamic_update_node(int no, int mode, MyFloat *minbound, MyFloat *max
 bool force_update_hmax(bool absorb_pre_stop = false);
 void force_update_hmax_of_node(int no, int mode);
 void force_kick_top_shadow_on_treebuild(void);
+void force_kick_top_shadow_on_refit(void);
 /* This rank's split of its latest LET exchange (let_pack.cc): microseconds in payload + cover exchange, pack, and node
  * exchange + install, then the opening tests its host pack evaluated.  Zeros for a build that imported nothing. */
 void let_phase_report_local(long long out[18]);

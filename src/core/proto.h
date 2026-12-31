@@ -974,7 +974,7 @@ int gpu_drift_check_device_error(const char *tag, int n);
  * callers must fence before any host read on devices without concurrentManagedAccess. */
 const int *gpu_drift_device_error_flag_ptr(void);
 int gpu_drift_active_device(const int *active_ids_dev, int n_active, integertime time1);
-int gizmo_gpu_do_box_wrapping(void);
+int gizmo_gpu_do_box_wrapping(long long *n_wrapped_out = nullptr);
 int gizmo_gpu_merge_split_collect_candidates(int **out_cands, int *out_n_cands);
 int gizmo_gpu_check_positions_overlap_type(const double *pos_xyz, int n_pos, int local_count,
                                            int target_type, int *out_any_overlap);
@@ -2037,7 +2037,7 @@ void InitNuclearNetwork(void);
 #endif
 void density(void);
 int density_output_is_device_current(void);
-void do_box_wrapping(bool refresh_unchanged_shadow = true);
+void do_box_wrapping(bool refresh_unchanged_shadow = true, long long *n_wrapped_out = nullptr);
 void energy_statistics(void);
 void ensure_neighbours(void);
 
@@ -2135,7 +2135,7 @@ void gizmo_register_hdf5_deflate_filter(void);  /* file_io/hdf5_deflate_filter.c
 int read_outputlist(char *fname);
 void read_parameter_file(char *fname);
 void rearrange_particle_sequence(int tree_rebuilt_before_next_walk = 0, bool gas_appended_at_tail = false,
-                                 bool prefer_host = false);
+                                 bool prefer_host = false, int *changed_out = nullptr);
 void swap_treewalk_pointers(int i, int j);
 void remove_particle_from_tree(int i);
 void reorder_gas(void);

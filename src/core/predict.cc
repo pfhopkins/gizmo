@@ -410,13 +410,15 @@ void move_particles(integertime time1)
  *  also carries the shearing velocity offset into the velocities.
  */
 #ifdef BOX_PERIODIC
-void do_box_wrapping(bool refresh_unchanged_shadow)
+void do_box_wrapping(bool refresh_unchanged_shadow, long long *n_wrapped_out)
 {
+    if(n_wrapped_out) {*n_wrapped_out = 0;}
     if(NumPart <= 0) {return;}
-    if(gizmo_gpu_do_box_wrapping()) {return;}
+    if(gizmo_gpu_do_box_wrapping(n_wrapped_out)) {return;}
+    long long n_wrapped = 0;
 #ifdef _OPENMP
     const int wrap_chunk = gizmo_omp_particle_chunk((long long) NumPart);
-#pragma omp parallel for schedule(dynamic, wrap_chunk)
+#pragma omp parallel for schedule(dynamic, wrap_chunk) reduction(+:n_wrapped)
 #endif
     for(int i = 0; i < NumPart; i++)
     {
@@ -462,11 +464,14 @@ void do_box_wrapping(bool refresh_unchanged_shadow)
 #else
         (void)folds;
 #endif
-        if(refresh_unchanged_shadow || folds.up_from_below || folds.down_from_above ||
-           P[i].Pos[0] != pos_before_wrap[0] || P[i].Pos[1] != pos_before_wrap[1] || P[i].Pos[2] != pos_before_wrap[2]) {
+        const bool did_wrap = (folds.up_from_below || folds.down_from_above ||
+           P[i].Pos[0] != pos_before_wrap[0] || P[i].Pos[1] != pos_before_wrap[1] || P[i].Pos[2] != pos_before_wrap[2]);
+        if(did_wrap) {n_wrapped++;}
+        if(refresh_unchanged_shadow || did_wrap) {
             host_walk_shadow_update_particle(i);
         }
     }
+    if(n_wrapped_out) {*n_wrapped_out = n_wrapped;}
     particle_arena::note_host_write(
         particle_arena::fields(particle_arena::FG_GEOM)
         | particle_arena::fields(particle_arena::FG_HYDRO_PRIM));

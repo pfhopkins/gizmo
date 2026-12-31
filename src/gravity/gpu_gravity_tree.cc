@@ -1226,6 +1226,23 @@ extern "C" void gpu_gravity_tree_mark_host_aos_stale(void)
     g_host_aos_retired_builds++;
 }
 
+extern "C" void gpu_gravity_tree_mark_host_aos_stale_same_gen(void)
+{
+    if(!gpu_gravity_tree_aos_canonical_retired()) {return;}
+    try {Kokkos::DefaultExecutionSpace{}.fence("gpu_gravity_tree_mark_host_aos_stale_same_gen");} catch(...) {
+        gizmo_request_controlled_stop(913122, "tree refit kernels failed before retiring the host AoS", __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    if(gizmo_gpu_check_last_error("gpu_gravity_tree_mark_host_aos_stale_same_gen", 0) != 0) {
+        gizmo_request_controlled_stop(913122, "tree refit kernels failed before retiring the host AoS", __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    g_host_aos_stale       = 1;
+    g_host_aos_stale_gen   = force_treebuild_generation();
+    g_host_aos_stale_nodes = (const void *) Nodes_base;
+    g_host_aos_stale_n     = Numnodestree;
+}
+
 /* A foreign-slot grow preserves the canonical local SoA prefix. */
 extern "C" void gpu_gravity_tree_rebind_stale_aos(void)
 {

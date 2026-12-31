@@ -474,7 +474,32 @@ static uint32_t              g_last_grav_ninter_epoch = 1u;
 static long long             g_last_mean_ia_by_bin[TIMEBINS] = {0};
 static long long             g_last_max_known_mean_ia = 0;
 
+struct GravWorkEstBinMeans {
+    long long by_bin[TIMEBINS];
+    long long max_known;
+};
+static GravWorkEstBinMeans  *g_last_means_dev = nullptr;
+static bool                  g_last_means_host_stale = false;
+
 static inline bool gravtree_discrete_device_storage();
+
+static void gravity_last_means_sync_host_if_stale(void)
+{
+    if(!g_last_means_host_stale || !g_last_means_dev) {return;}
+    GravWorkEstBinMeans h_tmp{};
+    try {
+        Kokkos::DefaultExecutionSpace exec;
+        Kokkos::deep_copy(exec,
+            Kokkos::View<GravWorkEstBinMeans *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_tmp, 1),
+            Kokkos::View<const GravWorkEstBinMeans *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_last_means_dev, 1));
+        exec.fence("grav_last_means_sync_host");
+        if(!gizmo_gpu_check_last_error("grav_last_means_sync_host", 1, 0)) {
+            for(int tb = 0; tb < TIMEBINS; tb++) {g_last_mean_ia_by_bin[tb] = h_tmp.by_bin[tb];}
+            g_last_max_known_mean_ia = h_tmp.max_known;
+            g_last_means_host_stale = false;
+        }
+    } catch(...) {}
+}
 
 static inline uint64_t *gravity_last_ninter_storage(size_t *len_out)
 {
@@ -518,6 +543,12 @@ extern "C" void gravity_last_ninter_free(void)
         g_last_grav_ninter_shared_len = 0;
         g_last_grav_ninter_shared_cap = 0;
     }
+    if(g_last_means_dev) {
+        Kokkos::fence("grav_last_means_free");
+        gizmo_gpu_free_device_unfenced(g_last_means_dev);
+        g_last_means_dev = nullptr;
+    }
+    g_last_means_host_stale = false;
     std::vector<uint64_t>().swap(g_last_grav_ninter);
     g_last_grav_ninter_epoch = 1u;
     for(int tb = 0; tb < TIMEBINS; tb++) {g_last_mean_ia_by_bin[tb] = 0;}
@@ -839,7 +870,9 @@ bool gpu_gravtree_has_resident_frozen(const StepActiveDeviceView &view)
 
 void gpu_gravtree_end_work_receipt()
 {
-    grav_fin_flush_pending_fence("gpu_gravtree_finalize_end_work");
+    if(!gizmo_particle_storage_is_device_resident()) {
+        grav_fin_flush_pending_fence("gpu_gravtree_finalize_end_work");
+    }
     auto &r = g_gravity_active_receipt;
     r.valid_work = false;
     r.valid_bin  = false;
@@ -876,7 +909,9 @@ void gpu_gravtree_note_frozen_device_use()
 
 void gpu_gravtree_end_active_receipt()
 {
-    grav_fin_flush_pending_fence("gpu_gravtree_finalize_end_active");
+    if(!gizmo_particle_storage_is_device_resident()) {
+        grav_fin_flush_pending_fence("gpu_gravtree_finalize_end_active");
+    }
     auto &r = g_gravity_active_receipt;
     r.active = StepActiveDeviceView{};
     r.gen = 0;
@@ -976,7 +1011,13 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
                                                        double *gravwork_delta_sum_out)
 {
     if(gravwork_delta_sum_out) {*gravwork_delta_sum_out = 0.0;}
-    if(n_active <= 0) {grav_fin_flush_pending_fence("gpu_gravtree_finalize_means_empty"); return;}
+    if(!gravwork_delta_sum_out && !gravity_last_ninter_is_enabled()) {return;}
+    if(n_active <= 0) {
+        if(!gizmo_particle_storage_is_device_resident()) {
+            grav_fin_flush_pending_fence("gpu_gravtree_finalize_means_empty");
+        }
+        return;
+    }
     StepActiveDeviceView active_view;
     const bool borrowed_ids = (active_list == nullptr) && step_borrow_active_device(active_view)
         && active_view.count == n_active && active_view.ids != nullptr;
@@ -1049,9 +1090,24 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
                         Kokkos::DefaultExecutionSpace::scratch_memory_space,
                         Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
                     const size_t shmem_b = ScratchView::shmem_size(2 * TIMEBINS) + SumScratchView::shmem_size(1);
+                    const bool async_dev_means = (gravwork_delta_sum_out == nullptr && !d_idx_alloc && !d_wrk_alloc
+                                                  && !gizmo_gpu_default_space_is_host());
+                    if(async_dev_means && !g_last_means_dev && gizmo_device_has_room(sizeof(GravWorkEstBinMeans) + 64u, 0.5)) {
+                        g_last_means_dev = (GravWorkEstBinMeans *) gizmo_gpu_alloc_device(sizeof(GravWorkEstBinMeans), "grav_last_means_dev");
+                        if(g_last_means_dev) {
+                            GravWorkEstBinMeans init_m{};
+                            for(int tb = 0; tb < TIMEBINS; tb++) {init_m.by_bin[tb] = g_last_mean_ia_by_bin[tb];}
+                            init_m.max_known = g_last_max_known_mean_ia;
+                            Kokkos::deep_copy(exec,
+                                Kokkos::View<GravWorkEstBinMeans *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_last_means_dev, 1),
+                                Kokkos::View<const GravWorkEstBinMeans *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&init_m, 1));
+                        }
+                    }
+                    const bool do_async_means = async_dev_means && (g_last_means_dev != nullptr);
+                    GravWorkEstBinMeans *d_means_out = do_async_means ? g_last_means_dev : nullptr;
                     if(n_teams == 1) {
                         /* Single-team fast path (all <= 256 active ranks): zero + reduce + write
-                         * d_red/d_sum in ONE kernel with ZERO prior deep_copy(0) launches! */
+                         * d_red/d_sum (and update d_means_out in place when async) in ONE kernel! */
                         TeamPol pol(exec, 1, team_sz);
                         pol.set_scratch_size(0, Kokkos::PerTeam(shmem_b));
                         Kokkos::parallel_for("gpu_grav_note_active_means_1t", pol,
@@ -1076,9 +1132,25 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
                                 }
                             });
                             team.team_barrier();
-                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 2 * TIMEBINS),
-                                                 [&](const int k) { d_red[k] = s_red(k); });
-                            Kokkos::single(Kokkos::PerTeam(team), [&]() { *d_sum = s_sum(0); });
+                            if(d_means_out) {
+                                Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                                    long long mx = 0;
+                                    for(int tb = 0; tb < TIMEBINS; tb++) {
+                                        const long long cnt = (long long) s_red(TIMEBINS + tb);
+                                        if(cnt > 0) {
+                                            const long long sm = (long long) s_red(tb);
+                                            const long long mn = (sm + cnt - 1) / cnt;
+                                            d_means_out->by_bin[tb] = (mn > 0) ? mn : 1;
+                                        }
+                                        if(d_means_out->by_bin[tb] > mx) {mx = d_means_out->by_bin[tb];}
+                                    }
+                                    d_means_out->max_known = mx;
+                                });
+                            } else {
+                                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 2 * TIMEBINS),
+                                                     [&](const int k) { d_red[k] = s_red(k); });
+                                Kokkos::single(Kokkos::PerTeam(team), [&]() { *d_sum = s_sum(0); });
+                            }
                         });
                     } else {
                         Kokkos::deep_copy(exec,
@@ -1120,6 +1192,26 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
                             team.team_barrier();
                             Kokkos::single(Kokkos::PerTeam(team), [&]() {Kokkos::atomic_add(d_sum, s_sum(0));});
                         });
+                        if(d_means_out) {
+                            Kokkos::parallel_for("gpu_grav_note_active_means_commit", Kokkos::RangePolicy<>(exec, 0, 1),
+                                                 KOKKOS_LAMBDA(const int) {
+                                long long mx = 0;
+                                for(int tb = 0; tb < TIMEBINS; tb++) {
+                                    const long long cnt = (long long) d_red[TIMEBINS + tb];
+                                    if(cnt > 0) {
+                                        const long long sm = (long long) d_red[tb];
+                                        const long long mn = (sm + cnt - 1) / cnt;
+                                        d_means_out->by_bin[tb] = (mn > 0) ? mn : 1;
+                                    }
+                                    if(d_means_out->by_bin[tb] > mx) {mx = d_means_out->by_bin[tb];}
+                                }
+                                d_means_out->max_known = mx;
+                            });
+                        }
+                    }
+                    if(do_async_means) {
+                        g_last_means_host_stale = true;
+                        return;
                     }
                     if(g_grav_means_h_out_pin) {
                         Kokkos::deep_copy(exec,
@@ -1214,6 +1306,7 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
     }
     }
     if(!gravity_last_ninter_is_enabled()) {return;}
+    gravity_last_means_sync_host_if_stale();
     long long max_mean = 0;
     for(int tb = 0; tb < TIMEBINS; tb++) {
         if(bin_cnt[tb] > 0) {
@@ -1223,12 +1316,19 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
         if(g_last_mean_ia_by_bin[tb] > max_mean) {max_mean = g_last_mean_ia_by_bin[tb];}
     }
     g_last_max_known_mean_ia = max_mean;
+    if(g_last_means_dev) {
+        GravWorkEstBinMeans h_sync{};
+        for(int tb = 0; tb < TIMEBINS; tb++) {h_sync.by_bin[tb] = g_last_mean_ia_by_bin[tb];}
+        h_sync.max_known = g_last_max_known_mean_ia;
+        try {
+            Kokkos::DefaultExecutionSpace exec;
+            Kokkos::deep_copy(exec,
+                Kokkos::View<GravWorkEstBinMeans *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_last_means_dev, 1),
+                Kokkos::View<const GravWorkEstBinMeans *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_sync, 1));
+            g_last_means_host_stale = false;
+        } catch(...) {}
+    }
 }
-
-struct GravWorkEstBinMeans {
-    long long by_bin[TIMEBINS];
-    long long max_known;
-};
 
 struct GravWorkEstAgg {
     long long est_total;
@@ -1250,9 +1350,12 @@ static long long gravity_walk_estimate_work_device(const int *d_idx, int n_activ
     const uint64_t *d_ninter = g_last_grav_ninter_shared;
     const size_t n_ninter = d_ninter ? g_last_grav_ninter_shared_len : 0u;
     const uint32_t epoch = g_last_grav_ninter_epoch;
+    const GravWorkEstBinMeans *d_means = g_last_means_dev;
     GravWorkEstBinMeans means{};
-    for(int tb = 0; tb < TIMEBINS; tb++) {means.by_bin[tb] = g_last_mean_ia_by_bin[tb];}
-    means.max_known = g_last_max_known_mean_ia;
+    if(!d_means) {
+        for(int tb = 0; tb < TIMEBINS; tb++) {means.by_bin[tb] = g_last_mean_ia_by_bin[tb];}
+        means.max_known = g_last_max_known_mean_ia;
+    }
 
     GravWorkEstAgg agg{0LL, 0u};
     Kokkos::parallel_reduce("grav_estimate_work_dev", Kokkos::RangePolicy<>(0, n_active),
@@ -1268,9 +1371,8 @@ static long long gravity_walk_estimate_work_device(const int *d_idx, int n_activ
                 loc.est_total += (long long) known;
             } else {
                 const int tb = P_dev[i].TimeBin;
-                const long long imp = (tb >= 0 && tb < TIMEBINS && means.by_bin[tb] > 0)
-                                          ? means.by_bin[tb]
-                                          : means.max_known;
+                const long long tb_mean = (tb >= 0 && tb < TIMEBINS) ? (d_means ? d_means->by_bin[tb] : means.by_bin[tb]) : 0LL;
+                const long long imp = (tb_mean > 0) ? tb_mean : (d_means ? d_means->max_known : means.max_known);
                 loc.est_total += imp;
             }
         }, agg);
@@ -1286,6 +1388,7 @@ static long long gravity_walk_estimate_work(const int *idx, int n_active, unsign
         if(max_known_out) {*max_known_out = 0u;}
         return 0;
     }
+    gravity_last_means_sync_host_if_stale();
     for(int a = 0; a < n_active; a++) {
         const int i = idx[a];
         const unsigned int known = gravity_last_ninter_get(i);
@@ -6336,6 +6439,7 @@ static GravS3State g_s3 = {};
 static inline long long grav_s3_particle_work(int p)
 {
     if(!gravity_last_ninter_is_enabled()) {return 100LL;}
+    gravity_last_means_sync_host_if_stale();
     const unsigned int known = gravity_last_ninter_get(p);
     if(known > 0u) {return (long long) known;}
     const int tb = P[p].TimeBin;
@@ -7301,9 +7405,12 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
                     const uint64_t *d_ninter = g_last_grav_ninter_shared;
                     const size_t n_ninter = d_ninter ? g_last_grav_ninter_shared_len : 0u;
                     const uint32_t epoch = g_last_grav_ninter_epoch;
+                    const GravWorkEstBinMeans *d_means = g_last_means_dev;
                     GravWorkEstBinMeans means{};
-                    for(int tb = 0; tb < TIMEBINS; tb++) {means.by_bin[tb] = g_last_mean_ia_by_bin[tb];}
-                    means.max_known = g_last_max_known_mean_ia;
+                    if(!d_means) {
+                        for(int tb = 0; tb < TIMEBINS; tb++) {means.by_bin[tb] = g_last_mean_ia_by_bin[tb];}
+                        means.max_known = g_last_max_known_mean_ia;
+                    }
                     const struct particle_data *p_dev = ctx.P_dev;
                     Kokkos::parallel_scan("grav_s3_wpref_scan", Kokkos::RangePolicy<>(exec, 0, num_active),
                         KOKKOS_LAMBDA(const int a, long long &acc, const bool final) {
@@ -7319,9 +7426,8 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
                             }
                             if(w <= 0LL) {
                                 const int tb = p_dev[i].TimeBin;
-                                const long long imp = (tb >= 0 && tb < TIMEBINS && means.by_bin[tb] > 0)
-                                                          ? means.by_bin[tb]
-                                                          : means.max_known;
+                                const long long tb_mean = (tb >= 0 && tb < TIMEBINS) ? (d_means ? d_means->by_bin[tb] : means.by_bin[tb]) : 0LL;
+                                const long long imp = (tb_mean > 0) ? tb_mean : (d_means ? d_means->max_known : means.max_known);
                                 w = (imp > 0LL) ? imp : 100LL;
                             }
                             acc += w;
@@ -10958,6 +11064,12 @@ extern "C" int gpu_gravtree_prewalk_init(const int *active_list, int n_active, i
     int ok = 0;
     if(alloc_ok) {
         const Kokkos::DefaultExecutionSpace exec;
+        const particle_arena::FieldMask fin_writes =
+            particle_arena::fields(particle_arena::FG_GEOM)
+            | particle_arena::fields(particle_arena::FG_TIDAL)
+            | particle_arena::fields(particle_arena::FG_RT);
+        particle_arena::DevicePhase fin_phase =
+            particle_arena::device_begin(fin_writes, fin_writes, "gpu_gravtree_finalize");
         try {
             GIZMO_GPU_ENSURE_ALL_FRESH();
             if(d_act_alloc) {
@@ -11133,6 +11245,12 @@ extern "C" int gpu_gravtree_finalize_ex(const int *active_list, int n_active, in
 #if (SINGLE_STAR_TIMESTEPPING > 0)
         int h_bin_cnt = 0;
 #endif
+        const particle_arena::FieldMask fin_writes =
+            particle_arena::fields(particle_arena::FG_GEOM)
+            | particle_arena::fields(particle_arena::FG_TIDAL)
+            | particle_arena::fields(particle_arena::FG_RT);
+        particle_arena::DevicePhase fin_phase =
+            particle_arena::device_begin(fin_writes, fin_writes, "gpu_gravtree_finalize");
         try {
             GIZMO_GPU_ENSURE_ALL_FRESH();
             if(d_act_alloc) {
@@ -11353,6 +11471,7 @@ extern "C" int gpu_gravtree_finalize_ex(const int *active_list, int n_active, in
             }
             ok = 0;
         }
+        particle_arena::device_end(fin_phase);
         if(!ok && finalize_attempted) {
             /* Gravity has readers before the next collective stop poll. */
             gizmo_fatal_hard_exit_reviewed(90009001, "gravity finalization failed after submitting particle writes",

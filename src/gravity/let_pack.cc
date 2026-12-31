@@ -5254,7 +5254,28 @@ void let_release_foreign_receive_buffer(void)
     g_foreign_aos_lazy_nodes = NULL;
     g_foreign_aos_lazy_mirror = NULL;
     g_foreign_aos_lazy_generation = -1;
+    let_invalidate_direct_refresh();
     if(g_flat_recv_pinned) {gizmo_gpu_free_pinned_host(g_flat_recv_pinned); g_flat_recv_pinned = NULL; g_flat_recv_pinned_cap = 0;}
+}
+
+/* Receiver-side refresh cache for OTH-04 Option A1 in-place foreign LET moment refresh. */
+struct LetDirectRecvRefreshCache {
+    bool valid = false;
+    long generation = -1;
+    uint64_t horizon_bin_mask = 0ULL;
+    long long foreign_needed = 0;
+    std::vector<int> recv_header_counts;
+    std::vector<int> recv_records;
+    std::vector<int> slot_prefix;
+    std::vector<LETSubtreeHeader> recv_headers_flat;
+};
+static LetDirectRecvRefreshCache g_let_recv_refresh;
+
+void let_invalidate_direct_refresh(void)
+{
+    g_let_recv_refresh.valid = false;
+    g_let_recv_refresh.generation = -1;
+    gpu_let_refresh_direct_invalidate();
 }
 static std::vector<int> g_foreign_slot_prefix;
 struct LETPatchSlotRange { int begin, end, sender; };
@@ -5280,6 +5301,7 @@ static bool g_let_moments_refreshed_since_export = false;
 extern "C" void let_note_particle_slots_rearranged(void)
 {
     g_let_rearrange_overflow = true;
+    let_invalidate_direct_refresh();
 }
 
 extern "C" void let_note_moments_refreshed(void)
@@ -5751,7 +5773,9 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     LETSubtreeHeader **send_headers, const int *send_header_counts, const int *recv_header_counts,
     const int *recv_records, const int *slot_prefix, long long foreign_needed, bool &capacity_refused,
     const int *sc, const int *rc, const int *const *send_chunks,
-    const GizmoLetMpiWindows *device_aliases)
+    const GizmoLetMpiWindows *device_aliases,
+    bool refresh_same_gen = false,
+    const std::vector<LETSubtreeHeader> *cached_recv_headers = nullptr)
 {
     const auto &device_windows = device_aliases ? *device_aliases : windows;
     struct Chunk {int end, bytes;};
@@ -5783,7 +5807,8 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         for(int p = 0; p < NTask; ++p) {
             if(ns > INT_MAX || nr > INT_MAX) {failed = 1; break;}
             sh[p] = int(ns); rh[p] = int(nr);
-            ns += send_header_counts[p]; nr += recv_header_counts[p];
+            if(!refresh_same_gen) {ns += send_header_counts[p];}
+            nr += recv_header_counts[p];
             if(rc[p] < 0 || rc[p] > recv_records[p] ||
                nc > size_t(INT_MAX) - size_t(rc[p]) ||
                chunk_send.size() > size_t(INT_MAX) - size_t(sc[p])) {failed = 1; break;}
@@ -5795,13 +5820,18 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         }
         if(ns > INT_MAX || nr > INT_MAX / 2) {failed = 1;}
         if(!failed) {
-            header_send.resize((size_t) ns);
-            header_recv.resize((size_t) nr);
             chunk_recv.resize(nc);
-            leaf_links.resize(2 * (size_t) nr);
-            for(int p = 0; p < NTask; ++p) {
-                if(send_header_counts[p]) {
-                    std::copy_n(send_headers[p], send_header_counts[p], header_send.data() + sh[p]);
+            if(refresh_same_gen) {
+                if(!cached_recv_headers || cached_recv_headers->size() != (size_t) nr) {failed = 1;}
+                else {header_recv = *cached_recv_headers;}
+            } else {
+                header_send.resize((size_t) ns);
+                header_recv.resize((size_t) nr);
+                leaf_links.resize(2 * (size_t) nr);
+                for(int p = 0; p < NTask; ++p) {
+                    if(send_header_counts[p]) {
+                        std::copy_n(send_headers[p], send_header_counts[p], header_send.data() + sh[p]);
+                    }
                 }
             }
         }
@@ -5810,8 +5840,10 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     if(failed) {capacity_refused = true; return LET_PACK_OOM;}
     gizmo_mpi_alltoallv_typed(chunk_send.data(), sc, so.data(),
         chunk_recv.data(), rc, ro.data(), sizeof(Chunk), MPI_COMM_WORLD);
-    gizmo_mpi_alltoallv_typed(header_send.data(), send_header_counts, sh.data(),
-        header_recv.data(), recv_header_counts, rh.data(), sizeof(LETSubtreeHeader), MPI_COMM_WORLD);
+    if(!refresh_same_gen) {
+        gizmo_mpi_alltoallv_typed(header_send.data(), send_header_counts, sh.data(),
+            header_recv.data(), recv_header_counts, rh.data(), sizeof(LETSubtreeHeader), MPI_COMM_WORLD);
+    }
 
     const int tree_base = All.TreeNodeIndexBase;
     for(int p = 0; p < NTask; ++p) {
@@ -5823,16 +5855,18 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
             end = chunk.end;
         }
         if(end != recv_records[p] || (p == ThisTask && end)) {failed = 1;}
-        end = 0;
-        for(int j = rh[p]; j < rh[p] + recv_header_counts[p]; ++j) {
-            const auto &h = header_recv[j];
-            if(h.topleaf_idx < 0 || h.topleaf_idx >= NTopleaves || h.count <= 0 ||
-               h.wire_offset < end || h.wire_offset > recv_records[p] - h.count) {failed = 1; continue;}
-            const int node = DomainNodeIndex[h.topleaf_idx];
-            if(node < tree_base || node - tree_base >= MaxNodes || DomainTask[h.topleaf_idx] != p)
-                {failed = 1; continue;}
-            leaf_links[2 * j] = node;
-            end = h.wire_offset + h.count;
+        if(!refresh_same_gen) {
+            end = 0;
+            for(int j = rh[p]; j < rh[p] + recv_header_counts[p]; ++j) {
+                const auto &h = header_recv[j];
+                if(h.topleaf_idx < 0 || h.topleaf_idx >= NTopleaves || h.count <= 0 ||
+                   h.wire_offset < end || h.wire_offset > recv_records[p] - h.count) {failed = 1; continue;}
+                const int node = DomainNodeIndex[h.topleaf_idx];
+                if(node < tree_base || node - tree_base >= MaxNodes || DomainTask[h.topleaf_idx] != p)
+                    {failed = 1; continue;}
+                leaf_links[2 * j] = node;
+                end = h.wire_offset + h.count;
+            }
         }
     }
     const int n_steps = 1 << PTask;
@@ -5854,7 +5888,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     };
     const int n_headers = int(header_recv.size());
     bool link_no_room = false;
-    if(!failed && !gpu_let_direct_topleaves(leaf_links.data(), n_headers, tree_base, false, false,
+    if(!refresh_same_gen && !failed && !gpu_let_direct_topleaves(leaf_links.data(), n_headers, tree_base, false, false,
                                            &link_no_room)) {failed = 1;}
     const int first_end = local_window_end(1);
     const auto multiple_chunks = [](int count) {return count > 1;};
@@ -6462,17 +6496,19 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     }
     if(status) {return failure_status(status);}
 
-    for(int p = 0; p < NTask; ++p) {
-        const int slot = tree_base + MaxNodes + slot_prefix[p];
-        for(int j = rh[p]; j < rh[p] + recv_header_counts[p]; ++j) {
-            leaf_links[2 * j + 1] = slot + header_recv[j].wire_offset;
+    if(!refresh_same_gen) {
+        for(int p = 0; p < NTask; ++p) {
+            const int slot = tree_base + MaxNodes + slot_prefix[p];
+            for(int j = rh[p]; j < rh[p] + recv_header_counts[p]; ++j) {
+                leaf_links[2 * j + 1] = slot + header_recv[j].wire_offset;
+            }
         }
-    }
-    failed = !gpu_let_direct_topleaves(leaf_links.data(), n_headers, tree_base, true);
-    MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if(failed) {return LET_UNPACK_INTERNAL;}
-    if(Nodes_base && !gpu_gravity_tree_host_aos_stale()) {
-        for(int j = 0; j < n_headers; ++j) {Nodes[leaf_links[2 * j]].u.d.nextnode = leaf_links[2 * j + 1];}
+        failed = !gpu_let_direct_topleaves(leaf_links.data(), n_headers, tree_base, true);
+        MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(failed) {return LET_UNPACK_INTERNAL;}
+        if(Nodes_base && !gpu_gravity_tree_host_aos_stale()) {
+            for(int j = 0; j < n_headers; ++j) {Nodes[leaf_links[2 * j]].u.d.nextnode = leaf_links[2 * j + 1];}
+        }
     }
     Numforeignnodes = (int) foreign_needed;
     const bool host_foreign_missing = (force_tree_host_foreign_slots() < Numforeignnodes) || gpu_gravity_tree_host_aos_stale();
@@ -6481,7 +6517,25 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         g_foreign_aos_lazy = 1;
         g_foreign_aos_lazy_nodes = Nodes_base;
         g_foreign_aos_lazy_mirror = gpu_gravity_tree_soa()->center;
-        g_foreign_aos_lazy_generation = force_treebuild_generation() + 1;
+        g_foreign_aos_lazy_generation = refresh_same_gen ? force_treebuild_generation()
+                                                         : (force_treebuild_generation() + 1);
+    }
+    if(refresh_same_gen) {
+        gpu_tree_note_foreign_mutation();
+        grav_host_tree_invalidate();
+    } else if(!device_aliases && NTask > 1 && Numforeignnodes == (int) foreign_needed) {
+        try {
+            g_let_recv_refresh.generation = force_treebuild_generation() + 1;
+            g_let_recv_refresh.horizon_bin_mask = tree_horizon_bin_mask();
+            g_let_recv_refresh.foreign_needed = foreign_needed;
+            g_let_recv_refresh.recv_header_counts.assign(recv_header_counts, recv_header_counts + NTask);
+            g_let_recv_refresh.recv_records.assign(recv_records, recv_records + NTask);
+            g_let_recv_refresh.slot_prefix.assign(slot_prefix, slot_prefix + NTask);
+            g_let_recv_refresh.recv_headers_flat = header_recv;
+            g_let_recv_refresh.valid = true;
+        } catch(const std::bad_alloc &) {
+            g_let_recv_refresh.valid = false;
+        }
     }
     Numforeignnodes_highwater = std::max((long long) Numforeignnodes_highwater, foreign_needed);
     g_let_phase_t[3] = wait_s; g_let_phase_t[4] = install_s; g_let_phase_t[5] = 0;
@@ -10314,6 +10368,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
 
 extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out, int native_eligible)
 {
+    let_invalidate_direct_refresh();
     particle_arena::wait_host_ready(
         particle_arena::fields(particle_arena::FG_STELLAR)
 #if defined(SINK_PHOTONMOMENTUM) && !defined(SINK_FOLLOW_ACCRETED_ANGMOM)
@@ -10322,6 +10377,71 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out,
         , "let_run_exchange");
     const bool refreshed = gpu_particles_arena_take_let_moment_refresh();
     return let_run_exchange_impl(foreign_needed_out, native_eligible, LetWindowAttempt::Preferred, refreshed);
+}
+
+int let_can_refresh_direct(int npart, int live_nodes, long expected_gen, uint64_t active_bin_mask)
+{
+    if(NTask <= 1) {return 0;}
+    if(!g_let_recv_refresh.valid || g_let_recv_refresh.generation != expected_gen) {return 0;}
+    if((active_bin_mask & ~g_let_recv_refresh.horizon_bin_mask) != 0ULL) {return 0;}
+    if(g_let_rearrange_overflow || !g_let_rearranged_slots.empty() || !g_let_rearranged_parents.empty()) {return 0;}
+    if(Numforeignnodes != (int) g_let_recv_refresh.foreign_needed) {return 0;}
+    if(!gpu_let_refresh_direct_available(npart, live_nodes)) {return 0;}
+    GizmoLetMpiWindows direct_windows = {};
+    if(!gizmo_gpu_let_mpi_windows(&direct_windows)) {return 0;}
+    return 1;
+}
+
+int let_try_refresh_direct(long long *foreign_needed_out)
+{
+    if(foreign_needed_out) {*foreign_needed_out = 0;}
+    if(NTask <= 1) {return 0;}
+    particle_arena::wait_host_ready(
+        particle_arena::fields(particle_arena::FG_STELLAR)
+#if defined(SINK_PHOTONMOMENTUM) && !defined(SINK_FOLLOW_ACCRETED_ANGMOM)
+        | particle_arena::fields(particle_arena::FG_GRAD)
+#endif
+        , "let_try_refresh_direct");
+    (void) gpu_particles_arena_take_let_moment_refresh();
+
+    GizmoLetMpiWindows direct_windows = {};
+    GpuLetPackOutput native_output = {};
+    int pack_ok = 0;
+    if(g_let_recv_refresh.valid && gizmo_gpu_let_mpi_windows(&direct_windows)) {
+        pack_ok = gpu_let_refresh_direct((integertime) All.Ti_Current, tree_lifetime_drift(),
+                                         tree_lifetime_dti(), &native_output);
+    }
+    int all_ok = 0;
+    MPI_Allreduce(&pack_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!all_ok) {
+        if(native_output.lease != 0) {gpu_let_pack_native_release(native_output.lease);}
+        return 0;
+    }
+
+    std::vector<int> send_cc((size_t) NTask, 0), recv_cc((size_t) NTask, 0);
+    std::vector<const int *> send_chunks((size_t) NTask, nullptr);
+    for(int r = 0; r < NTask; ++r) {
+        send_cc[(size_t) r] = gpu_let_direct_chunks(r, &send_chunks[(size_t) r]);
+    }
+    MPI_Alltoall(send_cc.data(), 1, MPI_INT, recv_cc.data(), 1, MPI_INT, MPI_COMM_WORLD);
+
+    bool capacity_refused = false;
+    const let_exchange_status_t st = let_exchange_direct(
+        direct_windows, nullptr, nullptr,
+        g_let_recv_refresh.recv_header_counts.data(),
+        g_let_recv_refresh.recv_records.data(),
+        g_let_recv_refresh.slot_prefix.data(),
+        g_let_recv_refresh.foreign_needed,
+        capacity_refused,
+        send_cc.data(), recv_cc.data(), send_chunks.data(),
+        nullptr, /*refresh_same_gen=*/true, &g_let_recv_refresh.recv_headers_flat);
+    if(native_output.lease != 0) {gpu_let_pack_native_release(native_output.lease);}
+    if(st != LET_OK) {
+        let_invalidate_direct_refresh();
+        return capacity_refused ? 0 : -1;
+    }
+    if(foreign_needed_out) {*foreign_needed_out = g_let_recv_refresh.foreign_needed;}
+    return 1;
 }
 
 /* ----------------------------------------------------------------------
@@ -11372,6 +11492,10 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     long long patch_local[2] = {(long long) w_rtot, (long long) h_rtot};
     long long patch_global[2] = {0, 0};
     MPI_Allreduce(patch_local, patch_global, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(patch_global[0] > 0 || patch_global[1] > 0) {
+        /* Patch appended new foreign slots / rewired truncated links; next cadence does full LET. */
+        let_invalidate_direct_refresh();
+    }
     if(nodes_added_global_out) {*nodes_added_global_out = patch_global[0];}
     if(roots_patched_global_out) {*roots_patched_global_out = patch_global[1];}
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)

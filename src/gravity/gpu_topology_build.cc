@@ -1049,6 +1049,100 @@ extern "C" int gpu_topology_prepare_retained_attachment(int npart, int topology_
     return 0;
 }
 
+extern "C" int gpu_topology_check_retained_attachment(int npart, int topology_valid,
+                                                      long *n_crossed_out, long *n_unrecovered_out,
+                                                      long *n_outside_extent_out)
+{
+    if(n_crossed_out)     {*n_crossed_out = 0;}
+    if(n_unrecovered_out) {*n_unrecovered_out = 0;}
+    if(n_outside_extent_out) {*n_outside_extent_out = 0;}
+    if(npart <= 0) {return 0;}
+
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    } catch(...) {
+        Kokkos::DefaultExecutionSpace ex;
+        topo_drain_or_abort(ex, g_topo_counters_recover_lbl, "topo_check_retained_all_sync");
+        return 2;
+    }
+    if(gpu_peano_walk_acquire() != 0) {return 1;}
+    const struct topnode_data *tn    = gpu_peano_walk_topnodes();
+    const int                 *dtask = gpu_peano_walk_domain_task();
+    const int                 *dni   = gpu_peano_walk_domain_node_index();
+    if(!tn || !dtask || !dni) {return 1;}
+
+    gpu_particles_arena_set_site("gpu_topology_check_retained_attachment");
+    gpu_particles_arena_acquire(NumPart, P, CellP);
+    struct particle_data *P_dev = gpu_particles_arena_P();
+    if(!P_dev) {return 1;}
+    if(!topo_counters_dev()) {return 1;}
+
+    const double dc0 = DomainCorner[0], dc1 = DomainCorner[1], dc2 = DomainCorner[2];
+    const double dlen = DomainLen;
+    const int    bits = BITS_PER_DIMENSION;
+    const int    ntl  = NTopleaves;
+    const int    me   = ThisTask;
+    const int    tbase = All.TreeNodeIndexBase, maxn = MaxNodes;
+    const int    use_standing_tree = (topology_valid && Father && Nodes_base) ? 1 : 0;
+    struct NODE *Nodes_uvm = Nodes;
+    struct gpu_gravity_tree_soa_t *soa_prep = gpu_gravity_tree_soa();
+    const int use_soa_prep = (soa_prep && soa_prep->center && gpu_gravity_tree_valid()
+                              && gpu_gravity_tree_capacity() >= maxn) ? 1 : 0;
+    const Vec3<MyFloat> *soa_prep_c = use_soa_prep ? soa_prep->center : NULL;
+    const int   *father = Father;
+
+    using ExSpace = Kokkos::DefaultExecutionSpace;
+    ExSpace ex;
+    std::string check_lbl;
+    try { check_lbl = "topo_check_retained"; } catch(...) { return 1; }
+    int *ctr = g_counters_dev + TOPO_CTR_PREP_CROSSED;
+    if(topo_counters_zero(ex, TOPO_CTR_PREP_CROSSED, 3) != 0) {
+        topo_drain_or_abort(ex, check_lbl, "topo_check_retained_zero");
+        (void) gizmo_gpu_check_last_error("topo_check_retained_zero", 3);
+        return 1;
+    }
+
+    int launch_ok = 1;
+    try {
+    Kokkos::parallel_for("topo_check_retained", Kokkos::RangePolicy<ExSpace>(ex, 0, npart), KOKKOS_LAMBDA(int i) {
+        if(position_outside_domain_extent(P_dev[i].Pos[0], P_dev[i].Pos[1], P_dev[i].Pos[2], dc0, dc1, dc2, dlen))
+            {Kokkos::atomic_fetch_add(&ctr[2], 1); return;}
+        Morton128 m;
+        peanokey pkey = topo_key_of_position_(P_dev[i].Pos[0], P_dev[i].Pos[1], P_dev[i].Pos[2],
+                                              dc0, dc1, dc2, dlen, bits, &m);
+        int leaf = gpu_topleaf_for_key(tn, pkey);
+        if(leaf < 0 || leaf >= ntl || dtask[leaf] == me) {return;}
+        Kokkos::atomic_fetch_add(&ctr[0], 1);
+        if(!use_standing_tree) {Kokkos::atomic_fetch_add(&ctr[1], 1); return;}
+        int f = father[i];
+        if(f < tbase || f >= tbase + maxn) {Kokkos::atomic_fetch_add(&ctr[1], 1); return;}
+        Morton128 mf;
+        const Vec3<MyFloat> fctr = use_soa_prep ? soa_prep_c[f - tbase] : Nodes_uvm[f].center;
+        peanokey fkey = topo_key_of_position_((double)fctr[0], (double)fctr[1], (double)fctr[2],
+                                              dc0, dc1, dc2, dlen, bits, &mf);
+        int retained = gpu_topleaf_for_key(tn, fkey);
+        if(retained < 0 || retained >= ntl || dtask[retained] != me) {Kokkos::atomic_fetch_add(&ctr[1], 1); return;}
+        const int retained_node = dni[retained];
+        if(retained_node < tbase || retained_node >= tbase + maxn) {Kokkos::atomic_fetch_add(&ctr[1], 1); return;}
+    });
+    } catch(...) { launch_ok = 0; }
+    if(!launch_ok) {
+        topo_drain_or_abort(ex, check_lbl, "topo_check_retained");
+        (void) gizmo_gpu_check_last_error("topo_check_retained", npart);
+        return 1;
+    }
+    int prep[3];
+    if(topo_counters_get(ex, TOPO_CTR_PREP_CROSSED, prep, 3, check_lbl) != 0) {
+        (void) gizmo_gpu_check_last_error("topo_check_retained", npart);
+        return 1;
+    }
+    if(gizmo_gpu_check_last_error("topo_check_retained", npart) != 0) {return 1;}
+    if(n_crossed_out)     {*n_crossed_out = (long) prep[0];}
+    if(n_unrecovered_out) {*n_unrecovered_out = (long) prep[1];}
+    if(n_outside_extent_out) {*n_outside_extent_out = (long) prep[2];}
+    return 0;
+}
+
 /* Drop a prepared plan.  Called for any build the pre-build stage does not cover, so a later build
  * cannot consume keys and attachments computed for a different particle set. */
 extern "C" void gpu_topology_forget_prepared(void)
@@ -1069,6 +1163,125 @@ extern "C" void gpu_topology_forget_prepared(void)
  * build-time suns layout at this point. */
 static const std::string g_lbl_topo_retained_grow("topo_retained_grow");
 static const std::string g_lbl_topo_retained_grow_recover("topo_retained_grow_recover");
+
+/* Device-resident snapshot of nominal build-time soa->len[0..Numnodestree) for OTH-04
+ * in-place tree refit. Invalidated on tree free/release or if HBM is unavailable. */
+static MyFloat *g_nominal_len_dev = NULL;
+static int      g_nominal_len_cap = 0;
+static int      g_nominal_len_n   = 0;
+static long     g_nominal_len_gen = -1;
+
+extern "C" void gpu_topology_forget_nominal_lens(void)
+{
+    g_nominal_len_n   = 0;
+    g_nominal_len_gen = -1;
+}
+
+extern "C" int gpu_topology_has_nominal_lens(int numnodes, long gen)
+{
+    return (g_nominal_len_dev && g_nominal_len_n == numnodes && numnodes > 0 && g_nominal_len_gen == gen) ? 1 : 0;
+}
+
+extern "C" int gpu_topology_snapshot_nominal_lens(int numnodes, long gen)
+{
+    g_nominal_len_n = 0;
+    g_nominal_len_gen = -1;
+    if(numnodes <= 0 || gizmo_gpu_default_space_is_host()) {return 0;}
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(!soa || !soa->len || !gpu_gravity_tree_valid() || gpu_gravity_tree_capacity() < numnodes) {return 0;}
+    const size_t bytes = (size_t) numnodes * sizeof(MyFloat);
+    if(g_nominal_len_cap < numnodes) {
+        if(!gizmo_device_has_room(bytes + (64ULL << 20), 0.1)) {return 0;}
+        if(g_nominal_len_dev) {
+            Kokkos::fence("topo_nominal_len_grow");
+            gizmo_gpu_free_device_unfenced(g_nominal_len_dev);
+            g_nominal_len_dev = NULL;
+            g_nominal_len_cap = 0;
+        }
+        g_nominal_len_dev = (MyFloat *) gizmo_gpu_alloc_device(bytes, "treescratch_nominal_len");
+        if(!g_nominal_len_dev) {return 0;}
+        g_nominal_len_cap = numnodes;
+    }
+    try {
+        Kokkos::DefaultExecutionSpace ex;
+        Kokkos::deep_copy(ex,
+            Kokkos::View<MyFloat *, GIZMO_KOKKOS_DEV_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_nominal_len_dev, numnodes),
+            Kokkos::View<const MyFloat *, GIZMO_KOKKOS_DEV_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(soa->len, numnodes));
+        ex.fence("topo_nominal_len_snapshot");
+        if(gizmo_gpu_check_last_error("topo_nominal_len_snapshot", numnodes) != 0) {return 0;}
+        g_nominal_len_n   = numnodes;
+        g_nominal_len_gen = gen;
+        return 1;
+    } catch(...) {
+        return 0;
+    }
+}
+
+extern "C" int gpu_topology_refit_node_lens(int npart, int numnodes, long expected_gen, double *max_bloat_out)
+{
+    if(max_bloat_out) {*max_bloat_out = 999.0;}
+    if(!gpu_topology_has_nominal_lens(numnodes, expected_gen) || npart < 0) {return 1;}
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(!soa || !soa->center || !soa->len || !soa->father || !Father
+       || !gpu_gravity_tree_valid() || gpu_gravity_tree_capacity() < numnodes) {return 1;}
+
+    gpu_particles_arena_set_site("gpu_topology_refit_node_lens");
+    gpu_particles_arena_acquire(NumPart, P, CellP);
+    struct particle_data *P_dev = gpu_particles_arena_P();
+    if(npart > 0 && !P_dev) {return 1;}
+
+    const int tbase = All.TreeNodeIndexBase;
+    const int *father = Father;
+    const Vec3<MyFloat> *soa_center = soa->center;
+    MyFloat *soa_len = soa->len;
+    const int *soa_father = soa->father;
+    const MyFloat *nom_len = g_nominal_len_dev;
+
+    Kokkos::DefaultExecutionSpace ex;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        Kokkos::deep_copy(ex,
+            Kokkos::View<MyFloat *, GIZMO_KOKKOS_DEV_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(soa_len, numnodes),
+            Kokkos::View<const MyFloat *, GIZMO_KOKKOS_DEV_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(nom_len, numnodes));
+        if(npart > 0) {
+            Kokkos::parallel_for("topo_refit_node_lens", Kokkos::RangePolicy<>(ex, 0, npart), KOKKOS_LAMBDA(int i) {
+                int no = father[i];
+                for(int guard = 0; guard < GIZMO_GPU_MORTON_MAX_DEPTH + 16; guard++) {
+                    if(no < tbase || no >= tbase + numnodes) {break;}
+                    const int k = no - tbase;
+                    Vec3<double> sep = {(double)P_dev[i].Pos[0] - (double)soa_center[k][0],
+                                        (double)P_dev[i].Pos[1] - (double)soa_center[k][1],
+                                        (double)P_dev[i].Pos[2] - (double)soa_center[k][2]};
+                    nearest_xyz(sep, -1);
+                    double reach = fabs(sep[0]);
+                    if(fabs(sep[1]) > reach) {reach = fabs(sep[1]);}
+                    if(fabs(sep[2]) > reach) {reach = fabs(sep[2]);}
+                    const MyFloat need = (MyFloat)(2.0 * reach);
+                    if(need > nom_len[k]) {Kokkos::atomic_max(&soa_len[k], need);}
+                    no = soa_father[k];
+                }
+            });
+        }
+        double max_bloat = 1.0;
+        Kokkos::parallel_reduce("topo_refit_max_bloat", Kokkos::RangePolicy<>(ex, 0, numnodes),
+            KOKKOS_LAMBDA(int k, double &mx) {
+                const double nl = (double) nom_len[k];
+                const double cl = (double) soa_len[k];
+                if(nl > 0.0) {
+                    const double r = cl / nl;
+                    if(r > mx) {mx = r;}
+                }
+            }, Kokkos::Max<double>(max_bloat));
+        ex.fence("topo_refit_node_lens");
+        if(gizmo_gpu_check_last_error("topo_refit_node_lens", npart) != 0) {return 1;}
+        if(max_bloat_out) {*max_bloat_out = max_bloat;}
+        return 0;
+    } catch(...) {
+        topo_drain_or_abort(ex, g_lbl_topo_retained_grow_recover, "topo_refit_node_lens");
+        (void) gizmo_gpu_check_last_error("topo_refit_node_lens", npart);
+        return 1;
+    }
+}
 
 extern "C" int gpu_topology_grow_retained_paths(void)
 {
@@ -2285,8 +2498,13 @@ extern "C" void gpu_topology_build_release(void)
     if(g_topleaf_start)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_topleaf_start);    g_topleaf_start    = NULL;}
     if(g_topleaf_count)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_topleaf_count);    g_topleaf_count    = NULL;}
     if(g_topleaf_count_dev || g_topleaf_cursor_dev || g_counters_dev || g_bfs_bounds_dev ||
-       g_topo_rangesort_keys || g_topo_rangesort_vals ||
+       g_topo_rangesort_keys || g_topo_rangesort_vals || g_nominal_len_dev ||
        g_topo_bfs_wl_a || g_topo_bfs_wl_b) {Kokkos::fence("topo_build_release_device_scratch");}
+    gizmo_gpu_free_device_unfenced(g_nominal_len_dev);
+    g_nominal_len_dev = NULL;
+    g_nominal_len_cap = 0;
+    g_nominal_len_n   = 0;
+    g_nominal_len_gen = -1;
     topo_free_device_pair_unfenced(g_topleaf_count_dev, g_topleaf_cursor_dev);
     g_topleaf_count_dev  = NULL;
     g_topleaf_cursor_dev = NULL;

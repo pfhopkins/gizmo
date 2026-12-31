@@ -1882,9 +1882,15 @@ void oth_b0_print(const uint64_t *counts)
  *  particles back onto the periodic box if needed, and then does the domain decomposition, and a final Peano-Hilbert order of all particles as a tuning measure.
  *  With allow_peano_order_cadence set, the caller permits that final ordering to be taken on a cadence rather than on every call (see MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS);
  *  the routine-driven decompositions of the main loop set it, while startup, restart and group finding order every time. */
+static int g_consecutive_zero_churn_light = 0;
+static int g_domain_light_last_skipped_migration = 0;
+int domain_light_last_skipped_migration(void) {return g_domain_light_last_skipped_migration;}
+
 void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_mergesplit_key, int allow_peano_order_cadence,
                           bool prefer_host_rearrange, bool preserve_work_history)
 {
+    g_domain_light_last_skipped_migration = 0;
+    g_consecutive_zero_churn_light = 0;
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
     b0_geometry_reset();
     (void) gpu_gravity_tree_ensure_host_aos("oth_b0_census_domain");
@@ -2361,11 +2367,10 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     int can_light_all = 0;
     MPI_Allreduce(&can_light_local, &can_light_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(!can_light_all) {domain_Decomposition(UseAllTimeBins, 0, do_particle_mergesplit_key, 1, false, preserve_work_history); return;}
+    g_domain_light_last_skipped_migration = 0;
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light");
     particle_arena::layout_drain("domain_Decomposition_light");
     gizmo_exit_bad_stop_if_requested("domain:precondition");
-    source_reach_map_invalidate();   /* the top-leaf layout is about to change */
-    mode_b_host_tree_invalidate();
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
 #ifdef SUBFIND
     g_domain_subcycle_rank_scale = (GrNr < 0) ? ghost_refresh_subcycle_work_scale() : 1.0;
@@ -2399,10 +2404,10 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         b0_note_split_births(pre_split_count, NumPart + Gas_split);
 #endif
     }
-    gpu_step_sidx_invalidate_full();   /* released after msplit (which may reuse gas SIDX) and before rearrange / repartition allocations */
     t_light_mergesplit = timediff(t_light_start, my_second());
     double t_tmp_light = my_second();
-    rearrange_particle_sequence(1); /* must be called after merge_and_split_particles, and should always be called before new domains are built; the tree is freed below */
+    int rearrange_changed = 1;
+    rearrange_particle_sequence(1, false, false, &rearrange_changed); /* must be called after merge_and_split_particles; zero-churn skip requires rearrange_changed==0 */
     t_light_rearrange = timediff(t_tmp_light, my_second());
     UseAllParticles = UseAllTimeBins;
 
@@ -2412,9 +2417,10 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     gizmo_mark_kernel_radius_dirty_range(0, NumPart);
     t_light_drift = timediff(t_tmp2, my_second());
 
+    long long n_wrapped_local = 0;
 #ifdef BOX_PERIODIC
     t_tmp2 = my_second();
-    do_box_wrapping();
+    do_box_wrapping(true, &n_wrapped_local);
     t_light_boxwrap = timediff(t_tmp2, my_second());
 #endif
 
@@ -2471,9 +2477,10 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             key_grow_failed = 1;
         }
     }
-    int light_abort_loc[2] = {extent_outgrown_local, key_grow_failed};
-    int light_abort_all[2] = {0, 0};
-    MPI_Allreduce(light_abort_loc, light_abort_all, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    int light_abort_loc[3] = {extent_outgrown_local, key_grow_failed, (n_wrapped_local > 0) ? 1 : 0};
+    int light_abort_all[3] = {0, 0, 0};
+    MPI_Allreduce(light_abort_loc, light_abort_all, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    const int any_wrapped_global = light_abort_all[2];
     if(light_abort_all[0] || light_abort_all[1])
     {
         if(ThisTask == 0 && light_abort_all[0]) {printf("Domain: the particles have moved outside the bounds the domain was built on, so the Peano keys the lightweight repartition reuses are no longer valid there; forcing a full decomposition. If this fires often, widen the margin domain_findExtent() puts around the particles.\n"); fflush(stdout);}
@@ -2490,11 +2497,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     double t_dl_k0 = t0, t_dl_keys = 0, t_dl_costs = 0, t_dl_sum = 0, t_dl_split = 0, t_dl_exch = 0;
     long long dl_togo_local = 0;
 
-    /* logically retire force tree while retaining its SharedSpace buffers for the immediate
-     * reallocation at the end of this repartition; keep domain structures (TopNodes, DomainTask) */
-    force_tree_retire_for_repartition();
-
-    TreeReconstructFlag = 1;
+    /* Tree retirement & SRM/SIDX invalidation are deferred until after fast_cand1 so a
+     * zero-churn light repartition (0 moved segments, <1% crossers, 0 wraps, 0 rearranges)
+     * can skip domain_exchange and preserve the standing tree topology for an exact refit. */
 
     int multipledomains = All.DomainSegmentsPerRank;
 
@@ -2763,6 +2768,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     const int n_segments_light = multipledomains * NTask;
     int kept_owners = 0;
     int fast_cand1_accepted = 0;
+    int fast_moved_segments = -1;
+    double fast_max_qty_imbal = 999.0;
     int gpu_leaves_dev_ok = 0;
     domain_keep_owners_diag_last_winner = KeepFresh;
     g_domain_keep_last_prev_kept = 0;
@@ -3027,6 +3034,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                                 if(moved_segments == 0 || (total_seg_bytes > 0.0 && moved_seg_bytes <= 0.02 * total_seg_bytes))
                                 {
                                     fast_cand1_accepted = 1;
+                                    fast_moved_segments = moved_segments;
                                 }
                             }
                         }
@@ -3062,15 +3070,44 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                         list_workgas[t] += row[2];
                         list_loadgas[t] += (int) llround(row[3]);
                     }
+                    if(fast_moved_segments != 0)
+                    {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTask))
 #endif
-                    for(int s = 0; s < n_segments_light; s++)
-                    {
-                        const int t = fast_cand1_owner[(size_t) s];
-                        for(int lf = fast_prev_start[(size_t) s]; lf <= fast_prev_end[(size_t) s]; lf++) {DomainTask[lf] = t;}
+                        for(int s = 0; s < n_segments_light; s++)
+                        {
+                            const int t = fast_cand1_owner[(size_t) s];
+                            for(int lf = fast_prev_start[(size_t) s]; lf <= fast_prev_end[(size_t) s]; lf++) {DomainTask[lf] = t;}
+                        }
+                        gpu_peano_walk_mark_domain_task_dirty();
                     }
-                    gpu_peano_walk_mark_domain_task_dirty();
+                    if(ThisTask == 0 && fast_moved_segments == 0)
+                    {
+                        double mx_all = 1.0;
+                        try
+                        {
+                            std::vector<double> th((size_t) NTask, 0.0);
+                            for(int q = 0; q < n_q_fast; q++)
+                            {
+                                std::fill(th.begin(), th.end(), 0.0);
+                                double tot = 0.0;
+                                for(int s = 0; s < n_segments_light; s++)
+                                {
+                                    const double val = fast_seg_tbl[(size_t) s * (size_t) n_q_fast + (size_t) q];
+                                    tot += val;
+                                    th[(size_t) fast_cand1_owner[(size_t) s]] += val;
+                                }
+                                if(tot <= 0.0) {continue;}
+                                double mx = 0.0;
+                                for(int t = 0; t < NTask; t++) {if(th[(size_t) t] > mx) {mx = th[(size_t) t];}}
+                                const double ratio = mx / (tot / (double) NTask);
+                                if(ratio > mx_all) {mx_all = ratio;}
+                            }
+                            fast_max_qty_imbal = mx_all;
+                        }
+                        catch(const std::bad_alloc &) {fast_max_qty_imbal = 999.0;}
+                    }
 
                     g_domain_particle_leaf_n = NumPart;
                     g_domain_particle_leaf_on_device = 1;
@@ -3407,6 +3444,70 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     else
         {ConsecutiveNonCand1Light++;}
     } /* !fast_cand1_accepted */
+
+    /* Zero-churn migration skip gate (OTH-05): when fast_cand1 kept every segment with its
+     * existing owner, no particles wrapped/rearranged, imbalance is <1.10, and read-only
+     * retained-attachment verification confirms <1% crossers and 0 unrecoverable/out-of-extent
+     * particles, skip domain_exchange + tree retirement so gravity_tree() can run an exact
+     * in-place device tree refit + foreign LET moment refresh on the intact topology. */
+    {
+        const int zc_pre_ok = (fast_cand1_accepted && fast_moved_segments == 0
+                               && UseAllTimeBins == 0 && !preserve_work_history
+                               && !rearrange_changed && !any_wrapped_global
+                               && force_tree_global_topology_valid()
+                               && DomainCallsSincePeanoOrder < MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS
+                               && g_consecutive_zero_churn_light < 6
+                               && (ThisTask != 0 || fast_max_qty_imbal < 1.10)) ? 1 : 0;
+        int zc_pre_all = 0;
+        MPI_Allreduce(&zc_pre_ok, &zc_pre_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(zc_pre_all)
+        {
+            long n_crossed = 0, n_unrec = 0, n_out = 0;
+            const int chk_rc = gpu_topology_check_retained_attachment(NumPart, 1, &n_crossed, &n_unrec, &n_out);
+            const int zc_loc_ok = (chk_rc == 0 && n_unrec == 0 && n_out == 0
+                                   && (NumPart <= 0 || (double) n_crossed < 0.01 * (double) NumPart)) ? 1 : 0;
+            int zc_all_ok = 0;
+            MPI_Allreduce(&zc_loc_ok, &zc_all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            if(zc_all_ok)
+            {
+                t_dl_split = timediff(t_dl_p0, my_second());
+                g_domain_phase_diag.prep += t_dl_keys;
+                g_domain_phase_diag.cost += t_dl_costs;
+                g_domain_phase_diag.split += t_dl_split;
+                domain_keep_owners_diag_last_winner = KeepFresh;
+                domain_light_free_work_arrays();
+                domain_particle_leaf_invalidate();
+                g_local_leaf_counts_valid = 0;
+                domain_trim_sumcost_retained(/*allow_leaf_free=*/1);
+                domain_dest_forget();
+                gpu_domain_retire_light();
+                domain_keys_device_only = false;
+                Key = NULL;
+                if(DomainCallsSincePeanoOrder > 0) {DomainCallsSincePeanoOrder--;}
+                g_consecutive_zero_churn_light++;
+                g_domain_light_last_skipped_migration = 1;
+#if (DOMAIN_TIMEBINS == 1)
+                domain_reset_work_history();
+#else
+                domain_reset_work_history(0, DOMAIN_WORK_HISTORY_DECAY);
+#endif
+                t1 = my_second();
+                PRINT_STATUS(" ..lightweight domain zero-churn skip (took %g sec; keys=%.3f costs=%.3f sum=%.3f split=%.3f crossed0=%ld/%d imbal=%.3f consec=%d)",
+                             timediff(t0, t1), t_dl_keys, t_dl_costs, t_dl_sum, t_dl_split,
+                             n_crossed, NumPart, fast_max_qty_imbal, g_consecutive_zero_churn_light);
+                cpu_charge(CPU_DOMAIN, measure_time());
+                return;
+            }
+        }
+    }
+
+    /* Migration is proceeding: apply deferred tree/SRM/SIDX invalidations now. */
+    g_consecutive_zero_churn_light = 0;
+    source_reach_map_invalidate();
+    mode_b_host_tree_invalidate();
+    gpu_step_sidx_invalidate_full();
+    force_tree_retire_for_repartition();
+    TreeReconstructFlag = 1;
 
     /* flag particles that need to move and accumulate exact export bytes for domain_countToGo() */
     t_dl_split = timediff(t_dl_p0, my_second());
