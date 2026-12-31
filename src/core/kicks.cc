@@ -38,6 +38,70 @@
 
 void apply_long_range_kick(integertime tstart, integertime tend, int mode);
 
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+static void do_cbe_opening_kick_for_indices(const int *indices, int n)
+{
+    if(n <= 0 || indices == NULL) {return;}
+    int    *cbe_active = (int *)   mymalloc("cbe_kick_idx", (n > 0 ? n : 1) * sizeof(int));
+    double *cbe_dt     = (double *)mymalloc("cbe_kick_dt",  (n > 0 ? n : 1) * sizeof(double));
+    int k = 0;
+    for(int _a = 0; _a < n; _a++) {
+        int ii = indices[_a];
+        if(ii >= 0 && ii < NumPart && P[ii].Mass > 0 && CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[ii].Type)) {
+            cbe_active[k] = ii;
+            cbe_dt[k] = (double)(P[ii].integertime_step() / 2) * unit_integertime_in_physical(ii, P);
+            k++;
+        }
+    }
+    cbe_drift_kick_evaluate_gpu(P, cbe_active, k, cbe_dt);
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    host_walk_shadow_update_indices(cbe_active, k);
+#endif
+    myfree(cbe_dt); myfree(cbe_active);
+}
+#endif
+
+void apply_particle_opening_kick_sequence(const int *indices, int n_indices)
+{
+    if(n_indices <= 0 || indices == NULL) {return;}
+#ifdef _OPENMP
+    const int kick_chunk = gizmo_omp_particle_chunk((long long) n_indices);
+#pragma omp parallel for schedule(dynamic, kick_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_indices))
+#endif
+    for(int a = 0; a < n_indices; a++) {
+        const int i = indices[a];
+        if(i < 0 || i >= NumPart || !(P[i].Mass > 0)) {continue;}
+        const integertime ti_step = P[i].integertime_step();
+        const integertime tstart  = P[i].Ti_begstep;
+        const integertime tend    = tstart + ti_step / 2;
+        do_the_kick(i, tstart, tend, P[i].Ti_current, 0);
+    }
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+    do_cbe_opening_kick_for_indices(indices, n_indices);
+#endif
+    /* O(N_cohort) device shadow and arena coherence (never full-box invalidate). */
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    host_walk_shadow_update_indices(indices, n_indices);
+#endif
+    if(gpu_particles_arena_valid()) {
+        struct particle_data *P_ar = gpu_particles_arena_P();
+        struct gas_cell_data *C_ar = gpu_particles_arena_CellP();
+        const int ar_cap = gpu_particles_arena_capacity();
+        if(P_ar != NULL && P_ar != P) {
+            for(int a = 0; a < n_indices; a++) {
+                const int i = indices[a];
+                if(i >= 0 && i < ar_cap && i < NumPart) {
+                    P_ar[i] = P[i];
+                    if(P[i].Type == 0 && C_ar != NULL && C_ar != CellP && i < N_gas) {
+                        C_ar[i] = CellP[i];
+                    }
+                }
+            }
+            gpu_particles_arena_mark_clean_after_scatter("apply_particle_opening_kick_sequence");
+        }
+    }
+}
+
 void do_first_halfstep_kick(void)
 {
     int i; integertime ti_step, tstart=0, tend=0;
@@ -94,25 +158,7 @@ void do_first_halfstep_kick(void)
     }
     gizmo_particle_storage_note_consumer_time(kick_ran_gpu, timediff(t_kick_adapt0, my_second()));
 #if defined(CBE_INTEGRATOR_OWN_MESH)
-    {
-        int n = (int)ActiveParticleList.size();
-        int    *cbe_active = (int *)   mymalloc("cbe_kick_idx", (n>0?n:1)*sizeof(int));
-        double *cbe_dt     = (double *)mymalloc("cbe_kick_dt",  (n>0?n:1)*sizeof(double));
-        int k = 0;
-        for(int _a = 0; _a < n; _a++) {
-            int ii = ActiveParticleList[_a];
-            if(P[ii].Mass > 0 && CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[ii].Type)) {
-                cbe_active[k] = ii;
-                cbe_dt[k] = (double)(P[ii].integertime_step()/2) * unit_integertime_in_physical(ii, P);
-                k++;
-            }
-        }
-        cbe_drift_kick_evaluate_gpu(P, cbe_active, k, cbe_dt);
-#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
-        host_walk_shadow_update_indices(cbe_active, k);
-#endif
-        myfree(cbe_dt); myfree(cbe_active);
-    }
+    do_cbe_opening_kick_for_indices(ActiveParticleList.data(), (int)ActiveParticleList.size());
 #endif
 #ifdef KETJU_REGULARIZATION
     ketju_run_integration(); /* the regions found in this step's search, from the velocities just kicked */

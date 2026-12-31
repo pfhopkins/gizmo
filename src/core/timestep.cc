@@ -15,6 +15,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
+#include "timestep_assign_helper.h"
 #ifdef GRAVITY_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
@@ -89,6 +90,77 @@ void gizmo_resolve_step_and_bin_for_particle(int ii, integertime raw_step,
     *bin_out = bin;
 }
 
+void assign_particle_timebin_and_step(int i, int bin, integertime ti_step,
+                                      int use_ti_beg_override, integertime ti_beg_override,
+                                      int freeze_dilation)
+{
+    const int binold = P[i].TimeBin;
+    if(bin != binold)
+    {
+        TimeBinCount[binold]--;
+        if(P[i].Type == 0)
+        {
+            TimeBinCountGas[binold]--;
+#ifdef GALSF
+            TimeBinSfr[binold] -= CellP[i].Sfr;
+            TimeBinSfr[bin]    += CellP[i].Sfr;
+#endif
+        }
+#ifdef SINK_PARTICLES
+        if(P[i].Type == 5)
+        {
+            TimeBin_Sink_mass[binold] -= P[i].Sink_Mass;
+            TimeBin_Sink_dynamicalmass[binold] -= P[i].Mass;
+            TimeBin_Sink_Mdot[binold] -= P[i].Sink_Mdot;
+            if(P[i].Sink_Mass > 0) {TimeBin_Sink_Medd[binold] -= P[i].Sink_Mdot / P[i].Sink_Mass;}
+            TimeBin_Sink_mass[bin] += P[i].Sink_Mass;
+            TimeBin_Sink_dynamicalmass[bin] += P[i].Mass;
+            TimeBin_Sink_Mdot[bin] += P[i].Sink_Mdot;
+            if(P[i].Sink_Mass > 0) {TimeBin_Sink_Medd[bin] += P[i].Sink_Mdot / P[i].Sink_Mass;}
+        }
+#endif
+        const int prev = PrevInTimeBin[i];
+        const int next = NextInTimeBin[i];
+        if(FirstInTimeBin[binold] == i) {FirstInTimeBin[binold] = next;}
+        if(LastInTimeBin[binold] == i) {LastInTimeBin[binold] = prev;}
+        if(prev >= 0) {NextInTimeBin[prev] = next;}
+        if(next >= 0) {PrevInTimeBin[next] = prev;}
+        if(TimeBinCount[bin] > 0)
+        {
+            PrevInTimeBin[i] = LastInTimeBin[bin];
+            NextInTimeBin[LastInTimeBin[bin]] = i;
+            NextInTimeBin[i] = -1;
+            LastInTimeBin[bin] = i;
+        }
+        else
+        {
+            FirstInTimeBin[bin] = LastInTimeBin[bin] = i;
+            PrevInTimeBin[i] = NextInTimeBin[i] = -1;
+        }
+        TimeBinCount[bin]++;
+        if(P[i].Type == 0) {TimeBinCountGas[bin]++;}
+        P[i].TimeBin = bin;
+    }
+
+    if(use_ti_beg_override) {
+        P[i].Ti_begstep = ti_beg_override;
+    } else {
+        const integertime ti_step_old = P[i].dt_step;
+        P[i].Ti_begstep += ti_step_old;
+    }
+    P[i].dt_step = ti_step;
+#if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
+    if(freeze_dilation) {
+        P[i].TimestepDilationFactor = return_timestep_dilation_factor(i, P);
+    }
+#else
+    (void)freeze_dilation;
+#endif
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+    update_sink_gas_search_schedule(i);
+#endif
+}
+
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
 static inline void update_sink_gas_search_schedule(int idx)
 {
@@ -119,7 +191,7 @@ void find_timesteps(void)
     cpu_charge(CPU_MISC, measure_time());
 
     int i, bin, binold, prev, next;
-    integertime ti_step, ti_step_old, ti_min, ti_stepmax, ti_max;
+    integertime ti_step, ti_min, ti_stepmax, ti_max;
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
     int special_particle_active_with_this_index[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM], j_specialpartical_counter=0;
     double xyz_local[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM][3], xyz_global[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM][3], special_particle_mass_local[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM]={0}, special_particle_mass_global[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM]={0};
@@ -417,59 +489,7 @@ void find_timesteps(void)
             {
                 ti_step = fb_raw[fb_cursor++];
                 resolve_step_and_bin(i, ti_step, &ti_step, &bin, &any_ti_step_one, &any_past_timeline_end);
-                binold = P[i].TimeBin;
-                if(bin != binold)
-                {
-                    TimeBinCount[binold]--;
-                    if(P[i].Type == 0)
-                    {
-                        TimeBinCountGas[binold]--;
-#ifdef GALSF
-                        TimeBinSfr[binold] -= CellP[i].Sfr;
-                        TimeBinSfr[bin]    += CellP[i].Sfr;
-#endif
-                    }
-#ifdef SINK_PARTICLES
-                    if(P[i].Type == 5)
-                    {
-                        TimeBin_Sink_mass[binold] -= P[i].Sink_Mass;
-                        TimeBin_Sink_dynamicalmass[binold] -= P[i].Mass;
-                        TimeBin_Sink_Mdot[binold] -= P[i].Sink_Mdot;
-                        if(P[i].Sink_Mass > 0) {TimeBin_Sink_Medd[binold] -= P[i].Sink_Mdot / P[i].Sink_Mass;}
-                        TimeBin_Sink_mass[bin] += P[i].Sink_Mass;
-                        TimeBin_Sink_dynamicalmass[bin] += P[i].Mass;
-                        TimeBin_Sink_Mdot[bin] += P[i].Sink_Mdot;
-                        if(P[i].Sink_Mass > 0) {TimeBin_Sink_Medd[bin] += P[i].Sink_Mdot / P[i].Sink_Mass;}
-                    }
-#endif
-                    prev = PrevInTimeBin[i];
-                    next = NextInTimeBin[i];
-                    if(FirstInTimeBin[binold] == i) {FirstInTimeBin[binold] = next;}
-                    if(LastInTimeBin[binold] == i) {LastInTimeBin[binold] = prev;}
-                    if(prev >= 0) {NextInTimeBin[prev] = next;}
-                    if(next >= 0) {PrevInTimeBin[next] = prev;}
-                    if(TimeBinCount[bin] > 0)
-                    {
-                        PrevInTimeBin[i] = LastInTimeBin[bin];
-                        NextInTimeBin[LastInTimeBin[bin]] = i;
-                        NextInTimeBin[i] = -1;
-                        LastInTimeBin[bin] = i;
-                    }
-                    else
-                    {
-                        FirstInTimeBin[bin] = LastInTimeBin[bin] = i;
-                        PrevInTimeBin[i] = NextInTimeBin[i] = -1;
-                    }
-                    TimeBinCount[bin]++;
-                    if(P[i].Type == 0) {TimeBinCountGas[bin]++;}
-                    P[i].TimeBin = bin;
-                }
-                ti_step_old = P[i].dt_step;
-                P[i].Ti_begstep += ti_step_old;
-                P[i].dt_step = ti_step;
-#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
-                update_sink_gas_search_schedule(i);
-#endif
+                assign_particle_timebin_and_step(i, bin, ti_step, 0, 0, 0);
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
                 if(is_particle_a_special_zoom_target(i) && P[i].Mass > 0) {xyz_local[j_specialpartical_counter][0]=P[i].Pos[0]; xyz_local[j_specialpartical_counter][1]=P[i].Pos[1]; xyz_local[j_specialpartical_counter][2]=P[i].Pos[2]; special_particle_active_with_this_index[j_specialpartical_counter]=i; special_particle_mass_local[j_specialpartical_counter]=P[i].Mass; j_specialpartical_counter++;}
 #endif
@@ -686,62 +706,7 @@ void find_timesteps(void)
             }
         }
 
-        if(bin != binold)
-        {
-            TimeBinCount[binold]--;
-            if(P[i].Type == 0)
-            {
-                TimeBinCountGas[binold]--;
-#ifdef GALSF
-                TimeBinSfr[binold] -= CellP[i].Sfr;
-                TimeBinSfr[bin] += CellP[i].Sfr;
-#endif
-            }
-
-#ifdef SINK_PARTICLES
-            if(P[i].Type == 5)
-            {
-                TimeBin_Sink_mass[binold] -= P[i].Sink_Mass;
-                TimeBin_Sink_dynamicalmass[binold] -= P[i].Mass;
-                TimeBin_Sink_Mdot[binold] -= P[i].Sink_Mdot;
-                if(P[i].Sink_Mass > 0) {TimeBin_Sink_Medd[binold] -= P[i].Sink_Mdot / P[i].Sink_Mass;}
-                TimeBin_Sink_mass[bin] += P[i].Sink_Mass;
-                TimeBin_Sink_dynamicalmass[bin] += P[i].Mass;
-                TimeBin_Sink_Mdot[bin] += P[i].Sink_Mdot;
-                if(P[i].Sink_Mass > 0) {TimeBin_Sink_Medd[bin] += P[i].Sink_Mdot / P[i].Sink_Mass;}
-            }
-#endif
-            prev = PrevInTimeBin[i];
-            next = NextInTimeBin[i];
-
-            if(FirstInTimeBin[binold] == i) {FirstInTimeBin[binold] = next;}
-            if(LastInTimeBin[binold] == i) {LastInTimeBin[binold] = prev;}
-            if(prev >= 0) {NextInTimeBin[prev] = next;}
-            if(next >= 0) {PrevInTimeBin[next] = prev;}
-
-            if(TimeBinCount[bin] > 0)
-            {
-                PrevInTimeBin[i] = LastInTimeBin[bin];
-                NextInTimeBin[LastInTimeBin[bin]] = i;
-                NextInTimeBin[i] = -1;
-                LastInTimeBin[bin] = i;
-            }
-            else
-            {
-                FirstInTimeBin[bin] = LastInTimeBin[bin] = i;
-                PrevInTimeBin[i] = NextInTimeBin[i] = -1;
-            }
-            TimeBinCount[bin]++;
-            if(P[i].Type == 0) {TimeBinCountGas[bin]++;}
-            P[i].TimeBin = bin;
-        }
-
-        ti_step_old = P[i].dt_step;
-        P[i].Ti_begstep += ti_step_old;
-        P[i].dt_step = ti_step;
-#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
-        update_sink_gas_search_schedule(i);
-#endif
+        assign_particle_timebin_and_step(i, bin, ti_step, 0, 0, 0);
         
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
         if(is_particle_a_special_zoom_target(i) && P[i].Mass > 0) {xyz_local[j_specialpartical_counter][0]=P[i].Pos[0]; xyz_local[j_specialpartical_counter][1]=P[i].Pos[1]; xyz_local[j_specialpartical_counter][2]=P[i].Pos[2]; special_particle_active_with_this_index[j_specialpartical_counter]=i; special_particle_mass_local[j_specialpartical_counter]=P[i].Mass; j_specialpartical_counter++;} // active on this processor, set

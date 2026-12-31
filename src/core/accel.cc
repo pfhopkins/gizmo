@@ -6,6 +6,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "boris_coriolis_helper.h"
 #if defined(ML_NEURAL_POTENTIAL) && defined(PMGRID)
 #include "../ml/ml_pm_predictor.h"
 #include "../ml/ml_whole_state_step.h"
@@ -312,8 +313,7 @@ static void shearing_sheet_coriolis_boris(void)
         if(dt <= 0) /* no timestep yet (the first force evaluation): the dt -> 0 limit, the explicit force on the predicted velocity */
         {
             const double v_x = (P[i].Type == 0) ? CellP[i].VelPred[0] : P[i].Vel[0], v_ph = (P[i].Type == 0) ? CellP[i].VelPred[ph] : P[i].Vel[ph];
-            coriolis_x = 2. * omega * v_ph;
-            coriolis_ph = -2. * omega * v_x;
+            shearing_sheet_coriolis_boris_accel(v_x, v_ph, 0.0, 0.0, 0.0, omega, &coriolis_x, &coriolis_ph);
         } else {
             double acc_x = P[i].GravAccel[0], acc_ph = P[i].GravAccel[ph];
             if(P[i].Type == 0)
@@ -326,11 +326,7 @@ static void shearing_sheet_coriolis_boris(void)
                 acc_x += CellP[i].Rad_Accel[0]; acc_ph += CellP[i].Rad_Accel[ph];
 #endif
             }
-            const double vm_x = P[i].Vel[0] + 0.5 * dt * acc_x, vm_ph = P[i].Vel[ph] + 0.5 * dt * acc_ph;
-            const double t = omega * dt, s = 2. * t / (1. + t * t);   /* rotation by 2 Omega dt: its half-angle tangent is Omega dt */
-            const double vt_x = vm_x + t * vm_ph, vt_ph = vm_ph - t * vm_x;
-            coriolis_x = s * vt_ph / dt;
-            coriolis_ph = -s * vt_x / dt;
+            shearing_sheet_coriolis_boris_accel(P[i].Vel[0], P[i].Vel[ph], acc_x, acc_ph, dt, omega, &coriolis_x, &coriolis_ph);
         }
         P[i].GravAccel[0] += coriolis_x;
         P[i].GravAccel[ph] += coriolis_ph;

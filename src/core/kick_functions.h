@@ -798,3 +798,33 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
 #endif
     }
 }
+
+/* Pure per-particle non-gravitational gas momentum velocity delta matching
+ * do_the_kick_impl() above (HydroAccel and Rad_Accel use cf_atime * dt_hydrokick,
+ * TurbAccel uses dt_gravkick, weighted by mass_pred / mass_new). Zero ML dependencies. */
+KOKKOS_INLINE_FUNCTION
+Vec3<double> eval_nongrav_gas_kick_delta(const struct particle_data &p,
+                                         const struct gas_cell_data &c,
+                                         double dt_gravkick, double dt_hydrokick,
+                                         double mass_pred, double mass_new,
+                                         double cf_atime, int skip_hydro_kick)
+{
+    Vec3<double> dp{};
+    if(p.Type != 0 || !(mass_new > 0.0)) {return dp;}
+    if(!skip_hydro_kick) {
+        dp += c.HydroAccel * (mass_pred * cf_atime * dt_hydrokick);
+    }
+#ifdef TURB_DRIVING
+    dp += c.TurbAccel * (mass_pred * dt_gravkick);
+#else
+    (void)dt_gravkick;
+#endif
+#ifdef RT_RAD_PRESSURE_OUTPUT
+    dp += c.Rad_Accel * (mass_pred * cf_atime * dt_hydrokick);
+#endif
+    return dp * (1.0 / mass_new);
+}
+
+/* Per-particle opening-kick sequence (do_the_kick + CBE own-mesh + Hermite shadow +
+ * O(N) arena mirror) implemented in core/kicks.cc. Zero ML dependencies. */
+void apply_particle_opening_kick_sequence(const int *indices, int n_indices);
