@@ -175,7 +175,7 @@ static void set_max_resolution_region(void)
 
 /*! Does a gas cell with the given density (that of cell i, unless passed) and mass exceed 'tolerance' times the mass at which its size (Mass/Density)^(1/NUMDIMS) equals the
     value of the flag, a physical length in code units? A cell is a candidate to split for its size above a tolerance of
-    1.5 and to merge below 0.5 by its own density, but splits (merges) only if above 2 (below 0.5) at the median density in its kernel, too; above 8 by its own it always may split. */
+    1 and to merge below 1 by its own density, but splits (merges) only if above 2 (below 0.5) at the median density in its kernel, too; above 8 by its own it always may split. */
 static int mass_exceeds_spatial_resolution_limit(int i, double mass, double tolerance, double density = 0)
 {
     if((P[i].Type != 0) || !(CellP[i].Density > 0)) {return 0;}
@@ -217,7 +217,7 @@ int does_particle_need_to_be_merged(int i)
     return 0;
 #endif
 #ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
-    if(mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 0.5)) {return 0;} // before the criteria below: a merger is considered first, so would prevent the split
+    if(mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 1.)) {return 0;} // before the criteria below: a merger is considered first, so would prevent the split
 #endif
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
     if(P[i].Type==4) {return evaluate_starstar_merger_for_starcluster_eligibility(i);}
@@ -279,7 +279,7 @@ int does_particle_need_to_be_split(int i)
     }
 #endif
 #ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
-    if(mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 1.5)) {return 2;} // 2: split only because the cell is larger than the limit (the coarse-first rule below applies to these alone)
+    if(mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 1.)) {return 2;} // 2: split only because the cell is larger than the limit (the coarse-first rule below applies to these alone)
 #endif
     return 0;
 #endif
@@ -1180,7 +1180,7 @@ void merge_and_split_particles(void)
                 if ((P[i].Type == 0) && !((CellP[i].Density > 0) && isfinite(CellP[i].Density))) {continue;}
                 /* a cell with no neighbour of its own type in its list has no local geometry to split along: it is not split on this step */
 #ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
-                if ((ms_src_kind[aa] == 3) && !mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 8.) && !mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 2., median_density(aa))) {Ptmp[i].flag = 4; continue;} /* vetoed: not pulled by a lighter neighbour either */
+                if ((ms_src_kind[aa] == 3) && !mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 8.) && !mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 2., median_density(aa))) {continue;}
 #endif
                 int has_neighbor = 0;
                 for (int64_t nn = nl_start; nn < nl_end && !has_neighbor; nn++) {
