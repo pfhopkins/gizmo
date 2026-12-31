@@ -426,7 +426,7 @@ struct SchemaSlotState {
     bool           active_warm_start   = true;
     int            train_steps_total   = 0;
     int            train_steps_done    = 0;
-    int            freeze_batch_size   = 32; /* dynamically sized for <= 0.50 ms host launch */
+    int            freeze_batch_size   = 16; /* dynamically sized for <= 0.25 ms host launch */
     int            freeze_wait_remote_polls = 0;
     bool           owner_changed_on_restart = false;
     uint64_t       pending_restart_cert_mask = 0;
@@ -1795,10 +1795,10 @@ static bool freeze_enqueue_batch_device(SchemaSlotState &sl, const ExecSpace &bg
         out_passes_run++;
     }
     const double ms = (MPI_Wtime() - t0) * 1000.0;
-    /* Dynamic host-launch cap targeting <= 0.50 ms per quantum; GPU pass budget is enforced
+    /* Dynamic host-launch cap targeting <= 0.25 ms per quantum; GPU pass budget is enforced
      * separately by eval_best_candidate via per-pass est_stage_ms[ML_DAG_FREEZE]. */
-    if(ms > 0.50 && sl.freeze_batch_size > 1) {sl.freeze_batch_size /= 2;}
-    else if(ms < 0.20 && out_passes_run == host_cap && sl.freeze_batch_size < 128) {sl.freeze_batch_size *= 2;}
+    if(ms > 0.25 && sl.freeze_batch_size > 1) {sl.freeze_batch_size /= 2;}
+    else if(ms < 0.10 && out_passes_run == host_cap && sl.freeze_batch_size < 64) {sl.freeze_batch_size *= 2;}
 
     out_finished = (sl.freeze_cursor.next == ml_freeze::Primitive::Finished);
     return true;
@@ -5653,17 +5653,16 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
         const SchemaOpState &op = g_ops[static_cast<size_t>(sl.op_id)];
         if(op.deferred) {continue;}
         const int stg = (sl.dag_stage >= 0 && sl.dag_stage < 4) ? sl.dag_stage : 0;
-        /* Completion-first priority scheduling on the shared Engine 1 priority scale: finish
-         * PUBLISH -> VALIDATE -> in-flight TRAIN on highest-priority operators (Neural Potential,
-         * Cooling/RT, L1) before starting or round-robining lower-priority slots, while preserving
-         * fair priority comparison with legacy DAG operators (e.g., pm_longrange). */
-        const double prog_bonus = (stg == ML_DAG_PUBLISH) ? 3.0
-                                : (stg == ML_DAG_VALIDATE) ? 2.0
+        /* Completion-first priority scheduling on the shared Engine 1 priority scale: gently
+         * prefer finishing PUBLISH -> VALIDATE -> in-flight TRAIN while keeping 0.05*age
+         * unbounded aging and cross-aging with legacy DAG slots so no operator starves. */
+        const double prog_bonus = (stg == ML_DAG_PUBLISH) ? 2.0
+                                : (stg == ML_DAG_VALIDATE) ? 1.2
                                 : (stg == ML_DAG_TRAIN_QUANTUM && sl.train_steps_total > 0)
-                                    ? (0.8 + 0.5 * static_cast<double>(sl.train_steps_done) /
+                                    ? (0.4 + 0.4 * static_cast<double>(sl.train_steps_done) /
                                                    static_cast<double>(sl.train_steps_total))
                                     : 0.0;
-        const double age_bonus = 0.005 * static_cast<double>(sl.age_dispatches);
+        const double age_bonus = 0.05 * static_cast<double>(sl.age_dispatches);
         const double score     = op.spec.priority + prog_bonus + age_bonus;
         double est = sl.est_stage_ms[stg];
         int q_steps = 1;
@@ -5743,6 +5742,15 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
         }
     }
     return best;
+}
+
+void age_ready_slots(void)
+{
+    for(auto &sl : g_slots) {
+        if(sl.dag_active && !sl.quarantined) {
+            sl.age_dispatches++;
+        }
+    }
 }
 
 void report_quantum_latency_ms(int gslot, int stage, int steps_done, double gpu_ms)

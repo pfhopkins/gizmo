@@ -378,6 +378,7 @@ bool has_runnable_work(void);
 bool any_slot_quarantined(void);
 void mark_slot_quarantined(int gslot);
 SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_ms, double q_hard_ms);
+void age_ready_slots(void);
 void report_quantum_latency_ms(int gslot, int stage, int steps_done, double gpu_ms);
 bool poll_inflight(bool bg_stream_idle);
 bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,

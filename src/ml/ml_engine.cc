@@ -5554,6 +5554,14 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget, double max_rem_ms)
             return true;
         }
         if(!ran) {return false;}
+        /* Fair cross-aging on shared priority scale: age ready legacy DAG slots when a schema slot wins. */
+        if(g_gen_pools_alloc) {
+            for(int s = 0; s < g_gen_slots_alloc; s++) {
+                if(ml_dag_next_ready_stage(g_dag_slots[s]) >= 0) {
+                    g_dag_slots[s].age_dispatches++;
+                }
+            }
+        }
         if(disp_stage >= 0 && disp_stage < ML_DAG_N_STAGES) {
             g_schema_host_lat[disp_stage].record((MPI_Wtime() - th0_s) * 1000.0);
         }
@@ -5627,6 +5635,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget, double max_rem_ms)
                 g_dag_slots[s].age_dispatches++;
             }
         }
+        ml_schema_dag::age_ready_slots();
         ds.age_dispatches = 0;
         g_dag_stats.quanta_dispatched++;
         if(phase_id >= 0 && phase_id < ML_IDLE_N_PHASES) {
