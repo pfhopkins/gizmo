@@ -115,6 +115,8 @@ struct SchemaModelLease {
     const double          *d_frame    = nullptr;
     const ml_schema::Layer *d_layers  = nullptr;
     const ml_schema::ModelHeader *d_header = nullptr;
+    bool                   standardize_outputs = false;
+    uint64_t               std_aux_offset = 0;
     bool                   host_pinned_backing = false;
     bool                   valid      = false;
     uint64_t               lease_token = 0;
@@ -150,6 +152,7 @@ struct SchemaOpSpec {
     double                   gate_tol_max      = 0.50;
     double                   min_samples_per_param = 0.0; /* 0 = check holdout count only */
     uint64_t                 external_device_mirror_bytes = 0; /* e.g. CHIMES mirror */
+    bool                     standardize_outputs = false; /* per-output (mean, std, active) in extra_auxiliary; physical decode in val/eval */
 };
 
 /* Canonical sample row metadata (superset carrying ti_begin, dti, weight for FrozenRule v2) */
@@ -294,6 +297,18 @@ bool submit_samples(int op_id, int slot_id,
                     uint64_t n_active_local, uint64_t topology_epoch,
                     const void *prod_exec_space = nullptr);
 
+/* Zero-CPU-copy device-resident sample submission:
+ * - On owner_rank (when !collecting_train and !host_pinned): gathers directly on prod_exec
+ *   into freeze_dev_stage[fill_idx] with ZERO host copies or host loops.
+ * - On non-owner ranks (or collecting_train/host_pinned): async pinned D2H without fencing. */
+bool submit_samples_device(int op_id, int slot_id,
+                           const double *d_values,
+                           const ml_freeze::RowMeta *d_fmeta,
+                           uint64_t n_rows,
+                           uint64_t n_active_local,
+                           uint64_t topology_epoch,
+                           const void *prod_exec_space = nullptr);
+
 /* Non-blocking main-thread MPI + FIFO event progress (called inside Engine 1 idle polls) */
 bool has_transport_work(void);
 void progress_transport_and_staging(void);
@@ -382,6 +397,18 @@ bool eval_batch_device(const SchemaModelLease &lease,
                        const double *d_inputs, double *d_outputs, uint8_t *d_ood_ok,
                        uint64_t n_queries, double ood_pad_frac = 0.0,
                        const void *fg_exec_space = nullptr);
+
+/* Batched GPU evaluation for Head::Potential returning physical (Phi, -grad Phi).
+ * d_phi may be nullptr when only acceleration (-grad Phi) is needed.
+ * d_neg_grad receives [n_queries * derivative_inputs] physical -dPhi/dx_r values. */
+bool eval_potential_batch_device(const SchemaModelLease &lease,
+                                 const double *d_inputs,
+                                 double *d_phi,
+                                 double *d_neg_grad,
+                                 uint8_t *d_ood_ok,
+                                 uint64_t n_queries,
+                                 double ood_pad_frac = 0.0,
+                                 const void *fg_exec_space = nullptr);
 
 /* ---- Companion v3 Checkpoint Sidecar & Stats ---- */
 bool save_v3_and_sidecar(FILE *fd);

@@ -108,7 +108,7 @@ constexpr int    ML_COOL_CTX_NRT     = N_RT_FREQ_BINS;
 constexpr int    ML_COOL_CTX_NRT     = 0;
 #endif
 #if defined(RADTRANSFER) && defined(RT_INFRARED)
-constexpr int    ML_COOL_CTX_NIR     = 2;
+constexpr int    ML_COOL_CTX_NIR     = 3; /* Dust_Temperature, Radiation_Temperature, Radiation_Temperature_CoolingWeighted */
 #else
 constexpr int    ML_COOL_CTX_NIR     = 0;
 #endif
@@ -132,9 +132,21 @@ constexpr int    ML_COOL_CTX_NCR     = N_CR_PARTICLE_BINS;
 #else
 constexpr int    ML_COOL_CTX_NCR     = 0;
 #endif
+#ifdef GALSF_ISMDUSTCHEM_MODEL
+constexpr int    ML_COOL_CTX_NDUST   = NUM_ISMDUSTCHEM_ELEMENTS; /* species-by-species dust depletion ISMDustChem_Dust_Metal[k] */
+#else
+constexpr int    ML_COOL_CTX_NDUST   = 0;
+#endif
+#ifndef COOLING_OPERATOR_SPLIT
+constexpr int    ML_COOL_CTX_NOPSPLIT = 1; /* CoolingIsOperatorSplitThisTimestep */
+#else
+constexpr int    ML_COOL_CTX_NOPSPLIT = 0;
+#endif
+constexpr int    ML_COOL_CTX_NGAMMA  = 2; /* Gamma, log(MeanMolecularWeight) (unconditional gas_cell_data members) */
 constexpr int    ML_COOL_CTX_DIM     = 3 + ML_COOL_CTX_NMETALS + ML_COOL_CTX_NRT +
                                        ML_COOL_CTX_NIR + ML_COOL_CTX_NHII +
-                                       ML_COOL_CTX_NFMOLN + ML_COOL_CTX_NAGN + ML_COOL_CTX_NCR;
+                                       ML_COOL_CTX_NFMOLN + ML_COOL_CTX_NAGN + ML_COOL_CTX_NCR +
+                                       ML_COOL_CTX_NDUST + ML_COOL_CTX_NOPSPLIT + ML_COOL_CTX_NGAMMA;
 constexpr int    ML_COOL_SCHEMA_BASE_IN = ML_COOL_IN_DIM + ML_COOL_CTX_DIM;
 constexpr int    ML_COOL_TOT_IN     = ML_COOL_IN_DIM + ML_COOL_NN_AUX_MAX;   /* 19 */
 constexpr int    ML_COOL_TOT_OUT    = ML_COOL_OUT_DIM + ML_COOL_NN_AUX_MAX;  /* 11 */
@@ -335,10 +347,12 @@ void cool_extract_ctx_dev(int i, const struct particle_data *kp, const struct ga
 #endif
 #if defined(RADTRANSFER) && defined(RT_INFRARED)
     {
-        const double td = DMAX(1.0e-10, (double)kc[i].Dust_Temperature);
-        const double tr = DMAX(1.0e-10, (double)kc[i].Radiation_Temperature);
-        dst[c++] = isfinite(td) ? log(td) : log(1.0e-10);
-        dst[c++] = isfinite(tr) ? log(tr) : log(1.0e-10);
+        const double td  = DMAX(1.0e-10, (double)kc[i].Dust_Temperature);
+        const double tr  = DMAX(1.0e-10, (double)kc[i].Radiation_Temperature);
+        const double tcw = DMAX(1.0e-10, (double)kc[i].Radiation_Temperature_CoolingWeighted);
+        dst[c++] = isfinite(td)  ? log(td)  : log(1.0e-10);
+        dst[c++] = isfinite(tr)  ? log(tr)  : log(1.0e-10);
+        dst[c++] = isfinite(tcw) ? log(tcw) : log(1.0e-10);
     }
 #endif
 #if defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION)
@@ -366,6 +380,23 @@ void cool_extract_ctx_dev(int i, const struct particle_data *kp, const struct ga
         dst[c++] = (isfinite(ucr) && ucr >= 0.0) ? log(ucr + 1.0e-20) : log(1.0e-20);
     }
 #endif
+#ifdef GALSF_ISMDUSTCHEM_MODEL
+    for(int d = 0; d < NUM_ISMDUSTCHEM_ELEMENTS; d++) {
+        const double zd = DMAX(0.0, (double)kc[i].ISMDustChem_Dust_Metal[d]);
+        dst[c++] = isfinite(zd) ? log(zd + 1.0e-8) : log(1.0e-8);
+    }
+#endif
+#ifndef COOLING_OPERATOR_SPLIT
+    {
+        dst[c++] = (kc[i].CoolingIsOperatorSplitThisTimestep != 0) ? 1.0 : 0.0;
+    }
+#endif
+    {
+        const double gam = (double)kc[i].Gamma;
+        const double mu  = DMAX(1.0e-3, (double)kc[i].MeanMolecularWeight);
+        dst[c++] = (isfinite(gam) && gam > 0.5 && gam < 5.0) ? gam : (5.0 / 3.0);
+        dst[c++] = isfinite(mu) ? log(mu) : 0.0;
+    }
     (void)c;
 }
 
@@ -2875,7 +2906,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     const int owner_rank = ml_schema_dag::get_schema_slot_owner(g_cool_ctx.schema_op_id, target_schema_slot);
     int sub_ok = 0;
     if(ThisTask == owner_rank) {
-        const int total_steps = 640;
+        const int total_steps = 2048;
         if(ml_schema_dag::trigger_freeze_attempt(g_cool_ctx.schema_op_id, target_schema_slot,
                                                  total_steps, topo_epoch, /*warm_start=*/false,
                                                  static_cast<uint64_t>(req_tok))) {
@@ -2916,8 +2947,8 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
 static inline int cool_live_cap_per_rank_quota(void)
 {
     const int nt = (NTask > 0) ? NTask : 1;
-    const int q  = (8192 / nt) + ((ThisTask < (8192 % nt)) ? 1 : 0);
-    return std::min(2048, q);
+    const int q  = (16384 / nt) + ((ThisTask < (16384 % nt)) ? 1 : 0);
+    return std::min(4096, q);
 }
 
 static inline int cool_live_cap_audit_quota(void)
@@ -2991,7 +3022,7 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
                             : (((int)g_cool_ctx.live_cap_samples.size() < rk_quota)
                                ? (rk_quota - (int)g_cool_ctx.live_cap_samples.size())
                                : 64)));
-    const int step_cap = (n_active >= 4096) ? 1024 : 512;
+    const int step_cap = (n_active >= 4096) ? 2048 : 512;
     const int n_take   = std::min(std::min(step_cap, cap_rem), n_active);
     if(n_take <= 0) {return false;}
     const int stride = std::max(1, n_active / n_take);
@@ -3548,8 +3579,8 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
         if((g_cool_ctx.prep_tick % 4ULL) != 0ULL) {return;}
         int n_cap_loc = (int)g_cool_ctx.live_cap_samples.size(), n_cap_tot = 0;
         MPI_Allreduce(&n_cap_loc, &n_cap_tot, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-        const int cap_targ   = std::max(1024, (int)((std::min(8192LL, 2048LL * (long long)std::max(1, NTask)) * 7LL) / 8LL));
-        const int min_submit = (g_cool_ctx.prep_tick >= 24ULL) ? 1024 : std::min(7168, cap_targ);
+        const int cap_targ   = std::max(1024, (int)((std::min(16384LL, 4096LL * (long long)std::max(1, NTask)) * 7LL) / 8LL));
+        const int min_submit = (g_cool_ctx.prep_tick >= 24ULL) ? 1024 : std::min(14336, cap_targ);
         if(n_cap_tot >= min_submit) {
             long long dc = 0, rr = 0;
             ghost_exchange_topology_stamp(&dc, &rr);
@@ -6345,8 +6376,10 @@ void ml_op_rtchem_scratch_capture_end_device(const struct particle_data *d_P_sub
 #endif /* RT_IMPLICIT_SCHUR_CORE */
 #endif /* ML_RTCHEM_STANDALONE_COMPILED */
 
-/* Register ONE unified schema-backed full-output GPU cooling operator covering all compiled
- * context + auxiliary fields (H = 64 for max(D_in, D_out) <= 96, else next_pow2(max(D_in, D_out))). */
+/* Register ONE unified high-capacity schema-backed full-output GPU cooling operator covering all
+ * compiled context + auxiliary fields: leading Affine input standardization + 128-wide 3-layer
+ * SiLU Residual MLP + per-output standardization with active-column masking (zero-padded columns
+ * get weight 0 in loss while physical-unit validation/decode remain exact). */
 bool ml_op_cooling_register_schema_full_output(int n_aux_all, MPI_Comm comm)
 {
     if(n_aux_all < 0) {return false;}
@@ -6355,35 +6388,36 @@ bool ml_op_cooling_register_schema_full_output(int n_aux_all, MPI_Comm comm)
     const uint64_t d_in  = static_cast<uint64_t>(ML_COOL_SCHEMA_BASE_IN + n_aux_all);
     const uint64_t d_out = static_cast<uint64_t>(ML_COOL_OUT_DIM + n_aux_all);
     const uint64_t max_io = std::max(d_in, d_out);
-    /* Never bottleneck output rank: h_dim >= d_out always; keep 64-wide when d_out <= 64 && d_in <= 96
-     * (fast 0.4-0.6 ms/step convergence on real GPU production runs), else next_pow2(max(d_in, d_out)). */
-    const uint64_t h_dim = (d_out <= 64ULL && d_in <= 96ULL) ? 64ULL : cool_next_pow2(max_io);
+    /* High-capacity width: >= 128 (or next_pow2(max(d_in, d_out)) if wider, e.g. full CHIMES). */
+    const uint64_t h_dim = std::max<uint64_t>(128ULL, cool_next_pow2(max_io));
 
     ml_schema_dag::SchemaOpSpec spec{};
     snprintf(spec.name, sizeof(spec.name), "ml_op_cooling_schema");
     spec.shape_spec.input         = d_in;
     spec.shape_spec.output        = d_out;
     spec.shape_spec.value_targets = d_out;
-    spec.shape_spec.schema        = 100ULL + static_cast<uint64_t>(n_aux_all) +
+    spec.shape_spec.schema        = 101ULL + static_cast<uint64_t>(n_aux_all) +
                                     (static_cast<uint64_t>(ML_COOL_CTX_DIM) << 16);
     spec.shape_spec.units         = 1ULL;
     spec.shape_spec.context       = 1ULL;
+    spec.standardize_outputs      = true;
     spec.layers = {
-        {ml_schema::LayerKind::Dense, ml_schema::Activation::Tanh,   d_in,  h_dim, 0},
-        {ml_schema::LayerKind::Dense, ml_schema::Activation::Tanh,   h_dim, h_dim, 0},
-        {ml_schema::LayerKind::Dense, ml_schema::Activation::Linear, h_dim, d_out, 0}
+        {ml_schema::LayerKind::Affine,   ml_schema::Activation::Linear, d_in,  d_in,  0},
+        {ml_schema::LayerKind::Dense,    ml_schema::Activation::Silu,   d_in,  h_dim, 0},
+        {ml_schema::LayerKind::Residual, ml_schema::Activation::Silu,   h_dim, h_dim, 0},
+        {ml_schema::LayerKind::Residual, ml_schema::Activation::Silu,   h_dim, h_dim, 0},
+        {ml_schema::LayerKind::Dense,    ml_schema::Activation::Linear, h_dim, d_out, 0}
     };
-    spec.n_global_target    = 8192ULL;
+    spec.n_global_target    = 16384ULL;
     spec.n_slots            = 2; /* ping-pong shadow retraining slots */
     spec.n_strata           = ML_COOL_STRATA_N;
     spec.topology_invariant = 1;
     spec.priority           = 6.0;
-    spec.learning_rate      = 0.010;
-    spec.weight_decay       = 0.0;
+    spec.learning_rate      = 0.003;
+    spec.weight_decay       = 1.0e-5;
     spec.grad_clip_norm     = 10.0;
-    spec.huber_delta        = 0.50;
-    /* Strict per-stratum componentwise holdout certification across ALL (3 + N_aux) outputs:
-     * every component independently enforces RMS <= 0.045, |mean_bias| <= 0.0225, max <= 0.35! */
+    spec.huber_delta        = 2.0;
+    /* Strict per-stratum componentwise physical holdout certification across ALL (3 + N_aux) outputs */
     spec.gate_tol_med       = 0.045;
     spec.gate_tol_p95       = 0.0;
     spec.gate_tol_max       = 0.35;

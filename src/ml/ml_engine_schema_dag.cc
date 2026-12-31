@@ -352,6 +352,7 @@ struct SchemaOpState {
     uint64_t         logical_shape_epoch = 1;
     ShapeLadderLevel ladder_level = ShapeLadderLevel::Full;
     uint64_t         agreed_n_global_target = 4096;
+    uint64_t         std_aux_offset = 0;
     bool             deferred = false;
 };
 
@@ -505,13 +506,15 @@ struct SchemaSlotState {
     std::vector<double>        pending_send_vals;
     std::vector<SampleRowMeta> pending_send_meta;
     uint64_t                   pending_send_n_active = 0;
-    Kokkos::View<double*, PinnedSpace> pin_dev_submit_vals;
-    std::vector<SampleRowMeta>         pending_dev_submit_meta;
-    GizmoGpuEvent                      dev_submit_ev{};
-    bool                               dev_submit_ev_created   = false;
-    bool                               dev_submit_ev_valid     = false;
-    bool                               dev_submit_busy         = false;
-    bool                               dev_submit_to_collect   = false;
+    Kokkos::View<double*, PinnedSpace>              pin_dev_submit_vals;
+    Kokkos::View<ml_freeze::RowMeta*, PinnedSpace>  pin_dev_submit_fmeta;
+    std::vector<SampleRowMeta>                      pending_dev_submit_meta;
+    GizmoGpuEvent                                   dev_submit_ev{};
+    bool                                            dev_submit_ev_created   = false;
+    bool                                            dev_submit_ev_valid     = false;
+    bool                                            dev_submit_busy         = false;
+    bool                                            dev_submit_to_collect   = false;
+    bool                                            dev_submit_from_fmeta   = false;
     uint64_t                           dev_submit_n_rows       = 0;
     uint64_t                           dev_submit_n_active     = 0;
     uint64_t                           dev_submit_ctx_hash     = 0;
@@ -641,8 +644,31 @@ static inline double forward_sim_time(double tb, double tbi, uint64_t tick, int 
     return tb + static_cast<double>(tick) * tbi;
 }
 
+static inline uint64_t choose_schema_lanes(uint64_t n_params)
+{
+    if(n_params <= 16384ULL)  {return 64ULL;}
+    if(n_params <= 65536ULL)  {return 32ULL;}
+    if(n_params <= 262144ULL) {return 16ULL;}
+    return 8ULL;
+}
+
+static inline uint64_t target_output_count(const ml_schema::ShapeView &sv)
+{
+    if(sv.spec.head == ml_schema::Head::Potential) {
+        return std::max<uint64_t>(1ULL, sv.spec.value_targets + sv.spec.gradient_targets);
+    }
+    return std::max<uint64_t>(1ULL, sv.spec.output);
+}
+
+static inline uint64_t std_aux_count_for_spec(const ml_schema::ShapeSpec &sp)
+{
+    if(sp.head == ml_schema::Head::Potential) {return 4ULL;}
+    return 3ULL * sp.output;
+}
+
 static bool build_shape_at_level(const SchemaOpSpec &spec, ShapeLadderLevel lvl,
-                                 ml_schema::Shape &out_shape, uint64_t &out_n_target)
+                                 ml_schema::Shape &out_shape, uint64_t &out_n_target,
+                                 uint64_t *out_std_aux_offset = nullptr)
 {
     out_n_target = spec.n_global_target;
     if(lvl == ShapeLadderLevel::HalfRows) {
@@ -653,17 +679,49 @@ static bool build_shape_at_level(const SchemaOpSpec &spec, ShapeLadderLevel lvl,
     std::vector<ml_schema::LayerSpec> layers = spec.layers;
     if(lvl == ShapeLadderLevel::MinWidth && !layers.empty()) {
         const uint64_t min_h = std::max<uint64_t>(spec.shape_spec.input, spec.shape_spec.output);
+        /* Pass 1: clamp hidden Dense/Residual output widths while preserving fixed Affine/Fourier widths */
         for(size_t i = 0; i + 1 < layers.size(); i++) {
+            if(layers[i].kind == ml_schema::LayerKind::Affine ||
+               layers[i].kind == ml_schema::LayerKind::Fourier) {
+                continue;
+            }
+            if(layers[i + 1].kind == ml_schema::LayerKind::Affine ||
+               layers[i + 1].kind == ml_schema::LayerKind::Fourier) {
+                continue;
+            }
             if(layers[i].output > min_h) {layers[i].output = min_h;}
+        }
+        /* Pass 2: propagate adjacent layer input widths cleanly */
+        for(size_t i = 0; i + 1 < layers.size(); i++) {
+            if(layers[i + 1].kind == ml_schema::LayerKind::Fourier) {
+                continue;
+            }
             layers[i + 1].input = layers[i].output;
-            if(layers[i + 1].kind == ml_schema::LayerKind::Residual &&
-               layers[i + 1].input != layers[i + 1].output) {
-                layers[i + 1].kind = ml_schema::LayerKind::Dense;
+            if(layers[i + 1].kind == ml_schema::LayerKind::Affine) {
+                layers[i + 1].output = layers[i + 1].input;
+            }
+        }
+        /* Pass 3: preserve Residual whenever input == output; demote ONLY on genuine dimension mismatch */
+        for(size_t i = 0; i < layers.size(); i++) {
+            if(layers[i].kind == ml_schema::LayerKind::Residual &&
+               layers[i].input != layers[i].output) {
+                layers[i].kind = ml_schema::LayerKind::Dense;
             }
         }
     }
+    ml_schema::ShapeSpec eff_spec = spec.shape_spec;
+    uint64_t base_aux = eff_spec.extra_auxiliary;
+    for(const auto &ls : layers) {
+        if(ls.kind == ml_schema::LayerKind::Affine) {
+            base_aux += 2ULL * ls.input;
+        }
+    }
+    if(spec.standardize_outputs) {
+        eff_spec.extra_auxiliary += std_aux_count_for_spec(eff_spec);
+    }
+    if(out_std_aux_offset) {*out_std_aux_offset = base_aux;}
     return ml_schema::build_shape(
-        spec.shape_spec,
+        eff_spec,
         ml_schema::Span<const ml_schema::LayerSpec>{layers.data(), static_cast<uint64_t>(layers.size())},
         out_shape) == ml_schema::Status::Ready;
 }
@@ -676,13 +734,14 @@ static AggregatePeakMemory compute_slot_peak_memory(const ml_schema::ShapeView &
                                                     bool host_pinned_placement)
 {
     AggregatePeakMemory m{};
+    const uint64_t n_lanes = choose_schema_lanes(sv.parameters);
     ml_schema::ResourceSpec rspec{};
     rspec.slots             = 1;
     rspec.train_rows        = n_global_target;
     rspec.holdout_rows      = n_global_target;
-    rspec.training_lanes    = 128;
+    rspec.training_lanes    = n_lanes;
     rspec.inference_lanes   = 128;
-    rspec.gradient_lanes    = 128;
+    rspec.gradient_lanes    = n_lanes;
     rspec.pinned_wire_bytes = (sv.parameters + sv.auxiliary + 2ULL * sv.spec.input + spec.frame_values) * sizeof(double) + 4096ULL;
     rspec.device_backend    = kExecIsDevice;
     rspec.frame_values      = spec.frame_values;
@@ -747,13 +806,14 @@ static bool allocate_slot_backing(SchemaSlotState &sl, const SchemaOpState &op, 
     const uint64_t n_strata       = static_cast<uint64_t>(std::max(1, op.spec.n_strata));
     const uint64_t wire_doubles   = sv.parameters + sv.auxiliary + 2ULL * sv.spec.input + op.spec.frame_values;
 
+    const uint64_t n_lanes = choose_schema_lanes(sv.parameters);
     ml_schema::ResourceSpec rspec{};
     rspec.slots             = 1;
     rspec.train_rows        = op.agreed_n_global_target;
     rspec.holdout_rows      = op.agreed_n_global_target;
-    rspec.training_lanes    = 128;
+    rspec.training_lanes    = n_lanes;
     rspec.inference_lanes   = 128;
-    rspec.gradient_lanes    = 128;
+    rspec.gradient_lanes    = n_lanes;
     rspec.pinned_wire_bytes = wire_doubles * sizeof(double) + 4096ULL;
     rspec.device_backend    = kExecIsDevice;
     rspec.frame_values      = op.spec.frame_values;
@@ -817,7 +877,7 @@ static bool allocate_slot_backing(SchemaSlotState &sl, const SchemaOpState &op, 
         nb->pin_train_fault  = Kokkos::View<uint32_t*, PinnedSpace>("ml_tr_pin_flt", 1);
         nb->dev_w_sum        = Kokkos::View<double*, ExecSpace>("ml_tr_dev_wsum", 1);
         nb->dev_st_err_sq    = Kokkos::View<double*, ExecSpace>("ml_val_st_sq", ML_SCHEMA_MAX_STRATA);
-        const size_t d_out_sz   = static_cast<size_t>(std::max<uint64_t>(1ULL, sv.spec.output));
+        const size_t d_out_sz   = static_cast<size_t>(target_output_count(sv));
         const size_t st_comp_sz = static_cast<size_t>(ML_SCHEMA_MAX_STRATA) * d_out_sz;
         nb->dev_st_comp_se   = Kokkos::View<double*, ExecSpace>("ml_val_st_cse", st_comp_sz);
         nb->dev_st_comp_bias = Kokkos::View<double*, ExecSpace>("ml_val_st_cbias", st_comp_sz);
@@ -945,11 +1005,15 @@ static bool allocate_slot_backing(SchemaSlotState &sl, const SchemaOpState &op, 
     sl.pub_h2d_dst_idx = -1;
     sl.pending_pub_idx = -1;
     sl.dev_submit_busy = sl.dev_submit_ev_valid = false;
+    sl.dev_submit_from_fmeta = false;
     sl.pending_dev_submit_meta.clear();
     try {
         sl.pin_dev_submit_vals = Kokkos::View<double*, PinnedSpace>(
             "ml_dev_sub_pin",
             static_cast<size_t>(std::max<uint64_t>(1ULL, op.agreed_n_global_target * stride)));
+        sl.pin_dev_submit_fmeta = Kokkos::View<ml_freeze::RowMeta*, PinnedSpace>(
+            "ml_dev_sub_fmeta",
+            static_cast<size_t>(std::max<uint64_t>(1ULL, op.agreed_n_global_target)));
     } catch(...) {
         return false;
     }
@@ -1767,6 +1831,7 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
     ml_schema::Count *dst_ho_st        = slice_ptr(abase, slay.group_keys[1]);
     double *work_lo                    = slice_ptr(abase, slay.work.lower);
     double *work_hi                    = slice_ptr(abase, slay.work.upper);
+    double *work_aux                   = slice_ptr(abase, slay.work.auxiliary);
     SplitTHReceipt *d_rcpt             = bk.dev_split_rcpt.data();
     double *d_wsum                     = bk.dev_w_sum.data();
 
@@ -1820,24 +1885,131 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
             }
         });
 
-    /* Parallel per-dimension OOD [lower, upper] reduction over train rows (zero atomics!) */
+    /* Parallel per-dimension OOD [lower, upper] + optional leading Affine (mean, inv_std) over train rows */
+    const bool keep_warm_aux = (sl.active_warm_start && sl.keep_adam &&
+                                sl.work_adam_step > 0ULL && sl.dev_work_ready);
+    const bool has_lead_affine = (!keep_warm_aux && sv.layers.count > 0 &&
+                                  sv.layers.data[0].spec.kind == ml_schema::LayerKind::Affine &&
+                                  work_aux != nullptr &&
+                                  sv.layers.data[0].aux_offset + 2ULL * D_in <= sv.auxiliary);
+    const uint64_t lead_aff_off = has_lead_affine ? sv.layers.data[0].aux_offset : 0ULL;
     Kokkos::parallel_for("ml_split_bounds",
         Kokkos::RangePolicy<ExecSpace>(bg_exec, 0, static_cast<int64_t>(D_in)),
         KOKKOS_LAMBDA(const int64_t d) {
             const uint64_t ud = static_cast<uint64_t>(d);
             const uint64_t nt = d_rcpt->n_train < max_rows ? d_rcpt->n_train : max_rows;
-            if(ud == 0ULL) {d_rcpt->w_sum = *d_wsum;}
+            const double w_tot = *d_wsum;
+            if(ud == 0ULL) {d_rcpt->w_sum = w_tot;}
             if(nt == 0ULL) {return;}
             double lo =  1.0e300;
             double hi = -1.0e300;
+            double sw = 0.0;
             for(uint64_t r = 0; r < nt; r++) {
                 const double v = dst_train[r * stride + ud];
+                const double w = dst_train[r * stride + (stride - 1ULL)];
                 if(v < lo) {lo = v;}
                 if(v > hi) {hi = v;}
+                sw += w * v;
             }
             work_lo[ud] = lo;
             work_hi[ud] = hi;
+            if(has_lead_affine) {
+                const double mu = (w_tot > 0.0) ? (sw / w_tot) : 0.0;
+                double sv2 = 0.0;
+                for(uint64_t r = 0; r < nt; r++) {
+                    const double dv = dst_train[r * stride + ud] - mu;
+                    const double w  = dst_train[r * stride + (stride - 1ULL)];
+                    sv2 += w * dv * dv;
+                }
+                const double var = (w_tot > 0.0 && sv2 > 0.0) ? (sv2 / w_tot) : 0.0;
+                const double sd  = ::sqrt(var);
+                work_aux[lead_aff_off + ud]        = mu;
+                work_aux[lead_aff_off + D_in + ud] = (sd > 1.0e-12) ? (1.0 / sd) : 0.0;
+            }
         });
+
+    /* Per-output target standardization (mean, std, active) computed strictly on GPU training rows:
+     * - Head::Vector / SymmetricTensor: [y_mean[0..D_out-1], y_std[0..D_out-1], y_active[0..D_out-1]]
+     *   Zero-variance/padded columns get active=0 (loss weight 0) while preserving physical mean_o.
+     * - Head::Potential: isotropic [phi_mean, g_rms, g_rms, grad_active] preserving exact curl-free
+     *   a_phys = g_rms * (-grad Phi_net) = -grad (g_rms * Phi_net). */
+    const uint64_t std_off = op.std_aux_offset;
+    const uint64_t std_cnt = std_aux_count_for_spec(sv.spec);
+    if(!keep_warm_aux && op.spec.standardize_outputs && work_aux != nullptr && std_off + std_cnt <= sv.auxiliary) {
+        if(sv.spec.head == ml_schema::Head::Potential) {
+            const uint64_t n_vt = sv.spec.value_targets;
+            const uint64_t n_gt = sv.spec.gradient_targets;
+            Kokkos::parallel_for("ml_split_std_pot",
+                Kokkos::RangePolicy<ExecSpace>(bg_exec, 0, 1),
+                KOKKOS_LAMBDA(const int64_t) {
+                    const uint64_t nt = d_rcpt->n_train < max_rows ? d_rcpt->n_train : max_rows;
+                    const double w_tot = *d_wsum;
+                    double phi_mu = 0.0, g_sq = 0.0, v_sq = 0.0;
+                    if(nt > 0ULL && w_tot > 0.0) {
+                        if(n_vt > 0ULL) {
+                            double sp = 0.0;
+                            for(uint64_t r = 0; r < nt; r++) {
+                                const double *row = dst_train + r * stride;
+                                sp += row[stride - 1ULL] * row[D_in];
+                            }
+                            phi_mu = sp / w_tot;
+                            for(uint64_t r = 0; r < nt; r++) {
+                                const double *row = dst_train + r * stride;
+                                const double dv = row[D_in] - phi_mu;
+                                v_sq += row[stride - 1ULL] * dv * dv;
+                            }
+                        }
+                        if(n_gt > 0ULL) {
+                            for(uint64_t r = 0; r < nt; r++) {
+                                const double *row = dst_train + r * stride;
+                                const double *gt  = row + D_in + n_vt;
+                                double gn2 = 0.0;
+                                for(uint64_t k = 0; k < n_gt; k++) {gn2 += gt[k] * gt[k];}
+                                g_sq += row[stride - 1ULL] * (gn2 / static_cast<double>(n_gt));
+                            }
+                        }
+                    }
+                    const double g_rms = (w_tot > 0.0 && g_sq > 0.0) ? ::sqrt(g_sq / w_tot)
+                                       : ((w_tot > 0.0 && v_sq > 0.0) ? ::sqrt(v_sq / w_tot) : 0.0);
+                    const double active = (g_rms > 1.0e-12) ? 1.0 : 0.0;
+                    work_aux[std_off + 0ULL] = phi_mu;
+                    work_aux[std_off + 1ULL] = (active > 0.5) ? g_rms : 0.0;
+                    work_aux[std_off + 2ULL] = (active > 0.5) ? g_rms : 0.0;
+                    work_aux[std_off + 3ULL] = active;
+                });
+        } else {
+            const uint64_t D_out = sv.spec.output;
+            Kokkos::parallel_for("ml_split_std_vec",
+                Kokkos::RangePolicy<ExecSpace>(bg_exec, 0, static_cast<int64_t>(D_out)),
+                KOKKOS_LAMBDA(const int64_t oi) {
+                    const uint64_t o  = static_cast<uint64_t>(oi);
+                    const uint64_t nt = d_rcpt->n_train < max_rows ? d_rcpt->n_train : max_rows;
+                    const double w_tot = *d_wsum;
+                    double mu = 0.0;
+                    if(nt > 0ULL && w_tot > 0.0) {
+                        double sy = 0.0;
+                        for(uint64_t r = 0; r < nt; r++) {
+                            const double *row = dst_train + r * stride;
+                            sy += row[stride - 1ULL] * row[D_in + o];
+                        }
+                        mu = sy / w_tot;
+                    }
+                    double sv2 = 0.0;
+                    if(nt > 0ULL && w_tot > 0.0) {
+                        for(uint64_t r = 0; r < nt; r++) {
+                            const double *row = dst_train + r * stride;
+                            const double dy = row[D_in + o] - mu;
+                            sv2 += row[stride - 1ULL] * dy * dy;
+                        }
+                    }
+                    const double sd = (w_tot > 0.0 && sv2 > 0.0) ? ::sqrt(sv2 / w_tot) : 0.0;
+                    const double active = (sd > 1.0e-12) ? 1.0 : 0.0;
+                    work_aux[std_off + o]               = mu;
+                    work_aux[std_off + D_out + o]       = (active > 0.5) ? sd : 0.0;
+                    work_aux[std_off + 2ULL * D_out + o] = active;
+                });
+        }
+    }
 
     Kokkos::deep_copy(bg_exec, bk.pin_split_rcpt, bk.dev_split_rcpt);
     if(sl.freeze_ev.record(bg_exec) != 0) {
@@ -1916,9 +2088,24 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
     const uint64_t n_lanes   = std::min<uint64_t>(
         std::min<uint64_t>(bk.layout.spec.training_lanes, bk.layout.spec.gradient_lanes),
         std::max<uint64_t>(1ULL, batch_rows));
-    const size_t shmem_elems = static_cast<size_t>(2ULL * tape_el + 2ULL * mw);
+    const bool is_potential  = (sv.spec.head == ml_schema::Head::Potential &&
+                                sv.spec.gradient_targets > 0ULL &&
+                                sv.spec.derivative_inputs > 0ULL);
+    const uint64_t n_ch      = std::max<uint64_t>(1ULL, sv.training_derivative_channels);
+    const uint64_t d_deriv   = is_potential ? sv.spec.derivative_inputs : 0ULL;
+    const uint64_t n_v_tgt   = sv.spec.value_targets;
+    const uint64_t n_g_tgt   = sv.spec.gradient_targets;
+    const uint64_t tape_scalar_el = tape_el / n_ch;
+    const bool std_on        = (op.spec.standardize_outputs && d_aux != nullptr &&
+                                op.std_aux_offset + std_aux_count_for_spec(sv.spec) <= sv.auxiliary);
+    const uint64_t std_off   = op.std_aux_offset;
+    const size_t shmem_elems = static_cast<size_t>(2ULL * tape_el + 2ULL * n_ch * mw);
     const size_t shmem_bytes = shmem_elems * sizeof(double);
-    const bool use_shmem     = (kExecIsDevice && shmem_bytes <= 32768u);
+    const uint64_t b_tile    = (!is_potential && kExecIsDevice && 4u * shmem_bytes <= 45056u) ? 4ULL
+                             : ((!is_potential && kExecIsDevice && 2u * shmem_bytes <= 45056u) ? 2ULL : 1ULL);
+    const size_t team_shmem_elems = static_cast<size_t>(b_tile) * shmem_elems;
+    const size_t team_shmem_bytes = team_shmem_elems * sizeof(double);
+    const bool use_shmem     = (kExecIsDevice && team_shmem_bytes <= 45056u);
     const double huber_delta = op.spec.huber_delta;
     const double grad_clip   = op.spec.grad_clip_norm;
     const double lr          = op.spec.learning_rate;
@@ -1943,19 +2130,20 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                     if(p >= L.parameter_offset && p < L.parameter_offset + L.parameters) {
                         const uint64_t rel = p - L.parameter_offset;
                         const uint64_t n_w = L.spec.output * L.spec.input;
-                        /* Zero-initialize the last parameterized linear output layer (exact
-                         * residual-identity start, safe even for Affine-tailed schemas): prevents
-                         * initial random spikes from saturating Huber / grad_clip and keeps
-                         * unused zero-padded outputs gradient-free. */
-                        const bool zero_out_head = (l == last_param_l) &&
+                        /* Zero-initialize the last parameterized linear output layer for vector heads
+                         * (exact residual-identity start, keeping unused zero-padded outputs gradient-free);
+                         * for Head::Potential keep small non-zero Xavier so hidden gradients flow on step 0. */
+                        const bool is_last_lin   = (l == last_param_l) &&
                                                    (L.spec.activation == ml_schema::Activation::Linear);
+                        const bool zero_out_head = (!is_potential) && is_last_lin;
                         if(rel < n_w && !zero_out_head) {
                             uint64_t x = seed_base + (p + 1ULL) * 0xBF58476D1CE4E5B9ULL;
                             x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
                             x ^= x >> 27; x *= 0x94D049BB133111EBULL;
                             x ^= x >> 31;
                             const double u = (static_cast<double>(x & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
-                            val = ::sqrt(2.0 / static_cast<double>(L.spec.input + L.spec.output)) * u;
+                            const double scale_fac = (is_potential && is_last_lin) ? 0.25 : 1.0;
+                            val = scale_fac * ::sqrt(2.0 / static_cast<double>(L.spec.input + L.spec.output)) * u;
                         }
                         break;
                     }
@@ -1981,24 +2169,18 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                    (sl.work_adam_step * 0xBF58476D1CE4E5B9ULL) ^
                                    (static_cast<uint64_t>(sl.gslot + 1) * 0x94D049BB133111EBULL);
 
-        /* 1. Team-parallel with-replacement uniform mini-batch forward/backward (unbiased estimate
-         * of the full weighted gradient via full-dataset *d_wsum scaled by n_train / batch_rows). */
-        auto fwd_bwd_kernel = KOKKOS_LAMBDA(const TeamMem &team) {
+        if(!is_potential) {
+            /* 1a. Head::Vector / SymmetricTensor: team-parallel micro-batched (b_tile in {1,2,4})
+             * forward/backward with register weight reuse, per-output standardization, and active masking. */
+            auto fwd_bwd_kernel = KOKKOS_LAMBDA(const TeamMem &team) {
                 const uint64_t lane = static_cast<uint64_t>(team.league_rank());
                 double *g_lane = d_lgrad + lane * n_params;
-                double *tape = nullptr, *pre = nullptr, *adj0 = nullptr;
+                double *scr_base = nullptr;
                 if(use_shmem) {
                     Kokkos::View<double*, typename ExecSpace::scratch_memory_space,
-                                 Kokkos::MemoryTraits<Kokkos::Unmanaged>> scr(team.team_scratch(0), shmem_elems);
-                    tape = scr.data();
-                    pre  = tape + tape_el;
-                    adj0 = pre  + tape_el;
-                } else {
-                    tape = d_tape + lane * tape_el;
-                    pre  = d_pre  + lane * tape_el;
-                    adj0 = d_adj  + lane * 2ULL * mw;
+                                 Kokkos::MemoryTraits<Kokkos::Unmanaged>> scr(team.team_scratch(0), team_shmem_elems);
+                    scr_base = scr.data();
                 }
-                double *adj1 = adj0 + mw;
 
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_params),
                     [&](const uint64_t p) { g_lane[p] = 0.0; });
@@ -2010,6 +2192,290 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                     return;
                 }
                 const double inv_w_denom = batch_scale / w_sum;
+                const double *y_mean   = std_on ? (d_aux + std_off) : nullptr;
+                const double *y_std    = std_on ? (d_aux + std_off + D_out) : nullptr;
+                const double *y_active = std_on ? (d_aux + std_off + 2ULL * D_out) : nullptr;
+
+                for(uint64_t idx0 = lane * b_tile; idx0 < batch_rows; idx0 += n_lanes * b_tile) {
+                    const uint64_t nb = (idx0 + b_tile <= batch_rows) ? b_tile : (batch_rows - idx0);
+                    uint64_t r_b[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+                    double   w_b[4] = {0.0, 0.0, 0.0, 0.0};
+                    double *tape_b[4] = {nullptr, nullptr, nullptr, nullptr};
+                    double *pre_b[4]  = {nullptr, nullptr, nullptr, nullptr};
+                    double *adj0_b[4] = {nullptr, nullptr, nullptr, nullptr};
+                    double *adj1_b[4] = {nullptr, nullptr, nullptr, nullptr};
+
+                    for(uint64_t bi = 0; bi < nb; bi++) {
+                        const uint64_t idx = idx0 + bi;
+                        uint64_t r = idx;
+                        if(batch_rows < n_train) {
+                            uint64_t st = step_seed ^ ((idx + 1ULL) * 0x9E3779B97F4A7C15ULL);
+                            uint64_t rnd = 0ULL;
+                            do {
+                                st += 0x9E3779B97F4A7C15ULL;
+                                uint64_t z = st;
+                                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                                rnd = z ^ (z >> 31);
+                            } while(rnd < thresh_nt);
+                            r = rnd % n_train;
+                        }
+                        r_b[bi] = r;
+                        w_b[bi] = d_train[r * stride + (stride - 1ULL)] * inv_w_denom;
+                        if(use_shmem) {
+                            double *slot = scr_base + bi * shmem_elems;
+                            tape_b[bi] = slot;
+                            pre_b[bi]  = slot + tape_el;
+                            adj0_b[bi] = slot + 2ULL * tape_el;
+                            adj1_b[bi] = adj0_b[bi] + mw;
+                        } else {
+                            tape_b[bi] = d_tape + lane * tape_el;
+                            pre_b[bi]  = d_pre  + lane * tape_el;
+                            adj0_b[bi] = d_adj  + lane * 2ULL * mw;
+                            adj1_b[bi] = adj0_b[bi] + mw;
+                        }
+                    }
+
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, D_in),
+                        [&](const uint64_t i) {
+                            for(uint64_t bi = 0; bi < nb; bi++) {
+                                tape_b[bi][i] = d_train[r_b[bi] * stride + i];
+                            }
+                        });
+                    team.team_barrier();
+
+                    /* Forward through all layers with nb-row weight reuse */
+                    for(uint64_t l = 0; l < nl; l++) {
+                        const ml_schema::Layer L = d_layers[l];
+                        const uint64_t off_in  = d_tape_offs[l];
+                        const uint64_t off_out = d_tape_offs[l + 1ULL];
+
+                        if(L.spec.kind == ml_schema::LayerKind::Affine && d_aux) {
+                            const double *mean = d_aux + L.aux_offset;
+                            const double *inv  = mean + L.spec.input;
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.input),
+                                [&](const uint64_t i) {
+                                    const double mu = mean[i], iv = inv[i];
+                                    for(uint64_t bi = 0; bi < nb; bi++) {
+                                        tape_b[bi][off_out + i] = ml_schema::math::affine_d012(tape_b[bi][off_in + i], mu, iv).value;
+                                    }
+                                });
+                        } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
+                                [&](const uint64_t o) {
+                                    const auto ff = ml_schema::math::fourier_feature(o, L.spec.input);
+                                    for(uint64_t bi = 0; bi < nb; bi++) {
+                                        const double xv = tape_b[bi][off_in + ff.input];
+                                        tape_b[bi][off_out + o] = ff.identity ? xv
+                                                                              : ml_schema::math::fourier_d012(xv, ff.frequency, ff.cosine).value;
+                                    }
+                                });
+                        } else {
+                            const double *W = d_params + L.parameter_offset;
+                            const double *b = W + L.spec.output * L.spec.input;
+                            const uint64_t l_in = L.spec.input;
+                            const bool is_res = (L.spec.kind == ml_schema::LayerKind::Residual);
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
+                                [&](const uint64_t o) {
+                                    const double *wrow = W + o * l_in;
+                                    const double bo = b[o];
+                                    double z0 = bo, z1 = bo, z2 = bo, z3 = bo;
+                                    for(uint64_t k = 0; k < l_in; k++) {
+                                        const double wv = wrow[k];
+                                        z0 += wv * tape_b[0][off_in + k];
+                                        if(nb > 1ULL) {z1 += wv * tape_b[1][off_in + k];}
+                                        if(nb > 2ULL) {z2 += wv * tape_b[2][off_in + k];}
+                                        if(nb > 3ULL) {z3 += wv * tape_b[3][off_in + k];}
+                                    }
+                                    const double zv[4] = {z0, z1, z2, z3};
+                                    for(uint64_t bi = 0; bi < nb; bi++) {
+                                        pre_b[bi][off_out + o] = zv[bi];
+                                        const auto act = ml_schema::math::activation_d012(L.spec.activation, zv[bi]);
+                                        tape_b[bi][off_out + o] = is_res
+                                                                ? ml_schema::math::dense_finalize(act, tape_b[bi][off_in + o])
+                                                                : ml_schema::math::dense_finalize(act);
+                                    }
+                                });
+                        }
+                        team.team_barrier();
+                    }
+
+                    /* Output Huber derivative (standardized & active-masked when std_on == true) */
+                    const uint64_t off_last = d_tape_offs[nl];
+                    double **adj_cur = adj0_b;
+                    double **adj_nxt = adj1_b;
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, D_out),
+                        [&](const uint64_t o) {
+                            const bool col_active = (!std_on) || (y_active[o] > 0.5 && y_std[o] > 1.0e-12);
+                            const double mu_o  = std_on ? y_mean[o] : 0.0;
+                            const double inv_s = (std_on && col_active) ? (1.0 / y_std[o]) : 1.0;
+                            for(uint64_t bi = 0; bi < nb; bi++) {
+                                const double yp = tape_b[bi][off_last + o];
+                                if(!(yp == yp) || ::fabs(yp) > 1.0e100) {
+                                    Kokkos::atomic_exchange(d_fault, 1u);
+                                    adj_cur[bi][o] = 0.0;
+                                } else if(!col_active) {
+                                    adj_cur[bi][o] = 0.0;
+                                } else {
+                                    const double tgt_raw = d_train[r_b[bi] * stride + D_in + o];
+                                    const double tgt_eff = std_on ? ((tgt_raw - mu_o) * inv_s) : tgt_raw;
+                                    const auto ld = ml_schema::math::huber(yp, tgt_eff, huber_delta, 1.0);
+                                    adj_cur[bi][o] = w_b[bi] * ld.derivative;
+                                }
+                            }
+                        });
+                    team.team_barrier();
+
+                    /* Reverse through layers with nb-row tiled weight-gradient accumulation */
+                    for(int64_t li = static_cast<int64_t>(nl) - 1; li >= 0; li--) {
+                        const uint64_t l = static_cast<uint64_t>(li);
+                        const ml_schema::Layer L = d_layers[l];
+                        if(L.spec.kind == ml_schema::LayerKind::Affine) {
+                            if(l > 0 && d_aux) {
+                                const double *inv = d_aux + L.aux_offset + L.spec.input;
+                                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.input),
+                                    [&](const uint64_t i) {
+                                        const double iv = inv[i];
+                                        for(uint64_t bi = 0; bi < nb; bi++) {
+                                            adj_nxt[bi][i] = adj_cur[bi][i] * iv;
+                                        }
+                                    });
+                                team.team_barrier();
+                                double **tmp = adj_cur; adj_cur = adj_nxt; adj_nxt = tmp;
+                            }
+                            continue;
+                        }
+                        if(L.spec.kind == ml_schema::LayerKind::Fourier) {
+                            if(l > 0) {
+                                const uint64_t off_in = d_tape_offs[l];
+                                const uint64_t in_cnt = L.spec.input;
+                                const uint64_t n_freq = L.spec.frequencies;
+                                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, in_cnt),
+                                    [&](const uint64_t j) {
+                                        for(uint64_t bi = 0; bi < nb; bi++) {
+                                            const double xv = tape_b[bi][off_in + j];
+                                            double acc = adj_cur[bi][j];
+                                            for(uint64_t f = 0; f < n_freq; f++) {
+                                                const uint64_t o_sin = in_cnt + f * 2ULL * in_cnt + 2ULL * j;
+                                                const uint64_t o_cos = o_sin + 1ULL;
+                                                acc += adj_cur[bi][o_sin] * ml_schema::math::fourier_d012(xv, f, false).first;
+                                                acc += adj_cur[bi][o_cos] * ml_schema::math::fourier_d012(xv, f, true).first;
+                                            }
+                                            adj_nxt[bi][j] = acc;
+                                        }
+                                    });
+                                team.team_barrier();
+                                double **tmp = adj_cur; adj_cur = adj_nxt; adj_nxt = tmp;
+                            }
+                            continue;
+                        }
+                        const uint64_t off_in  = d_tape_offs[l];
+                        const uint64_t off_out = d_tape_offs[l + 1ULL];
+                        const double *W   = d_params + L.parameter_offset;
+                        double *gW        = g_lane + L.parameter_offset;
+                        double *gb        = gW + L.spec.output * L.spec.input;
+
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
+                            [&](const uint64_t o) {
+                                double sb = 0.0;
+                                for(uint64_t bi = 0; bi < nb; bi++) {
+                                    const auto act = ml_schema::math::activation_d012(L.spec.activation, pre_b[bi][off_out + o]);
+                                    const double bz = ml_schema::math::reverse_activation_begin(act, adj_cur[bi][o]);
+                                    pre_b[bi][off_out + o] = bz;
+                                    sb += bz;
+                                }
+                                gb[o] += sb;
+                            });
+                        team.team_barrier();
+
+                        const uint64_t l_in = L.spec.input;
+                        const uint64_t n_w  = L.spec.output * l_in;
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_w),
+                            [&](const uint64_t wi) {
+                                const uint64_t o = wi / l_in;
+                                const uint64_t i = wi % l_in;
+                                double sw = pre_b[0][off_out + o] * tape_b[0][off_in + i];
+                                if(nb > 1ULL) {sw += pre_b[1][off_out + o] * tape_b[1][off_in + i];}
+                                if(nb > 2ULL) {sw += pre_b[2][off_out + o] * tape_b[2][off_in + i];}
+                                if(nb > 3ULL) {sw += pre_b[3][off_out + o] * tape_b[3][off_in + i];}
+                                gW[wi] += sw;
+                            });
+                        team.team_barrier();
+
+                        if(l > 0) {
+                            const uint64_t l_out = L.spec.output;
+                            const bool is_res = (L.spec.kind == ml_schema::LayerKind::Residual);
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, l_in),
+                                [&](const uint64_t i) {
+                                    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                                    for(uint64_t o = 0; o < l_out; o++) {
+                                        const double wv = W[o * l_in + i];
+                                        s0 += wv * pre_b[0][off_out + o];
+                                        if(nb > 1ULL) {s1 += wv * pre_b[1][off_out + o];}
+                                        if(nb > 2ULL) {s2 += wv * pre_b[2][off_out + o];}
+                                        if(nb > 3ULL) {s3 += wv * pre_b[3][off_out + o];}
+                                    }
+                                    if(is_res) {
+                                        s0 += adj_cur[0][i];
+                                        if(nb > 1ULL) {s1 += adj_cur[1][i];}
+                                        if(nb > 2ULL) {s2 += adj_cur[2][i];}
+                                        if(nb > 3ULL) {s3 += adj_cur[3][i];}
+                                    }
+                                    adj_nxt[0][i] = s0;
+                                    if(nb > 1ULL) {adj_nxt[1][i] = s1;}
+                                    if(nb > 2ULL) {adj_nxt[2][i] = s2;}
+                                    if(nb > 3ULL) {adj_nxt[3][i] = s3;}
+                                });
+                            team.team_barrier();
+                            double **tmp = adj_cur; adj_cur = adj_nxt; adj_nxt = tmp;
+                        }
+                    }
+                }
+            };
+            TeamPol tpol = TeamPol(bg_exec, static_cast<int>(n_lanes), Kokkos::AUTO());
+            if(use_shmem) {tpol.set_scratch_size(0, Kokkos::PerTeam(team_shmem_bytes));}
+            if(kExecIsDevice) {
+                const int tmax = std::max(1, tpol.team_size_max(fwd_bwd_kernel, Kokkos::ParallelForTag()));
+                const int want = (mw <= 64ULL) ? 64 : 128;
+                tpol = TeamPol(bg_exec, static_cast<int>(n_lanes), std::min(want, tmax));
+                if(use_shmem) {tpol.set_scratch_size(0, Kokkos::PerTeam(team_shmem_bytes));}
+            }
+            Kokkos::parallel_for("ml_tr_fwd_bwd", tpol, fwd_bwd_kernel);
+        } else {
+            /* 1b. Head::Potential: exact reverse-over-forward autodiff for a = -grad Phi_theta
+             * supporting Affine, Fourier, Dense, Residual with Tanh/Silu/GeluTanh/Linear and
+             * optional isotropic g_rms standardization + optional value supervision. */
+            auto pot_fwd_bwd_kernel = KOKKOS_LAMBDA(const TeamMem &team) {
+                const uint64_t lane = static_cast<uint64_t>(team.league_rank());
+                double *g_lane = d_lgrad + lane * n_params;
+                double *tape = nullptr, *pre = nullptr, *adj0 = nullptr;
+                if(use_shmem) {
+                    Kokkos::View<double*, typename ExecSpace::scratch_memory_space,
+                                 Kokkos::MemoryTraits<Kokkos::Unmanaged>> scr(team.team_scratch(0), team_shmem_elems);
+                    tape = scr.data();
+                    pre  = tape + tape_el;
+                    adj0 = pre  + tape_el;
+                } else {
+                    tape = d_tape + lane * tape_el;
+                    pre  = d_pre  + lane * tape_el;
+                    adj0 = d_adj  + lane * 2ULL * n_ch * mw;
+                }
+                double *adj1 = adj0 + n_ch * mw;
+
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_params),
+                    [&](const uint64_t p) { g_lane[p] = 0.0; });
+                team.team_barrier();
+
+                const double w_sum = *d_wsum;
+                if(!(w_sum > 0.0) || !(w_sum == w_sum)) {
+                    Kokkos::single(Kokkos::PerTeam(team), [&]() { Kokkos::atomic_exchange(d_fault, 1u); });
+                    return;
+                }
+                const double inv_w_denom = batch_scale / w_sum;
+                const double phi_mu    = std_on ? d_aux[std_off + 0ULL] : 0.0;
+                const double g_rms     = std_on ? d_aux[std_off + 2ULL] : 1.0;
+                const bool   g_active  = (!std_on) || (d_aux[std_off + 3ULL] > 0.5 && g_rms > 1.0e-12);
+                const double inv_g_rms = (std_on && g_active) ? (1.0 / g_rms) : 1.0;
 
                 for(uint64_t idx = lane; idx < batch_rows; idx += n_lanes) {
                     uint64_t r = idx;
@@ -2026,87 +2492,193 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                         r = rnd % n_train;
                     }
                     const double *row = d_train + r * stride;
-                    const double *tgt = row + D_in;
                     const double w_r  = row[stride - 1ULL] * inv_w_denom;
 
+                    /* Seed value channel (0) and directional derivative channels (1..d_deriv) */
                     Kokkos::parallel_for(Kokkos::TeamThreadRange(team, D_in),
-                        [&](const uint64_t i) { tape[i] = row[i]; });
+                        [&](const uint64_t i) {
+                            tape[i] = row[i];
+                            for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                tape[(1ULL + dr) * tape_scalar_el + i] = (i == dr) ? 1.0 : 0.0;
+                            }
+                        });
                     team.team_barrier();
 
-                    /* Forward through all layers */
+                    /* Forward value + first directional derivatives */
                     for(uint64_t l = 0; l < nl; l++) {
                         const ml_schema::Layer L = d_layers[l];
-                        const double *in_ptr = tape + d_tape_offs[l];
-                        double *out_ptr      = tape + d_tape_offs[l + 1ULL];
-                        double *pre_ptr      = pre  + d_tape_offs[l + 1ULL];
-                        const ml_schema::math::Tile in_tile{0ULL, L.spec.input};
+                        const uint64_t off_in  = d_tape_offs[l];
+                        const uint64_t off_out = d_tape_offs[l + 1ULL];
 
                         if(L.spec.kind == ml_schema::LayerKind::Affine && d_aux) {
                             const double *mean = d_aux + L.aux_offset;
                             const double *inv  = mean + L.spec.input;
                             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.input),
                                 [&](const uint64_t i) {
-                                    out_ptr[i] = ml_schema::math::affine_d012(in_ptr[i], mean[i], inv[i]).value;
+                                    const double mu = mean[i], iv = inv[i];
+                                    tape[off_out + i] = ml_schema::math::affine_d012(tape[off_in + i], mu, iv).value;
+                                    for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                        const uint64_t c_off = (1ULL + dr) * tape_scalar_el;
+                                        tape[c_off + off_out + i] = iv * tape[c_off + off_in + i];
+                                    }
                                 });
                         } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
                             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                                 [&](const uint64_t o) {
                                     const auto ff = ml_schema::math::fourier_feature(o, L.spec.input);
-                                    out_ptr[o] = ff.identity ? in_ptr[ff.input]
-                                                             : ml_schema::math::fourier_d012(in_ptr[ff.input], ff.frequency, ff.cosine).value;
+                                    if(ff.identity) {
+                                        tape[off_out + o] = tape[off_in + ff.input];
+                                        for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                            const uint64_t c_off = (1ULL + dr) * tape_scalar_el;
+                                            tape[c_off + off_out + o] = tape[c_off + off_in + ff.input];
+                                        }
+                                    } else {
+                                        const auto fd = ml_schema::math::fourier_d012(tape[off_in + ff.input], ff.frequency, ff.cosine);
+                                        tape[off_out + o] = fd.value;
+                                        for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                            const uint64_t c_off = (1ULL + dr) * tape_scalar_el;
+                                            tape[c_off + off_out + o] = fd.first * tape[c_off + off_in + ff.input];
+                                        }
+                                    }
                                 });
                         } else {
                             const double *W = d_params + L.parameter_offset;
                             const double *b = W + L.spec.output * L.spec.input;
+                            const uint64_t l_in = L.spec.input;
+                            const bool is_res = (L.spec.kind == ml_schema::LayerKind::Residual);
                             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                                 [&](const uint64_t o) {
+                                    const double *wrow = W + o * l_in;
                                     double z = b[o];
-                                    ml_schema::math::dense_forward_partial(W + o * L.spec.input, in_ptr, in_tile, z);
-                                    pre_ptr[o] = z;
+                                    for(uint64_t k = 0; k < l_in; k++) {z += wrow[k] * tape[off_in + k];}
+                                    pre[off_out + o] = z;
                                     const auto act = ml_schema::math::activation_d012(L.spec.activation, z);
-                                    out_ptr[o] = (L.spec.kind == ml_schema::LayerKind::Residual)
-                                               ? ml_schema::math::dense_finalize(act, in_ptr[o])
-                                               : ml_schema::math::dense_finalize(act);
+                                    tape[off_out + o] = is_res ? (tape[off_in + o] + act.value) : act.value;
+                                    for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                        const uint64_t c_off = (1ULL + dr) * tape_scalar_el;
+                                        double dz = 0.0;
+                                        for(uint64_t k = 0; k < l_in; k++) {dz += wrow[k] * tape[c_off + off_in + k];}
+                                        pre[c_off + off_out + o] = dz;
+                                        tape[c_off + off_out + o] = is_res
+                                                                  ? (tape[c_off + off_in + o] + act.first * dz)
+                                                                  : (act.first * dz);
+                                    }
                                 });
                         }
                         team.team_barrier();
                     }
 
-                    /* Output Huber derivative */
-                    const double *y_pred = tape + d_tape_offs[nl];
+                    /* Output loss adjoints for scalar Phi (if value_targets > 0) and a = -grad Phi */
+                    const uint64_t off_last = d_tape_offs[nl];
                     double *adj_cur = adj0;
                     double *adj_nxt = adj1;
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, D_out),
-                        [&](const uint64_t o) {
-                            const double yp = y_pred[o];
-                            if(!(yp == yp) || ::fabs(yp) > 1.0e100) {
-                                Kokkos::atomic_exchange(d_fault, 1u);
-                                adj_cur[o] = 0.0;
+                    Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                        bool fin = true;
+                        const double phi_p = tape[off_last];
+                        if(!(phi_p == phi_p) || ::fabs(phi_p) > 1.0e100) {fin = false;}
+                        for(uint64_t dr = 0; fin && dr < d_deriv; dr++) {
+                            const double dp = tape[(1ULL + dr) * tape_scalar_el + off_last];
+                            if(!(dp == dp) || ::fabs(dp) > 1.0e100) {fin = false;}
+                        }
+                        if(!fin) {
+                            Kokkos::atomic_exchange(d_fault, 1u);
+                            for(uint64_t ch = 0; ch < n_ch; ch++) {adj_cur[ch * mw] = 0.0;}
+                        } else if(!g_active) {
+                            for(uint64_t ch = 0; ch < n_ch; ch++) {adj_cur[ch * mw] = 0.0;}
+                        } else {
+                            if(n_v_tgt > 0ULL) {
+                                const double vt = std_on ? ((row[D_in] - phi_mu) * inv_g_rms) : row[D_in];
+                                const auto ldv = ml_schema::math::huber(phi_p, vt, huber_delta, 1.0);
+                                adj_cur[0] = w_r * ldv.derivative;
                             } else {
-                                const auto ld = ml_schema::math::huber(yp, tgt[o], huber_delta, 1.0);
-                                adj_cur[o] = w_r * ld.derivative;
+                                adj_cur[0] = 0.0;
                             }
-                        });
+                            const double *tgt_g = row + D_in + n_v_tgt;
+                            for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                if(dr < n_g_tgt) {
+                                    const double a_pred = -tape[(1ULL + dr) * tape_scalar_el + off_last];
+                                    const double gt     = std_on ? (tgt_g[dr] * inv_g_rms) : tgt_g[dr];
+                                    const auto ldg      = ml_schema::math::huber(a_pred, gt, huber_delta, 1.0);
+                                    adj_cur[(1ULL + dr) * mw] = -w_r * ldg.derivative;
+                                } else {
+                                    adj_cur[(1ULL + dr) * mw] = 0.0;
+                                }
+                            }
+                        }
+                    });
                     team.team_barrier();
 
-                    /* Reverse through layers with flat 2D weight-gradient accumulation */
+                    /* Reverse-over-forward through all layers */
                     for(int64_t li = static_cast<int64_t>(nl) - 1; li >= 0; li--) {
                         const uint64_t l = static_cast<uint64_t>(li);
                         const ml_schema::Layer L = d_layers[l];
-                        if(L.spec.kind == ml_schema::LayerKind::Affine || L.spec.kind == ml_schema::LayerKind::Fourier) {
+                        if(L.spec.kind == ml_schema::LayerKind::Affine) {
+                            if(l > 0 && d_aux) {
+                                const double *inv = d_aux + L.aux_offset + L.spec.input;
+                                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.input),
+                                    [&](const uint64_t i) {
+                                        const double iv = inv[i];
+                                        for(uint64_t ch = 0; ch < n_ch; ch++) {
+                                            adj_nxt[ch * mw + i] = adj_cur[ch * mw + i] * iv;
+                                        }
+                                    });
+                                team.team_barrier();
+                                double *tmp = adj_cur; adj_cur = adj_nxt; adj_nxt = tmp;
+                            }
                             continue;
                         }
-                        const double *x_l = tape + d_tape_offs[l];
-                        double *z_l       = pre  + d_tape_offs[l + 1ULL];
-                        const double *W   = d_params + L.parameter_offset;
-                        double *gW        = g_lane + L.parameter_offset;
-                        double *gb        = gW + L.spec.output * L.spec.input;
+                        if(L.spec.kind == ml_schema::LayerKind::Fourier) {
+                            if(l > 0) {
+                                const uint64_t off_in = d_tape_offs[l];
+                                const uint64_t in_cnt = L.spec.input;
+                                const uint64_t n_freq = L.spec.frequencies;
+                                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, in_cnt),
+                                    [&](const uint64_t j) {
+                                        const double xv = tape[off_in + j];
+                                        double bv = adj_cur[j];
+                                        for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                            adj_nxt[(1ULL + dr) * mw + j] = adj_cur[(1ULL + dr) * mw + j];
+                                        }
+                                        for(uint64_t f = 0; f < n_freq; f++) {
+                                            const uint64_t o_sin = in_cnt + f * 2ULL * in_cnt + 2ULL * j;
+                                            const uint64_t o_cos = o_sin + 1ULL;
+                                            const auto fs = ml_schema::math::fourier_d012(xv, f, false);
+                                            const auto fc = ml_schema::math::fourier_d012(xv, f, true);
+                                            bv += adj_cur[o_sin] * fs.first + adj_cur[o_cos] * fc.first;
+                                            for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                                const double dxj = tape[(1ULL + dr) * tape_scalar_el + off_in + j];
+                                                const double bds = adj_cur[(1ULL + dr) * mw + o_sin];
+                                                const double bdc = adj_cur[(1ULL + dr) * mw + o_cos];
+                                                bv += (bds * fs.second + bdc * fc.second) * dxj;
+                                                adj_nxt[(1ULL + dr) * mw + j] += bds * fs.first + bdc * fc.first;
+                                            }
+                                        }
+                                        adj_nxt[j] = bv;
+                                    });
+                                team.team_barrier();
+                                double *tmp = adj_cur; adj_cur = adj_nxt; adj_nxt = tmp;
+                            }
+                            continue;
+                        }
+
+                        const uint64_t off_in  = d_tape_offs[l];
+                        const uint64_t off_out = d_tape_offs[l + 1ULL];
+                        const double *W = d_params + L.parameter_offset;
+                        double *gW      = g_lane + L.parameter_offset;
+                        double *gb      = gW + L.spec.output * L.spec.input;
 
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                             [&](const uint64_t o) {
-                                const auto act = ml_schema::math::activation_d012(L.spec.activation, z_l[o]);
-                                const double bz = ml_schema::math::reverse_activation_begin(act, adj_cur[o]);
-                                z_l[o] = bz; /* overwrite preactivation in-place with bar_z */
+                                const auto act = ml_schema::math::activation_d012(L.spec.activation, pre[off_out + o]);
+                                double bz = ml_schema::math::reverse_activation_begin(act, adj_cur[o]);
+                                for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                    const uint64_t c_off = (1ULL + dr) * tape_scalar_el;
+                                    const double bdy = adj_cur[(1ULL + dr) * mw + o];
+                                    const double dz  = pre[c_off + off_out + o];
+                                    bz += bdy * act.second * dz;
+                                    pre[c_off + off_out + o] = ml_schema::math::reverse_direction(act, bdy);
+                                }
+                                pre[off_out + o] = bz;
                                 gb[o] += bz;
                             });
                         team.team_barrier();
@@ -2117,20 +2689,35 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                             [&](const uint64_t wi) {
                                 const uint64_t o = wi / l_in;
                                 const uint64_t i = wi % l_in;
-                                gW[wi] += ml_schema::math::reverse_weight_begin(z_l[o], x_l[i]);
+                                double gw = pre[off_out + o] * tape[off_in + i];
+                                for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                    const uint64_t c_off = (1ULL + dr) * tape_scalar_el;
+                                    gw += pre[c_off + off_out + o] * tape[c_off + off_in + i];
+                                }
+                                gW[wi] += gw;
                             });
                         team.team_barrier();
 
                         if(l > 0) {
-                            const ml_schema::math::Tile out_tile{0ULL, L.spec.output};
-                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.input),
+                            const uint64_t l_out = L.spec.output;
+                            const bool is_res = (L.spec.kind == ml_schema::LayerKind::Residual);
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, l_in),
                                 [&](const uint64_t i) {
                                     double bi = 0.0;
-                                    ml_schema::math::reverse_input_partial(W, L.spec.input, i, z_l, out_tile, bi);
-                                    if(L.spec.kind == ml_schema::LayerKind::Residual) {
-                                        ml_schema::math::residual_reverse(adj_cur[i], bi);
+                                    for(uint64_t o = 0; o < l_out; o++) {
+                                        bi += W[o * l_in + i] * pre[off_out + o];
                                     }
+                                    if(is_res) {bi += adj_cur[i];}
                                     adj_nxt[i] = bi;
+                                    for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                        const uint64_t c_off = (1ULL + dr) * tape_scalar_el;
+                                        double bdi = 0.0;
+                                        for(uint64_t o = 0; o < l_out; o++) {
+                                            bdi += W[o * l_in + i] * pre[c_off + off_out + o];
+                                        }
+                                        if(is_res) {bdi += adj_cur[(1ULL + dr) * mw + i];}
+                                        adj_nxt[(1ULL + dr) * mw + i] = bdi;
+                                    }
                                 });
                             team.team_barrier();
                             double *tmp = adj_cur; adj_cur = adj_nxt; adj_nxt = tmp;
@@ -2138,15 +2725,16 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                     }
                 }
             };
-        TeamPol tpol = TeamPol(bg_exec, static_cast<int>(n_lanes), Kokkos::AUTO());
-        if(use_shmem) {tpol.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));}
-        if(kExecIsDevice) {
-            const int tmax = std::max(1, tpol.team_size_max(fwd_bwd_kernel, Kokkos::ParallelForTag()));
-            const int want = (mw <= 64ULL) ? 64 : 128;
-            tpol = TeamPol(bg_exec, static_cast<int>(n_lanes), std::min(want, tmax));
-            if(use_shmem) {tpol.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));}
+            TeamPol tpol = TeamPol(bg_exec, static_cast<int>(n_lanes), Kokkos::AUTO());
+            if(use_shmem) {tpol.set_scratch_size(0, Kokkos::PerTeam(team_shmem_bytes));}
+            if(kExecIsDevice) {
+                const int tmax = std::max(1, tpol.team_size_max(pot_fwd_bwd_kernel, Kokkos::ParallelForTag()));
+                const int want = (mw <= 64ULL) ? 64 : 128;
+                tpol = TeamPol(bg_exec, static_cast<int>(n_lanes), std::min(want, tmax));
+                if(use_shmem) {tpol.set_scratch_size(0, Kokkos::PerTeam(team_shmem_bytes));}
+            }
+            Kokkos::parallel_for("ml_tr_pot_fwd_bwd", tpol, pot_fwd_bwd_kernel);
         }
-        Kokkos::parallel_for("ml_tr_fwd_bwd", tpol, fwd_bwd_kernel);
 
         /* 2. Reduce lane_gradients -> partial_gradient */
         Kokkos::parallel_for("ml_tr_reduce_grad",
@@ -2267,12 +2855,22 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
     ValidationReceipt *d_rcpt  = bk.dev_val_rcpt.data();
 
     const uint64_t D_in        = sv.spec.input;
-    const uint64_t D_out       = sv.spec.output;
+    const uint64_t D_out       = target_output_count(sv);
     const uint64_t stride      = sv.sample_stride;
     const uint64_t nl          = sv.layers.count;
-    const uint64_t mw          = std::max<uint64_t>(sv.max_width, std::max(D_in, D_out));
+    const uint64_t mw          = std::max<uint64_t>(sv.max_width, std::max(D_in, sv.spec.output));
     const uint64_t n_hold      = std::min<uint64_t>(sl.n_hold, bk.layout.spec.holdout_rows);
     const uint64_t n_inf_lanes = std::min<uint64_t>(bk.layout.spec.inference_lanes, std::max<uint64_t>(1ULL, n_hold));
+    const bool is_potential    = (sv.spec.head == ml_schema::Head::Potential &&
+                                  sv.spec.gradient_targets > 0ULL &&
+                                  sv.spec.derivative_inputs > 0ULL);
+    const uint64_t d_deriv     = is_potential ? sv.spec.derivative_inputs : 0ULL;
+    const uint64_t n_v_tgt     = sv.spec.value_targets;
+    const uint64_t n_g_tgt     = sv.spec.gradient_targets;
+    const uint64_t n_ch        = is_potential ? (1ULL + d_deriv) : 1ULL;
+    const bool std_on          = (op.spec.standardize_outputs && d_aux != nullptr &&
+                                  op.std_aux_offset + std_aux_count_for_spec(sv.spec) <= sv.auxiliary);
+    const uint64_t std_off     = op.std_aux_offset;
     const double tol_med       = op.spec.gate_tol_med;
     const double tol_p95       = op.spec.gate_tol_p95;
     const double tol_max       = op.spec.gate_tol_max;
@@ -2326,10 +2924,10 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
             }
         });
 
-    /* 1. GPU team-parallel holdout inference + per-sample relative error + per-stratum accumulators */
+    /* 1. GPU team-parallel holdout inference (decoded strictly into PHYSICAL units!) + per-stratum gates */
     using TeamPol = Kokkos::TeamPolicy<ExecSpace>;
     using TeamMem = typename TeamPol::member_type;
-    const size_t val_scr_elems = static_cast<size_t>(2ULL * mw);
+    const size_t val_scr_elems = static_cast<size_t>(2ULL * n_ch * mw);
     const size_t val_scr_bytes = val_scr_elems * sizeof(double);
     const bool val_use_shmem   = (kExecIsDevice && val_scr_bytes <= 32768u);
     TeamPol vpol = TeamPol(bg_exec, static_cast<int>(n_inf_lanes), Kokkos::AUTO());
@@ -2342,16 +2940,23 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                              Kokkos::MemoryTraits<Kokkos::Unmanaged>> scr(team.team_scratch(0), val_scr_elems);
                 buf_a = scr.data();
             } else {
-                buf_a = d_inf_tape + lane * 2ULL * mw;
+                buf_a = d_inf_tape + lane * 2ULL * n_ch * mw;
             }
-            double *buf_b = buf_a + mw;
+            double *buf_b = buf_a + n_ch * mw;
 
             for(uint64_t r = lane; r < n_hold; r += n_inf_lanes) {
                 const double *row = d_hold + r * stride;
                 const double *tgt = row + D_in;
 
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, D_in),
-                    [&](const uint64_t i) { buf_a[i] = row[i]; });
+                    [&](const uint64_t i) {
+                        buf_a[i] = row[i];
+                        if(is_potential) {
+                            for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                buf_a[(1ULL + dr) * mw + i] = (i == dr) ? 1.0 : 0.0;
+                            }
+                        }
+                    });
                 team.team_barrier();
 
                 double *cur = buf_a;
@@ -2364,41 +2969,103 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                         const double *inv  = mean + L.spec.input;
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.input),
                             [&](const uint64_t i) {
-                                nxt[i] = ml_schema::math::affine_d012(cur[i], mean[i], inv[i]).value;
+                                const double mu = mean[i], iv = inv[i];
+                                nxt[i] = ml_schema::math::affine_d012(cur[i], mu, iv).value;
+                                if(is_potential) {
+                                    for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                        nxt[(1ULL + dr) * mw + i] = iv * cur[(1ULL + dr) * mw + i];
+                                    }
+                                }
                             });
                     } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                             [&](const uint64_t o) {
                                 const auto ff = ml_schema::math::fourier_feature(o, L.spec.input);
-                                nxt[o] = ff.identity ? cur[ff.input]
-                                                     : ml_schema::math::fourier_d012(cur[ff.input], ff.frequency, ff.cosine).value;
+                                if(ff.identity) {
+                                    nxt[o] = cur[ff.input];
+                                    if(is_potential) {
+                                        for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                            nxt[(1ULL + dr) * mw + o] = cur[(1ULL + dr) * mw + ff.input];
+                                        }
+                                    }
+                                } else {
+                                    const auto fd = ml_schema::math::fourier_d012(cur[ff.input], ff.frequency, ff.cosine);
+                                    nxt[o] = fd.value;
+                                    if(is_potential) {
+                                        for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                            nxt[(1ULL + dr) * mw + o] = fd.first * cur[(1ULL + dr) * mw + ff.input];
+                                        }
+                                    }
+                                }
                             });
                     } else {
                         const double *W = d_params + L.parameter_offset;
                         const double *b = W + L.spec.output * L.spec.input;
+                        const uint64_t l_in = L.spec.input;
+                        const bool is_res = (L.spec.kind == ml_schema::LayerKind::Residual);
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                             [&](const uint64_t o) {
                                 double z = b[o];
-                                ml_schema::math::dense_forward_partial(W + o * L.spec.input, cur, in_tile, z);
+                                ml_schema::math::dense_forward_partial(W + o * l_in, cur, in_tile, z);
                                 const auto act = ml_schema::math::activation_d012(L.spec.activation, z);
-                                nxt[o] = (L.spec.kind == ml_schema::LayerKind::Residual)
+                                nxt[o] = is_res
                                        ? ml_schema::math::dense_finalize(act, cur[o])
                                        : ml_schema::math::dense_finalize(act);
+                                if(is_potential) {
+                                    const double *wrow = W + o * l_in;
+                                    for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                        double dz = 0.0;
+                                        for(uint64_t k = 0; k < l_in; k++) {dz += wrow[k] * cur[(1ULL + dr) * mw + k];}
+                                        nxt[(1ULL + dr) * mw + o] = is_res
+                                                                  ? (cur[(1ULL + dr) * mw + o] + act.first * dz)
+                                                                  : (act.first * dz);
+                                    }
+                                }
                             });
                     }
                     team.team_barrier();
                     double *tmp = cur; cur = nxt; nxt = tmp;
                 }
 
+                /* Decode physical predictions into nxt[0..D_out-1] BEFORE all physical validation checks */
                 Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                    double e2 = 0.0, t2 = 0.0;
                     bool fin = true;
-                    for(uint64_t o = 0; o < D_out; o++) {
-                        const double yp = cur[o];
-                        if(!(yp == yp) || ::fabs(yp) > 1.0e100) {fin = false; break;}
-                        const double d = yp - tgt[o];
-                        e2 += d * d;
-                        t2 += tgt[o] * tgt[o];
+                    if(!is_potential) {
+                        const double *y_mean   = std_on ? (d_aux + std_off) : nullptr;
+                        const double *y_std    = std_on ? (d_aux + std_off + D_out) : nullptr;
+                        const double *y_active = std_on ? (d_aux + std_off + 2ULL * D_out) : nullptr;
+                        for(uint64_t o = 0; o < D_out; o++) {
+                            const double raw_p = cur[o];
+                            if(!(raw_p == raw_p) || ::fabs(raw_p) > 1.0e100) {fin = false; break;}
+                            nxt[o] = std_on
+                                   ? ((y_active[o] > 0.5) ? (y_mean[o] + y_std[o] * raw_p) : y_mean[o])
+                                   : raw_p;
+                            if(!(nxt[o] == nxt[o]) || ::fabs(nxt[o]) > 1.0e100) {fin = false; break;}
+                        }
+                    } else {
+                        const double phi_mu   = std_on ? d_aux[std_off + 0ULL] : 0.0;
+                        const double g_rms    = std_on ? d_aux[std_off + 2ULL] : 1.0;
+                        const bool   g_active = (!std_on) || (d_aux[std_off + 3ULL] > 0.5);
+                        uint64_t out_k = 0ULL;
+                        if(n_v_tgt > 0ULL && out_k < D_out) {
+                            const double vp = std_on ? (g_active ? (phi_mu + g_rms * cur[0]) : phi_mu) : cur[0];
+                            if(!(vp == vp) || ::fabs(vp) > 1.0e100) {fin = false;}
+                            nxt[out_k++] = vp;
+                        }
+                        for(uint64_t dr = 0; fin && dr < n_g_tgt && out_k < D_out; dr++) {
+                            const double dp = cur[(1ULL + dr) * mw];
+                            const double ap = std_on ? (g_active ? (-g_rms * dp) : 0.0) : (-dp);
+                            if(!(ap == ap) || ::fabs(ap) > 1.0e100) {fin = false; break;}
+                            nxt[out_k++] = ap;
+                        }
+                    }
+                    double e2 = 0.0, t2 = 0.0;
+                    if(fin) {
+                        for(uint64_t o = 0; o < D_out; o++) {
+                            const double d = nxt[o] - tgt[o];
+                            e2 += d * d;
+                            t2 += tgt[o] * tgt[o];
+                        }
                     }
                     if(!fin) {
                         Kokkos::atomic_exchange(&d_rcpt->nonfinite, 1u);
@@ -2413,7 +3080,7 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                             Kokkos::atomic_fetch_add(&d_st_cnt[st], 1ULL);
                             for(uint64_t o = 0; o < D_out; o++) {
                                 const OutputGateSpec g = d_out_gates[o];
-                                double yp_p = cur[o] * g.scale;
+                                double yp_p = nxt[o] * g.scale;
                                 double yt_p = tgt[o] * g.scale;
                                 if(g.asinh_s > 0.0) {
                                     const double zp = (yp_p > 8.0) ? 8.0 : ((yp_p < -8.0) ? -8.0 : yp_p);
@@ -3297,8 +3964,10 @@ int register_schema_operator(const SchemaOpSpec &spec, MPI_Comm comm)
     if(op.deferred) {
         g_stats.arena_deferred++;
         /* Still build min shape for metadata consistency, mark deferred */
-        (void)build_shape_at_level(spec, ShapeLadderLevel::MinWidth, op.agreed_shape, op.agreed_n_global_target);
-    } else if(!build_shape_at_level(spec, op.ladder_level, op.agreed_shape, op.agreed_n_global_target)) {
+        (void)build_shape_at_level(spec, ShapeLadderLevel::MinWidth, op.agreed_shape,
+                                   op.agreed_n_global_target, &op.std_aux_offset);
+    } else if(!build_shape_at_level(spec, op.ladder_level, op.agreed_shape,
+                                    op.agreed_n_global_target, &op.std_aux_offset)) {
         return -1;
     }
 
@@ -3506,6 +4175,33 @@ bool init_runtime_collective(MPI_Comm world_comm, int legacy_n_ops,
         g_v3_manifest_verified = false;
     }
     g_transport_init = (all_ok == 1);
+    if(g_transport_init && g_my_rank == 0) {
+        for(size_t oi = 0; oi < g_ops.size(); oi++) {
+            const auto &op = g_ops[oi];
+            const auto sv = op.agreed_shape.view();
+            char lstr[32]{};
+            for(uint64_t l = 0; l < sv.layers.count && l + 1 < sizeof(lstr); l++) {
+                const auto lk = sv.layers.data[l].spec.kind;
+                lstr[l] = (lk == ml_schema::LayerKind::Affine)   ? 'A' :
+                          (lk == ml_schema::LayerKind::Fourier)  ? 'F' :
+                          (lk == ml_schema::LayerKind::Residual) ? 'R' : 'D';
+            }
+            const auto m_dev = compute_slot_peak_memory(sv, op.spec, op.agreed_n_global_target, true, false);
+            printf("ML_ENGINE_SCHEMA op_init: op=%zu name=%s ladder=%d deferred=%d n_target=%llu "
+                   "d_in=%llu d_out=%llu head=%u params=%llu lanes=%llu std_out=%d layers=%s dev_peak_MB=%.2f\n",
+                   oi, op.spec.name, static_cast<int>(op.ladder_level), op.deferred ? 1 : 0,
+                   static_cast<unsigned long long>(op.agreed_n_global_target),
+                   static_cast<unsigned long long>(sv.spec.input),
+                   static_cast<unsigned long long>(sv.spec.output),
+                   static_cast<unsigned>(sv.spec.head),
+                   static_cast<unsigned long long>(sv.parameters),
+                   static_cast<unsigned long long>(choose_schema_lanes(sv.parameters)),
+                   op.spec.standardize_outputs ? 1 : 0,
+                   lstr,
+                   static_cast<double>(m_dev.device_bytes) / (1024.0 * 1024.0));
+        }
+        fflush(stdout);
+    }
     return g_transport_init;
 }
 
@@ -3781,8 +4477,10 @@ void release_device_pools(void)
             sl.pending_pub_idx      = -1;
         }
         sl.dev_submit_busy = sl.dev_submit_ev_valid = false;
+        sl.dev_submit_from_fmeta = false;
         sl.pending_dev_submit_meta.clear();
-        sl.pin_dev_submit_vals = Kokkos::View<double*, PinnedSpace>();
+        sl.pin_dev_submit_vals  = Kokkos::View<double*, PinnedSpace>();
+        sl.pin_dev_submit_fmeta = Kokkos::View<ml_freeze::RowMeta*, PinnedSpace>();
         sl.stage[0].release();
         sl.stage[1].release();
         if(sl.active_backing) {
@@ -3847,6 +4545,24 @@ static void poll_dev_submit_d2h(SchemaSlotState &sl, const SchemaOpState &op)
     const uint64_t n_rows = sl.dev_submit_n_rows;
     const double *pin_ptr = sl.pin_dev_submit_vals.data();
     const bool ctx_match  = (sl.dev_submit_ctx_hash == sl.active_context_hash);
+    if(ctx_match && sl.dev_submit_from_fmeta && pin_ptr && n_rows > 0 &&
+       n_rows <= sl.pin_dev_submit_fmeta.extent(0)) {
+        const double ht_w = static_cast<double>(std::max<uint64_t>(1ULL, sl.dev_submit_n_active)) /
+                            static_cast<double>(std::max<uint64_t>(1ULL, n_rows));
+        sl.pending_dev_submit_meta.resize(static_cast<size_t>(n_rows));
+        for(uint64_t r = 0; r < n_rows; r++) {
+            const ml_freeze::RowMeta &fm = sl.pin_dev_submit_fmeta(static_cast<size_t>(r));
+            SampleRowMeta sm{};
+            sm.observation = fm.observation;
+            sm.group       = fm.group;
+            sm.route       = fm.route;
+            sm.ti_begin    = fm.ti_begin;
+            sm.dti         = fm.dti;
+            sm.weight      = ht_w;
+            sm.flags       = fm.flags & ml_freeze::Eligible;
+            sl.pending_dev_submit_meta[static_cast<size_t>(r)] = sm;
+        }
+    }
     if(ctx_match && sl.dev_submit_to_collect) {
         if(sl.collecting_train && pin_ptr && n_rows > 0 && sl.pending_dev_submit_meta.size() == n_rows) {
             (void)append_to_collecting_train(sl, op, pin_ptr, sl.pending_dev_submit_meta.data(), n_rows);
@@ -3872,10 +4588,11 @@ static void poll_dev_submit_d2h(SchemaSlotState &sl, const SchemaOpState &op)
         sl.pending_send_n_active = sl.dev_submit_n_active;
     }
     sl.pending_dev_submit_meta.clear();
-    sl.dev_submit_n_rows   = 0;
-    sl.dev_submit_n_active = 0;
-    sl.dev_submit_busy     = false;
-    sl.dev_submit_ev_valid = false;
+    sl.dev_submit_n_rows     = 0;
+    sl.dev_submit_n_active   = 0;
+    sl.dev_submit_busy       = false;
+    sl.dev_submit_ev_valid   = false;
+    sl.dev_submit_from_fmeta = false;
 }
 
 static bool enqueue_dev_submit_d2h_async(SchemaSlotState &sl, const SchemaOpState &op,
@@ -3988,6 +4705,147 @@ bool submit_samples(int op_id, int slot_id,
     sl.pending_send_vals.insert(sl.pending_send_vals.end(), values_host_or_dev, values_host_or_dev + n_rows * stride);
     sl.pending_send_meta.insert(sl.pending_send_meta.end(), m_adj.begin(), m_adj.end());
     sl.pending_send_n_active = n_active_local;
+    return true;
+}
+
+bool submit_samples_device(int op_id, int slot_id,
+                           const double *d_values,
+                           const ml_freeze::RowMeta *d_fmeta,
+                           uint64_t n_rows,
+                           uint64_t n_active_local,
+                           uint64_t topology_epoch,
+                           const void *prod_exec_space)
+{
+    (void)topology_epoch;
+    if(op_id < 0 || op_id >= static_cast<int>(g_ops.size()) || n_rows == 0 ||
+       !d_values || !d_fmeta) {return false;}
+    const SchemaOpState &op = g_ops[static_cast<size_t>(op_id)];
+    if(op.deferred || slot_id < 0 || slot_id >= op.n_slots) {return false;}
+    SchemaSlotState &sl = g_slots[static_cast<size_t>(op.slot_base + slot_id)];
+    if(sl.quarantined || !sl.active_backing) {return false;}
+    g_transport_active = true;
+
+    const uint64_t stride = op.agreed_shape.view().sample_stride;
+    const double ht_w = static_cast<double>(std::max<uint64_t>(1ULL, n_active_local)) /
+                        static_cast<double>(std::max<uint64_t>(1ULL, n_rows));
+    const ExecSpace &prod_exec = prod_exec_space ? *static_cast<const ExecSpace *>(prod_exec_space) : ExecSpace();
+
+    /* Fast zero-CPU-copy device-to-device owner path: ZERO host copies, ZERO host loops! */
+    if(sl.owner_rank == g_my_rank && !sl.collecting_train && !sl.stage[sl.fill_idx].host_pinned) {
+        StageBuffer &sb = sl.stage[sl.fill_idx];
+        if(sl.sealing || sb.fifo_count >= ML_SCHEMA_FIFO_DEPTH || sb.reserved + n_rows > sb.capacity) {
+            g_stats.stage_drops += static_cast<long long>(n_rows);
+            return false;
+        }
+        const int eidx = acquire_ring_event(sl);
+        if(eidx < 0) {
+            g_stats.stage_drops += static_cast<long long>(n_rows);
+            return false;
+        }
+        const uint64_t off         = sb.reserved;
+        const uint64_t freeze_cols = sb.freeze_cols;
+        if(stride == 0 || freeze_cols != stride) {
+            sl.ring_ev_in_use[eidx] = false;
+            return false;
+        }
+        if(sb.reserved == 0) {
+            sb.pool_rule_gen       = sl.rule_generation;
+            sb.pool_sampling_epoch = sl.sampling_epoch;
+            sb.pool_context_hash   = sl.active_context_hash;
+        } else if(sb.pool_context_hash != sl.active_context_hash) {
+            sl.ring_ev_in_use[eidx] = false;
+            g_stats.stage_drops += static_cast<long long>(n_rows);
+            return false;
+        }
+        const uint64_t n_strata  = static_cast<uint64_t>(std::max(1, op.spec.n_strata));
+        const uint64_t rule_gen  = sb.pool_rule_gen;
+        double *dst_vals         = sb.dev_vals.data() + off * freeze_cols;
+        ml_freeze::RowMeta *dst_meta = sb.dev_fmeta.data() + off;
+        try {
+            Kokkos::parallel_for("ml_schema_submit_dev_meta",
+                Kokkos::RangePolicy<ExecSpace>(prod_exec, 0, static_cast<int64_t>(n_rows)),
+                KOKKOS_LAMBDA(const int64_t r) {
+                    const uint64_t ur = static_cast<uint64_t>(r);
+                    ml_freeze::RowMeta fm = d_fmeta[ur];
+                    fm.route           = fm.route % n_strata;
+                    fm.rule_generation = rule_gen;
+                    fm.flags           = fm.flags & ml_freeze::Eligible;
+                    fm.weight          = ht_w;
+                    dst_meta[ur]       = fm;
+                });
+            Kokkos::parallel_for("ml_schema_submit_dev_vals",
+                Kokkos::RangePolicy<ExecSpace>(prod_exec, 0, static_cast<int64_t>(n_rows * stride)),
+                KOKKOS_LAMBDA(const int64_t idx) {
+                    const uint64_t r = static_cast<uint64_t>(idx) / stride;
+                    const uint64_t c = static_cast<uint64_t>(idx) % stride;
+                    dst_vals[r * freeze_cols + c] = (c + 1ULL < stride) ? d_values[r * stride + c] : ht_w;
+                });
+        } catch(...) {
+            sl.prod_stream_unconfirmed = true;
+            sl.last_prod_exec          = prod_exec;
+            sl.quarantined             = true;
+            return false;
+        }
+        sl.ring_ev_exec[eidx] = prod_exec;
+        if(sl.ring_ev[eidx].record(prod_exec) != 0) {
+            sl.ring_ev_in_use[eidx]    = false;
+            sl.prod_stream_unconfirmed = true;
+            sl.last_prod_exec          = prod_exec;
+            sl.quarantined             = true;
+            return false;
+        }
+        if(sl.holdout_mode == HoldoutMode::LineageHash) {
+            record_attrition_local(sl.gslot, 0LL, static_cast<long long>(n_rows));
+        }
+        const int tail = (sb.fifo_head + sb.fifo_count) % ML_SCHEMA_FIFO_DEPTH;
+        sb.fifo[tail] = FifoEntry{off, n_rows, sb.buffer_generation, eidx, /*source_kind=*/0, -1};
+        sb.fifo_count++;
+        sb.reserved += n_rows;
+        return true;
+    }
+
+    /* Non-owner (or collecting_train / host_pinned): async pinned D2H with ZERO foreground fence! */
+    poll_dev_submit_d2h(sl, op);
+    if(sl.quarantined || sl.dev_submit_busy) {return false;}
+    const size_t n_dbl = static_cast<size_t>(n_rows * stride);
+    if(!sl.dev_submit_ev_created ||
+       n_dbl > sl.pin_dev_submit_vals.extent(0) ||
+       static_cast<size_t>(n_rows) > sl.pin_dev_submit_fmeta.extent(0)) {
+        return false;
+    }
+    sl.dev_submit_busy       = true;
+    sl.dev_submit_ev_valid   = false;
+    sl.dev_submit_to_collect = (sl.owner_rank == g_my_rank && sl.collecting_train);
+    sl.dev_submit_from_fmeta = true;
+    sl.dev_submit_n_rows     = n_rows;
+    sl.dev_submit_n_active   = n_active_local;
+    sl.dev_submit_ctx_hash   = sl.active_context_hash;
+    sl.pending_dev_submit_meta.clear();
+    try {
+        Kokkos::deep_copy(prod_exec,
+            Kokkos::View<double*, PinnedSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                sl.pin_dev_submit_vals.data(), n_dbl),
+            Kokkos::View<const double*, ExecSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                d_values, n_dbl));
+        Kokkos::deep_copy(prod_exec,
+            Kokkos::View<ml_freeze::RowMeta*, PinnedSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                sl.pin_dev_submit_fmeta.data(), static_cast<size_t>(n_rows)),
+            Kokkos::View<const ml_freeze::RowMeta*, ExecSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                d_fmeta, static_cast<size_t>(n_rows)));
+    } catch(...) {
+        sl.prod_stream_unconfirmed = true;
+        sl.last_prod_exec          = prod_exec;
+        sl.quarantined             = true;
+        return false;
+    }
+    if(sl.dev_submit_ev.record(prod_exec) != 0) {
+        sl.prod_stream_unconfirmed = true;
+        sl.last_prod_exec          = prod_exec;
+        sl.quarantined             = true;
+        return false;
+    }
+    sl.dev_submit_ev_valid = true;
+    poll_dev_submit_d2h(sl, op);
     return true;
 }
 
@@ -4212,7 +5070,7 @@ void set_slot_output_gates(int op_id, int slot_id,
     const auto &op = g_ops[static_cast<size_t>(op_id)];
     if(op.deferred || slot_id < 0 || slot_id >= op.n_slots) {return;}
     SchemaSlotState &sl = g_slots[static_cast<size_t>(op.slot_base + slot_id)];
-    const size_t d_out = static_cast<size_t>(op.agreed_shape.view().spec.output);
+    const size_t d_out = static_cast<size_t>(target_output_count(op.agreed_shape.view()));
     const size_t n_use = gates ? std::min(d_out, n_out) : 0u;
     OutputGateSpec def{};
     def.scale    = 1.0;
@@ -5317,6 +6175,8 @@ bool acquire_lease(int op_id, int slot_id, SchemaModelLease &out_lease)
     out_lease.d_frame    = ms.frame.count      ? reinterpret_cast<const double *>(base + ms.frame.byte_offset)      : nullptr;
     out_lease.d_layers   = lay.layers.count    ? reinterpret_cast<const ml_schema::Layer *>(base + lay.layers.byte_offset) : nullptr;
     out_lease.d_header   = ms.header.count     ? reinterpret_cast<const ml_schema::ModelHeader *>(base + ms.header.byte_offset) : nullptr;
+    out_lease.standardize_outputs = op.spec.standardize_outputs;
+    out_lease.std_aux_offset      = op.std_aux_offset;
     out_lease.host_pinned_backing = sl.host_pinned_backing;
     out_lease.valid      = true;
     out_lease.lease_token = g_next_lease_token++;
@@ -5368,17 +6228,23 @@ bool eval_batch_device(const SchemaModelLease &lease,
     const uint64_t mw    = std::max<uint64_t>(lease.shape.max_width, std::max(D_in, D_out));
     const double pad     = (ood_pad_frac > 0.0) ? ood_pad_frac : 0.0;
     const ExecSpace &ex  = fg_exec_space ? *static_cast<const ExecSpace *>(fg_exec_space) : ExecSpace();
+    const bool std_on    = (lease.standardize_outputs && lease.d_aux != nullptr &&
+                            lease.std_aux_offset + 3ULL * D_out <= lease.shape.auxiliary);
+    const uint64_t std_off = lease.std_aux_offset;
 
-    /* Team-parallel GPU/CPU batch inference using per-team on-chip shared memory (<= 32 KB,
-     * covering mw <= 2048 with ZERO HBM scratch allocation, ZERO per-thread local-memory
-     * reservation, and ZERO shared global scratch across streams). For extreme widths mw > 2048,
-     * allocate a compact stream-scoped fallback scratch (n_teams * 2 * mw, never shared across streams). */
+    /* Team-parallel GPU/CPU batch inference using per-team on-chip shared memory with micro-batch
+     * b_tile in {1, 2, 4} for register weight reuse (up to 4x weight reuse for mw <= 512). */
     using TeamPol = Kokkos::TeamPolicy<ExecSpace>;
     using TeamMem = typename TeamPol::member_type;
-    const size_t scr_elems = static_cast<size_t>(2ULL * mw);
-    const size_t scr_bytes = scr_elems * sizeof(double);
-    const bool use_shmem   = (kExecIsDevice && scr_bytes <= 32768u);
-    const uint64_t n_teams = std::min<uint64_t>(n_queries, use_shmem ? 16384ULL : 2048ULL);
+    const size_t row_scr_elems = static_cast<size_t>(2ULL * mw);
+    const size_t row_scr_bytes = row_scr_elems * sizeof(double);
+    const uint64_t b_tile      = (kExecIsDevice && 4u * row_scr_bytes <= 32768u) ? 4ULL
+                               : ((kExecIsDevice && 2u * row_scr_bytes <= 32768u) ? 2ULL : 1ULL);
+    const size_t scr_elems     = static_cast<size_t>(b_tile) * row_scr_elems;
+    const size_t scr_bytes     = scr_elems * sizeof(double);
+    const bool use_shmem       = (kExecIsDevice && scr_bytes <= 32768u);
+    const uint64_t n_batches   = (n_queries + b_tile - 1ULL) / b_tile;
+    const uint64_t n_teams     = std::min<uint64_t>(n_batches, use_shmem ? 16384ULL : 2048ULL);
     Kokkos::View<double*, ExecSpace> d_fallback_scr;
     if(!use_shmem) {
         try {
@@ -5400,19 +6266,233 @@ bool eval_batch_device(const SchemaModelLease &lease,
     if(use_shmem) {epol.set_scratch_size(0, Kokkos::PerTeam(scr_bytes));}
     auto eval_kernel = KOKKOS_LAMBDA(const TeamMem &team) {
             const uint64_t lane = static_cast<uint64_t>(team.league_rank());
+            double *scr_base = nullptr;
+            if(use_shmem) {
+                Kokkos::View<double*, typename ExecSpace::scratch_memory_space,
+                             Kokkos::MemoryTraits<Kokkos::Unmanaged>> scr(team.team_scratch(0), scr_elems);
+                scr_base = scr.data();
+            } else {
+                scr_base = fb_scr + lane * 2ULL * mw;
+            }
+            const double *y_mean   = std_on ? (d_aux + std_off) : nullptr;
+            const double *y_std    = std_on ? (d_aux + std_off + D_out) : nullptr;
+            const double *y_active = std_on ? (d_aux + std_off + 2ULL * D_out) : nullptr;
+
+            for(uint64_t q0 = lane * b_tile; q0 < n_queries; q0 += n_teams * b_tile) {
+                const uint64_t nb = (q0 + b_tile <= n_queries) ? b_tile : (n_queries - q0);
+                double *cur_b[4] = {nullptr, nullptr, nullptr, nullptr};
+                double *nxt_b[4] = {nullptr, nullptr, nullptr, nullptr};
+                int     ood_b[4] = {0, 0, 0, 0};
+                for(uint64_t bi = 0; bi < nb; bi++) {
+                    cur_b[bi] = scr_base + bi * row_scr_elems;
+                    nxt_b[bi] = cur_b[bi] + mw;
+                }
+
+                int any_ok = 0;
+                for(uint64_t bi = 0; bi < nb; bi++) {
+                    const double *xin = d_inputs + (q0 + bi) * D_in;
+                    int ood_cnt = 0;
+                    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, D_in),
+                        [&](const uint64_t d, int &loc_ood) {
+                            const double v = xin[d];
+                            bool d_ok = (v == v) && (fabs(v) <= 1.0e100);
+                            if(d_ok && d_lo && d_hi) {
+                                const double lo = d_lo[d], hi = d_hi[d];
+                                const double span = hi - lo;
+                                /* Scale-free relative OOD margin for constant/near-constant input columns:
+                                 * 1e-4 * |scale_ref| (floored at 1e-9 only for identically-zero columns)
+                                 * avoids FP ULP false-trips on nonzero constants while catching OOD shifts. */
+                                const double scale_ref = (fabs(lo) > fabs(hi)) ? fabs(lo) : fabs(hi);
+                                const double rel_tol   = 1.0e-4 * scale_ref;
+                                const double zero_m    = (rel_tol > 1.0e-9) ? rel_tol : 1.0e-9;
+                                const double span_thr  = 1.0e-12 * ((scale_ref > 1.0) ? scale_ref : 1.0);
+                                const double pad_m     = pad * span;
+                                const double margin    = (span > span_thr && pad_m > zero_m) ? pad_m : zero_m;
+                                if(v < lo - margin || v > hi + margin) {d_ok = false;}
+                            }
+                            if(!d_ok) {loc_ood++;}
+                            cur_b[bi][d] = d_ok ? v : 0.0;
+                        }, ood_cnt);
+                    ood_b[bi] = ood_cnt;
+                    if(ood_cnt == 0) {any_ok = 1;}
+                }
+                if(!any_ok) {
+                    for(uint64_t bi = 0; bi < nb; bi++) {
+                        double *yout = d_outputs + (q0 + bi) * D_out;
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, D_out),
+                            [&](const uint64_t o) { yout[o] = 0.0; });
+                        Kokkos::single(Kokkos::PerTeam(team), [&]() { d_ood_ok[q0 + bi] = 0u; });
+                    }
+                    team.team_barrier();
+                    continue;
+                }
+                team.team_barrier();
+
+                double **cur = cur_b;
+                double **nxt = nxt_b;
+                for(uint64_t l = 0; l < nl; l++) {
+                    const ml_schema::Layer L = d_lay[l];
+                    if(L.spec.kind == ml_schema::LayerKind::Affine && d_aux) {
+                        const double *mean = d_aux + L.aux_offset;
+                        const double *inv  = mean + L.spec.input;
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.input),
+                            [&](const uint64_t i) {
+                                const double mu = mean[i], iv = inv[i];
+                                for(uint64_t bi = 0; bi < nb; bi++) {
+                                    nxt[bi][i] = ml_schema::math::affine_d012(cur[bi][i], mu, iv).value;
+                                }
+                            });
+                    } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
+                            [&](const uint64_t o) {
+                                const auto ff = ml_schema::math::fourier_feature(o, L.spec.input);
+                                for(uint64_t bi = 0; bi < nb; bi++) {
+                                    const double xv = cur[bi][ff.input];
+                                    nxt[bi][o] = ff.identity ? xv
+                                                             : ml_schema::math::fourier_d012(xv, ff.frequency, ff.cosine).value;
+                                }
+                            });
+                    } else {
+                        const double *W = d_par + L.parameter_offset;
+                        const double *b = W + L.spec.output * L.spec.input;
+                        const uint64_t l_in = L.spec.input;
+                        const bool is_res = (L.spec.kind == ml_schema::LayerKind::Residual);
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
+                            [&](const uint64_t o) {
+                                const double *wrow = W + o * l_in;
+                                const double bo = b[o];
+                                double z0 = bo, z1 = bo, z2 = bo, z3 = bo;
+                                for(uint64_t k = 0; k < l_in; k++) {
+                                    const double wv = wrow[k];
+                                    z0 += wv * cur[0][k];
+                                    if(nb > 1ULL) {z1 += wv * cur[1][k];}
+                                    if(nb > 2ULL) {z2 += wv * cur[2][k];}
+                                    if(nb > 3ULL) {z3 += wv * cur[3][k];}
+                                }
+                                const double zv[4] = {z0, z1, z2, z3};
+                                for(uint64_t bi = 0; bi < nb; bi++) {
+                                    const auto act = ml_schema::math::activation_d012(L.spec.activation, zv[bi]);
+                                    nxt[bi][o] = is_res
+                                               ? ml_schema::math::dense_finalize(act, cur[bi][o])
+                                               : ml_schema::math::dense_finalize(act);
+                                }
+                            });
+                    }
+                    team.team_barrier();
+                    double **tmp = cur; cur = nxt; nxt = tmp;
+                }
+
+                for(uint64_t bi = 0; bi < nb; bi++) {
+                    double *yout = d_outputs + (q0 + bi) * D_out;
+                    if(ood_b[bi] > 0) {
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, D_out),
+                            [&](const uint64_t o) { yout[o] = 0.0; });
+                        Kokkos::single(Kokkos::PerTeam(team), [&]() { d_ood_ok[q0 + bi] = 0u; });
+                        continue;
+                    }
+                    int bad_out = 0;
+                    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, D_out),
+                        [&](const uint64_t o, int &loc_bad) {
+                            const double raw = cur[bi][o];
+                            const double phys = std_on
+                                              ? ((y_active[o] > 0.5) ? (y_mean[o] + y_std[o] * raw) : y_mean[o])
+                                              : raw;
+                            if(!(phys == phys) || fabs(phys) > 1.0e100) {loc_bad++;}
+                        }, bad_out);
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, D_out),
+                        [&](const uint64_t o) {
+                            if(bad_out != 0) {
+                                yout[o] = 0.0;
+                            } else if(std_on) {
+                                yout[o] = (y_active[o] > 0.5) ? (y_mean[o] + y_std[o] * cur[bi][o]) : y_mean[o];
+                            } else {
+                                yout[o] = cur[bi][o];
+                            }
+                        });
+                    Kokkos::single(Kokkos::PerTeam(team), [&]() { d_ood_ok[q0 + bi] = (bad_out == 0) ? 1u : 0u; });
+                }
+                team.team_barrier();
+            }
+        };
+    if(kExecIsDevice) {
+        const int vmax = std::max(1, epol.team_size_max(eval_kernel, Kokkos::ParallelForTag()));
+        const int want = (mw <= 64ULL) ? 64 : 128;
+        epol = TeamPol(ex, static_cast<int>(n_teams), std::min(want, vmax));
+        if(use_shmem) {epol.set_scratch_size(0, Kokkos::PerTeam(scr_bytes));}
+    }
+    Kokkos::parallel_for("ml_schema_eval_batch", epol, eval_kernel);
+    if(!use_shmem && kExecIsDevice) {ex.fence("ml_schema_eval_fb_scr");}
+    return true;
+}
+
+bool eval_potential_batch_device(const SchemaModelLease &lease,
+                                 const double *d_inputs,
+                                 double *d_phi,
+                                 double *d_neg_grad,
+                                 uint8_t *d_ood_ok,
+                                 uint64_t n_queries,
+                                 double ood_pad_frac,
+                                 const void *fg_exec_space)
+{
+    if(!lease.valid || !d_inputs || !d_neg_grad || !d_ood_ok || n_queries == 0) {return false;}
+    if(lease.shape.spec.head != ml_schema::Head::Potential ||
+       lease.shape.spec.derivative_inputs == 0ULL) {
+        return false;
+    }
+    const uint64_t D_in    = lease.shape.spec.input;
+    const uint64_t d_deriv = lease.shape.spec.derivative_inputs;
+    const uint64_t n_ch    = 1ULL + d_deriv;
+    const uint64_t nl      = lease.shape.layers.count;
+    const uint64_t mw      = std::max<uint64_t>(lease.shape.max_width, D_in);
+    const double pad       = (ood_pad_frac > 0.0) ? ood_pad_frac : 0.0;
+    const ExecSpace &ex    = fg_exec_space ? *static_cast<const ExecSpace *>(fg_exec_space) : ExecSpace();
+    const bool std_on      = (lease.standardize_outputs && lease.d_aux != nullptr &&
+                              lease.std_aux_offset + 4ULL <= lease.shape.auxiliary);
+    const uint64_t std_off = lease.std_aux_offset;
+
+    using TeamPol = Kokkos::TeamPolicy<ExecSpace>;
+    using TeamMem = typename TeamPol::member_type;
+    const size_t scr_elems = static_cast<size_t>(2ULL * n_ch * mw);
+    const size_t scr_bytes = scr_elems * sizeof(double);
+    const bool use_shmem   = (kExecIsDevice && scr_bytes <= 32768u);
+    const uint64_t n_teams = std::min<uint64_t>(n_queries, use_shmem ? 16384ULL : 2048ULL);
+    Kokkos::View<double*, ExecSpace> d_fallback_scr;
+    if(!use_shmem) {
+        try {
+            d_fallback_scr = Kokkos::View<double*, ExecSpace>(
+                Kokkos::view_alloc(ex, Kokkos::WithoutInitializing, "ml_schema_pot_eval_fb"),
+                static_cast<size_t>(n_teams * 2ULL * n_ch * mw));
+        } catch(...) {
+            return false;
+        }
+    }
+    double *fb_scr = use_shmem ? nullptr : d_fallback_scr.data();
+    const double *d_par   = lease.d_params;
+    const double *d_aux   = lease.d_aux;
+    const double *d_lo    = lease.d_lower;
+    const double *d_hi    = lease.d_upper;
+    const ml_schema::Layer *d_lay = lease.d_layers;
+
+    TeamPol epol(ex, static_cast<int>(n_teams), Kokkos::AUTO());
+    if(use_shmem) {epol.set_scratch_size(0, Kokkos::PerTeam(scr_bytes));}
+    auto pot_eval_kernel = KOKKOS_LAMBDA(const TeamMem &team) {
+            const uint64_t lane = static_cast<uint64_t>(team.league_rank());
             double *buf_a = nullptr;
             if(use_shmem) {
                 Kokkos::View<double*, typename ExecSpace::scratch_memory_space,
                              Kokkos::MemoryTraits<Kokkos::Unmanaged>> scr(team.team_scratch(0), scr_elems);
                 buf_a = scr.data();
             } else {
-                buf_a = fb_scr + lane * 2ULL * mw;
+                buf_a = fb_scr + lane * 2ULL * n_ch * mw;
             }
-            double *buf_b = buf_a + mw;
+            double *buf_b = buf_a + n_ch * mw;
+            const double phi_mu   = std_on ? d_aux[std_off + 0ULL] : 0.0;
+            const double g_rms    = std_on ? d_aux[std_off + 2ULL] : 1.0;
+            const bool   g_active = (!std_on) || (d_aux[std_off + 3ULL] > 0.5);
 
             for(uint64_t q = lane; q < n_queries; q += n_teams) {
                 const double *xin = d_inputs + q * D_in;
-                double *yout      = d_outputs + q * D_out;
+                double *aout      = d_neg_grad + q * d_deriv;
 
                 int ood_cnt = 0;
                 Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, D_in),
@@ -5421,17 +6501,27 @@ bool eval_batch_device(const SchemaModelLease &lease,
                         bool d_ok = (v == v) && (fabs(v) <= 1.0e100);
                         if(d_ok && d_lo && d_hi) {
                             const double lo = d_lo[d], hi = d_hi[d];
-                            const double span = (hi > lo) ? (hi - lo) : 1.0;
-                            const double margin = pad * (span > 1.0e-12 ? span : 1.0);
+                            const double span = hi - lo;
+                            const double scale_ref = (fabs(lo) > fabs(hi)) ? fabs(lo) : fabs(hi);
+                            const double rel_tol   = 1.0e-4 * scale_ref;
+                            const double zero_m    = (rel_tol > 1.0e-9) ? rel_tol : 1.0e-9;
+                            const double span_thr  = 1.0e-12 * ((scale_ref > 1.0) ? scale_ref : 1.0);
+                            const double pad_m     = pad * span;
+                            const double margin    = (span > span_thr && pad_m > zero_m) ? pad_m : zero_m;
                             if(v < lo - margin || v > hi + margin) {d_ok = false;}
                         }
                         if(!d_ok) {loc_ood++;}
                         buf_a[d] = d_ok ? v : 0.0;
+                        for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                            buf_a[(1ULL + dr) * mw + d] = (d == dr) ? 1.0 : 0.0;
+                        }
                     }, ood_cnt);
                 if(ood_cnt > 0) {
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, D_out),
-                        [&](const uint64_t o) { yout[o] = 0.0; });
-                    Kokkos::single(Kokkos::PerTeam(team), [&]() { d_ood_ok[q] = 0u; });
+                    Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                        if(d_phi) {d_phi[q] = 0.0;}
+                        for(uint64_t dr = 0; dr < d_deriv; dr++) {aout[dr] = 0.0;}
+                        d_ood_ok[q] = 0u;
+                    });
                     team.team_barrier();
                     continue;
                 }
@@ -5447,52 +6537,89 @@ bool eval_batch_device(const SchemaModelLease &lease,
                         const double *inv  = mean + L.spec.input;
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.input),
                             [&](const uint64_t i) {
-                                nxt[i] = ml_schema::math::affine_d012(cur[i], mean[i], inv[i]).value;
+                                const double mu = mean[i], iv = inv[i];
+                                nxt[i] = ml_schema::math::affine_d012(cur[i], mu, iv).value;
+                                for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                    nxt[(1ULL + dr) * mw + i] = iv * cur[(1ULL + dr) * mw + i];
+                                }
                             });
                     } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                             [&](const uint64_t o) {
                                 const auto ff = ml_schema::math::fourier_feature(o, L.spec.input);
-                                nxt[o] = ff.identity ? cur[ff.input]
-                                                     : ml_schema::math::fourier_d012(cur[ff.input], ff.frequency, ff.cosine).value;
+                                if(ff.identity) {
+                                    nxt[o] = cur[ff.input];
+                                    for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                        nxt[(1ULL + dr) * mw + o] = cur[(1ULL + dr) * mw + ff.input];
+                                    }
+                                } else {
+                                    const auto fd = ml_schema::math::fourier_d012(cur[ff.input], ff.frequency, ff.cosine);
+                                    nxt[o] = fd.value;
+                                    for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                        nxt[(1ULL + dr) * mw + o] = fd.first * cur[(1ULL + dr) * mw + ff.input];
+                                    }
+                                }
                             });
                     } else {
                         const double *W = d_par + L.parameter_offset;
                         const double *b = W + L.spec.output * L.spec.input;
+                        const uint64_t l_in = L.spec.input;
+                        const bool is_res = (L.spec.kind == ml_schema::LayerKind::Residual);
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                             [&](const uint64_t o) {
                                 double z = b[o];
-                                ml_schema::math::dense_forward_partial(W + o * L.spec.input, cur, in_tile, z);
+                                ml_schema::math::dense_forward_partial(W + o * l_in, cur, in_tile, z);
                                 const auto act = ml_schema::math::activation_d012(L.spec.activation, z);
-                                nxt[o] = (L.spec.kind == ml_schema::LayerKind::Residual)
+                                nxt[o] = is_res
                                        ? ml_schema::math::dense_finalize(act, cur[o])
                                        : ml_schema::math::dense_finalize(act);
+                                const double *wrow = W + o * l_in;
+                                for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                    double dz = 0.0;
+                                    for(uint64_t k = 0; k < l_in; k++) {dz += wrow[k] * cur[(1ULL + dr) * mw + k];}
+                                    nxt[(1ULL + dr) * mw + o] = is_res
+                                                              ? (cur[(1ULL + dr) * mw + o] + act.first * dz)
+                                                              : (act.first * dz);
+                                }
                             });
                     }
                     team.team_barrier();
                     double *tmp = cur; cur = nxt; nxt = tmp;
                 }
 
-                int bad_out = 0;
-                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, D_out),
-                    [&](const uint64_t o, int &loc_bad) {
-                        const double v = cur[o];
-                        if(!(v == v) || fabs(v) > 1.0e100) {loc_bad++;}
-                    }, bad_out);
-                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, D_out),
-                    [&](const uint64_t o) { yout[o] = (bad_out == 0) ? cur[o] : 0.0; });
-                Kokkos::single(Kokkos::PerTeam(team), [&]() { d_ood_ok[q] = (bad_out == 0) ? 1u : 0u; });
+                Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                    bool ok = true;
+                    const double phi_p = std_on ? (g_active ? (phi_mu + g_rms * cur[0]) : phi_mu) : cur[0];
+                    if(!(phi_p == phi_p) || fabs(phi_p) > 1.0e100) {ok = false;}
+                    for(uint64_t dr = 0; ok && dr < d_deriv; dr++) {
+                        const double dp = cur[(1ULL + dr) * mw];
+                        const double ap = std_on ? (g_active ? (-g_rms * dp) : 0.0) : (-dp);
+                        if(!(ap == ap) || fabs(ap) > 1.0e100) {ok = false; break;}
+                    }
+                    if(ok) {
+                        if(d_phi) {d_phi[q] = phi_p;}
+                        for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                            const double dp = cur[(1ULL + dr) * mw];
+                            aout[dr] = std_on ? (g_active ? (-g_rms * dp) : 0.0) : (-dp);
+                        }
+                        d_ood_ok[q] = 1u;
+                    } else {
+                        if(d_phi) {d_phi[q] = 0.0;}
+                        for(uint64_t dr = 0; dr < d_deriv; dr++) {aout[dr] = 0.0;}
+                        d_ood_ok[q] = 0u;
+                    }
+                });
                 team.team_barrier();
             }
         };
     if(kExecIsDevice) {
-        const int vmax = std::max(1, epol.team_size_max(eval_kernel, Kokkos::ParallelForTag()));
+        const int vmax = std::max(1, epol.team_size_max(pot_eval_kernel, Kokkos::ParallelForTag()));
         const int want = (mw <= 64ULL) ? 64 : 128;
         epol = TeamPol(ex, static_cast<int>(n_teams), std::min(want, vmax));
         if(use_shmem) {epol.set_scratch_size(0, Kokkos::PerTeam(scr_bytes));}
     }
-    Kokkos::parallel_for("ml_schema_eval_batch", epol, eval_kernel);
-    if(!use_shmem && kExecIsDevice) {ex.fence("ml_schema_eval_fb_scr");}
+    Kokkos::parallel_for("ml_schema_pot_eval_batch", epol, pot_eval_kernel);
+    if(!use_shmem && kExecIsDevice) {ex.fence("ml_schema_pot_eval_fb");}
     return true;
 }
 
@@ -6236,6 +7363,297 @@ bool self_test_phase41_all(MPI_Comm comm)
         }
     }
     if(!all_ok(ok, "test3_tb_pub_lease")) {return false;}
+
+    /* Test 4: MinWidth Residual preservation and layer-kind shape_hash coverage */
+    {
+        SchemaOpSpec ms{};
+        std::snprintf(ms.name, sizeof(ms.name), "t21_minw_res");
+        ms.shape_spec.input         = 12;
+        ms.shape_spec.output        = 6;
+        ms.shape_spec.value_targets = 6;
+        ms.shape_spec.schema        = 42;
+        ms.shape_spec.units         = 1;
+        ms.shape_spec.context       = 1;
+        ms.standardize_outputs      = true;
+        ms.layers = {
+            {ml_schema::LayerKind::Affine,   ml_schema::Activation::Linear, 12,  12,  0},
+            {ml_schema::LayerKind::Dense,    ml_schema::Activation::Silu,   12,  128, 0},
+            {ml_schema::LayerKind::Residual, ml_schema::Activation::Silu,   128, 128, 0},
+            {ml_schema::LayerKind::Residual, ml_schema::Activation::Silu,   128, 128, 0},
+            {ml_schema::LayerKind::Dense,    ml_schema::Activation::Linear, 128, 6,   0}
+        };
+        ml_schema::Shape mw_sh{};
+        uint64_t mw_nt = 0, mw_std_off = 0;
+        if(!build_shape_at_level(ms, ShapeLadderLevel::MinWidth, mw_sh, mw_nt, &mw_std_off)) {ok = 0;}
+        else {
+            const auto sv = mw_sh.view();
+            if(sv.layers.count != 5 ||
+               sv.layers.data[0].spec.kind != ml_schema::LayerKind::Affine ||
+               sv.layers.data[2].spec.kind != ml_schema::LayerKind::Residual ||
+               sv.layers.data[3].spec.kind != ml_schema::LayerKind::Residual ||
+               sv.layers.data[2].spec.input != 12 || sv.layers.data[2].spec.output != 12 ||
+               mw_std_off != 24ULL || sv.auxiliary != 24ULL + 18ULL) {
+                ok = 0;
+            } else {
+                /* Verify realized layer kind (Residual vs Dense) is hashed into shape_hash */
+                SchemaOpSpec ms_dense = ms;
+                ms_dense.layers[2].kind = ml_schema::LayerKind::Dense;
+                ml_schema::Shape d_sh{};
+                uint64_t d_nt = 0, d_off = 0;
+                if(!build_shape_at_level(ms_dense, ShapeLadderLevel::MinWidth, d_sh, d_nt, &d_off) ||
+                   d_sh.view().hash == sv.hash) {
+                    ok = 0;
+                }
+            }
+        }
+    }
+    if(!all_ok(ok, "test4_minw_residual")) {return false;}
+
+    /* Test 5: Per-output standardization + active-column mask (10^6x multi-scale + 6 zero-padded cols)
+     * + leading Affine input standardization + submit_samples_device + tight constant-input OOD */
+    finalize_transport_collective(comm, false);
+    reset_all_for_test();
+    {
+        SchemaOpSpec ss{};
+        std::snprintf(ss.name, sizeof(ss.name), "t21_std_mask_dev");
+        ss.shape_spec.input         = 8;
+        ss.shape_spec.output        = 8;
+        ss.shape_spec.value_targets = 8;
+        ss.shape_spec.schema        = 43;
+        ss.shape_spec.units         = 1;
+        ss.shape_spec.context       = 1;
+        ss.standardize_outputs      = true;
+        ss.layers = {
+            {ml_schema::LayerKind::Affine,   ml_schema::Activation::Linear, 8,  8,  0},
+            {ml_schema::LayerKind::Dense,    ml_schema::Activation::Silu,   8,  64, 0},
+            {ml_schema::LayerKind::Residual, ml_schema::Activation::Silu,   64, 64, 0},
+            {ml_schema::LayerKind::Dense,    ml_schema::Activation::Linear, 64, 8,  0}
+        };
+        ss.n_global_target = 256;
+        ss.n_slots         = 1;
+        ss.n_strata        = 4;
+        ss.learning_rate   = 0.008;
+        ss.huber_delta     = 2.0;
+        ss.gate_tol_med    = 1.0;
+        ss.gate_tol_p95    = 0.0; /* per-component physical-unit gates */
+        ss.gate_tol_max    = 0.0;
+        const int sop = register_schema_operator(ss, comm);
+        if(sop < 0 || !init_runtime_collective(comm, 0, 0.0, 1.0e-3, 10ULL, 0)) {ok = 0;}
+        if(ok) {
+            OutputGateSpec og[8];
+            og[0].tol_rms = 4.0;    og[0].tol_bias = 2.0;    og[0].tol_max = 15.0;
+            og[1].tol_rms = 1.5e-5; og[1].tol_bias = 8.0e-6; og[1].tol_max = 6.0e-5;
+            for(int c = 2; c < 8; c++) {
+                og[c].tol_rms = 1.0e-12; og[c].tol_bias = 1.0e-12; og[c].tol_max = 1.0e-12;
+            }
+            set_slot_output_gates(sop, 0, og, 8);
+            const uint64_t stride = g_ops[0].agreed_shape.view().sample_stride; /* 8 + 8 + 1 = 17 */
+            const uint64_t nr = 160;
+            Kokkos::View<double*, ExecSpace> d_vals("t5_vals", static_cast<size_t>(nr * stride));
+            Kokkos::View<ml_freeze::RowMeta*, ExecSpace> d_fm("t5_fm", static_cast<size_t>(nr));
+            auto h_vals = Kokkos::create_mirror_view(d_vals);
+            auto h_fm   = Kokkos::create_mirror_view(d_fm);
+            for(uint64_t r = 0; r < nr; r++) {
+                const double t = static_cast<double>(r + static_cast<uint64_t>(rank) * nr) * 0.037;
+                const double x0 = std::sin(t);
+                const double x1 = std::cos(1.3 * t);
+                const double x2 = std::sin(0.7 * t + 0.5);
+                double *row = h_vals.data() + r * stride;
+                row[0] = 100.0 + 50.0 * x0; /* large offset/scale to test Affine input standardization */
+                row[1] = x1;
+                row[2] = x2;
+                row[3] = x0 * x1;
+                row[4] = x1 * x2;
+                row[5] = x0 - x2;
+                row[6] = 0.5 * (x0 + x1);
+                row[7] = 0.0; /* constant-in-training input column! */
+                row[8] = 100.0 * x0 + 5.0;        /* scale ~100 */
+                row[9] = 1.0e-4 * (x1 - x2);      /* scale ~1e-4 (10^6x smaller!) */
+                for(int c = 2; c < 8; c++) {row[8 + c] = 0.0;} /* 6 zero-padded dummy outputs */
+                row[16] = 1.0;
+                ml_freeze::RowMeta fm{};
+                fm.observation = {1ULL, static_cast<uint64_t>(rank), r + 1ULL};
+                fm.group       = {1ULL, 1ULL, static_cast<uint64_t>(rank), r + 1ULL};
+                fm.route       = r % 4ULL;
+                fm.flags       = ml_freeze::Eligible;
+                fm.weight      = 1.0;
+                h_fm(r)        = fm;
+            }
+            Kokkos::deep_copy(d_vals, h_vals);
+            Kokkos::deep_copy(d_fm, h_fm);
+            if(!submit_samples_device(sop, 0, d_vals.data(), d_fm.data(), nr, nr, 1ULL)) {ok = 0;}
+            ExecSpace().fence("t5_sub");
+            for(int it = 0; it < 12; it++) {progress_transport_and_staging();}
+            if(rank == 0) {
+                if(!trigger_freeze_attempt(sop, 0, 160, 1ULL, false)) {ok = 0;}
+                for(int it = 0; it < 400 && g_slots[0].dag_active; it++) {
+                    bool qe = false; int qg = -1, qs = -1;
+                    (void)dispatch_one_quantum(0, 8, true, nullptr, nullptr, nullptr, qe, qg, qs);
+                }
+                if(!g_slots[0].has_staged_cand) {ok = 0;}
+            }
+            int npub = 0;
+            for(int pt = 0; pt < 64 && npub == 0; pt++) {
+                npub += collective_publish_schema_slots(comm, 1ULL, true);
+            }
+            if(npub != 1) {ok = 0;}
+            SchemaModelLease ls{};
+            if(!acquire_lease(sop, 0, ls)) {ok = 0;}
+            else {
+                Kokkos::View<double*, ExecSpace> q_in("t5_qin", 2 * 8);
+                Kokkos::View<double*, ExecSpace> q_out("t5_qout", 2 * 8);
+                Kokkos::View<uint8_t*, ExecSpace> q_ood("t5_qood", 2);
+                auto h_qin = Kokkos::create_mirror_view(q_in);
+                const double x0 = 0.4, x1 = -0.3, x2 = 0.2;
+                /* Query 0: valid in-domain query (col 7 == 0.0) */
+                h_qin(0) = 100.0 + 50.0 * x0; h_qin(1) = x1; h_qin(2) = x2;
+                h_qin(3) = x0 * x1; h_qin(4) = x1 * x2; h_qin(5) = x0 - x2; h_qin(6) = 0.5 * (x0 + x1); h_qin(7) = 0.0;
+                /* Query 1: identical EXCEPT constant-in-training col 7 perturbed to 1e-3 -> MUST raise OOD! */
+                for(int d = 0; d < 7; d++) {h_qin(8 + d) = h_qin(d);}
+                h_qin(8 + 7) = 1.0e-3;
+                Kokkos::deep_copy(q_in, h_qin);
+                if(!eval_batch_device(ls, q_in.data(), q_out.data(), q_ood.data(), 2, 0.15)) {ok = 0;}
+                ExecSpace().fence("t5_eval");
+                auto h_qout = Kokkos::create_mirror_view_and_copy(HostSpace(), q_out);
+                auto h_qood = Kokkos::create_mirror_view_and_copy(HostSpace(), q_ood);
+                const double y0_true = 100.0 * x0 + 5.0;
+                const double y1_true = 1.0e-4 * (x1 - x2);
+                if(h_qood(0) != 1u || h_qood(1) != 0u) {ok = 0;}
+                if(std::fabs(h_qout(0) - y0_true) > 5.0) {ok = 0;}
+                if(std::fabs(h_qout(1) - y1_true) > 2.0e-5) {ok = 0;}
+                for(int c = 2; c < 8; c++) {
+                    if(h_qout(c) != 0.0) {ok = 0;}
+                }
+                (void)release_lease(ls);
+            }
+        }
+    }
+    if(!all_ok(ok, "test5_std_mask_ood")) {return false;}
+
+    /* Test 6: Head::Potential (3D spatial Fourier + Residual + SiLU) reverse-over-forward training
+     * + Plummer force convergence + curl-free (-grad_FD Phi == a_pred) verification */
+    finalize_transport_collective(comm, false);
+    reset_all_for_test();
+    {
+        SchemaOpSpec ps{};
+        std::snprintf(ps.name, sizeof(ps.name), "t21_pot_plummer");
+        ps.shape_spec.input             = 3;
+        ps.shape_spec.output            = 1;
+        ps.shape_spec.value_targets     = 0;
+        ps.shape_spec.gradient_targets  = 3;
+        ps.shape_spec.head              = ml_schema::Head::Potential;
+        ps.shape_spec.derivative_order  = 1;
+        ps.shape_spec.derivative_inputs = 3;
+        ps.shape_spec.schema            = 44;
+        ps.shape_spec.units             = 1;
+        ps.shape_spec.context           = 1;
+        ps.standardize_outputs          = true;
+        ps.layers = {
+            {ml_schema::LayerKind::Fourier,  ml_schema::Activation::Linear, 3,  21, 3}, /* 3*(1+2*3) = 21 */
+            {ml_schema::LayerKind::Dense,    ml_schema::Activation::Silu,   21, 32, 0},
+            {ml_schema::LayerKind::Residual, ml_schema::Activation::Silu,   32, 32, 0},
+            {ml_schema::LayerKind::Dense,    ml_schema::Activation::Linear, 32, 1,  0}
+        };
+        ps.n_global_target = 256;
+        ps.n_slots         = 1;
+        ps.n_strata        = 4;
+        ps.learning_rate   = 0.008;
+        ps.huber_delta     = 2.0;
+        ps.gate_tol_med    = 1.0;
+        ps.gate_tol_p95    = 2.5;
+        ps.gate_tol_max    = 6.0;
+        const int pop = register_schema_operator(ps, comm);
+        if(pop < 0 || !init_runtime_collective(comm, 0, 0.0, 1.0e-3, 10ULL, 0)) {ok = 0;}
+        if(ok) {
+            const uint64_t stride = g_ops[0].agreed_shape.view().sample_stride; /* 3 + 0 + 3 + 1 = 7 */
+            const uint64_t nr = 160;
+            Kokkos::View<double*, ExecSpace> d_vals("t6_vals", static_cast<size_t>(nr * stride));
+            Kokkos::View<ml_freeze::RowMeta*, ExecSpace> d_fm("t6_fm", static_cast<size_t>(nr));
+            auto h_vals = Kokkos::create_mirror_view(d_vals);
+            auto h_fm   = Kokkos::create_mirror_view(d_fm);
+            const double a_soft = 0.6;
+            for(uint64_t r = 0; r < nr; r++) {
+                const uint64_t gid = r + static_cast<uint64_t>(rank) * nr + 1ULL;
+                const double th = 2.3999632297 * static_cast<double>(gid);
+                const double u  = -0.9 + 1.8 * static_cast<double>(gid % 97ULL) / 96.0;
+                const double rad = 0.15 + 0.65 * static_cast<double>((gid * 37ULL) % 101ULL) / 100.0;
+                const double s   = std::sqrt(std::max(0.0, 1.0 - u * u));
+                const double x = rad * s * std::cos(th);
+                const double y = rad * s * std::sin(th);
+                const double z = rad * u;
+                const double r2a2 = x * x + y * y + z * z + a_soft * a_soft;
+                const double inv3 = -10.0 / (r2a2 * std::sqrt(r2a2));
+                double *row = h_vals.data() + r * stride;
+                row[0] = x; row[1] = y; row[2] = z;
+                row[3] = inv3 * x; row[4] = inv3 * y; row[5] = inv3 * z; /* a = -grad Phi */
+                row[6] = 1.0;
+                ml_freeze::RowMeta fm{};
+                fm.observation = {1ULL, static_cast<uint64_t>(rank), r + 1ULL};
+                fm.group       = {1ULL, 1ULL, static_cast<uint64_t>(rank), r + 1ULL};
+                fm.route       = r % 4ULL;
+                fm.flags       = ml_freeze::Eligible;
+                fm.weight      = 1.0;
+                h_fm(r)        = fm;
+            }
+            Kokkos::deep_copy(d_vals, h_vals);
+            Kokkos::deep_copy(d_fm, h_fm);
+            if(!submit_samples_device(pop, 0, d_vals.data(), d_fm.data(), nr, nr, 1ULL)) {ok = 0;}
+            ExecSpace().fence("t6_sub");
+            for(int it = 0; it < 12; it++) {progress_transport_and_staging();}
+            if(rank == 0) {
+                if(!trigger_freeze_attempt(pop, 0, 240, 1ULL, false)) {ok = 0;}
+                for(int it = 0; it < 600 && g_slots[0].dag_active; it++) {
+                    bool qe = false; int qg = -1, qs = -1;
+                    (void)dispatch_one_quantum(0, 8, true, nullptr, nullptr, nullptr, qe, qg, qs);
+                }
+                if(!g_slots[0].has_staged_cand) {ok = 0;}
+            }
+            int npub = 0;
+            for(int pt = 0; pt < 64 && npub == 0; pt++) {
+                npub += collective_publish_schema_slots(comm, 1ULL, true);
+            }
+            if(npub != 1) {ok = 0;}
+            SchemaModelLease pl{};
+            if(!acquire_lease(pop, 0, pl)) {ok = 0;}
+            else {
+                /* Verify exact conservative consistency: -(Phi(x+e_k*h) - Phi(x-e_k*h))/(2h) == a_pred[k] */
+                const double eps = 1.0e-6;
+                const double q0[3] = {0.22, -0.18, 0.14};
+                Kokkos::View<double*, ExecSpace> q_in("t6_qin", 7 * 3);
+                Kokkos::View<double*, ExecSpace> q_phi("t6_qphi", 7);
+                Kokkos::View<double*, ExecSpace> q_acc("t6_qacc", 7 * 3);
+                Kokkos::View<uint8_t*, ExecSpace> q_ood("t6_qood", 7);
+                auto h_qin = Kokkos::create_mirror_view(q_in);
+                for(int k = 0; k < 3; k++) {h_qin(k) = q0[k];}
+                for(int d = 0; d < 3; d++) {
+                    for(int k = 0; k < 3; k++) {
+                        h_qin((1 + 2 * d) * 3 + k)     = q0[k] + ((k == d) ? eps : 0.0);
+                        h_qin((1 + 2 * d + 1) * 3 + k) = q0[k] - ((k == d) ? eps : 0.0);
+                    }
+                }
+                Kokkos::deep_copy(q_in, h_qin);
+                if(!eval_potential_batch_device(pl, q_in.data(), q_phi.data(), q_acc.data(), q_ood.data(), 7, 0.1)) {ok = 0;}
+                ExecSpace().fence("t6_eval");
+                auto h_phi = Kokkos::create_mirror_view_and_copy(HostSpace(), q_phi);
+                auto h_acc = Kokkos::create_mirror_view_and_copy(HostSpace(), q_acc);
+                auto h_ood = Kokkos::create_mirror_view_and_copy(HostSpace(), q_ood);
+                for(int i = 0; i < 7; i++) {if(h_ood(i) != 1u) {ok = 0;}}
+                const double r2a2 = q0[0] * q0[0] + q0[1] * q0[1] + q0[2] * q0[2] + a_soft * a_soft;
+                const double inv3 = -10.0 / (r2a2 * std::sqrt(r2a2));
+                double err_sq = 0.0, ref_sq = 0.0;
+                for(int d = 0; d < 3; d++) {
+                    const double a_fd = -(h_phi(1 + 2 * d) - h_phi(1 + 2 * d + 1)) / (2.0 * eps);
+                    if(std::fabs(a_fd - h_acc(d)) > 1.0e-5) {ok = 0;}
+                    const double a_true = inv3 * q0[d];
+                    err_sq += (h_acc(d) - a_true) * (h_acc(d) - a_true);
+                    ref_sq += a_true * a_true;
+                }
+                if(std::sqrt(err_sq / std::max(1.0e-30, ref_sq)) > 0.20) {ok = 0;}
+                (void)release_lease(pl);
+            }
+        }
+    }
+    if(!all_ok(ok, "test6_head_potential")) {return false;}
 
     /* Healthy two-phase drain + zero live transport requests verification */
     finalize_transport_collective(comm, false);
