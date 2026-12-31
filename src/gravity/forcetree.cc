@@ -752,10 +752,9 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     long long foreign_needed = 0;
     int let_ref_rc = 1;
     let_exchange_status_t fresh_let_status = LET_OK;
-    if(need_fresh_let) {
-        tree_lifetime_compute();
+    {
         const int prep_ptl_rc = gpu_topology_refresh_particle_topleaf_from_tree(npart);
-        const int prep_rst_rc = (prep_ptl_rc == 0) ? gpu_topology_reset_foreign_topleaves_for_fresh_let() : 1;
+        const int prep_rst_rc = (prep_ptl_rc == 0 && need_fresh_let) ? gpu_topology_reset_foreign_topleaves_for_fresh_let() : prep_ptl_rc;
         int prep_loc = (prep_ptl_rc == 0 && prep_rst_rc == 0 && !gizmo_controlled_stop_local_reason()) ? 1 : 0;
         int prep_all = 0;
         MPI_Allreduce(&prep_loc, &prep_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
@@ -764,6 +763,9 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
             log_refit_diag(false);
             return 0;
         }
+    }
+    if(need_fresh_let) {
+        tree_lifetime_compute();
         force_exchange_pseudodata_issue();
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
         if(NTask > 1) {fresh_let_status = let_run_exchange(&foreign_needed, /*native_eligible=*/1);}

@@ -1216,15 +1216,29 @@ extern "C" int gpu_topology_refresh_particle_topleaf_from_tree(int npart)
        && gpu_topology_build_particle_topleaf_full_npart() == npart && !g_slot_map_active) {
         return 0;
     }
+    if(gizmo_gpu_default_space_is_host()) {return 1;}
+    const int ntl = NTopleaves;
+    if(ntl <= 0 || !g_topleaf_start || !g_topleaf_count || !g_topleaf_count_dev || !g_topleaf_cursor_dev
+       || g_topleaf_cap < ntl + 1 || g_topleaf_dev_cap < ntl + 1) {return 1;}
     if(npart == 0) {
+        Kokkos::DefaultExecutionSpace ex0;
+        int *tcnt = g_topleaf_count;
+        int *tsta = g_topleaf_start;
+        try {
+            Kokkos::parallel_for("topo_refresh_zero_empty", Kokkos::RangePolicy<>(ex0, 0, ntl + 1),
+                KOKKOS_LAMBDA(int t) {
+                    tsta[t] = 0;
+                    if(t < ntl) {tcnt[t] = 0;}
+                });
+            ex0.fence("topo_refresh_zero_empty");
+        } catch(...) {return 1;}
         g_topleaf_data_full_npart = 0;
         g_slot_map_active = 0;
         g_particle_topleaf_stale_from_rearrange = false;
         return 0;
     }
-    if(gizmo_gpu_default_space_is_host()) {return 1;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
-    if(!soa || !soa->father || !Father || Numnodestree <= 0 || NTopleaves <= 0
+    if(!soa || !soa->father || !Father || Numnodestree <= 0
        || !gpu_gravity_tree_valid() || gpu_gravity_tree_capacity() < Numnodestree) {return 1;}
     if(gpu_peano_walk_acquire() != 0) {return 1;}
     const int *dni = gpu_peano_walk_domain_node_index();
@@ -1239,11 +1253,15 @@ extern "C" int gpu_topology_refresh_particle_topleaf_from_tree(int npart)
     }
 
     const int numnodes = Numnodestree;
-    const int ntl = NTopleaves;
     const int tbase = All.TreeNodeIndexBase;
     const int *father = Father;
     const int *soa_father = soa->father;
-    int *pt = g_particle_topleaf;
+    int *pt   = g_particle_topleaf;
+    int *sidx = g_sorted_idx;
+    int *tcnt = g_topleaf_count;
+    int *tsta = g_topleaf_start;
+    int *dcnt = g_topleaf_count_dev;
+    int *dcur = g_topleaf_cursor_dev;
 
     Kokkos::DefaultExecutionSpace ex;
     try {
@@ -1254,6 +1272,7 @@ extern "C" int gpu_topology_refresh_particle_topleaf_from_tree(int npart)
             KOKKOS_LAMBDA(int k) { node_to_tl[k] = -1; });
         Kokkos::parallel_for("topo_refresh_ntl_scatter", Kokkos::RangePolicy<>(ex, 0, ntl),
             KOKKOS_LAMBDA(int t) {
+                dcnt[t] = 0;
                 const int k = dni[t] - tbase;
                 if(k >= 0 && k < numnodes) {node_to_tl[k] = t;}
             });
@@ -1270,10 +1289,34 @@ extern "C" int gpu_topology_refresh_particle_topleaf_from_tree(int npart)
                     no = soa_father[k];
                 }
                 pt[i] = tl;
-                if(tl < 0) {miss = 1;}
+                if(tl >= 0) {Kokkos::atomic_inc(&dcnt[tl]);}
+                else {miss = 1;}
             }, Kokkos::Max<int>(missing));
+        if(missing > 0) {
+            ex.fence("topo_refresh_part_topleaf_miss");
+            return 1;
+        }
+        /* Rebuild g_topleaf_count, g_topleaf_start, and g_sorted_idx on GPU (<0.4 ms) so
+         * force_tree_published_gpu_view() / source_reach_map stay 100% GPU-resident after refit. */
+        Kokkos::parallel_scan("topo_refresh_tl_scan", Kokkos::RangePolicy<>(ex, 0, ntl),
+            KOKKOS_LAMBDA(int t, int &sum, bool final) {
+                const int c = dcnt[t];
+                if(final) {
+                    tcnt[t] = c;
+                    tsta[t] = sum;
+                    dcur[t] = sum;
+                    if(t == ntl - 1) {tsta[ntl] = sum + c;}
+                }
+                sum += c;
+            });
+        Kokkos::parallel_for("topo_refresh_tl_scatter", Kokkos::RangePolicy<>(ex, 0, npart),
+            KOKKOS_LAMBDA(int i) {
+                const int tl = pt[i];
+                const int pos = Kokkos::atomic_fetch_add(&dcur[tl], 1);
+                sidx[pos] = i;
+            });
         ex.fence("topo_refresh_part_topleaf");
-        if(missing > 0 || gizmo_gpu_check_last_error("topo_refresh_part_topleaf", npart) != 0) {return 1;}
+        if(gizmo_gpu_check_last_error("topo_refresh_part_topleaf", npart) != 0) {return 1;}
         g_topleaf_data_full_npart = npart;
         g_slot_map_active = 0;
         g_particle_topleaf_stale_from_rearrange = false;
