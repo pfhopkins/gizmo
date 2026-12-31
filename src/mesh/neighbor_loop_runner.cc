@@ -1077,13 +1077,17 @@ static inline size_t nlr_spec_modeb_fused_min_raw(void)
 template <typename Spec>
 static inline int nlr_spec_modeb_native_min_n(void)
 {
-    /* Match evaluate_pairs_post_drift_with_getter's crossover: light RowSerial
-     * specs (DensitySpec) stay zero-launch on Zen3 L3 below 32 (discrete) /
-     * 64 (coherent) queries; heavy team-parallel specs stay GPU-eligible at N=1. */
-    constexpr bool use_row_serial =
-        (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial);
-    if constexpr (use_row_serial && nlr_spec_modeb_omp_work_per_active_v<Spec> < 64) {
-        return gizmo_gpu_memory_is_host_coherent() ? 64 : 32;
+    /* Match nlr_spec_modeb_fused_min_n's RowSerial/BitwiseReadonly crossover:
+     * light one-way specs (DensitySpec: BitwiseReadonly, work=4 < 64) need
+     * >=256 active queries (4 full 64-lane wavefronts) to beat Zen3 L3 OpenMP
+     * and stay zero-launch on tiny/small steps; heavy team-parallel specs stay
+     * GPU-eligible at N=1. */
+    constexpr bool is_light_serial =
+        ((nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial) ||
+         (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly)) &&
+        (nlr_spec_modeb_omp_work_per_active_v<Spec> < 64);
+    if constexpr (is_light_serial) {
+        return 256;
     }
     return 1;
 }
@@ -1091,10 +1095,12 @@ static inline int nlr_spec_modeb_native_min_n(void)
 template <typename Spec>
 static inline size_t nlr_spec_modeb_native_min_pairs(void)
 {
-    constexpr bool use_row_serial =
-        (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial);
-    if constexpr (use_row_serial && nlr_spec_modeb_omp_work_per_active_v<Spec> < 64) {
-        return gizmo_gpu_memory_is_host_coherent() ? 4096u : 1024u;
+    constexpr bool is_light_serial =
+        ((nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial) ||
+         (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly)) &&
+        (nlr_spec_modeb_omp_work_per_active_v<Spec> < 64);
+    if constexpr (is_light_serial) {
+        return 4096u;
     }
     return 0u;
 }
