@@ -1203,6 +1203,10 @@ void merge_and_split_particles(void)
         i = ms_flagged[aa_apply];
         if (Ptmp[i].flag == 1) { // merge this particle
             const int j_merge = Ptmp[i].target_index;
+#ifdef ML_NEURAL_POTENTIAL
+            ml_whole_state_note_slot_mutated(i);
+            ml_whole_state_note_slot_mutated(j_merge);
+#endif
             int did_merge = merge_particles_ij(i, j_merge, Ptmp[i].target_share);
             /* Even a rejected merge can normalize a nonpositive mass to zero. */
             note_shadow_change(i);
@@ -1210,6 +1214,9 @@ void merge_and_split_particles(void)
             if(did_merge == 1) {n_particles_merged++;}
         }
         if (Ptmp[i].flag == 2) {
+#ifdef ML_NEURAL_POTENTIAL
+            ml_whole_state_note_slot_mutated(i);
+#endif
             int did_split = split_particle_i(i, n_particles_split);
             if(did_split == 1) {note_shadow_change(i); n_particles_split++; if(P[i].Type==0) {n_particles_gas_split++;}} else {failed_splits++;}
         }
@@ -2825,6 +2832,13 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     gas_appended_at_tail = gas_appended_at_tail && Grains_promoted == 0;
 #endif
 #endif
+    bool ws_has_conversions = false;
+#ifdef GALSF
+    if(Stars_converted) {ws_has_conversions = true;}
+#endif
+#if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
+    if(Grains_promoted) {ws_has_conversions = true;}
+#endif
     int do_loop_check = 0;
     if(Gas_split>0)
     {
@@ -2848,6 +2862,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         Grains_promoted = 0;
         do_loop_check = 1;
     }
+#endif
+#ifdef ML_NEURAL_POTENTIAL
+    ml_whole_state_note_rearrange_begin(orig_numpart, NumPart, ws_has_conversions);
 #endif
     /* Defensive superset invariant: if newly split/appended slots extended NumPart,
      * ensure both levels of WakeupDirty cover them before any swaps run. */
@@ -2904,6 +2921,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                         const int a = gas_bad[q], b = ng_gas[q];
                         note_shadow_write(a);
                         note_shadow_write(b);
+#ifdef ML_NEURAL_POTENTIAL
+                        ml_whole_state_note_rearrange_swap(a, b);
+#endif
                         if(has_wakeup) {
                             const unsigned char wa = WakeupDirty[a], wb = WakeupDirty[b];
                             WakeupDirty[a] = wb;
@@ -2941,6 +2961,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 P[i] = P[j]; /* now set the pointer equal to this new P[j] */
                 note_shadow_write(i);
                 note_shadow_write(j);
+#ifdef ML_NEURAL_POTENTIAL
+                ml_whole_state_note_rearrange_swap(i, j);
+#endif
                 P[j] = psave; /* now set the P[j] equal to the old, saved pointer */
                 if(WakeupDirty && WakeupDirtyValid) {
                     const unsigned char wi = WakeupDirty[i], wj = WakeupDirty[j];
@@ -3007,6 +3030,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     /* Single-source-of-truth metadata teardown for an eliminated particle slot (shared by
      * both the two-phase parallel compaction and the serial fallback loop below). */
     auto elim_dead_particle_metadata = [&](int idx) {
+#ifdef ML_NEURAL_POTENTIAL
+        ml_whole_state_note_rearrange_elim_slot(idx);
+#endif
 #ifdef GALSF_RESOLVEDISM_RECORDS
         if(P[idx].StarIdx > 0) {single_star_record_free(P[idx].StarIdx); P[idx].StarIdx = 0;}
 #endif
@@ -3042,11 +3068,19 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 note_shadow_write(dst);
                 if(!host_direct) {
                     const int rc = gpu_domain_move_records(&dst, &src, 1, with_cells);
-                    if(rc > 0) {return true;}
+                    if(rc > 0) {
+#ifdef ML_NEURAL_POTENTIAL
+                        ml_whole_state_note_rearrange_move(dst, src);
+#endif
+                        return true;
+                    }
                     if(rc < 0) {shadow_overflow = true; return false;}
                 }
                 P[dst] = P[src];
                 if(with_cells) {CellP[dst] = CellP[src];}
+#ifdef ML_NEURAL_POTENTIAL
+                ml_whole_state_note_rearrange_move(dst, src);
+#endif
                 return true;
             };
             for(int q = n_meta - 1; q >= 0; q--)
@@ -3054,6 +3088,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 const GpuDeadMeta &m = dead_meta[(size_t)q];
                 const int idx = m.idx;
                 if(idx < 0 || idx >= cur_n) {continue;}
+#ifdef ML_NEURAL_POTENTIAL
+                ml_whole_state_note_rearrange_elim_slot(idx);
+#endif
 #ifdef GALSF_RESOLVEDISM_RECORDS
                 if(m.star_idx > 0) {single_star_record_free(m.star_idx);}
 #endif
@@ -3191,6 +3228,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
             {
                 for(int q = 0; q < n_meta; q++) {
                     const struct GpuDeadMeta &m = dead_meta[q];
+#ifdef ML_NEURAL_POTENTIAL
+                    ml_whole_state_note_rearrange_elim_slot(m.idx);
+#endif
 #ifdef GALSF_RESOLVEDISM_RECORDS
                     if(m.star_idx > 0) {single_star_record_free(m.star_idx);}
 #endif
@@ -3209,6 +3249,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     const int d = gas_dst[q], s = gas_src[q];
                     note_shadow_write(d);
                     force_tree_swap_attachment_slots(d, s);
+#ifdef ML_NEURAL_POTENTIAL
+                    ml_whole_state_note_rearrange_move(d, s);
+#endif
                     if(has_wakeup) {
                         const unsigned char w = WakeupDirty[s];
                         WakeupDirty[d] = w;
@@ -3219,6 +3262,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     const int d = ng_dst[q], s = ng_src[q];
                     note_shadow_write(d);
                     force_tree_swap_attachment_slots(d, s);
+#ifdef ML_NEURAL_POTENTIAL
+                    ml_whole_state_note_rearrange_move(d, s);
+#endif
                     if(has_wakeup) {
                         const unsigned char w = WakeupDirty[s];
                         WakeupDirty[d] = w;
@@ -3294,6 +3340,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 for(int q = 0; q < n_gas_mv; q++) {
                     note_shadow_write(gas_dst[q]);
                     force_tree_swap_attachment_slots(gas_dst[q], gas_src[q]);
+#ifdef ML_NEURAL_POTENTIAL
+                    ml_whole_state_note_rearrange_move(gas_dst[q], gas_src[q]);
+#endif
                 }
                 const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
                 if(n_gas_mv > 0) {
@@ -3329,6 +3378,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 for(int q = 0; q < n_ng_mv; q++) {
                     note_shadow_write(ng_dst[q]);
                     force_tree_swap_attachment_slots(ng_dst[q], ng_src[q]);
+#ifdef ML_NEURAL_POTENTIAL
+                    ml_whole_state_note_rearrange_move(ng_dst[q], ng_src[q]);
+#endif
                 }
                 if(n_ng_mv > 0) {
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_ng_mv))
@@ -3363,7 +3415,12 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
 
             if(is_gas)
             {
-                if(i != ngas_local - 1) {note_shadow_write(i);}
+                if(i != ngas_local - 1) {
+                    note_shadow_write(i);
+#ifdef ML_NEURAL_POTENTIAL
+                    ml_whole_state_note_rearrange_move(i, ngas_local - 1);
+#endif
+                }
                 P[i] = P[ngas_local - 1];
                 CellP[i] = CellP[ngas_local - 1];
                 if(WakeupDirty && WakeupDirtyValid) {
@@ -3380,7 +3437,12 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 ChimesGasVars[ngas_local - 1].abundances = NULL; ChimesGasVars[ngas_local - 1].isotropic_photon_density = NULL; ChimesGasVars[ngas_local - 1].G0_parameter = NULL; ChimesGasVars[ngas_local - 1].H2_dissocJ = NULL;
 #endif
 
-                if(ngas_local != numpart_local) {note_shadow_write(ngas_local - 1);}
+                if(ngas_local != numpart_local) {
+                    note_shadow_write(ngas_local - 1);
+#ifdef ML_NEURAL_POTENTIAL
+                    ml_whole_state_note_rearrange_move(ngas_local - 1, numpart_local - 1);
+#endif
+                }
                 P[ngas_local - 1] = P[numpart_local - 1]; /* redirect the final gas pointer to go to the final particle (BH) */
                 if(WakeupDirty && WakeupDirtyValid) {
                     const unsigned char w_end = WakeupDirty[numpart_local - 1];
@@ -3396,7 +3458,12 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
             }
             else
             {
-                if(i != numpart_local - 1) {note_shadow_write(i);}
+                if(i != numpart_local - 1) {
+                    note_shadow_write(i);
+#ifdef ML_NEURAL_POTENTIAL
+                    ml_whole_state_note_rearrange_move(i, numpart_local - 1);
+#endif
+                }
                 P[i] = P[numpart_local - 1]; /* re-directs pointer for this particle to pointer at final particle -- so we
                                         swap the two; note that ordering -does not- matter among the non-fluid/gas cells
                                         so its fine if this mixes up the list ordering of different particle types */
@@ -3456,6 +3523,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         /* A failed GPU swap can have written slots before reporting failure. */
         host_walk_shadow_invalidate();
     }
+#ifdef ML_NEURAL_POTENTIAL
+    ml_whole_state_note_rearrange_end(NumPart, (post_launch_gpu_err != 0) || (gizmo_controlled_stop_local_reason() != NULL));
+#endif
 
     MPI_Allreduce(&flag, &flag_sum, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     mg_free_kept_amg_hierarchy(1); /* every task is here: before the domain or tree that follows a rearrange is built */

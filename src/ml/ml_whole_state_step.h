@@ -27,6 +27,17 @@ void ml_whole_state_step_finalize(void);
 /* Bump local/global discrete-event epoch when actual topology/discrete events occur (> 0). */
 void ml_whole_state_note_global_discrete_events(long long event_count);
 
+/* O(n_moved) rearrange_particle_sequence() & split/merge lifecycle hooks:
+ * keep all slot-indexed sidecars (promoted_mask, y_res, L1 active/reverse maps) aligned
+ * across routine unpromoted spawns/compactions while forcing collective rollback whenever
+ * any promoted (WS_OWN_ACTIVE) particle is mutated, converted, or eliminated. */
+void ml_whole_state_note_slot_mutated(int idx);
+void ml_whole_state_note_rearrange_begin(int orig_numpart, int new_numpart, bool has_conversions);
+void ml_whole_state_note_rearrange_swap(int a, int b);
+void ml_whole_state_note_rearrange_elim_slot(int idx);
+void ml_whole_state_note_rearrange_move(int dst, int src);
+void ml_whole_state_note_rearrange_end(int final_numpart, bool overflow_or_err);
+
 /* Active macro-step query hooks used by timestep.cc and run.cc. */
 bool        ml_whole_state_is_macro_active(void);
 bool        ml_whole_state_is_l1_active(void);

@@ -14,6 +14,10 @@
  *    canonical momentum projection, conservation check, exponential rejection back-off,
  *    and aggregate + local-particle-sample audit comparison against pure-native replay
  */
+#include <mpi.h>
+#include <mpi.h>
+#include <Kokkos_Core.hpp>
+#include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 
@@ -28,6 +32,7 @@
 #include "ml_op_cooling.h"
 #include "../core/kick_functions.h"
 #include "../core/drift_particle_functions.h"
+#include "../core/predict_functions.h"
 #include "../core/timestep_functions.h"
 #include "../mesh/gpu_neighbor_list.h"
 #include "../mesh/source_reach_map.h"
@@ -51,14 +56,17 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <mpi.h>
 #include <type_traits>
+#include <unistd.h>
 #include <vector>
 
 namespace {
 
 static_assert(std::is_trivially_copyable_v<struct global_data_all_processes>,
               "global_data_all_processes must be trivially copyable for rollback checkpointing");
+
+static constexpr bool kWsExecIsDevice =
+    !std::is_same_v<Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>;
 
 static constexpr int WS_NK_ALL = 5; /* unified L0 window slots: K in {1, 2, 4, 8, 16} */
 static constexpr int WS_NK_TOP = 4; /* top-bin operators: K in {2, 4, 8, 16} (k=1..4 -> slot 0..3) */
@@ -67,7 +75,7 @@ static constexpr int WS_K_LIST[WS_NK_ALL] = {1, 2, 4, 8, 16};
 static constexpr int WS_NL1 = 3;    /* Level-1 hierarchical sub-window horizons: S in {2, 4, 8} */
 static constexpr int WS_L1_S_LIST[WS_NL1] = {2, 4, 8};
 static constexpr int WS_NVEC = 4;
-static constexpr int WS_IN_DIM = 32;
+static constexpr int WS_IN_DIM = 40;
 static constexpr int WS_N_CLASSES = 2;  /* 0 = collisionless (Type!=0), 1 = gas (Type==0) */
 static constexpr int WS_N_OPS_L0 = 4;   /* 0=top_cl, 1=top_gas, 2=sub_cl, 3=sub_gas */
 static constexpr int WS_N_OPS_L1 = 2;   /* 4=l1_cl, 5=l1_gas */
@@ -79,7 +87,7 @@ static constexpr int WS_OUT_DIM_GAS = 13; /* 4 (dx) + 4 (dv) + 1 (dxi) + 4 (dB) 
 static constexpr int WS_OUT_DIM_GAS = 9;  /* 4 (dx) + 4 (dv) + 1 (dxi) */
 #endif
 static constexpr int WS_OUT_DIM = WS_OUT_DIM_GAS; /* max output dim across classes */
-static constexpr int WS_H_DIM = 64;
+static constexpr int WS_H_DIM = 128;
 static constexpr int WS_N_STRATA_CLASS = 8; /* 8 fixed log2(dti_top/dti_i) depth buckets [0..7] */
 static constexpr int WS_N_STRATA_L1    = 7; /* 7 fixed log2(dti_l1/dti_i) sub-window depth buckets [0..6] */
 static constexpr int WS_N_STRATA = WS_N_CLASSES * WS_N_STRATA_CLASS; /* 16 total strata */
@@ -94,15 +102,297 @@ static constexpr double WS_EPS_R = 1.0e-6;
 static constexpr double WS_TIKHONOV_LAM = 1.0e-5;
 static constexpr double WS_ASINH_S = 0.10; /* smooth target compression scale matching OutputGateSpec::asinh_s */
 
+static inline bool ws_can_run_gpu_inplace(int n)
+{
+    return kWsExecIsDevice && (n > 0) && (P != nullptr) &&
+           (gizmo_particle_storage_is_device_resident() != 0) &&
+           Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible;
+}
+
+/* Over-alignment-safe Device/Shared buffer with byte-identical host std::vector<T> fallback.
+ * Uses Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE> when device headroom permits so both
+ * GPU kernels and O(n_moved) host rearrange hooks access the same backing without H2D/D2H copies. */
+template <typename T>
+struct WsBuf {
+    T     *dev_ptr      = nullptr;
+    size_t dev_cap      = 0;
+    size_t cur_size     = 0;
+    bool   use_dev      = false;
+    bool   dev_declined = false;
+    std::vector<T> host_vec;
+
+    T *data()             { return use_dev ? dev_ptr : (host_vec.empty() ? nullptr : host_vec.data()); }
+    const T *data() const { return use_dev ? dev_ptr : (host_vec.empty() ? nullptr : host_vec.data()); }
+    size_t size() const     { return cur_size; }
+    size_t capacity() const { return use_dev ? dev_cap : host_vec.capacity(); }
+    bool is_shared() const  { return use_dev && (dev_ptr != nullptr); }
+    bool empty() const      { return cur_size == 0; }
+    T &operator[](size_t i)             { return data()[i]; }
+    const T &operator[](size_t i) const { return data()[i]; }
+
+    void clear() {
+        cur_size = 0;
+        if(!use_dev) { host_vec.clear(); }
+    }
+    void release() {
+        if(dev_ptr) {
+            Kokkos::DefaultExecutionSpace().fence("ws_buf_release");
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dev_ptr);
+            dev_ptr = nullptr;
+            dev_cap = 0;
+        }
+        use_dev      = false;
+        dev_declined = false;
+        cur_size     = 0;
+        std::vector<T>().swap(host_vec);
+    }
+    bool ensure_size(size_t n, bool want_shared) {
+        if(n == 0) { cur_size = 0; if(!use_dev) { host_vec.clear(); } return true; }
+        if(want_shared && kWsExecIsDevice && !dev_declined) {
+            if(use_dev && dev_ptr && dev_cap >= n) {
+                cur_size = n;
+                return true;
+            }
+            const size_t alloc_n = (n > dev_cap) ? std::max(n, dev_cap + dev_cap / 8 + 64) : n;
+            const size_t nbytes  = alloc_n * sizeof(T);
+            if(gizmo_device_has_room(nbytes, 0.35)) {
+                T *np = nullptr;
+                try {
+                    np = static_cast<T *>(Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>("ml_ws_shared_buf", nbytes));
+                } catch(...) {
+                    np = nullptr;
+                }
+                if(np && (reinterpret_cast<uintptr_t>(np) % alignof(T)) == 0) {
+                    if(dev_ptr) {
+                        Kokkos::DefaultExecutionSpace().fence("ws_buf_grow");
+                        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dev_ptr);
+                    }
+                    std::vector<T>().swap(host_vec);
+                    dev_ptr  = np;
+                    dev_cap  = alloc_n;
+                    cur_size = n;
+                    use_dev  = true;
+                    return true;
+                }
+                if(np) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(np); }
+            }
+            /* Latch host placement on decline so subsequent windows never re-trigger
+             * gizmo_device_has_room() idle-pool trimming (Claude R3 P2-3). */
+            dev_declined = true;
+        }
+        if(dev_ptr) {
+            Kokkos::DefaultExecutionSpace().fence("ws_buf_to_host");
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dev_ptr);
+            dev_ptr = nullptr;
+            dev_cap = 0;
+        }
+        use_dev = false;
+        try {
+            host_vec.resize(n);
+            cur_size = n;
+            return true;
+        } catch(...) {
+            cur_size = 0;
+            return false;
+        }
+    }
+    bool assign_val(size_t n, const T &val, bool want_shared) {
+        if(!ensure_size(n, want_shared)) { return false; }
+        if(n == 0) { return true; }
+        if(use_dev && kWsExecIsDevice) {
+            T *p = dev_ptr;
+            const T v = val;
+            Kokkos::parallel_for("ws_buf_fill", Kokkos::RangePolicy<size_t>(0, n),
+                KOKKOS_LAMBDA(const size_t i) { p[i] = v; });
+            Kokkos::DefaultExecutionSpace().fence("ws_buf_fill_done");
+        } else {
+            std::fill(host_vec.begin(), host_vec.end(), val);
+        }
+        return true;
+    }
+    bool resize_preserve(size_t n, const T &fill_val, bool want_shared) {
+        const size_t old_n = cur_size;
+        if(n <= old_n) {
+            cur_size = n;
+            if(!use_dev) { host_vec.resize(n); }
+            return true;
+        }
+        if(use_dev && dev_ptr && dev_cap >= n) {
+            for(size_t i = old_n; i < n; ++i) { dev_ptr[i] = fill_val; }
+            cur_size = n;
+            return true;
+        }
+        if(want_shared && kWsExecIsDevice) {
+            const size_t new_cap = std::max(n, old_n + old_n / 8 + 64);
+            const size_t nbytes  = new_cap * sizeof(T);
+            if(gizmo_device_has_room(nbytes, 0.5)) {
+                T *np = nullptr;
+                try {
+                    np = static_cast<T *>(Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>("ml_ws_shared_pres", nbytes));
+                } catch(...) {
+                    np = nullptr;
+                }
+                if(np && (reinterpret_cast<uintptr_t>(np) % alignof(T)) == 0) {
+                    if(old_n > 0) { std::memcpy(np, data(), old_n * sizeof(T)); }
+                    for(size_t i = old_n; i < n; ++i) { np[i] = fill_val; }
+                    if(dev_ptr) {
+                        Kokkos::DefaultExecutionSpace().fence("ws_buf_pres_grow");
+                        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dev_ptr);
+                    }
+                    std::vector<T>().swap(host_vec);
+                    dev_ptr  = np;
+                    dev_cap  = new_cap;
+                    cur_size = n;
+                    use_dev  = true;
+                    return true;
+                }
+                if(np) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(np); }
+            }
+        }
+        try {
+            if(use_dev && dev_ptr) {
+                host_vec.resize(n);
+                if(old_n > 0) { std::memcpy(host_vec.data(), dev_ptr, old_n * sizeof(T)); }
+                for(size_t i = old_n; i < n; ++i) { host_vec[i] = fill_val; }
+                Kokkos::DefaultExecutionSpace().fence("ws_buf_pres_to_host");
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dev_ptr);
+                dev_ptr = nullptr;
+                dev_cap = 0;
+                use_dev = false;
+            } else {
+                host_vec.resize(n, fill_val);
+            }
+            cur_size = n;
+            return true;
+        } catch(...) {
+            return false;
+        }
+    }
+};
+
+struct alignas(16) WsCopy16 { uint64_t a, b; };
+
+static inline void ws_stream_copy_gpu(void *dst, const void *src, size_t nbytes)
+{
+    if(nbytes == 0 || !dst || !src) { return; }
+    const uintptr_t mask = reinterpret_cast<uintptr_t>(dst) |
+                           reinterpret_cast<uintptr_t>(src) |
+                           static_cast<uintptr_t>(nbytes);
+    if((mask & 15u) == 0u) {
+        WsCopy16       *d16 = static_cast<WsCopy16 *>(dst);
+        const WsCopy16 *s16 = static_cast<const WsCopy16 *>(src);
+        Kokkos::parallel_for("ws_copy16", Kokkos::RangePolicy<size_t>(0, nbytes >> 4),
+            KOKKOS_LAMBDA(const size_t i) { d16[i] = s16[i]; });
+    } else if((mask & 7u) == 0u) {
+        uint64_t       *d8 = static_cast<uint64_t *>(dst);
+        const uint64_t *s8 = static_cast<const uint64_t *>(src);
+        Kokkos::parallel_for("ws_copy8", Kokkos::RangePolicy<size_t>(0, nbytes >> 3),
+            KOKKOS_LAMBDA(const size_t i) { d8[i] = s8[i]; });
+    } else {
+        unsigned char       *d1 = static_cast<unsigned char *>(dst);
+        const unsigned char *s1 = static_cast<const unsigned char *>(src);
+        Kokkos::parallel_for("ws_copy1", Kokkos::RangePolicy<size_t>(0, nbytes),
+            KOKKOS_LAMBDA(const size_t i) { d1[i] = s1[i]; });
+    }
+}
+
+struct WsKinReduce {
+    double    d[18];
+    long long c[7];
+    KOKKOS_INLINE_FUNCTION WsKinReduce() {
+        for(int k = 0; k < 18; ++k) { d[k] = 0.0; }
+        for(int k = 0; k < 7;  ++k) { c[k] = 0; }
+    }
+    KOKKOS_INLINE_FUNCTION WsKinReduce &operator+=(const WsKinReduce &rhs) {
+        for(int k = 0; k < 18; ++k) { d[k] += rhs.d[k]; }
+        for(int k = 0; k < 7;  ++k) { c[k] += rhs.c[k]; }
+        return *this;
+    }
+};
+
+struct WsInvReduce {
+    double v[9];
+    KOKKOS_INLINE_FUNCTION WsInvReduce() {
+        for(int k = 0; k < 9; ++k) { v[k] = 0.0; }
+    }
+    KOKKOS_INLINE_FUNCTION WsInvReduce &operator+=(const WsInvReduce &rhs) {
+        for(int k = 0; k < 9; ++k) { v[k] += rhs.v[k]; }
+        return *this;
+    }
+};
+
+struct WsStrataReduce {
+    uint64_t req;
+    double   work[WS_N_STRATA];
+    KOKKOS_INLINE_FUNCTION WsStrataReduce() : req(0ULL) {
+        for(int k = 0; k < WS_N_STRATA; ++k) { work[k] = 0.0; }
+    }
+    KOKKOS_INLINE_FUNCTION WsStrataReduce &operator+=(const WsStrataReduce &rhs) {
+        req |= rhs.req;
+        for(int k = 0; k < WS_N_STRATA; ++k) { work[k] += rhs.work[k]; }
+        return *this;
+    }
+};
+
+struct WsClassifyReduce {
+    long long n_op[WS_N_OPS_L0];
+    int       all_prom;
+    KOKKOS_INLINE_FUNCTION WsClassifyReduce() : all_prom(1) {
+        for(int k = 0; k < WS_N_OPS_L0; ++k) { n_op[k] = 0; }
+    }
+    KOKKOS_INLINE_FUNCTION WsClassifyReduce &operator+=(const WsClassifyReduce &rhs) {
+        for(int k = 0; k < WS_N_OPS_L0; ++k) { n_op[k] += rhs.n_op[k]; }
+        all_prom = (all_prom && rhs.all_prom) ? 1 : 0;
+        return *this;
+    }
+};
+
+struct WsFinalPromReduce {
+    long long n_prom;
+    int       all_prom;
+    int       first_prom;
+    int       first_top_prom;
+    KOKKOS_INLINE_FUNCTION WsFinalPromReduce()
+        : n_prom(0), all_prom(1), first_prom(2147483647), first_top_prom(2147483647) {}
+    KOKKOS_INLINE_FUNCTION WsFinalPromReduce &operator+=(const WsFinalPromReduce &rhs) {
+        n_prom += rhs.n_prom;
+        all_prom = (all_prom && rhs.all_prom) ? 1 : 0;
+        if(rhs.first_prom < first_prom)         { first_prom     = rhs.first_prom; }
+        if(rhs.first_top_prom < first_top_prom) { first_top_prom = rhs.first_top_prom; }
+        return *this;
+    }
+};
+
+struct WsItem1Reduce {
+    int       loop_ok;
+    int       outgrown;
+    long long ext_comp;
+    KOKKOS_INLINE_FUNCTION WsItem1Reduce() : loop_ok(1), outgrown(0), ext_comp(0) {}
+    KOKKOS_INLINE_FUNCTION WsItem1Reduce &operator+=(const WsItem1Reduce &rhs) {
+        loop_ok  = (loop_ok && rhs.loop_ok) ? 1 : 0;
+        outgrown = (outgrown || rhs.outgrown) ? 1 : 0;
+        ext_comp += rhs.ext_comp;
+        return *this;
+    }
+};
+
+struct WsKinScales {
+    double v_com[3];
+    double v_rms_type[6];
+    double h_med_type[6];
+    double rho_geom_gas;
+    double u_geom_gas;
+};
+
 static inline double ws_asinh_encode(double y_phys)
 {
     return std::asinh(y_phys / WS_ASINH_S);
 }
 
-static inline double ws_asinh_decode(double z)
+GIZMO_GPU_FUNCTION static inline double ws_asinh_decode(double z)
 {
     const double zc = (z > 8.0) ? 8.0 : ((z < -8.0) ? -8.0 : z);
-    return WS_ASINH_S * std::sinh(zc);
+    return WS_ASINH_S * sinh(zc);
 }
 
 /* 40-byte wire key carrying identity + routing metadata; global uniqueness compares
@@ -126,7 +416,7 @@ struct WsIdentKey {
     int32_t  pad;
 };
 
-static inline bool ws_ident_less(const WsIdentKey &a, const WsIdentKey &b)
+GIZMO_GPU_FUNCTION static inline bool ws_ident_less(const WsIdentKey &a, const WsIdentKey &b)
 {
     if(a.id != b.id)       {return a.id < b.id;}
     if(a.child != b.child) {return a.child < b.child;}
@@ -134,7 +424,7 @@ static inline bool ws_ident_less(const WsIdentKey &a, const WsIdentKey &b)
     return a.type < b.type;
 }
 
-static inline bool ws_ident_eq(const WsIdentKey &a, const WsIdentKey &b)
+GIZMO_GPU_FUNCTION static inline bool ws_ident_eq(const WsIdentKey &a, const WsIdentKey &b)
 {
     return a.id == b.id && a.child == b.child && a.gen == b.gen && a.type == b.type;
 }
@@ -146,7 +436,7 @@ struct WsIdentBloom {
     static constexpr uint64_t kMask  = (uint64_t)(kWords * 64 - 1);
     uint64_t bits[kWords]{};
 
-    static inline uint64_t hash64(const WsIdentKey &k)
+    GIZMO_GPU_FUNCTION static inline uint64_t hash64(const WsIdentKey &k)
     {
         uint64_t h = k.id ^ (k.child * 0x9e3779b97f4a7c15ULL) ^
                      (k.gen * 0xbf58476d1ce4e5b9ULL) ^
@@ -163,7 +453,7 @@ struct WsIdentBloom {
         bits[b1 >> 6] |= (1ULL << (b1 & 63ULL));
         bits[b2 >> 6] |= (1ULL << (b2 & 63ULL));
     }
-    inline bool maybe_contains(const WsIdentKey &k) const
+    GIZMO_GPU_FUNCTION inline bool maybe_contains(const WsIdentKey &k) const
     {
         const uint64_t h  = hash64(k);
         const uint64_t b1 = h & kMask;
@@ -338,8 +628,9 @@ struct WsRollbackCkpt {
     int  saved_gas_split = 0;
     int  saved_grains_promoted = 0;
     int  saved_sel_rnd = 0;
-    std::vector<particle_data> P_buf;
-    std::vector<gas_cell_data> CellP_buf;
+    long saved_fd_pos[11] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    WsBuf<particle_data> P_buf;
+    WsBuf<gas_cell_data> CellP_buf;
 #ifdef CHIMES
     int  chimes_nsp = 0;
     int  chimes_nspec = 0;
@@ -370,14 +661,22 @@ struct WsStepState {
     bool     l0_audit_forced_this_window   = false;
     bool     l1_reserved_audit_this_window = false;
 
-    /* Persistent GPU read-only native bin & inference tile buffers */
-    int         *d_ro_bins  = nullptr;
-    integertime *d_ro_ti    = nullptr;
-    size_t       d_ro_cap   = 0;
-    bool         d_ro_ti_valid = false;
-    double      *d_eval_x   = nullptr;
-    double      *d_eval_y   = nullptr;
-    uint8_t     *d_eval_ood = nullptr;
+    /* Persistent GPU read-only native bin, table mirror, identity-count, & inference tile buffers */
+    int         *d_ro_bins       = nullptr;
+    integertime *d_ro_ti         = nullptr;
+    size_t       d_ro_cap        = 0;
+    bool         d_ro_ti_valid   = false;
+    double      *d_dk_tables     = nullptr;
+    double      *d_eval_x        = nullptr;
+    double      *d_eval_y        = nullptr;
+    uint8_t     *d_eval_ood      = nullptr;
+    WsBasis     *d_eval_basis    = nullptr;
+    uint8_t     *d_eval_feat_ok  = nullptr;
+    WsBuf<int>   d_eval_op_idx[WS_N_OPS_L0];
+    WsIdentKey  *d_ident_ids     = nullptr;
+    int         *d_ident_counts  = nullptr;
+    size_t       d_ident_cap     = 0;
+    WsIdentBloom *d_ident_bloom  = nullptr;
     std::vector<int>         h_ro_bins;
     std::vector<integertime> h_ro_ti;
     bool         ro_valid_this_step = false;
@@ -427,9 +726,16 @@ struct WsStepState {
     double      m_tot_t0             = 0.0;
     double      p_can_t0[3]          = {0.0, 0.0, 0.0}; /* conserved canonical sum m_i * P[i].Vel */
     double      p_abs_t0             = 0.0;
-    std::vector<uint8_t>    promoted_mask;
-    std::vector<WsResidual> y_res_host;
+    WsBuf<uint8_t>          promoted_mask;
+    WsBuf<WsResidual>       y_res_host;
     int                     y_res_valid_n = 0;
+    /* O(n_moved) rearrange_particle_sequence & split/merge tracking */
+    bool                    in_rearrange              = false;
+    bool                    rearrange_has_conversions = false;
+    bool                    rearrange_touched_l0      = false;
+    bool                    rearrange_touched_l1      = false;
+    long long               rearrange_clean_survivals = 0;
+    std::vector<int>        l1_pos_of_slot;
 #ifdef HERMITE_INTEGRATION
     std::vector<WsIdentKey> k1_hermite_ids;
     WsIdentBloom            k1_hermite_bloom{};
@@ -878,7 +1184,7 @@ static bool ws_mutually_exclusive_clear(void)
 }
 
 /* Regularized unit-free 3-vector normalization: w / sqrt(|w|^2 + eps_r^2). */
-static inline void ws_reg_vec(const double in[3], double out[3], double &mag_out)
+GIZMO_GPU_FUNCTION static inline void ws_reg_vec(const double in[3], double out[3], double &mag_out)
 {
     const double n2 = in[0]*in[0] + in[1]*in[1] + in[2]*in[2];
     mag_out = sqrt(n2);
@@ -886,6 +1192,71 @@ static inline void ws_reg_vec(const double in[3], double out[3], double &mag_out
     out[0] = in[0] * inv;
     out[1] = in[1] * inv;
     out[2] = in[2] * inv;
+}
+
+/* Exact per-event-family discrete-event admission predicate (Claude R2 P0-3):
+ * keep Ketju-regularized bodies, active star-forming gas cells (CellP.Sfr > 0), and
+ * sink particles (Type==5 under SINK_PARTICLES) strictly native so discrete-event timing
+ * granularity is preserved identically to native GIZMO. */
+GIZMO_GPU_FUNCTION static inline bool ws_particle_excluded_native_only(int i, int ngas,
+                                                                       const particle_data *pp,
+                                                                       const gas_cell_data *cell)
+{
+    if(pp[i].Mass <= 0.0) {return true;}
+#ifdef KETJU_REGULARIZATION
+    if(pp[i].KetjuIntegrated != 0) {return true;}
+#endif
+#ifdef SINK_PARTICLES
+    if(pp[i].Type == 5) {return true;}
+#endif
+#ifdef SINK_CALC_DISTANCES
+    if(pp[i].Type == 0 && pp[i].Min_Distance_to_Sink >= 0.0 &&
+       pp[i].Min_Distance_to_Sink <= 2.0 * pp[i].KernelRadius) {return true;}
+#endif
+#ifdef GALSF
+    if(pp[i].Type == 0 && cell != nullptr && i < ngas && cell[i].Sfr > 0.0) {return true;}
+#else
+    (void)ngas;
+    (void)cell;
+#endif
+#if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL)
+    if(pp[i].SNe_ThisTimeStep > 0.0) {return true;}
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
+    if(pp[i].MassReturn_ThisTimeStep > 0.0) {return true;}
+#endif
+#endif
+    return false;
+}
+
+GIZMO_GPU_FUNCTION static inline int ws_particle_stratum_impl(int i, int ngas,
+                                                              const particle_data *pp,
+                                                              const gas_cell_data *cell,
+                                                              integertime dti_i_in,
+                                                              integertime dti_top)
+{
+    const int is_gas = (pp[i].Type == 0 && cell != nullptr && i < ngas) ? 1 : 0;
+    const integertime dti_i = (dti_i_in > 0) ? dti_i_in : dti_top;
+    int jb = 0;
+    if(dti_top > dti_i && dti_i > 0) {
+        const unsigned long long utop = (unsigned long long)dti_top;
+        const unsigned long long ui   = (unsigned long long)dti_i;
+        while(jb + 1 < WS_N_STRATA_CLASS && (ui << (jb + 1)) <= utop) {jb++;}
+    }
+    return (is_gas ? WS_N_STRATA_CLASS : 0) + jb;
+}
+
+GIZMO_GPU_FUNCTION static inline int ws_op_for_stratum_dev(int st)
+{
+    const int cls = (st >= WS_N_STRATA_CLASS) ? 1 : 0;
+    const int jb  = st - cls * WS_N_STRATA_CLASS;
+    return (jb == 0) ? cls : (WS_N_CLASSES + cls);
+}
+
+GIZMO_GPU_FUNCTION static inline int ws_op_slot_for_k_dev(int op, int k)
+{
+    if(op < WS_N_CLASSES) {return (k >= 1 && k < WS_NK_ALL) ? (k - 1) : -1;}
+    if(op < WS_N_OPS_L0)  {return (k >= 0 && k < WS_NK_SUB) ? k : -1;}
+    return (k >= 0 && k < WS_NL1) ? k : -1;
 }
 
 /* Solve 4x4 SPD Tikhonov normal equations (W^T W + lam I) c = W^T r via Cholesky. */
@@ -928,22 +1299,24 @@ static inline bool ws_project_tikhonov4(const double w[WS_NVEC][3], const double
     return true;
 }
 
-/* Build strictly dimensionless SO(3)-invariant inputs X_in[WS_IN_DIM] and smooth basis WsBasis. */
-static inline bool ws_extract_features(int i, const particle_data *pp, const gas_cell_data *cell,
-                                       integertime dti_macro, integertime dt_nat_i,
-                                       const double v_com[3], const double v_rms_type[6],
-                                       const double h_med_type[6],
-                                       double rho_geom_gas, double u_geom_gas,
-                                       double x_in[WS_IN_DIM], WsBasis &basis)
+/* Build strictly dimensionless SO(3)-invariant inputs X_in[WS_IN_DIM=40] and smooth basis WsBasis.
+ * Portable GIZMO_GPU_FUNCTION shared identically by GPU inference kernels and host capture! */
+GIZMO_GPU_FUNCTION static inline bool ws_extract_features_impl(int i, int ngas,
+                                                               const particle_data *pp,
+                                                               const gas_cell_data *cell,
+                                                               integertime dti_macro,
+                                                               integertime dt_nat_i,
+                                                               const WsKinScales &ks,
+                                                               double a, double a2inv, double a3inv,
+                                                               double g_const, double tb_int,
+                                                               double hubble_a, int comoving_on,
+                                                               double x_in[WS_IN_DIM], WsBasis &basis)
 {
     const int tp = pp[i].Type;
     if(tp < 0 || tp >= 6 || pp[i].Mass <= 0.0) {return false;}
-    const bool is_gas = (tp == 0 && cell != nullptr);
-    const double a = (All.cf_atime > 0.0) ? All.cf_atime : 1.0;
-    const double a2inv = (All.cf_a2inv > 0.0) ? All.cf_a2inv : 1.0;
-    const double a3inv = (All.cf_a3inv > 0.0) ? All.cf_a3inv : 1.0;
+    const bool is_gas = (tp == 0 && cell != nullptr && i < ngas);
     const double h_code = is_gas ? (double)pp[i].KernelRadius : ForceSoftening_KernelRadius_P(i, pp);
-    const double h_i = (h_code > 0.0) ? (h_code * a) : (1.0e-6 * h_med_type[tp] * a);
+    const double h_i = (h_code > 0.0) ? (h_code * a) : (1.0e-6 * ks.h_med_type[tp] * a);
     if(!(h_i > 0.0) || !isfinite(h_i)) {return false;}
 
     const double m_i = (double)pp[i].Mass;
@@ -967,22 +1340,22 @@ static inline bool ws_extract_features(int i, const particle_data *pp, const gas
         a_tot[2] += (double)cell[i].HydroAccel[2];
     }
     const double atot_mag = sqrt(a_tot[0]*a_tot[0] + a_tot[1]*a_tot[1] + a_tot[2]*a_tot[2]);
-    const double a0 = DMAX(atot_mag, All.G * m_i / (h_i * h_i));
+    const double a0 = DMAX(atot_mag, g_const * m_i / (h_i * h_i));
     const double cs = is_gas ? cell[i].effective_soundspeed() : 0.0;
     double vA = 0.0;
 #ifdef MAGNETIC
     if(is_gas) {vA = cell[i].Alfven_speed();}
 #endif
     const double v_rel[3] = {
-        (double)pp[i].Vel[0] / a - v_com[0],
-        (double)pp[i].Vel[1] / a - v_com[1],
-        (double)pp[i].Vel[2] / a - v_com[2]
+        (double)pp[i].Vel[0] / a - ks.v_com[0],
+        (double)pp[i].Vel[1] / a - ks.v_com[1],
+        (double)pp[i].Vel[2] / a - ks.v_com[2]
     };
     const double vrel_mag = sqrt(v_rel[0]*v_rel[0] + v_rel[1]*v_rel[1] + v_rel[2]*v_rel[2]);
-    const double v_sig = DMAX(DMAX(cs, vA), DMAX(sqrt(h_i * a0), DMAX(vrel_mag, 1.0e-3 * v_rms_type[tp])));
+    const double v_sig = DMAX(DMAX(cs, vA), DMAX(sqrt(h_i * a0), DMAX(vrel_mag, 1.0e-3 * ks.v_rms_type[tp])));
     if(!(v_sig > 0.0) || !isfinite(v_sig)) {return false;}
 
-    const double dt_phys = (double)dti_macro * (All.Timebase_interval / All.cf_hubble_a);
+    const double dt_phys = (double)dti_macro * (tb_int / hubble_a);
     const double tau_step = dt_phys * v_sig / h_i;
     const double M_jump = (dt_nat_i > 0) ? ((double)dti_macro / (double)dt_nat_i) : 1.0;
 
@@ -1037,14 +1410,13 @@ static inline bool ws_extract_features(int i, const particle_data *pp, const gas
     basis.u_scale = is_gas ? DMAX((double)cell[i].InternalEnergy, 1.0e-30) : 1.0;
     basis.b_scale = is_gas ? (sqrt(4.0 * M_PI * rho_i) * v_sig * (m_i / rho_i)) : 1.0;
 
-    /* Pack 32 strictly SO(3)-invariant, dimensionless inputs smoothly bounded to O(1)
-     * (zero code-unit features; avoids saturating Tanh hidden layers on large |log| magnitudes). */
+    /* Pack 40 strictly SO(3)-invariant, dimensionless inputs smoothly bounded to O(1) */
     auto bnd = [](double v) -> double {return tanh(0.1 * v);};
     int c = 0;
     x_in[c++] = bnd(log(tau_step + 1.0e-12));
     x_in[c++] = bnd(log(DMAX(M_jump, 1.0)));
     x_in[c++] = is_gas ? 1.0 : 0.0;
-    x_in[c++] = bnd(log(h_code / DMAX(h_med_type[tp], 1.0e-30) + 1.0e-6));
+    x_in[c++] = bnd(log(h_code / DMAX(ks.h_med_type[tp], 1.0e-30) + 1.0e-6));
     x_in[c++] = bnd(log(mag0 + 1.0e-6));
     x_in[c++] = bnd(log(mag1 + 1.0e-6));
     x_in[c++] = bnd(log(mag2 + 1.0e-6));
@@ -1074,42 +1446,193 @@ static inline bool ws_extract_features(int i, const particle_data *pp, const gas
         grho_mag = sqrt(gx*gx + gy*gy + gz*gz) * a3inv / a * h_i / rho_i;
     }
     x_in[c++] = is_gas ? bnd(log(grho_mag + 1.0e-6)) : bnd(-13.8155);
-    /* Time-translation invariance: physical inputs (h_i, rho_i, a_grav, v/a, dt_phys) and
-     * ws_eval_macro_base_with_tables() already absorb the scale factor a; never put monotonic
-     * simulation clock log(a) inside the OOD bounding box. For gas ONLY, encode scale-free
-     * dimensionless log(rho/rho_geom_gas) and log(u/u_geom_gas) for radiative cooling (strictly
-     * 0.0 for collisionless particles; zero code units, Law 1 compliant). */
-    x_in[c++] = is_gas ? bnd(log(rho_i / DMAX(rho_geom_gas, 1.0e-30) + 1.0e-6)) : 0.0;
-    const double dloga_dimless = All.ComovingIntegrationOn ? ((double)dti_macro * All.Timebase_interval) : 0.0;
-    /* Smooth continuous macroscopic expansion encoding: exactly 0.0 for sub-1e-3 steps
-     * (preventing tiny cross-bin dloga spans from causing spurious OOD) and continuously
-     * rising via log1p(dloga/1e-3 - 1) above 1e-3 (zero discontinuity at 1e-3). */
-    x_in[c++] = (All.ComovingIntegrationOn && dloga_dimless >= 1.0e-3)
+    x_in[c++] = is_gas ? bnd(log(rho_i / DMAX(ks.rho_geom_gas, 1.0e-30) + 1.0e-6)) : 0.0;
+    const double dloga_dimless = comoving_on ? ((double)dti_macro * tb_int) : 0.0;
+    x_in[c++] = (comoving_on && dloga_dimless >= 1.0e-3)
               ? bnd(log1p(dloga_dimless / 1.0e-3 - 1.0)) : 0.0;
-    /* Scale-free gas internal energy for thermochemistry; strictly 0.0 for collisionless
-     * particles (Law 1: zero integer P[i].Type labels). */
-    x_in[c++] = is_gas ? bnd(log(DMAX((double)cell[i].InternalEnergy, 1.0e-30) / DMAX(u_geom_gas, 1.0e-30) + 1.0e-6)) : 0.0;
+    x_in[c++] = is_gas ? bnd(log(DMAX((double)cell[i].InternalEnergy, 1.0e-30) / DMAX(ks.u_geom_gas, 1.0e-30) + 1.0e-6)) : 0.0;
+
+    /* 8 Wave-U1 dimensionless SO(3)-invariant dynamical curvature & rate features (slots 32..39) */
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+    {
+        const double tf_scale = a3inv * (h_i * h_i) * inv_v2;
+        const double tf_frob  = (double)pp[i].tidal_tensorps.frobenius_norm() * tf_scale;
+        const double tf_tr    = (double)pp[i].tidal_tensorps.trace() * tf_scale;
+        x_in[c++] = bnd(log(DMAX(tf_frob, 0.0) + 1.0e-6));
+        x_in[c++] = bnd(tf_tr);
+    }
+#else
+    x_in[c++] = 0.0;
+    x_in[c++] = 0.0;
+#endif
+    if(is_gas) {
+        double vg_frob2 = 0.0;
+        for(int r = 0; r < 3; ++r) {
+            for(int q = 0; q < 3; ++q) {
+                const double gij = (double)cell[i].Gradients.Velocity[r][q] * a2inv;
+                vg_frob2 += gij * gij;
+            }
+        }
+        const double curl0 = ((double)cell[i].Gradients.Velocity[2][1] - (double)cell[i].Gradients.Velocity[1][2]) * a2inv;
+        const double curl1 = ((double)cell[i].Gradients.Velocity[0][2] - (double)cell[i].Gradients.Velocity[2][0]) * a2inv;
+        const double curl2 = ((double)cell[i].Gradients.Velocity[1][0] - (double)cell[i].Gradients.Velocity[0][1]) * a2inv;
+        const double vort  = sqrt(curl0*curl0 + curl1*curl1 + curl2*curl2);
+        x_in[c++] = bnd(log(sqrt(vg_frob2) * h_i / v_sig + 1.0e-6));
+        x_in[c++] = bnd(log(vort * h_i / v_sig + 1.0e-6));
+        x_in[c++] = bnd((double)cell[i].DtInternalEnergy * dt_phys / basis.u_scale);
+#ifdef MAGNETIC
+        double gb_frob2 = 0.0;
+        for(int r = 0; r < 3; ++r) {
+            for(int q = 0; q < 3; ++q) {
+                const double bij = (double)cell[i].Gradients.B[r][q] * a3inv;
+                gb_frob2 += bij * bij;
+            }
+        }
+        const double b_mag  = sqrt((double)cell[i].B[0]*(double)cell[i].B[0] +
+                                   (double)cell[i].B[1]*(double)cell[i].B[1] +
+                                   (double)cell[i].B[2]*(double)cell[i].B[2]);
+        const double dtb_m  = sqrt((double)cell[i].DtB[0]*(double)cell[i].DtB[0] +
+                                   (double)cell[i].DtB[1]*(double)cell[i].DtB[1] +
+                                   (double)cell[i].DtB[2]*(double)cell[i].DtB[2]);
+        x_in[c++] = bnd(log(sqrt(gb_frob2) * h_i / DMAX(b_mag * a2inv, 1.0e-30) + 1.0e-6));
+        x_in[c++] = bnd(log(dtb_m * dt_phys / DMAX(basis.b_scale, 1.0e-30) + 1.0e-6));
+        x_in[c++] = bnd(log((vA * vA) / (cs * cs + 1.0e-30) + 1.0e-6));
+#else
+        x_in[c++] = 0.0;
+        x_in[c++] = 0.0;
+        x_in[c++] = 0.0;
+#endif
+    } else {
+        x_in[c++] = 0.0;
+        x_in[c++] = 0.0;
+        x_in[c++] = 0.0;
+        x_in[c++] = 0.0;
+        x_in[c++] = 0.0;
+        x_in[c++] = 0.0;
+    }
     for(int d = 0; d < WS_IN_DIM; ++d) {if(!isfinite(x_in[d])) {return false;}}
     return true;
 }
 
+static inline WsKinScales ws_pack_kin_scales(void)
+{
+    WsKinScales ks{};
+    for(int d = 0; d < 3; ++d) {ks.v_com[d] = g_wss.v_com[d];}
+    for(int t = 0; t < 6; ++t) {
+        ks.v_rms_type[t] = g_wss.v_rms_type[t];
+        ks.h_med_type[t] = g_wss.h_med_type[t];
+    }
+    ks.rho_geom_gas = g_wss.rho_geom_gas;
+    ks.u_geom_gas   = g_wss.u_geom_gas;
+    return ks;
+}
+
+static inline bool ws_extract_features(int i, const particle_data *pp, const gas_cell_data *cell,
+                                       integertime dti_macro, integertime dt_nat_i,
+                                       const double v_com[3], const double v_rms_type[6],
+                                       const double h_med_type[6],
+                                       double rho_geom_gas, double u_geom_gas,
+                                       double x_in[WS_IN_DIM], WsBasis &basis)
+{
+    WsKinScales ks{};
+    for(int d = 0; d < 3; ++d) {ks.v_com[d] = v_com[d];}
+    for(int t = 0; t < 6; ++t) {ks.v_rms_type[t] = v_rms_type[t]; ks.h_med_type[t] = h_med_type[t];}
+    ks.rho_geom_gas = rho_geom_gas;
+    ks.u_geom_gas   = u_geom_gas;
+    const double a     = (All.cf_atime > 0.0) ? All.cf_atime : 1.0;
+    const double a2inv = (All.cf_a2inv > 0.0) ? All.cf_a2inv : 1.0;
+    const double a3inv = (All.cf_a3inv > 0.0) ? All.cf_a3inv : 1.0;
+    return ws_extract_features_impl(i, N_gas, pp, cell, dti_macro, dt_nat_i, ks,
+                                    a, a2inv, a3inv, All.G, All.Timebase_interval,
+                                    All.cf_hubble_a, All.ComovingIntegrationOn, x_in, basis);
+}
+
 static void ws_compute_global_kinematics(void)
 {
-    gizmo_gpu_sync_all();
-    double loc_m = 0.0, loc_mv0 = 0.0, loc_mv1 = 0.0, loc_mv2 = 0.0;
-    double loc_v2[6]{}, loc_hsum[6]{};
-    double loc_lrho_g = 0.0, loc_lu_g = 0.0;
-    long long loc_cnt[6]{}, loc_cnt_g_th = 0;
+    double loc_d[18]{};
+    long long loc_c7[7]{};
     const double inv_a = (All.cf_atime > 0.0) ? (1.0 / All.cf_atime) : 1.0;
     const double a3inv = (All.cf_a3inv > 0.0) ? All.cf_a3inv : 1.0;
+
+    if(ws_can_run_gpu_inplace(NumPart)) {
+        const particle_data *kp = P;
+        const gas_cell_data *kc = CellP;
+        const int ngas = N_gas;
+        WsKinReduce red{};
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        Kokkos::parallel_reduce("ws_global_kinematics", Kokkos::RangePolicy<int>(0, NumPart),
+            KOKKOS_LAMBDA(const int i, WsKinReduce &acc) {
+                const int tp = kp[i].Type;
+                if(tp < 0 || tp >= 6 || kp[i].Mass <= 0.0) {return;}
+                const double m  = (double)kp[i].Mass;
+                const double vx = (double)kp[i].Vel[0] * inv_a;
+                const double vy = (double)kp[i].Vel[1] * inv_a;
+                const double vz = (double)kp[i].Vel[2] * inv_a;
+                acc.d[0] += m;
+                acc.d[1] += m * vx;
+                acc.d[2] += m * vy;
+                acc.d[3] += m * vz;
+                acc.d[4 + tp] += vx*vx + vy*vy + vz*vz;
+                const double h = (tp == 0) ? (double)kp[i].KernelRadius : ForceSoftening_KernelRadius_P(i, kp);
+                acc.d[10 + tp] += (h > 0.0) ? h : 0.0;
+                acc.c[tp]++;
+                if(tp == 0 && kc != nullptr && i < ngas) {
+                    const double rg = (double)kc[i].Density * a3inv;
+                    const double ug = (double)kc[i].InternalEnergy;
+                    if(rg > 0.0 && ug > 0.0 && isfinite(rg) && isfinite(ug)) {
+                        acc.d[16] += log(rg);
+                        acc.d[17] += log(ug);
+                        acc.c[6]++;
+                    }
+                }
+            }, red);
+        Kokkos::DefaultExecutionSpace().fence("ws_global_kinematics_done");
+        for(int k = 0; k < 18; ++k) {loc_d[k]  = red.d[k];}
+        for(int k = 0; k < 7;  ++k) {loc_c7[k] = red.c[k];}
+    } else {
+        gizmo_gpu_sync_all();
+        double loc_m = 0.0, loc_mv0 = 0.0, loc_mv1 = 0.0, loc_mv2 = 0.0;
+        double loc_v2[6]{}, loc_hsum[6]{};
+        double loc_lrho_g = 0.0, loc_lu_g = 0.0;
+        long long loc_cnt[6]{}, loc_cnt_g_th = 0;
 #ifdef _OPENMP
 #pragma omp parallel
-    {
-        double tm = 0.0, tmv0 = 0.0, tmv1 = 0.0, tmv2 = 0.0;
-        double tv2[6]{}, th[6]{};
-        double tlrho = 0.0, tlu = 0.0;
-        long long tc[6]{}, tcg = 0;
+        {
+            double tm = 0.0, tmv0 = 0.0, tmv1 = 0.0, tmv2 = 0.0;
+            double tv2[6]{}, th[6]{};
+            double tlrho = 0.0, tlu = 0.0;
+            long long tc[6]{}, tcg = 0;
 #pragma omp for schedule(static) nowait
+            for(int i = 0; i < NumPart; ++i) {
+                const int tp = P[i].Type;
+                if(tp < 0 || tp >= 6 || P[i].Mass <= 0.0) {continue;}
+                const double m = (double)P[i].Mass;
+                const double vx = (double)P[i].Vel[0] * inv_a;
+                const double vy = (double)P[i].Vel[1] * inv_a;
+                const double vz = (double)P[i].Vel[2] * inv_a;
+                tm += m; tmv0 += m * vx; tmv1 += m * vy; tmv2 += m * vz;
+                tv2[tp] += vx*vx + vy*vy + vz*vz;
+                const double h = (tp == 0) ? (double)P[i].KernelRadius : ForceSoftening_KernelRadius_P(i, P);
+                th[tp] += (h > 0.0) ? h : 0.0;
+                tc[tp]++;
+                if(tp == 0 && CellP != nullptr && i < N_gas) {
+                    const double rg = (double)CellP[i].Density * a3inv;
+                    const double ug = (double)CellP[i].InternalEnergy;
+                    if(rg > 0.0 && ug > 0.0 && isfinite(rg) && isfinite(ug)) {
+                        tlrho += log(rg);
+                        tlu   += log(ug);
+                        tcg++;
+                    }
+                }
+            }
+#pragma omp critical
+            {
+                loc_m += tm; loc_mv0 += tmv0; loc_mv1 += tmv1; loc_mv2 += tmv2;
+                for(int t = 0; t < 6; ++t) {loc_v2[t] += tv2[t]; loc_hsum[t] += th[t]; loc_cnt[t] += tc[t];}
+                loc_lrho_g += tlrho; loc_lu_g += tlu; loc_cnt_g_th += tcg;
+            }
+        }
+#else
         for(int i = 0; i < NumPart; ++i) {
             const int tp = P[i].Type;
             if(tp < 0 || tp >= 6 || P[i].Mass <= 0.0) {continue;}
@@ -1117,60 +1640,27 @@ static void ws_compute_global_kinematics(void)
             const double vx = (double)P[i].Vel[0] * inv_a;
             const double vy = (double)P[i].Vel[1] * inv_a;
             const double vz = (double)P[i].Vel[2] * inv_a;
-            tm += m; tmv0 += m * vx; tmv1 += m * vy; tmv2 += m * vz;
-            tv2[tp] += vx*vx + vy*vy + vz*vz;
+            loc_m += m; loc_mv0 += m * vx; loc_mv1 += m * vy; loc_mv2 += m * vz;
+            loc_v2[tp] += vx*vx + vy*vy + vz*vz;
             const double h = (tp == 0) ? (double)P[i].KernelRadius : ForceSoftening_KernelRadius_P(i, P);
-            th[tp] += (h > 0.0) ? h : 0.0;
-            tc[tp]++;
+            loc_hsum[tp] += (h > 0.0) ? h : 0.0;
+            loc_cnt[tp]++;
             if(tp == 0 && CellP != nullptr && i < N_gas) {
                 const double rg = (double)CellP[i].Density * a3inv;
                 const double ug = (double)CellP[i].InternalEnergy;
                 if(rg > 0.0 && ug > 0.0 && isfinite(rg) && isfinite(ug)) {
-                    tlrho += log(rg);
-                    tlu   += log(ug);
-                    tcg++;
+                    loc_lrho_g += log(rg);
+                    loc_lu_g   += log(ug);
+                    loc_cnt_g_th++;
                 }
             }
         }
-#pragma omp critical
-        {
-            loc_m += tm; loc_mv0 += tmv0; loc_mv1 += tmv1; loc_mv2 += tmv2;
-            for(int t = 0; t < 6; ++t) {loc_v2[t] += tv2[t]; loc_hsum[t] += th[t]; loc_cnt[t] += tc[t];}
-            loc_lrho_g += tlrho; loc_lu_g += tlu; loc_cnt_g_th += tcg;
-        }
-    }
-#else
-    for(int i = 0; i < NumPart; ++i) {
-        const int tp = P[i].Type;
-        if(tp < 0 || tp >= 6 || P[i].Mass <= 0.0) {continue;}
-        const double m = (double)P[i].Mass;
-        const double vx = (double)P[i].Vel[0] * inv_a;
-        const double vy = (double)P[i].Vel[1] * inv_a;
-        const double vz = (double)P[i].Vel[2] * inv_a;
-        loc_m += m; loc_mv0 += m * vx; loc_mv1 += m * vy; loc_mv2 += m * vz;
-        loc_v2[tp] += vx*vx + vy*vy + vz*vz;
-        const double h = (tp == 0) ? (double)P[i].KernelRadius : ForceSoftening_KernelRadius_P(i, P);
-        loc_hsum[tp] += (h > 0.0) ? h : 0.0;
-        loc_cnt[tp]++;
-        if(tp == 0 && CellP != nullptr && i < N_gas) {
-            const double rg = (double)CellP[i].Density * a3inv;
-            const double ug = (double)CellP[i].InternalEnergy;
-            if(rg > 0.0 && ug > 0.0 && isfinite(rg) && isfinite(ug)) {
-                loc_lrho_g += log(rg);
-                loc_lu_g   += log(ug);
-                loc_cnt_g_th++;
-            }
-        }
-    }
 #endif
-    double loc_d[18] = {
-        loc_m, loc_mv0, loc_mv1, loc_mv2,
-        loc_v2[0], loc_v2[1], loc_v2[2], loc_v2[3], loc_v2[4], loc_v2[5],
-        loc_hsum[0], loc_hsum[1], loc_hsum[2], loc_hsum[3], loc_hsum[4], loc_hsum[5],
-        loc_lrho_g, loc_lu_g
-    };
+        loc_d[0] = loc_m; loc_d[1] = loc_mv0; loc_d[2] = loc_mv1; loc_d[3] = loc_mv2;
+        for(int t = 0; t < 6; ++t) {loc_d[4 + t] = loc_v2[t]; loc_d[10 + t] = loc_hsum[t]; loc_c7[t] = loc_cnt[t];}
+        loc_d[16] = loc_lrho_g; loc_d[17] = loc_lu_g; loc_c7[6] = loc_cnt_g_th;
+    }
     double glob_d[18]{};
-    long long loc_c7[7] = {loc_cnt[0], loc_cnt[1], loc_cnt[2], loc_cnt[3], loc_cnt[4], loc_cnt[5], loc_cnt_g_th};
     long long glob_c7[7]{};
     MPI_Allreduce(loc_d, glob_d, 18, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(loc_c7, glob_c7, 7, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
@@ -1235,44 +1725,84 @@ static bool ws_check_physical_step_bounds(integertime t0, integertime t1, double
 static void ws_compute_global_invariants(double &m_tot, double p_can[3], double &p_abs,
                                          double &e_tot, double &e_abs)
 {
-    gizmo_gpu_sync_all();
-    double loc_m = 0.0, loc_p0 = 0.0, loc_p1 = 0.0, loc_p2 = 0.0, loc_pabs = 0.0;
-    double loc_ke = 0.0, loc_eth = 0.0, loc_epot = 0.0, loc_emag = 0.0;
+    double loc_vec[9]{};
     const double inv_a = (All.cf_atime > 0.0) ? (1.0 / All.cf_atime) : 1.0;
 #ifdef MAGNETIC
     const double a3inv = (All.cf_a3inv > 0.0) ? All.cf_a3inv : 1.0;
 #endif
+    if(ws_can_run_gpu_inplace(NumPart)) {
+        const particle_data *kp = P;
+        const gas_cell_data *kc = CellP;
+        const int ngas = N_gas;
+        WsInvReduce red{};
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        Kokkos::parallel_reduce("ws_global_invariants", Kokkos::RangePolicy<int>(0, NumPart),
+            KOKKOS_LAMBDA(const int i, WsInvReduce &acc) {
+                if(kp[i].Mass <= 0.0) {return;}
+                const double m   = (double)kp[i].Mass;
+                const double cvx = (double)kp[i].Vel[0];
+                const double cvy = (double)kp[i].Vel[1];
+                const double cvz = (double)kp[i].Vel[2];
+                acc.v[0] += m;
+                acc.v[1] += m * cvx;
+                acc.v[2] += m * cvy;
+                acc.v[3] += m * cvz;
+                acc.v[4] += m * sqrt(cvx*cvx + cvy*cvy + cvz*cvz);
+                const double vx = cvx * inv_a, vy = cvy * inv_a, vz = cvz * inv_a;
+                acc.v[5] += 0.5 * m * (vx*vx + vy*vy + vz*vz);
+#if defined(EVALPOTENTIAL) || defined(COMPUTE_POTENTIAL_ENERGY)
+                acc.v[7] += 0.5 * m * (double)kp[i].Potential * inv_a;
+#endif
+                if(kp[i].Type == 0 && kc != nullptr && i < ngas) {
+                    acc.v[6] += m * (double)kc[i].InternalEnergy;
+#ifdef MAGNETIC
+                    const double rho = (double)kc[i].Density * a3inv;
+                    if(rho > 0.0) {
+                        const double b2 = kc[i].Bfield().norm_sq() * (inv_a * inv_a * inv_a * inv_a);
+                        acc.v[8] += 0.5 * (b2 / (4.0 * M_PI)) * (m / rho);
+                    }
+#endif
+                }
+            }, red);
+        Kokkos::DefaultExecutionSpace().fence("ws_global_invariants_done");
+        for(int k = 0; k < 9; ++k) {loc_vec[k] = red.v[k];}
+    } else {
+        gizmo_gpu_sync_all();
+        double loc_m = 0.0, loc_p0 = 0.0, loc_p1 = 0.0, loc_p2 = 0.0, loc_pabs = 0.0;
+        double loc_ke = 0.0, loc_eth = 0.0, loc_epot = 0.0, loc_emag = 0.0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:loc_m,loc_p0,loc_p1,loc_p2,loc_pabs,loc_ke,loc_eth,loc_epot,loc_emag)
 #endif
-    for(int i = 0; i < NumPart; ++i) {
-        if(P[i].Mass <= 0.0) {continue;}
-        const double m   = (double)P[i].Mass;
-        const double cvx = (double)P[i].Vel[0];
-        const double cvy = (double)P[i].Vel[1];
-        const double cvz = (double)P[i].Vel[2];
-        loc_m    += m;
-        loc_p0   += m * cvx;
-        loc_p1   += m * cvy;
-        loc_p2   += m * cvz;
-        loc_pabs += m * sqrt(cvx*cvx + cvy*cvy + cvz*cvz);
-        const double vx = cvx * inv_a, vy = cvy * inv_a, vz = cvz * inv_a;
-        loc_ke += 0.5 * m * (vx*vx + vy*vy + vz*vz);
+        for(int i = 0; i < NumPart; ++i) {
+            if(P[i].Mass <= 0.0) {continue;}
+            const double m   = (double)P[i].Mass;
+            const double cvx = (double)P[i].Vel[0];
+            const double cvy = (double)P[i].Vel[1];
+            const double cvz = (double)P[i].Vel[2];
+            loc_m    += m;
+            loc_p0   += m * cvx;
+            loc_p1   += m * cvy;
+            loc_p2   += m * cvz;
+            loc_pabs += m * sqrt(cvx*cvx + cvy*cvy + cvz*cvz);
+            const double vx = cvx * inv_a, vy = cvy * inv_a, vz = cvz * inv_a;
+            loc_ke += 0.5 * m * (vx*vx + vy*vy + vz*vz);
 #if defined(EVALPOTENTIAL) || defined(COMPUTE_POTENTIAL_ENERGY)
-        loc_epot += 0.5 * m * (double)P[i].Potential * inv_a;
+            loc_epot += 0.5 * m * (double)P[i].Potential * inv_a;
 #endif
-        if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
-            loc_eth += m * (double)CellP[i].InternalEnergy;
+            if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
+                loc_eth += m * (double)CellP[i].InternalEnergy;
 #ifdef MAGNETIC
-            const double rho = (double)CellP[i].Density * a3inv;
-            if(rho > 0.0) {
-                const double b2 = CellP[i].Bfield().norm_sq() * (inv_a * inv_a * inv_a * inv_a);
-                loc_emag += 0.5 * (b2 / (4.0 * M_PI)) * (m / rho);
-            }
+                const double rho = (double)CellP[i].Density * a3inv;
+                if(rho > 0.0) {
+                    const double b2 = CellP[i].Bfield().norm_sq() * (inv_a * inv_a * inv_a * inv_a);
+                    loc_emag += 0.5 * (b2 / (4.0 * M_PI)) * (m / rho);
+                }
 #endif
+            }
         }
+        loc_vec[0] = loc_m; loc_vec[1] = loc_p0; loc_vec[2] = loc_p1; loc_vec[3] = loc_p2;
+        loc_vec[4] = loc_pabs; loc_vec[5] = loc_ke; loc_vec[6] = loc_eth; loc_vec[7] = loc_epot; loc_vec[8] = loc_emag;
     }
-    double loc_vec[9] = {loc_m, loc_p0, loc_p1, loc_p2, loc_pabs, loc_ke, loc_eth, loc_epot, loc_emag};
     double glob_vec[9]{};
     MPI_Allreduce(loc_vec, glob_vec, 9, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     m_tot    = glob_vec[0];
@@ -1282,13 +1812,85 @@ static void ws_compute_global_invariants(double &m_tot, double p_can[3], double 
     e_abs    = fabs(glob_vec[5]) + fabs(glob_vec[6]) + fabs(glob_vec[7]) + fabs(glob_vec[8]);
 }
 
-/* Save single host rollback checkpoint before find_timesteps() mutates state. */
+/* Append-only event-log file-position save/truncate on rollback (Claude R2 P1-2):
+ * prevents duplicate sink/SF/feedback/CBE log lines when a window rolls back after a mid-window native event. */
+static void ws_collect_event_fds(FILE *fds[11])
+{
+    for(int k = 0; k < 11; ++k) {fds[k] = nullptr;}
+#ifdef GALSF
+    fds[0] = FdSfr;
+#endif
+#ifdef GALSF_FB_FIRE_RT_LOCALRP
+    fds[1] = FdMomWinds;
+#endif
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
+    fds[2] = FdHIIHeating;
+#endif
+#ifdef GALSF_FB_MECHANICAL
+    fds[3] = FdSNeFBLogFile;
+#endif
+#ifdef SINK_PARTICLES
+    fds[4] = FdSinks;
+#endif
+#ifdef OUTPUT_SINK_ACCRETION_HIST
+    fds[5] = FdSinkSwallowDetails;
+#endif
+#ifdef OUTPUT_SINK_FORMATION_PROPS
+    fds[6] = FdSinkFormationDetails;
+#endif
+#if (defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(CBE_INTEGRATOR_OUTPUT_MOREINFO)) && defined(CBE_INTEGRATOR)
+    fds[7] = FdCbeDiagnostics;
+#endif
+#if (defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(SINK_OUTPUT_MOREINFO)) && defined(SINK_PARTICLES)
+    fds[8] = FdSinksDetails;
+#ifdef SINK_OUTPUT_MOREINFO
+    fds[9] = FdSinkMergerDetails;
+#endif
+#ifdef SINK_WIND_KICK
+    fds[10] = FdSinkWindDetails;
+#endif
+#endif
+}
+
+static void ws_save_fd_positions(long saved_pos[11])
+{
+    FILE *fds[11];
+    ws_collect_event_fds(fds);
+    for(int k = 0; k < 11; ++k) {
+        if(fds[k] != nullptr) {
+            std::fflush(fds[k]);
+            saved_pos[k] = std::ftell(fds[k]);
+        } else {
+            saved_pos[k] = -1L;
+        }
+    }
+}
+
+static void ws_restore_fd_positions(const long saved_pos[11])
+{
+    FILE *fds[11];
+    ws_collect_event_fds(fds);
+    for(int k = 0; k < 11; ++k) {
+        if(fds[k] != nullptr && saved_pos[k] >= 0L) {
+            std::fflush(fds[k]);
+            if(std::fseek(fds[k], saved_pos[k], SEEK_SET) == 0) {
+                const int fd = fileno(fds[k]);
+                if(fd >= 0) {(void)ftruncate(fd, (off_t)saved_pos[k]);}
+            }
+        }
+    }
+}
+
+/* Save single rollback checkpoint before find_timesteps() mutates state:
+ * uses GPU 16-byte coalesced copy into GIZMO_KOKKOS_SHARED_SPACE when HBM headroom allows
+ * (dropping 6.1s CPU copy on m13z0 to <5ms on GB200), with byte-identical host fallback. */
 static bool ws_save_rollback_ckpt(void)
 {
     const double t0 = MPI_Wtime();
     int ok_loc = 1;
     try {
-        gizmo_gpu_sync_all();
+        const bool want_gpu_ckpt = ws_can_run_gpu_inplace(NumPart);
+        if(!want_gpu_ckpt) {gizmo_gpu_sync_all();}
         WsRollbackCkpt &c = g_wss.ckpt;
         c.saved_numpart = NumPart;
         c.saved_ngas    = N_gas;
@@ -1314,21 +1916,42 @@ static bool ws_save_rollback_ckpt(void)
         c.saved_grains_promoted    = Grains_promoted;
 #endif
         c.saved_sel_rnd            = SelRnd;
-        c.P_buf.resize((size_t)NumPart);
-        if(NumPart > 0) {
-            particle_data *dst_p = c.P_buf.data();
+        ws_save_fd_positions(c.saved_fd_pos);
+
+        if(!c.P_buf.ensure_size((size_t)NumPart, want_gpu_ckpt) ||
+           !c.CellP_buf.ensure_size((size_t)N_gas, want_gpu_ckpt)) {
+            ok_loc = 0;
+        } else {
+            bool did_gpu_copy = false;
+            if(NumPart > 0) {
+                if(want_gpu_ckpt && c.P_buf.is_shared()) {
+                    ws_stream_copy_gpu(c.P_buf.data(), P, (size_t)NumPart * sizeof(particle_data));
+                    did_gpu_copy = true;
+                } else {
+                    if(want_gpu_ckpt) {gizmo_gpu_sync_all();}
+                    particle_data *dst_p = c.P_buf.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-            for(int i = 0; i < NumPart; ++i) {dst_p[i] = P[i];}
-        }
-        c.CellP_buf.resize((size_t)N_gas);
-        if(N_gas > 0) {
-            gas_cell_data *dst_c = c.CellP_buf.data();
+                    for(int i = 0; i < NumPart; ++i) {dst_p[i] = P[i];}
+                }
+            }
+            if(N_gas > 0) {
+                if(want_gpu_ckpt && c.CellP_buf.is_shared()) {
+                    ws_stream_copy_gpu(c.CellP_buf.data(), CellP, (size_t)N_gas * sizeof(gas_cell_data));
+                    did_gpu_copy = true;
+                } else {
+                    if(want_gpu_ckpt && !did_gpu_copy) {gizmo_gpu_sync_all();}
+                    gas_cell_data *dst_c = c.CellP_buf.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-            for(int i = 0; i < N_gas; ++i) {dst_c[i] = CellP[i];}
+                    for(int i = 0; i < N_gas; ++i) {dst_c[i] = CellP[i];}
+                }
+            }
+            if(did_gpu_copy) {
+                Kokkos::DefaultExecutionSpace().fence("ws_save_ckpt_done");
+            }
         }
 #ifdef TURB_DRIVING
         turb_driving_save_rollback_state();
@@ -1393,7 +2016,8 @@ static bool ws_save_rollback_ckpt(void)
     return (ok_all != 0);
 }
 
-/* Restore single host rollback checkpoint safely preserving/growing live P/CellP capacities. */
+/* Restore single rollback checkpoint safely preserving/growing live P/CellP capacities,
+ * truncating append-only event logs back to t_0, and using O(1) spatial dirty/shadow invalidation. */
 static void ws_restore_rollback_ckpt(void)
 {
     const double t0 = MPI_Wtime();
@@ -1420,6 +2044,7 @@ static void ws_restore_rollback_ckpt(void)
         g_wss.l1_own_state.clear();
         g_wss.l1_stratum_of.clear();
         g_wss.l1_y_res.clear();
+        g_wss.l1_pos_of_slot.clear();
         g_wss.l1_endpoint_prov.clear();
         ws_sync_coexistence_overrides();
         return;
@@ -1466,21 +2091,37 @@ static void ws_restore_rollback_ckpt(void)
 
     NumPart = c.saved_numpart;
     N_gas   = c.saved_ngas;
+    const bool use_gpu_restore = ws_can_run_gpu_inplace(NumPart);
+    bool did_gpu_restore = false;
     if(NumPart > 0) {
-        const particle_data *src_p = c.P_buf.data();
+        if(use_gpu_restore && c.P_buf.is_shared()) {
+            ws_stream_copy_gpu(P, c.P_buf.data(), (size_t)NumPart * sizeof(particle_data));
+            did_gpu_restore = true;
+        } else {
+            const particle_data *src_p = c.P_buf.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-        for(int i = 0; i < NumPart; ++i) {P[i] = src_p[i];}
+            for(int i = 0; i < NumPart; ++i) {P[i] = src_p[i];}
+        }
     }
     if(N_gas > 0) {
-        const gas_cell_data *src_c = c.CellP_buf.data();
+        if(use_gpu_restore && c.CellP_buf.is_shared()) {
+            ws_stream_copy_gpu(CellP, c.CellP_buf.data(), (size_t)N_gas * sizeof(gas_cell_data));
+            did_gpu_restore = true;
+        } else {
+            const gas_cell_data *src_c = c.CellP_buf.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-        for(int i = 0; i < N_gas; ++i) {CellP[i] = src_c[i];}
+            for(int i = 0; i < N_gas; ++i) {CellP[i] = src_c[i];}
+        }
+    }
+    if(did_gpu_restore) {
+        Kokkos::DefaultExecutionSpace().fence("ws_restore_ckpt_done");
     }
 
+    ws_restore_fd_positions(c.saved_fd_pos);
     Flag_FullStep               = c.saved_flag_fullstep;
     NumForceUpdate              = c.saved_numforceupdate;
     NumForceUpdateAtSyncPoint   = c.saved_numforceupdate_sync;
@@ -1571,18 +2212,11 @@ static void ws_restore_rollback_ckpt(void)
 #endif
 
     set_cosmo_factors_for_current_time();
-    /* Mirror full Item-1 position/radius bookkeeping on all restored particles before domain_Decomposition */
+    /* O(1) spatial dirty mark + leaf mirror (slots may have moved pre-rollback) + walk shadow invalidation */
     if(NumPart > 0) {
-        std::vector<int> all_idx((size_t)NumPart);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-        for(int i = 0; i < NumPart; ++i) {
-            all_idx[(size_t)i] = i;
-            host_walk_shadow_update_particle(i);
-        }
-        gizmo_mark_position_dirty_indices(all_idx.data(), NumPart);
-        gizmo_mark_kernel_radius_dirty_indices(all_idx.data(), NumPart);
+        gizmo_mark_kernel_radius_dirty_range(0, NumPart);
+        gpu_leaf_mirror_note_slots_moved();
+        host_walk_shadow_invalidate();
     }
     source_reach_map_drop();
     gizmo_full_drift_invalidate();
@@ -1616,6 +2250,7 @@ static void ws_restore_rollback_ckpt(void)
     g_wss.l1_own_state.clear();
     g_wss.l1_stratum_of.clear();
     g_wss.l1_y_res.clear();
+    g_wss.l1_pos_of_slot.clear();
     g_wss.l0_nested_prov.clear();
     g_wss.l1_endpoint_prov.clear();
     g_wss.l0_audit_forced_this_window   = false;
@@ -1644,8 +2279,9 @@ static void ws_restore_rollback_ckpt(void)
 }
 
 /* Side-effect-free macro opening kick + drift base using GIZMO's exact kick/drift bodies.
- * Hoisted table/PM-factor helper shared by both capture and deployment (zero equation drift). */
-static void ws_eval_macro_base_with_tables(const particle_data &p0, const gas_cell_data &c0, bool has_cell,
+ * Portable GIZMO_GPU_FUNCTION shared identically by GPU deployment and host capture! */
+GIZMO_GPU_FUNCTION static inline void ws_eval_macro_base_with_tables(
+                                           const particle_data &p0, const gas_cell_data &c0, bool has_cell,
                                            integertime t0, integertime t1, integertime ti_pm_nat,
                                            const struct DriftKickTableView &tables,
                                            const struct EosTableView &eos_tables,
@@ -1932,27 +2568,82 @@ static bool ws_run_readonly_native_bins(double dt_disp)
 static void ws_count_identities_global(const std::vector<WsIdentKey> &sorted_ids,
                                        std::vector<int> &glob_counts)
 {
-    gizmo_gpu_sync_all();
     const size_t nq = sorted_ids.size();
     std::vector<int> loc_counts(nq, 0);
     if(nq > 0 && NumPart > 0) {
         WsIdentBloom bloom{};
         for(const auto &k : sorted_ids) {bloom.insert(k);}
+        bool gpu_done = false;
+        if(ws_can_run_gpu_inplace(NumPart)) {
+            if(nq > g_wss.d_ident_cap) {
+                if(g_wss.d_ident_ids)    {gizmo_gpu_free_device(g_wss.d_ident_ids);    g_wss.d_ident_ids    = nullptr;}
+                if(g_wss.d_ident_counts) {gizmo_gpu_free_device(g_wss.d_ident_counts); g_wss.d_ident_counts = nullptr;}
+                g_wss.d_ident_cap = 0;
+                const size_t ncap = std::max(nq, (size_t)WS_GLOB_CAP);
+                WsIdentKey *nids = (WsIdentKey *)gizmo_gpu_alloc_device(ncap * sizeof(WsIdentKey), "ml_ws_ident_ids");
+                int        *ncnt = nids ? (int *)gizmo_gpu_alloc_device(ncap * sizeof(int), "ml_ws_ident_cnt") : nullptr;
+                if(nids && ncnt) {
+                    g_wss.d_ident_ids    = nids;
+                    g_wss.d_ident_counts = ncnt;
+                    g_wss.d_ident_cap    = ncap;
+                } else {
+                    if(nids) {gizmo_gpu_free_device(nids);}
+                    if(ncnt) {gizmo_gpu_free_device(ncnt);}
+                }
+            }
+            if(!g_wss.d_ident_bloom) {
+                g_wss.d_ident_bloom = (WsIdentBloom *)gizmo_gpu_alloc_device(sizeof(WsIdentBloom), "ml_ws_ident_bloom");
+            }
+            if(g_wss.d_ident_ids && g_wss.d_ident_counts && g_wss.d_ident_bloom &&
+               gizmo_gpu_copy_to_device_staged(g_wss.d_ident_ids, sorted_ids.data(), nq * sizeof(WsIdentKey)) &&
+               gizmo_gpu_copy_to_device_staged(g_wss.d_ident_bloom, &bloom, sizeof(WsIdentBloom))) {
+                int *d_cnt = g_wss.d_ident_counts;
+                Kokkos::parallel_for("ws_ident_zero", Kokkos::RangePolicy<size_t>(0, nq),
+                    KOKKOS_LAMBDA(const size_t k) { d_cnt[k] = 0; });
+                const particle_data *kp = P;
+                const WsIdentKey    *d_ids = g_wss.d_ident_ids;
+                const WsIdentBloom  *d_blm = g_wss.d_ident_bloom;
+                const size_t n_keys = nq;
+                Kokkos::parallel_for("ws_ident_count_gpu", Kokkos::RangePolicy<int>(0, NumPart),
+                    KOKKOS_LAMBDA(const int i) {
+                        if(kp[i].Mass <= 0.0) {return;}
+                        const WsIdentKey q{(uint64_t)kp[i].ID, (uint64_t)kp[i].ID_child_number,
+                                           (uint64_t)kp[i].ID_generation, (int32_t)kp[i].Type, 0};
+                        if(!d_blm->maybe_contains(q)) {return;}
+                        size_t lo = 0, hi = n_keys;
+                        while(lo < hi) {
+                            const size_t mid = lo + ((hi - lo) >> 1);
+                            if(ws_ident_less(d_ids[mid], q)) {lo = mid + 1;}
+                            else                             {hi = mid;}
+                        }
+                        if(lo < n_keys && ws_ident_eq(d_ids[lo], q)) {
+                            Kokkos::atomic_inc(&d_cnt[lo]);
+                        }
+                    });
+                Kokkos::DefaultExecutionSpace().fence("ws_ident_count_gpu_done");
+                if(gizmo_gpu_copy_from_device_staged(loc_counts.data(), d_cnt, nq * sizeof(int))) {
+                    gpu_done = true;
+                }
+            }
+        }
+        if(!gpu_done) {
+            gizmo_gpu_sync_all();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-        for(int i = 0; i < NumPart; ++i) {
-            if(P[i].Mass <= 0.0) {continue;}
-            const WsIdentKey q{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
-                               (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
-            if(!bloom.maybe_contains(q)) {continue;}
-            auto it = std::lower_bound(sorted_ids.begin(), sorted_ids.end(), q, ws_ident_less);
-            if(it != sorted_ids.end() && ws_ident_eq(*it, q)) {
-                const size_t pos = (size_t)(it - sorted_ids.begin());
+            for(int i = 0; i < NumPart; ++i) {
+                if(P[i].Mass <= 0.0) {continue;}
+                const WsIdentKey q{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
+                                   (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
+                if(!bloom.maybe_contains(q)) {continue;}
+                auto it = std::lower_bound(sorted_ids.begin(), sorted_ids.end(), q, ws_ident_less);
+                if(it != sorted_ids.end() && ws_ident_eq(*it, q)) {
+                    const size_t pos = (size_t)(it - sorted_ids.begin());
 #ifdef _OPENMP
 #pragma omp atomic update
 #endif
-                loc_counts[pos]++;
+                    loc_counts[pos]++;
+                }
             }
         }
     }
@@ -2044,95 +2735,198 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                                        bool classical_zero_res, uint64_t cert_cl, uint64_t cert_gas)
 {
     const double t0 = MPI_Wtime();
-    g_wss.promoted_mask.assign((size_t)NumPart, 0u);
+    const bool want_gpu = ws_can_run_gpu_inplace(NumPart);
+    if(!g_wss.promoted_mask.assign_val((size_t)NumPart, (uint8_t)WS_OWN_NONE, want_gpu)) {
+        g_wss.y_res_valid_n = 0;
+        g_wss.macro_all_promoted = false;
+        g_wss.wall_prop_s += (MPI_Wtime() - t0);
+        return false;
+    }
     ws_clear_k1_hermite_ids();
     if(classical_zero_res) {
         g_wss.y_res_valid_n = 0;
+        if(want_gpu && g_wss.promoted_mask.is_shared()) {
+            const particle_data *kp = P;
+            const gas_cell_data *kc = CellP;
+            const int ngas = N_gas;
+            uint8_t *pm = g_wss.promoted_mask.data();
+            Kokkos::parallel_for("ws_prom_classical", Kokkos::RangePolicy<int>(0, NumPart),
+                KOKKOS_LAMBDA(const int i) {
+                    if(!ws_particle_excluded_native_only(i, ngas, kp, kc)) {pm[i] = WS_OWN_ACTIVE;}
+                });
+            Kokkos::DefaultExecutionSpace().fence("ws_prom_classical_done");
+        } else {
+            gizmo_gpu_sync_all();
+            uint8_t *pm = g_wss.promoted_mask.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-        for(int i = 0; i < NumPart; ++i) {
-            if(P[i].Mass <= 0.0) {continue;}
-#ifdef KETJU_REGULARIZATION
-            if(P[i].KetjuIntegrated != 0) {continue;}
-#endif
-            g_wss.promoted_mask[(size_t)i] = 1u;
+            for(int i = 0; i < NumPart; ++i) {
+                if(!ws_particle_excluded_native_only(i, N_gas, P, CellP)) {pm[i] = WS_OWN_ACTIVE;}
+            }
         }
         g_wss.macro_all_promoted = true;
         g_wss.wall_prop_s += (MPI_Wtime() - t0);
         return true;
     }
-    if((int)g_wss.y_res_host.size() < NumPart) {
-        g_wss.y_res_host.resize((size_t)NumPart);
+    if(!g_wss.y_res_host.ensure_size((size_t)NumPart, want_gpu)) {
+        g_wss.y_res_valid_n = 0;
+        g_wss.promoted_mask.clear();
+        g_wss.macro_all_promoted = false;
+        g_wss.wall_prop_s += (MPI_Wtime() - t0);
+        return false;
     }
     g_wss.y_res_valid_n = NumPart;
     ws_ensure_global_kinematics();
 
     const uint64_t cert_cls[WS_N_CLASSES] = {cert_cl, cert_gas};
-    std::vector<int> op_idx[WS_N_OPS_L0];
     const int k_val = WS_K_LIST[k_idx];
+    const bool use_gpu_eval = want_gpu && g_wss.promoted_mask.is_shared() &&
+                              g_wss.y_res_host.is_shared() && g_wss.d_ro_ti_valid &&
+                              (g_wss.d_ro_ti != nullptr);
+
+    std::vector<int> op_idx_host[WS_N_OPS_L0];
+    int op_counts_loc[WS_N_OPS_L0]{};
     int all_prom_loc = 1;
     long long n_prom_loc = 0;
+    bool gpu_compacted = false;
+
+    if(use_gpu_eval && NumPart > 0) {
+        const particle_data *kp = P;
+        const gas_cell_data *kc = CellP;
+        const integertime   *d_ti = g_wss.d_ro_ti;
+        uint8_t *pm = g_wss.promoted_mask.data();
+        const int ngas = N_gas;
+        const uint64_t c0 = cert_cl, c1 = cert_gas;
+        WsClassifyReduce cred{};
+        Kokkos::parallel_reduce("ws_classify_gpu", Kokkos::RangePolicy<int>(0, NumPart),
+            KOKKOS_LAMBDA(const int i, WsClassifyReduce &acc) {
+                if(kp[i].Mass <= 0.0) {return;}
+                if(ws_particle_excluded_native_only(i, ngas, kp, kc)) {acc.all_prom = 0; return;}
+                const int st  = ws_particle_stratum_impl(i, ngas, kp, kc, d_ti[i], dti_top);
+                const int cls = (st >= WS_N_STRATA_CLASS) ? 1 : 0;
+                const int jb  = st - cls * WS_N_STRATA_CLASS;
+                const int op  = ws_op_for_stratum_dev(st);
+                const int sl  = ws_op_slot_for_k_dev(op, k_idx);
+                const uint64_t cm = (cls == 0) ? c0 : c1;
+                if(sl >= 0 && (cm & (1ULL << jb)) != 0ULL) {
+                    pm[i] = WS_OWN_ACTIVE;
+                    acc.n_op[op]++;
+                } else {
+                    acc.all_prom = 0;
+                }
+            }, cred);
+        Kokkos::DefaultExecutionSpace().fence("ws_classify_gpu_done");
+        all_prom_loc = cred.all_prom;
+        bool alloc_ok = true;
+        for(int op = 0; op < WS_N_OPS_L0; ++op) {
+            op_counts_loc[op] = (int)cred.n_op[op];
+            n_prom_loc += cred.n_op[op];
+            if(cred.n_op[op] > 0 && !g_wss.d_eval_op_idx[op].ensure_size((size_t)cred.n_op[op], true)) {
+                alloc_ok = false;
+            }
+            if(cred.n_op[op] > 0 && !g_wss.d_eval_op_idx[op].is_shared()) {
+                alloc_ok = false;
+            }
+        }
+        if(alloc_ok && n_prom_loc > 0) {
+            WsBuf<int> cursors;
+            if(cursors.assign_val(WS_N_OPS_L0, 0, true) && cursors.is_shared()) {
+                int *d_cur = cursors.data();
+                int *d_op0 = (op_counts_loc[0] > 0) ? g_wss.d_eval_op_idx[0].data() : nullptr;
+                int *d_op1 = (op_counts_loc[1] > 0) ? g_wss.d_eval_op_idx[1].data() : nullptr;
+                int *d_op2 = (op_counts_loc[2] > 0) ? g_wss.d_eval_op_idx[2].data() : nullptr;
+                int *d_op3 = (op_counts_loc[3] > 0) ? g_wss.d_eval_op_idx[3].data() : nullptr;
+                Kokkos::parallel_for("ws_compact_ops_gpu", Kokkos::RangePolicy<int>(0, NumPart),
+                    KOKKOS_LAMBDA(const int i) {
+                        if(pm[i] != WS_OWN_ACTIVE) {return;}
+                        const int st = ws_particle_stratum_impl(i, ngas, kp, kc, d_ti[i], dti_top);
+                        const int op = ws_op_for_stratum_dev(st);
+                        const int p  = Kokkos::atomic_fetch_add(&d_cur[op], 1);
+                        if(op == 0 && d_op0)      {d_op0[p] = i;}
+                        else if(op == 1 && d_op1) {d_op1[p] = i;}
+                        else if(op == 2 && d_op2) {d_op2[p] = i;}
+                        else if(op == 3 && d_op3) {d_op3[p] = i;}
+                    });
+                Kokkos::DefaultExecutionSpace().fence("ws_compact_ops_gpu_done");
+                gpu_compacted = true;
+            }
+            cursors.release();
+        } else if(alloc_ok && n_prom_loc == 0) {
+            gpu_compacted = true;
+        }
+    }
+
+    if(!gpu_compacted) {
+        gizmo_gpu_sync_all();
+        if(NumPart > 0) {
+            std::memset(g_wss.promoted_mask.data(), 0, (size_t)NumPart);
+        }
+        all_prom_loc = 1;
+        n_prom_loc   = 0;
+        for(int op = 0; op < WS_N_OPS_L0; ++op) {op_counts_loc[op] = 0;}
 #ifdef _OPENMP
-    const int n_thr = std::max(1, omp_get_max_threads());
-    std::vector<std::vector<int>> thr_idx((size_t)(n_thr * WS_N_OPS_L0));
+        const int n_thr = std::max(1, omp_get_max_threads());
+        std::vector<std::vector<int>> thr_idx((size_t)(n_thr * WS_N_OPS_L0));
+        uint8_t *pm = g_wss.promoted_mask.data();
 #pragma omp parallel reduction(&:all_prom_loc) reduction(+:n_prom_loc)
-    {
-        const int tid = omp_get_thread_num();
-        std::vector<int> *my_ops = &thr_idx[(size_t)(tid * WS_N_OPS_L0)];
+        {
+            const int tid = omp_get_thread_num();
+            std::vector<int> *my_ops = &thr_idx[(size_t)(tid * WS_N_OPS_L0)];
 #pragma omp for schedule(static)
+            for(int i = 0; i < NumPart; ++i) {
+                if(P[i].Mass <= 0.0) {continue;}
+                if(ws_particle_excluded_native_only(i, N_gas, P, CellP)) {all_prom_loc = 0; continue;}
+                const int st  = ws_particle_stratum(i, dti_top);
+                const int cls = (st >= WS_N_STRATA_CLASS) ? 1 : 0;
+                const int jb  = st - cls * WS_N_STRATA_CLASS;
+                const int op  = ws_op_for_stratum(st);
+                const int sl  = ws_op_slot_for_k(op, k_idx);
+                if(sl >= 0 && (cert_cls[cls] & (1ULL << jb)) != 0ULL) {
+                    pm[i] = WS_OWN_ACTIVE;
+                    my_ops[op].push_back(i);
+                    n_prom_loc++;
+                } else {
+                    all_prom_loc = 0;
+                }
+            }
+        }
+        for(int op = 0; op < WS_N_OPS_L0; ++op) {
+            size_t tot_op = 0;
+            for(int tid = 0; tid < n_thr; ++tid) {tot_op += thr_idx[(size_t)(tid * WS_N_OPS_L0 + op)].size();}
+            op_idx_host[op].reserve(tot_op);
+            for(int tid = 0; tid < n_thr; ++tid) {
+                const auto &v = thr_idx[(size_t)(tid * WS_N_OPS_L0 + op)];
+                op_idx_host[op].insert(op_idx_host[op].end(), v.begin(), v.end());
+            }
+            op_counts_loc[op] = (int)op_idx_host[op].size();
+        }
+#else
+        uint8_t *pm = g_wss.promoted_mask.data();
+        if(k_val >= 2) {
+            op_idx_host[0].reserve((size_t)std::max(0, NumPart - N_gas));
+            op_idx_host[1].reserve((size_t)std::max(0, N_gas));
+        }
         for(int i = 0; i < NumPart; ++i) {
             if(P[i].Mass <= 0.0) {continue;}
-#ifdef KETJU_REGULARIZATION
-            if(P[i].KetjuIntegrated != 0) {all_prom_loc = 0; continue;}
-#endif
+            if(ws_particle_excluded_native_only(i, N_gas, P, CellP)) {all_prom_loc = 0; continue;}
             const int st  = ws_particle_stratum(i, dti_top);
             const int cls = (st >= WS_N_STRATA_CLASS) ? 1 : 0;
             const int jb  = st - cls * WS_N_STRATA_CLASS;
             const int op  = ws_op_for_stratum(st);
             const int sl  = ws_op_slot_for_k(op, k_idx);
             if(sl >= 0 && (cert_cls[cls] & (1ULL << jb)) != 0ULL) {
-                g_wss.promoted_mask[(size_t)i] = WS_OWN_ACTIVE;
-                my_ops[op].push_back(i);
+                pm[i] = WS_OWN_ACTIVE;
+                op_idx_host[op].push_back(i);
                 n_prom_loc++;
             } else {
                 all_prom_loc = 0;
             }
         }
-    }
-    for(int op = 0; op < WS_N_OPS_L0; ++op) {
-        size_t tot_op = 0;
-        for(int tid = 0; tid < n_thr; ++tid) {tot_op += thr_idx[(size_t)(tid * WS_N_OPS_L0 + op)].size();}
-        op_idx[op].reserve(tot_op);
-        for(int tid = 0; tid < n_thr; ++tid) {
-            const auto &v = thr_idx[(size_t)(tid * WS_N_OPS_L0 + op)];
-            op_idx[op].insert(op_idx[op].end(), v.begin(), v.end());
-        }
-    }
-#else
-    if(k_val >= 2) {
-        op_idx[0].reserve((size_t)std::max(0, NumPart - N_gas));
-        op_idx[1].reserve((size_t)std::max(0, N_gas));
-    }
-    for(int i = 0; i < NumPart; ++i) {
-        if(P[i].Mass <= 0.0) {continue;}
-#ifdef KETJU_REGULARIZATION
-        if(P[i].KetjuIntegrated != 0) {all_prom_loc = 0; continue;}
+        for(int op = 0; op < WS_N_OPS_L0; ++op) {op_counts_loc[op] = (int)op_idx_host[op].size();}
 #endif
-        const int st  = ws_particle_stratum(i, dti_top);
-        const int cls = (st >= WS_N_STRATA_CLASS) ? 1 : 0;
-        const int jb  = st - cls * WS_N_STRATA_CLASS;
-        const int op  = ws_op_for_stratum(st);
-        const int sl  = ws_op_slot_for_k(op, k_idx);
-        if(sl >= 0 && (cert_cls[cls] & (1ULL << jb)) != 0ULL) {
-            g_wss.promoted_mask[(size_t)i] = 1u;
-            op_idx[op].push_back(i);
-            n_prom_loc++;
-        } else {
-            all_prom_loc = 0;
-        }
     }
-#endif
+
     long long n_prom_glob = 0;
     int all_prom_glob = 0;
     MPI_Allreduce(&n_prom_loc,   &n_prom_glob,   1, MPI_LONG_LONG, MPI_SUM,  MPI_COMM_WORLD);
@@ -2146,7 +2940,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
     }
 
     int need_op_loc[WS_N_OPS_L0]{}, need_op_glob[WS_N_OPS_L0]{};
-    for(int op = 0; op < WS_N_OPS_L0; ++op) {need_op_loc[op] = op_idx[op].empty() ? 0 : 1;}
+    for(int op = 0; op < WS_N_OPS_L0; ++op) {need_op_loc[op] = (op_counts_loc[op] > 0) ? 1 : 0;}
     MPI_Allreduce(need_op_loc, need_op_glob, WS_N_OPS_L0, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
 
     ml_schema_dag::SchemaModelLease leases[WS_N_OPS_L0]{};
@@ -2179,31 +2973,25 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
 
     int all_ok_loc = 1;
     long long n_demoted_loc = 0;
-    if(!g_wss.d_eval_x)   {g_wss.d_eval_x   = (double *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * WS_IN_DIM * sizeof(double), "ml_ws_eval_x");}
-    if(!g_wss.d_eval_y)   {g_wss.d_eval_y   = (double *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * WS_OUT_DIM * sizeof(double), "ml_ws_eval_y");}
-    if(!g_wss.d_eval_ood) {g_wss.d_eval_ood = (uint8_t *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * sizeof(uint8_t), "ml_ws_eval_ood");}
-    double  *d_x = g_wss.d_eval_x;
-    double  *d_y = g_wss.d_eval_y;
-    uint8_t *d_o = g_wss.d_eval_ood;
+    if(!g_wss.d_eval_x)       {g_wss.d_eval_x       = (double *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * WS_IN_DIM * sizeof(double), "ml_ws_eval_x");}
+    if(!g_wss.d_eval_y)       {g_wss.d_eval_y       = (double *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * WS_OUT_DIM * sizeof(double), "ml_ws_eval_y");}
+    if(!g_wss.d_eval_ood)     {g_wss.d_eval_ood     = (uint8_t *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * sizeof(uint8_t), "ml_ws_eval_ood");}
+    if(!g_wss.d_eval_basis)   {g_wss.d_eval_basis   = (WsBasis *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * sizeof(WsBasis), "ml_ws_eval_basis");}
+    if(!g_wss.d_eval_feat_ok) {g_wss.d_eval_feat_ok = (uint8_t *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * sizeof(uint8_t), "ml_ws_eval_fok");}
+    double  *d_x   = g_wss.d_eval_x;
+    double  *d_y   = g_wss.d_eval_y;
+    uint8_t *d_o   = g_wss.d_eval_ood;
+    WsBasis *d_bas = g_wss.d_eval_basis;
+    uint8_t *d_fok = g_wss.d_eval_feat_ok;
+
     if(!d_x || !d_y || !d_o) {
         all_ok_loc = 0;
     } else if(NumPart > 0) {
-        std::vector<double>  h_x((size_t)WS_TILE_N * WS_IN_DIM);
-        std::vector<double>  h_y((size_t)WS_TILE_N * WS_OUT_DIM);
-        std::vector<uint8_t> h_o((size_t)WS_TILE_N);
-        std::vector<uint8_t> h_feat_ok((size_t)WS_TILE_N);
-        std::vector<WsBasis> h_b((size_t)WS_TILE_N);
-
-        /* Hoist kick/drift/EOS tables and PM kick factors ONCE per window instead of per particle. */
         const integertime t0_step = All.Ti_Current;
         const integertime t1_step = t0_step + dti_macro;
         const integertime tmid_step = t0_step + dti_macro / 2;
         const integertime pm_step_base = ws_window_pm_step(k_val, g_wss.pm_synced_at_t0,
                                                            g_wss.ti_pm_nat_at_t0, dti_top);
-        struct DriftKickTableView tables_hoist = drift_kick_table_view_host();
-        struct EosTableView eos_tables_hoist   = eos_tables_view();
-        int all_active_hoist[TIMEBINS];
-        for(int b = 0; b < TIMEBINS; ++b) {all_active_hoist[b] = 1;}
         double dtk_pm_open = 0.0, dtk_pm_rem = 0.0;
 #ifdef PMGRID
         if(pm_step_base > 0) {
@@ -2214,121 +3002,293 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
             }
         }
 #endif
-        const gas_cell_data c_zero{};
+        struct EosTableView eos_tables_hoist = eos_tables_view();
+        struct DriftKickTableView tables_dev{};
+        const bool run_gpu_tiles = gpu_compacted && d_bas && d_fok &&
+                                   (drift_kick_table_mirror_refresh(&g_wss.d_dk_tables, &tables_dev) == 0);
 
-        for(int op = 0; op < WS_N_OPS_L0 && all_ok_loc; ++op) {
-            const std::vector<int> &idx_vec = op_idx[op];
-            if(idx_vec.empty()) {continue;}
-            if(!has_lease_loc[op]) {all_ok_loc = 0; break;}
-            const int cls   = op % WS_N_CLASSES;
-            const int d_out = (cls == 0) ? WS_OUT_DIM_CL : WS_OUT_DIM_GAS;
-            const int n_cls = (int)idx_vec.size();
+        if(run_gpu_tiles) {
+            /* 100% GPU-RESIDENT INFERENCE + BASE PIPELINE: ZERO H2D/D2H TILE BOUNCE! */
+            const particle_data *kp = P;
+            const gas_cell_data *kc = CellP;
+            const integertime   *d_ti = g_wss.d_ro_ti;
+            uint8_t    *pm   = g_wss.promoted_mask.data();
+            WsResidual *yres = g_wss.y_res_host.data();
+            const int ngas = N_gas;
+            const WsKinScales ks = ws_pack_kin_scales();
+            const double a     = (All.cf_atime > 0.0) ? All.cf_atime : 1.0;
+            const double a2inv = (All.cf_a2inv > 0.0) ? All.cf_a2inv : 1.0;
+            const double a3inv = (All.cf_a3inv > 0.0) ? All.cf_a3inv : 1.0;
+            const double g_con = All.G;
+            const double tb_in = All.Timebase_interval;
+            const double hub_a = All.cf_hubble_a;
+            const int    comov = All.ComovingIntegrationOn;
+            const double min_u = All.MinEgySpec;
+            GIZMO_GPU_ENSURE_ALL_FRESH();
 
-            for(int base = 0; base < n_cls && all_ok_loc; base += WS_TILE_N) {
-                const int n_tile = std::min(WS_TILE_N, n_cls - base);
-                const double t_ext0 = MPI_Wtime();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:n_demoted_loc)
-#endif
-                for(int t = 0; t < n_tile; ++t) {
-                    const int i = idx_vec[(size_t)(base + t)];
-                    if(ws_extract_features(i, P, CellP, dti_macro, g_wss.h_ro_ti[(size_t)i],
-                                           g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
-                                           g_wss.rho_geom_gas, g_wss.u_geom_gas,
-                                           &h_x[(size_t)t * WS_IN_DIM], h_b[(size_t)t])) {
-                        h_feat_ok[(size_t)t] = 1u;
-                    } else {
-                        h_feat_ok[(size_t)t] = 0u;
-                        for(int d = 0; d < WS_IN_DIM; ++d) {h_x[(size_t)t * WS_IN_DIM + (size_t)d] = 0.0;}
-                        g_wss.promoted_mask[(size_t)i] = 0u;
-                        n_demoted_loc++;
-                    }
-                }
-                const double t_gpu0 = MPI_Wtime();
-                g_wss.wall_prop_ext_s += (t_gpu0 - t_ext0);
-                if(!gizmo_gpu_copy_to_device_staged(d_x, h_x.data(), (size_t)n_tile * WS_IN_DIM * sizeof(double)) ||
-                   !ml_schema_dag::eval_batch_device(leases[op], d_x, d_y, d_o, (uint64_t)n_tile, 0.35, nullptr) ||
-                   !gizmo_gpu_copy_from_device_staged(h_y.data(), d_y, (size_t)n_tile * (size_t)d_out * sizeof(double)) ||
-                   !gizmo_gpu_copy_from_device_staged(h_o.data(), d_o, (size_t)n_tile * sizeof(uint8_t))) {
-                    all_ok_loc = 0;
-                    break;
-                }
-                const double t_base0 = MPI_Wtime();
-                g_wss.wall_prop_gpu_s += (t_base0 - t_gpu0);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:n_demoted_loc)
-#endif
-                for(int t = 0; t < n_tile; ++t) {
-                    const int i = idx_vec[(size_t)(base + t)];
-                    if(!h_feat_ok[(size_t)t]) {continue;}
-                    if(!h_o[(size_t)t]) {
-                        g_wss.promoted_mask[(size_t)i] = 0u;
-                        n_demoted_loc++;
-                        continue;
-                    }
-                    const double *yo = &h_y[(size_t)t * (size_t)d_out];
-                    const WsBasis &b = h_b[(size_t)t];
-                    WsResidual &r = g_wss.y_res_host[(size_t)i];
-                    double dx[3] = {0.0, 0.0, 0.0}, dv[3] = {0.0, 0.0, 0.0};
-                    for(int m = 0; m < WS_NVEC; ++m) {
-                        const double cx = ws_asinh_decode(yo[m]);
-                        const double cv = ws_asinh_decode(yo[WS_NVEC + m]);
-                        for(int d = 0; d < 3; ++d) {
-                            dx[d] += cx * b.w[m][d];
-                            dv[d] += cv * b.w[m][d];
-                        }
-                    }
-                    particle_data p_base{};
-                    gas_cell_data c_base{};
-                    const bool is_gas_row = (cls == 1 && CellP != nullptr && i < N_gas);
-                    ws_eval_macro_base_with_tables(P[i], is_gas_row ? CellP[i] : c_zero, is_gas_row,
-                                                   t0_step, t1_step, pm_step_base,
-                                                   tables_hoist, eos_tables_hoist, all_active_hoist,
-                                                   dtk_pm_open, dtk_pm_rem, p_base, c_base);
-                    bool row_ok = true;
-                    for(int d = 0; d < 3; ++d) {
-                        const double xt = (double)p_base.Pos[d] + dx[d] * b.h_i;
-                        const double vt = (double)p_base.Vel[d] + dv[d] * b.v_sig;
-                        if(!std::isfinite(xt) || !std::isfinite(vt)) {row_ok = false; break;}
-                        r.x_tgt[d] = xt;
-                        r.v_tgt[d] = vt;
-                    }
-                    if(row_ok && is_gas_row) {
-                        const double dxi = ws_asinh_decode(yo[2 * WS_NVEC]);
-                        if(!std::isfinite(dxi) || fabs(dxi) > 1.5) {
-                            row_ok = false;
-                        } else {
-                            const double ut = (double)c_base.InternalEnergy * exp(dxi);
-                            if(!std::isfinite(ut) || ut <= All.MinEgySpec) {
-                                row_ok = false;
+            for(int op = 0; op < WS_N_OPS_L0 && all_ok_loc; ++op) {
+                const int n_cls = op_counts_loc[op];
+                if(n_cls <= 0) {continue;}
+                if(!has_lease_loc[op]) {all_ok_loc = 0; break;}
+                const int cls   = op % WS_N_CLASSES;
+                const int d_out = (cls == 0) ? WS_OUT_DIM_CL : WS_OUT_DIM_GAS;
+                const int *d_idx_all = g_wss.d_eval_op_idx[op].data();
+
+                for(int base = 0; base < n_cls && all_ok_loc; base += WS_TILE_N) {
+                    const int n_tile = std::min(WS_TILE_N, n_cls - base);
+                    const int *d_idx = d_idx_all + base;
+                    const double t_ext0 = MPI_Wtime();
+                    long long tile_dem_ext = 0;
+                    Kokkos::parallel_reduce("ws_gpu_extract_tile", Kokkos::RangePolicy<int>(0, n_tile),
+                        KOKKOS_LAMBDA(const int t, long long &dem) {
+                            const int i = d_idx[t];
+                            double *xi = d_x + (size_t)t * WS_IN_DIM;
+                            WsBasis b_loc{};
+                            if(ws_extract_features_impl(i, ngas, kp, kc, dti_macro, d_ti[i], ks,
+                                                        a, a2inv, a3inv, g_con, tb_in, hub_a, comov,
+                                                        xi, b_loc)) {
+                                d_bas[t] = b_loc;
+                                d_fok[t] = 1u;
                             } else {
-                                r.u_tgt = ut;
-#ifdef MAGNETIC
-                                double dB[3] = {0.0, 0.0, 0.0};
-                                for(int m = 0; m < WS_NVEC; ++m) {
-                                    const double cb = ws_asinh_decode(yo[2 * WS_NVEC + 1 + m]);
-                                    for(int d = 0; d < 3; ++d) {dB[d] += cb * b.w[m][d];}
-                                }
+                                d_fok[t] = 0u;
+                                for(int d = 0; d < WS_IN_DIM; ++d) {xi[d] = 0.0;}
+                                pm[i] = WS_OWN_NONE;
+                                dem++;
+                            }
+                        }, tile_dem_ext);
+                    Kokkos::DefaultExecutionSpace().fence("ws_gpu_extract_done");
+                    n_demoted_loc += tile_dem_ext;
+
+                    const double t_gpu0 = MPI_Wtime();
+                    g_wss.wall_prop_ext_s += (t_gpu0 - t_ext0);
+                    if(!ml_schema_dag::eval_batch_device(leases[op], d_x, d_y, d_o, (uint64_t)n_tile, 0.35, nullptr)) {
+                        all_ok_loc = 0;
+                        break;
+                    }
+                    const double t_base0 = MPI_Wtime();
+                    g_wss.wall_prop_gpu_s += (t_base0 - t_gpu0);
+
+                    long long tile_dem_base = 0;
+                    Kokkos::parallel_reduce("ws_gpu_decode_base_tile", Kokkos::RangePolicy<int>(0, n_tile),
+                        KOKKOS_LAMBDA(const int t, long long &dem) {
+                            if(!d_fok[t]) {return;}
+                            const int i = d_idx[t];
+                            if(!d_o[t]) {
+                                pm[i] = WS_OWN_NONE;
+                                dem++;
+                                return;
+                            }
+                            const double *yo = d_y + (size_t)t * (size_t)d_out;
+                            const WsBasis b  = d_bas[t];
+                            double dx[3] = {0.0, 0.0, 0.0}, dv[3] = {0.0, 0.0, 0.0};
+                            for(int m = 0; m < WS_NVEC; ++m) {
+                                const double cx = ws_asinh_decode(yo[m]);
+                                const double cv = ws_asinh_decode(yo[WS_NVEC + m]);
                                 for(int d = 0; d < 3; ++d) {
-                                    const double bt = (double)c_base.B[d] + dB[d] * b.b_scale;
-                                    if(!std::isfinite(bt)) {row_ok = false; break;}
-                                    r.B_tgt[d] = bt;
+                                    dx[d] += cx * b.w[m][d];
+                                    dv[d] += cv * b.w[m][d];
                                 }
+                            }
+                            int all_act[TIMEBINS];
+                            for(int bk = 0; bk < TIMEBINS; ++bk) {all_act[bk] = 1;}
+                            particle_data p_base{};
+                            gas_cell_data c_base{};
+                            const bool is_gas_row = (cls == 1 && kc != nullptr && i < ngas);
+                            gas_cell_data c_in{};
+                            if(is_gas_row) {c_in = kc[i];}
+                            ws_eval_macro_base_with_tables(kp[i], c_in, is_gas_row,
+                                                           t0_step, t1_step, pm_step_base,
+                                                           tables_dev, eos_tables_hoist, all_act,
+                                                           dtk_pm_open, dtk_pm_rem, p_base, c_base);
+                            WsResidual r_loc{};
+                            bool row_ok = true;
+                            for(int d = 0; d < 3; ++d) {
+                                const double xt = (double)p_base.Pos[d] + dx[d] * b.h_i;
+                                const double vt = (double)p_base.Vel[d] + dv[d] * b.v_sig;
+                                if(!isfinite(xt) || !isfinite(vt)) {row_ok = false; break;}
+                                r_loc.x_tgt[d] = xt;
+                                r_loc.v_tgt[d] = vt;
+                            }
+                            if(row_ok && is_gas_row) {
+                                const double dxi = ws_asinh_decode(yo[2 * WS_NVEC]);
+                                if(!isfinite(dxi) || fabs(dxi) > 1.5) {
+                                    row_ok = false;
+                                } else {
+                                    const double ut = (double)c_base.InternalEnergy * exp(dxi);
+                                    if(!isfinite(ut) || ut <= min_u) {
+                                        row_ok = false;
+                                    } else {
+                                        r_loc.u_tgt = ut;
+#ifdef MAGNETIC
+                                        double dB[3] = {0.0, 0.0, 0.0};
+                                        for(int m = 0; m < WS_NVEC; ++m) {
+                                            const double cb = ws_asinh_decode(yo[2 * WS_NVEC + 1 + m]);
+                                            for(int d = 0; d < 3; ++d) {dB[d] += cb * b.w[m][d];}
+                                        }
+                                        for(int d = 0; d < 3; ++d) {
+                                            const double bt = (double)c_base.B[d] + dB[d] * b.b_scale;
+                                            if(!isfinite(bt)) {row_ok = false; break;}
+                                            r_loc.B_tgt[d] = bt;
+                                        }
+#endif
+                                    }
+                                }
+                            } else if(row_ok) {
+                                r_loc.u_tgt = 0.0;
+#ifdef MAGNETIC
+                                for(int d = 0; d < 3; ++d) {r_loc.B_tgt[d] = 0.0;}
 #endif
                             }
-                        }
-                    } else if(row_ok) {
-                        r.u_tgt = 0.0;
-#ifdef MAGNETIC
-                        for(int d = 0; d < 3; ++d) {r.B_tgt[d] = 0.0;}
-#endif
-                    }
-                    if(!row_ok) {
-                        g_wss.promoted_mask[(size_t)i] = 0u;
-                        n_demoted_loc++;
+                            if(row_ok) {
+                                yres[i] = r_loc;
+                            } else {
+                                pm[i] = WS_OWN_NONE;
+                                dem++;
+                            }
+                        }, tile_dem_base);
+                    Kokkos::DefaultExecutionSpace().fence("ws_gpu_decode_base_done");
+                    n_demoted_loc += tile_dem_base;
+                    g_wss.wall_prop_base_s += (MPI_Wtime() - t_base0);
+                }
+            }
+        } else {
+            /* Host-fallback tile pipeline (CPU builds / low-HBM fallback) */
+            if(gpu_compacted) {
+                for(int op = 0; op < WS_N_OPS_L0; ++op) {
+                    const int nc = op_counts_loc[op];
+                    op_idx_host[op].resize((size_t)nc);
+                    if(nc > 0) {
+                        std::memcpy(op_idx_host[op].data(), g_wss.d_eval_op_idx[op].data(), (size_t)nc * sizeof(int));
                     }
                 }
-                g_wss.wall_prop_base_s += (MPI_Wtime() - t_base0);
+            }
+            gizmo_gpu_sync_all();
+            std::vector<double>  h_x((size_t)WS_TILE_N * WS_IN_DIM);
+            std::vector<double>  h_y((size_t)WS_TILE_N * WS_OUT_DIM);
+            std::vector<uint8_t> h_o((size_t)WS_TILE_N);
+            std::vector<uint8_t> h_feat_ok((size_t)WS_TILE_N);
+            std::vector<WsBasis> h_b((size_t)WS_TILE_N);
+            struct DriftKickTableView tables_hoist = drift_kick_table_view_host();
+            int all_active_hoist[TIMEBINS];
+            for(int b = 0; b < TIMEBINS; ++b) {all_active_hoist[b] = 1;}
+            const gas_cell_data c_zero{};
+            uint8_t    *pm   = g_wss.promoted_mask.data();
+            WsResidual *yres = g_wss.y_res_host.data();
+
+            for(int op = 0; op < WS_N_OPS_L0 && all_ok_loc; ++op) {
+                const std::vector<int> &idx_vec = op_idx_host[op];
+                if(idx_vec.empty()) {continue;}
+                if(!has_lease_loc[op]) {all_ok_loc = 0; break;}
+                const int cls   = op % WS_N_CLASSES;
+                const int d_out = (cls == 0) ? WS_OUT_DIM_CL : WS_OUT_DIM_GAS;
+                const int n_cls = (int)idx_vec.size();
+
+                for(int base = 0; base < n_cls && all_ok_loc; base += WS_TILE_N) {
+                    const int n_tile = std::min(WS_TILE_N, n_cls - base);
+                    const double t_ext0 = MPI_Wtime();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:n_demoted_loc)
+#endif
+                    for(int t = 0; t < n_tile; ++t) {
+                        const int i = idx_vec[(size_t)(base + t)];
+                        if(ws_extract_features(i, P, CellP, dti_macro, g_wss.h_ro_ti[(size_t)i],
+                                               g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
+                                               g_wss.rho_geom_gas, g_wss.u_geom_gas,
+                                               &h_x[(size_t)t * WS_IN_DIM], h_b[(size_t)t])) {
+                            h_feat_ok[(size_t)t] = 1u;
+                        } else {
+                            h_feat_ok[(size_t)t] = 0u;
+                            for(int d = 0; d < WS_IN_DIM; ++d) {h_x[(size_t)t * WS_IN_DIM + (size_t)d] = 0.0;}
+                            pm[i] = WS_OWN_NONE;
+                            n_demoted_loc++;
+                        }
+                    }
+                    const double t_gpu0 = MPI_Wtime();
+                    g_wss.wall_prop_ext_s += (t_gpu0 - t_ext0);
+                    if(!gizmo_gpu_copy_to_device_staged(d_x, h_x.data(), (size_t)n_tile * WS_IN_DIM * sizeof(double)) ||
+                       !ml_schema_dag::eval_batch_device(leases[op], d_x, d_y, d_o, (uint64_t)n_tile, 0.35, nullptr) ||
+                       !gizmo_gpu_copy_from_device_staged(h_y.data(), d_y, (size_t)n_tile * (size_t)d_out * sizeof(double)) ||
+                       !gizmo_gpu_copy_from_device_staged(h_o.data(), d_o, (size_t)n_tile * sizeof(uint8_t))) {
+                        all_ok_loc = 0;
+                        break;
+                    }
+                    const double t_base0 = MPI_Wtime();
+                    g_wss.wall_prop_gpu_s += (t_base0 - t_gpu0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:n_demoted_loc)
+#endif
+                    for(int t = 0; t < n_tile; ++t) {
+                        const int i = idx_vec[(size_t)(base + t)];
+                        if(!h_feat_ok[(size_t)t]) {continue;}
+                        if(!h_o[(size_t)t]) {
+                            pm[i] = WS_OWN_NONE;
+                            n_demoted_loc++;
+                            continue;
+                        }
+                        const double *yo = &h_y[(size_t)t * (size_t)d_out];
+                        const WsBasis &b = h_b[(size_t)t];
+                        WsResidual &r = yres[i];
+                        double dx[3] = {0.0, 0.0, 0.0}, dv[3] = {0.0, 0.0, 0.0};
+                        for(int m = 0; m < WS_NVEC; ++m) {
+                            const double cx = ws_asinh_decode(yo[m]);
+                            const double cv = ws_asinh_decode(yo[WS_NVEC + m]);
+                            for(int d = 0; d < 3; ++d) {
+                                dx[d] += cx * b.w[m][d];
+                                dv[d] += cv * b.w[m][d];
+                            }
+                        }
+                        particle_data p_base{};
+                        gas_cell_data c_base{};
+                        const bool is_gas_row = (cls == 1 && CellP != nullptr && i < N_gas);
+                        ws_eval_macro_base_with_tables(P[i], is_gas_row ? CellP[i] : c_zero, is_gas_row,
+                                                       t0_step, t1_step, pm_step_base,
+                                                       tables_hoist, eos_tables_hoist, all_active_hoist,
+                                                       dtk_pm_open, dtk_pm_rem, p_base, c_base);
+                        bool row_ok = true;
+                        for(int d = 0; d < 3; ++d) {
+                            const double xt = (double)p_base.Pos[d] + dx[d] * b.h_i;
+                            const double vt = (double)p_base.Vel[d] + dv[d] * b.v_sig;
+                            if(!std::isfinite(xt) || !std::isfinite(vt)) {row_ok = false; break;}
+                            r.x_tgt[d] = xt;
+                            r.v_tgt[d] = vt;
+                        }
+                        if(row_ok && is_gas_row) {
+                            const double dxi = ws_asinh_decode(yo[2 * WS_NVEC]);
+                            if(!std::isfinite(dxi) || fabs(dxi) > 1.5) {
+                                row_ok = false;
+                            } else {
+                                const double ut = (double)c_base.InternalEnergy * exp(dxi);
+                                if(!std::isfinite(ut) || ut <= All.MinEgySpec) {
+                                    row_ok = false;
+                                } else {
+                                    r.u_tgt = ut;
+#ifdef MAGNETIC
+                                    double dB[3] = {0.0, 0.0, 0.0};
+                                    for(int m = 0; m < WS_NVEC; ++m) {
+                                        const double cb = ws_asinh_decode(yo[2 * WS_NVEC + 1 + m]);
+                                        for(int d = 0; d < 3; ++d) {dB[d] += cb * b.w[m][d];}
+                                    }
+                                    for(int d = 0; d < 3; ++d) {
+                                        const double bt = (double)c_base.B[d] + dB[d] * b.b_scale;
+                                        if(!std::isfinite(bt)) {row_ok = false; break;}
+                                        r.B_tgt[d] = bt;
+                                    }
+#endif
+                                }
+                            }
+                        } else if(row_ok) {
+                            r.u_tgt = 0.0;
+#ifdef MAGNETIC
+                            for(int d = 0; d < 3; ++d) {r.B_tgt[d] = 0.0;}
+#endif
+                        }
+                        if(!row_ok) {
+                            pm[i] = WS_OWN_NONE;
+                            n_demoted_loc++;
+                        }
+                    }
+                    g_wss.wall_prop_base_s += (MPI_Wtime() - t_base0);
+                }
             }
         }
         g_wss.n_ood_demoted_tot += n_demoted_loc;
@@ -2348,26 +3308,49 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
     int all_ok_glob = 0;
     MPI_Allreduce(&all_ok_loc, &all_ok_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(all_ok_glob) {
-        /* Recount promoted particles after per-particle OOD/bounds demotion so a single flagged
-         * row demotes only itself to exact native evolution instead of aborting the whole window. */
         long long final_prom_loc = 0;
         int final_all_loc = 1;
         int first_prom_i = NumPart;
         int first_top_prom_i = NumPart;
+        if(use_gpu_eval && NumPart > 0) {
+            const particle_data *kp = P;
+            const gas_cell_data *kc = CellP;
+            const integertime   *d_ti = g_wss.d_ro_ti;
+            const uint8_t       *pm = g_wss.promoted_mask.data();
+            const int ngas = N_gas;
+            WsFinalPromReduce fred{};
+            Kokkos::parallel_reduce("ws_final_prom_gpu", Kokkos::RangePolicy<int>(0, NumPart),
+                KOKKOS_LAMBDA(const int i, WsFinalPromReduce &acc) {
+                    if(kp[i].Mass <= 0.0) {return;}
+                    if(ws_particle_excluded_native_only(i, ngas, kp, kc)) {acc.all_prom = 0; return;}
+                    if(pm[i] != WS_OWN_NONE) {
+                        if(i < acc.first_prom) {acc.first_prom = i;}
+                        if(i < acc.first_top_prom && d_ti[i] == dti_top) {acc.first_top_prom = i;}
+                        acc.n_prom++;
+                    } else {
+                        acc.all_prom = 0;
+                    }
+                }, fred);
+            Kokkos::DefaultExecutionSpace().fence("ws_final_prom_gpu_done");
+            final_prom_loc   = fred.n_prom;
+            final_all_loc    = fred.all_prom;
+            first_prom_i     = fred.first_prom;
+            first_top_prom_i = fred.first_top_prom;
+        } else {
+            const uint8_t *pm = g_wss.promoted_mask.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:final_prom_loc) reduction(&:final_all_loc) reduction(min:first_prom_i,first_top_prom_i)
 #endif
-        for(int i = 0; i < NumPart; ++i) {
-            if(P[i].Mass <= 0.0) {continue;}
-#ifdef KETJU_REGULARIZATION
-            if(P[i].KetjuIntegrated != 0) {final_all_loc = 0; continue;}
-#endif
-            if(g_wss.promoted_mask[(size_t)i] != 0u) {
-                if(i < first_prom_i) {first_prom_i = i;}
-                if(i < first_top_prom_i && g_wss.h_ro_ti[(size_t)i] == dti_top) {first_top_prom_i = i;}
-                final_prom_loc++;
-            } else {
-                final_all_loc = 0;
+            for(int i = 0; i < NumPart; ++i) {
+                if(P[i].Mass <= 0.0) {continue;}
+                if(ws_particle_excluded_native_only(i, N_gas, P, CellP)) {final_all_loc = 0; continue;}
+                if(pm[i] != WS_OWN_NONE) {
+                    if(i < first_prom_i) {first_prom_i = i;}
+                    if(i < first_top_prom_i && g_wss.h_ro_ti[(size_t)i] == dti_top) {first_top_prom_i = i;}
+                    final_prom_loc++;
+                } else {
+                    final_all_loc = 0;
+                }
             }
         }
         if(first_prom_i >= NumPart)     {first_prom_i = -1;}
@@ -2377,11 +3360,6 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
         MPI_Allreduce(&final_prom_loc, &final_prom_glob, 1, MPI_LONG_LONG, MPI_SUM,  MPI_COMM_WORLD);
         MPI_Allreduce(&final_all_loc,  &final_all_glob,  1, MPI_INT,       MPI_LAND, MPI_COMM_WORLD);
 #ifdef PMGRID
-        /* Never enter untested zero-active-particle interior PM sync points: if every single
-         * particle in the box was promoted while native PM cadence has interior ticks
-         * (ti_pm_nat < dti_macro), retain 1 anchor particle on its native TimeBin (preferring a
-         * top-stratum particle with h_ro_ti == dti_top <= ti_pm_nat) so GlobNumForceUpdate >= 1
-         * is mathematically guaranteed at every interior PM boundary with minimal interior work. */
         if(final_all_glob && g_wss.ti_pm_nat_at_t0 > 0 && g_wss.ti_pm_nat_at_t0 < dti_macro) {
             if(final_prom_glob <= 1) {
                 all_ok_glob = 0;
@@ -2396,7 +3374,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                     anchor_idx = first_prom_i;
                 }
                 if(ThisTask == anchor_rank && anchor_idx >= 0) {
-                    g_wss.promoted_mask[(size_t)anchor_idx] = 0u;
+                    g_wss.promoted_mask[(size_t)anchor_idx] = WS_OWN_NONE;
                 }
                 final_prom_glob--;
                 final_all_glob = 0;
@@ -2407,13 +3385,10 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
         all_prom_glob = final_all_glob;
     }
 #ifdef HERMITE_INTEGRATION
-    /* At K=1, macro_bin == ro_top_bin so native jb==0 particles share (TimeBin, Ti_begstep).
-     * Exchange promoted WsIdentKey globally so ml_whole_state_skip_hermite_particle remains exact
-     * across endpoint domain_Decomposition, Peano reordering, and MPI migration. */
     if(all_ok_glob && k_val == 1) {
         std::vector<WsIdentKey> loc_ids;
         for(int i = 0; i < NumPart; ++i) {
-            if(g_wss.promoted_mask[(size_t)i] != 0u && P[i].Mass > 0.0) {
+            if(g_wss.promoted_mask[(size_t)i] != WS_OWN_NONE && P[i].Mass > 0.0) {
                 loc_ids.push_back({(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
                                    (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0});
             }
@@ -2452,52 +3427,72 @@ static uint64_t ws_compute_required_strata_mask(integertime dti_top)
 {
     uint64_t req_loc = 0ULL;
     double sub_work_loc[WS_N_STRATA]{};
+    if(ws_can_run_gpu_inplace(NumPart) && g_wss.d_ro_ti_valid && g_wss.d_ro_ti != nullptr) {
+        const particle_data *kp = P;
+        const gas_cell_data *kc = CellP;
+        const integertime   *d_ti = g_wss.d_ro_ti;
+        const int ngas = N_gas;
+        WsStrataReduce sred{};
+        Kokkos::parallel_reduce("ws_req_strata_gpu", Kokkos::RangePolicy<int>(0, NumPart),
+            KOKKOS_LAMBDA(const int i, WsStrataReduce &acc) {
+                if(ws_particle_excluded_native_only(i, ngas, kp, kc)) {return;}
+                const integertime dti_i = (d_ti[i] > 0) ? d_ti[i] : dti_top;
+                const int st = ws_particle_stratum_impl(i, ngas, kp, kc, dti_i, dti_top);
+                acc.req |= (1ULL << st);
+                if((st % WS_N_STRATA_CLASS) > 0) {
+                    if(dti_i > 0 && dti_top > dti_i) {
+                        acc.work[st] += (double)(dti_top / dti_i) - 1.0;
+                    }
+                } else {
+                    acc.work[st] += 1.0;
+                }
+            }, sred);
+        Kokkos::DefaultExecutionSpace().fence("ws_req_strata_gpu_done");
+        req_loc = sred.req;
+        for(int s = 0; s < WS_N_STRATA; ++s) {sub_work_loc[s] = sred.work[s];}
+    } else {
+        gizmo_gpu_sync_all();
 #ifdef _OPENMP
 #pragma omp parallel reduction(|:req_loc)
-    {
-        double thr_w[WS_N_STRATA]{};
+        {
+            double thr_w[WS_N_STRATA]{};
 #pragma omp for schedule(static) nowait
+            for(int i = 0; i < NumPart; ++i) {
+                if(ws_particle_excluded_native_only(i, N_gas, P, CellP)) {continue;}
+                const int st = ws_particle_stratum(i, dti_top);
+                req_loc |= (1ULL << st);
+                if((st % WS_N_STRATA_CLASS) > 0) {
+                    const integertime dti_i = ((size_t)i < g_wss.h_ro_ti.size() && g_wss.h_ro_ti[(size_t)i] > 0)
+                                            ? g_wss.h_ro_ti[(size_t)i] : dti_top;
+                    if(dti_i > 0 && dti_top > dti_i) {
+                        thr_w[st] += (double)(dti_top / dti_i) - 1.0;
+                    }
+                } else {
+                    thr_w[st] += 1.0;
+                }
+            }
+#pragma omp critical
+            {
+                for(int s = 0; s < WS_N_STRATA; ++s) {sub_work_loc[s] += thr_w[s];}
+            }
+        }
+#else
         for(int i = 0; i < NumPart; ++i) {
-            if(P[i].Mass <= 0.0) {continue;}
-#ifdef KETJU_REGULARIZATION
-            if(P[i].KetjuIntegrated != 0) {continue;}
-#endif
+            if(ws_particle_excluded_native_only(i, N_gas, P, CellP)) {continue;}
             const int st = ws_particle_stratum(i, dti_top);
             req_loc |= (1ULL << st);
             if((st % WS_N_STRATA_CLASS) > 0) {
                 const integertime dti_i = ((size_t)i < g_wss.h_ro_ti.size() && g_wss.h_ro_ti[(size_t)i] > 0)
                                         ? g_wss.h_ro_ti[(size_t)i] : dti_top;
                 if(dti_i > 0 && dti_top > dti_i) {
-                    thr_w[st] += (double)(dti_top / dti_i) - 1.0;
+                    sub_work_loc[st] += (double)(dti_top / dti_i) - 1.0;
                 }
             } else {
-                thr_w[st] += 1.0;
+                sub_work_loc[st] += 1.0;
             }
         }
-#pragma omp critical
-        {
-            for(int s = 0; s < WS_N_STRATA; ++s) {sub_work_loc[s] += thr_w[s];}
-        }
-    }
-#else
-    for(int i = 0; i < NumPart; ++i) {
-        if(P[i].Mass <= 0.0) {continue;}
-#ifdef KETJU_REGULARIZATION
-        if(P[i].KetjuIntegrated != 0) {continue;}
 #endif
-        const int st = ws_particle_stratum(i, dti_top);
-        req_loc |= (1ULL << st);
-        if((st % WS_N_STRATA_CLASS) > 0) {
-            const integertime dti_i = ((size_t)i < g_wss.h_ro_ti.size() && g_wss.h_ro_ti[(size_t)i] > 0)
-                                    ? g_wss.h_ro_ti[(size_t)i] : dti_top;
-            if(dti_i > 0 && dti_top > dti_i) {
-                sub_work_loc[st] += (double)(dti_top / dti_i) - 1.0;
-            }
-        } else {
-            sub_work_loc[st] += 1.0;
-        }
     }
-#endif
     uint64_t req_glob = 0ULL;
     MPI_Allreduce(&req_loc, &req_glob, 1, MPI_UNSIGNED_LONG_LONG, MPI_BOR, MPI_COMM_WORLD);
     MPI_Allreduce(sub_work_loc, g_wss.last_sub_work, WS_N_STRATA, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
@@ -2666,10 +3661,7 @@ static void ws_open_capture_slots(double dt_disp)
     if(NumPart > 0) {
         int cnt_st[WS_N_STRATA]{};
         for(int i = 0; i < NumPart; ++i) {
-            if(P[i].Mass <= 0.0) {continue;}
-#ifdef KETJU_REGULARIZATION
-            if(P[i].KetjuIntegrated != 0) {continue;}
-#endif
+            if(ws_particle_excluded_native_only(i, N_gas, P, CellP)) {continue;}
             cnt_st[ws_particle_stratum(i, dti_top)]++;
         }
         int cls_pop[WS_N_CLASSES] = {0, 0};
@@ -2730,10 +3722,7 @@ static void ws_open_capture_slots(double dt_disp)
             }
             cand_idx.reserve((size_t)loc_quota);
             for(int i = 0; i < NumPart; ++i) {
-                if(P[i].Mass <= 0.0) {continue;}
-#ifdef KETJU_REGULARIZATION
-                if(P[i].KetjuIntegrated != 0) {continue;}
-#endif
+                if(ws_particle_excluded_native_only(i, N_gas, P, CellP)) {continue;}
                 const int st = ws_particle_stratum(i, dti_top);
                 const int sidx = seen_st[st]++;
                 if(taken_st[st] < q_st[st] && (sidx % stride_st[st]) == 0) {
@@ -3189,7 +4178,7 @@ static void ws_harvest_due_capture_slots(void)
                 const long long min_rows = (cls_pop > 0LL)
                                          ? std::max(64LL, std::min(base_min, cls_pop / 2LL))
                                          : base_min;
-                const int n_steps_train  = is_top ? 256 : 256;
+                const int n_steps_train  = 512;
                 if(allow_freeze && need_train &&
                    (g_wss.captured_rows_submitted[op][k] - g_wss.last_freeze_rows[op][k]) >= min_rows &&
                    !ml_schema_dag::slot_has_pending_work(g_wss.op_id[op], sl)) {
@@ -3307,6 +4296,7 @@ static void ws_l1_release_context_only(void)
     g_wss.l1_own_state.clear();
     g_wss.l1_stratum_of.clear();
     g_wss.l1_y_res.clear();
+    g_wss.l1_pos_of_slot.clear();
     g_wss.l1_endpoint_prov.clear();
 }
 
@@ -4335,9 +5325,13 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, integertime dti_l1, integer
             std::fill(g_wss.l1_assign_mark.begin(), g_wss.l1_assign_mark.end(), 0u);
             g_wss.l1_assign_stamp = 1u;
         }
+        g_wss.l1_pos_of_slot.assign((size_t)std::max(NumPart, All.MaxPart), -1);
         for(size_t a = 0; a < g_wss.l1_active_idx.size(); ++a) {
+            const int i = g_wss.l1_active_idx[a];
+            if(i >= 0 && (size_t)i < g_wss.l1_pos_of_slot.size()) {
+                g_wss.l1_pos_of_slot[(size_t)i] = (int)a;
+            }
             if(g_wss.l1_own_state[a] == WS_OWN_ACTIVE) {
-                const int i = g_wss.l1_active_idx[a];
                 if(i >= 0 && i < NumPart) {
                     g_wss.l1_assign_mark[(size_t)i] = g_wss.l1_assign_stamp;
                     final_prom_loc++;
@@ -5633,9 +6627,9 @@ static void ws_emit_summary(const char *tag)
     if(ThisTask == 0) {
         printf("==================== [ML_WS_STEP] Whole-State Summary (%s, mode=%d) ====================\n",
                tag ? tag : "final", g_ml_whole_state_mode_param);
-        printf("[ML_WS_STEP] readonly_bin_parity: checked_full_steps=%lld total_mismatches=%lld failed=%d ood_demoted=%lld item1_ext_comp=%lld\n",
+        printf("[ML_WS_STEP] readonly_bin_parity: checked_full_steps=%lld total_mismatches=%lld failed=%d ood_demoted=%lld item1_ext_comp=%lld rearrange_survivals=%lld\n",
                g_wss.parity_checked_steps, g_wss.parity_mismatch_tot, g_wss.parity_failed ? 1 : 0,
-               dem_glob[0], dem_glob[1]);
+               dem_glob[0], dem_glob[1], g_wss.rearrange_clean_survivals);
         printf("[ML_WS_STEP] maxrank_overhead_s: ro_bins=%.3f prop=%.3f(ext=%.3f gpu=%.3f base=%.3f) ckpt=%.3f item1=%.3f pm_track=%.3f restore=%.3f capture=%.3f\n",
                max_w[0], max_w[1], max_w[6], max_w[7], max_w[8], max_w[2], max_w[3], max_w[9], max_w[4], max_w[5]);
 #ifdef SUPER_TIMESTEP_DIFFUSION
@@ -5715,16 +6709,19 @@ void ml_whole_state_step_register(void)
         spec.shape_spec.input         = (uint64_t)WS_IN_DIM;
         spec.shape_spec.output        = (uint64_t)d_out;
         spec.shape_spec.value_targets = (uint64_t)d_out;
-        spec.shape_spec.schema        = (230ULL + (uint64_t)op) +
+        spec.shape_spec.schema        = (240ULL + (uint64_t)op) +
                                         ((uint64_t)WS_IN_DIM << 8) + ((uint64_t)d_out << 16);
         spec.shape_spec.units         = 1ULL;
         spec.shape_spec.context       = 1ULL;
+        spec.standardize_outputs      = true;
         spec.layers = {
-            {ml_schema::LayerKind::Dense, ml_schema::Activation::Tanh,   (uint64_t)WS_IN_DIM, (uint64_t)WS_H_DIM, 0},
-            {ml_schema::LayerKind::Dense, ml_schema::Activation::Tanh,   (uint64_t)WS_H_DIM,  (uint64_t)WS_H_DIM, 0},
-            {ml_schema::LayerKind::Dense, ml_schema::Activation::Linear, (uint64_t)WS_H_DIM,  (uint64_t)d_out,    0}
+            {ml_schema::LayerKind::Affine,   ml_schema::Activation::Linear, (uint64_t)WS_IN_DIM, (uint64_t)WS_IN_DIM, 0},
+            {ml_schema::LayerKind::Dense,    ml_schema::Activation::Silu,   (uint64_t)WS_IN_DIM, (uint64_t)WS_H_DIM,  0},
+            {ml_schema::LayerKind::Residual, ml_schema::Activation::Silu,   (uint64_t)WS_H_DIM,  (uint64_t)WS_H_DIM,  0},
+            {ml_schema::LayerKind::Residual, ml_schema::Activation::Silu,   (uint64_t)WS_H_DIM,  (uint64_t)WS_H_DIM,  0},
+            {ml_schema::LayerKind::Dense,    ml_schema::Activation::Linear, (uint64_t)WS_H_DIM,  (uint64_t)d_out,     0}
         };
-        spec.n_global_target       = is_top ? 8192 : 4096;
+        spec.n_global_target       = is_top ? 16384 : 8192;
         spec.n_slots               = n_sl;
         spec.n_strata              = is_top ? 1 : (is_l1 ? WS_N_STRATA_L1 : (WS_N_STRATA_CLASS - 1));
         spec.topology_invariant    = 1;
@@ -5732,7 +6729,7 @@ void ml_whole_state_step_register(void)
                                             : (is_l1 ? ((cls == 0) ? 8.5 : 8.3)
                                                      : ((cls == 0) ? 4.5 : 4.3));
         spec.holdout_fraction      = 0.20;
-        spec.learning_rate         = 0.008;
+        spec.learning_rate         = 0.004;
         spec.weight_decay          = 0.0;
         spec.grad_clip_norm        = 10.0;
         /* Use wide Huber transition (delta=4.0) so squared-error gradients actively suppress
@@ -5778,6 +6775,233 @@ void ml_whole_state_step_register(void)
 void ml_whole_state_note_global_discrete_events(long long event_count)
 {
     if(event_count > 0) {g_wss.discrete_event_epoch++;}
+}
+
+/* ============================================================================
+ * O(n_moved) Rearrange & Split/Merge Sidecar Remapping Hooks (Wave U1):
+ * Keeps promoted_mask, y_res_host, and L1 active/reverse maps aligned across
+ * routine unpromoted spawns/compactions (e.g. FIRE-big Sink-Spawn) while
+ * forcing collective rollback whenever any promoted (WS_OWN_ACTIVE) particle
+ * is mutated, converted, or eliminated.
+ * ============================================================================ */
+
+void ml_whole_state_note_slot_mutated(int idx)
+{
+    if(!g_wss.macro_active && !g_wss.l1_active) {return;}
+    if(idx < 0) {return;}
+    if(g_wss.macro_active && (size_t)idx < g_wss.promoted_mask.size() &&
+       g_wss.promoted_mask[(size_t)idx] == WS_OWN_ACTIVE) {
+        g_wss.macro_abort_pending = true;
+    }
+    if(g_wss.l1_active && (size_t)idx < g_wss.l1_pos_of_slot.size()) {
+        const int pos = g_wss.l1_pos_of_slot[(size_t)idx];
+        if(pos >= 0 && (size_t)pos < g_wss.l1_own_state.size() &&
+           g_wss.l1_own_state[(size_t)pos] == WS_OWN_ACTIVE) {
+            g_wss.l1_abort_pending = true;
+        }
+    }
+}
+
+void ml_whole_state_note_rearrange_begin(int orig_numpart, int new_numpart, bool has_conversions)
+{
+    if(!g_wss.macro_active && !g_wss.l1_active) {return;}
+    if(kWsExecIsDevice) {
+        Kokkos::DefaultExecutionSpace().fence("ws_rearrange_begin");
+    }
+    g_wss.in_rearrange              = true;
+    g_wss.rearrange_has_conversions = has_conversions;
+    g_wss.rearrange_touched_l0      = g_wss.macro_abort_pending;
+    g_wss.rearrange_touched_l1      = g_wss.l1_abort_pending;
+
+    const int max_n = std::max(orig_numpart, new_numpart);
+    if(g_wss.macro_active && max_n > 0) {
+        const bool want_sh = g_wss.promoted_mask.is_shared();
+        if(!g_wss.promoted_mask.resize_preserve((size_t)max_n, (uint8_t)WS_OWN_NONE, want_sh)) {
+            g_wss.rearrange_touched_l0 = true;
+        }
+        if(g_wss.y_res_valid_n > 0) {
+            const WsResidual r_zero{};
+            if(!g_wss.y_res_host.resize_preserve((size_t)max_n, r_zero, g_wss.y_res_host.is_shared())) {
+                g_wss.rearrange_touched_l0 = true;
+            } else {
+                g_wss.y_res_valid_n = max_n;
+            }
+        }
+    }
+    if(g_wss.l1_active && max_n > 0) {
+        if((int)g_wss.l1_pos_of_slot.size() < max_n) {
+            g_wss.l1_pos_of_slot.resize((size_t)max_n, -1);
+        }
+    }
+}
+
+void ml_whole_state_note_rearrange_swap(int a, int b)
+{
+    if(!g_wss.in_rearrange || a == b || a < 0 || b < 0) {return;}
+    if(g_wss.macro_active && !g_wss.rearrange_touched_l0) {
+        if((size_t)a < g_wss.promoted_mask.size() && (size_t)b < g_wss.promoted_mask.size()) {
+            const uint8_t ma = g_wss.promoted_mask[(size_t)a];
+            const uint8_t mb = g_wss.promoted_mask[(size_t)b];
+            if(g_wss.rearrange_has_conversions && (ma == WS_OWN_ACTIVE || mb == WS_OWN_ACTIVE)) {
+                g_wss.rearrange_touched_l0 = true;
+            } else {
+                g_wss.promoted_mask[(size_t)a] = mb;
+                g_wss.promoted_mask[(size_t)b] = ma;
+                if(g_wss.y_res_valid_n > 0 &&
+                   (size_t)a < g_wss.y_res_host.size() && (size_t)b < g_wss.y_res_host.size()) {
+                    const WsResidual tmp = g_wss.y_res_host[(size_t)a];
+                    g_wss.y_res_host[(size_t)a] = g_wss.y_res_host[(size_t)b];
+                    g_wss.y_res_host[(size_t)b] = tmp;
+                }
+            }
+        } else {
+            g_wss.rearrange_touched_l0 = true;
+        }
+    }
+    if(g_wss.l1_active && !g_wss.rearrange_touched_l1) {
+        if((size_t)a < g_wss.l1_pos_of_slot.size() && (size_t)b < g_wss.l1_pos_of_slot.size()) {
+            const int pa = g_wss.l1_pos_of_slot[(size_t)a];
+            const int pb = g_wss.l1_pos_of_slot[(size_t)b];
+            const bool a_act = (pa >= 0 && (size_t)pa < g_wss.l1_own_state.size() &&
+                                g_wss.l1_own_state[(size_t)pa] == WS_OWN_ACTIVE);
+            const bool b_act = (pb >= 0 && (size_t)pb < g_wss.l1_own_state.size() &&
+                                g_wss.l1_own_state[(size_t)pb] == WS_OWN_ACTIVE);
+            if(g_wss.rearrange_has_conversions && (a_act || b_act)) {
+                g_wss.rearrange_touched_l1 = true;
+            } else {
+                g_wss.l1_pos_of_slot[(size_t)a] = pb;
+                g_wss.l1_pos_of_slot[(size_t)b] = pa;
+                if(pb >= 0 && (size_t)pb < g_wss.l1_active_idx.size()) {g_wss.l1_active_idx[(size_t)pb] = a;}
+                if(pa >= 0 && (size_t)pa < g_wss.l1_active_idx.size()) {g_wss.l1_active_idx[(size_t)pa] = b;}
+            }
+        } else {
+            g_wss.rearrange_touched_l1 = true;
+        }
+    }
+}
+
+void ml_whole_state_note_rearrange_elim_slot(int idx)
+{
+    if(!g_wss.in_rearrange || idx < 0) {return;}
+    if(g_wss.macro_active) {
+        if((size_t)idx < g_wss.promoted_mask.size()) {
+            if(g_wss.promoted_mask[(size_t)idx] == WS_OWN_ACTIVE) {
+                g_wss.rearrange_touched_l0 = true;
+            }
+            g_wss.promoted_mask[(size_t)idx] = WS_OWN_NONE;
+        } else {
+            g_wss.rearrange_touched_l0 = true;
+        }
+    }
+    if(g_wss.l1_active) {
+        if((size_t)idx < g_wss.l1_pos_of_slot.size()) {
+            const int p = g_wss.l1_pos_of_slot[(size_t)idx];
+            if(p >= 0 && (size_t)p < g_wss.l1_own_state.size()) {
+                if(g_wss.l1_own_state[(size_t)p] == WS_OWN_ACTIVE) {
+                    g_wss.rearrange_touched_l1 = true;
+                }
+                g_wss.l1_own_state[(size_t)p] = WS_OWN_NONE;
+                g_wss.l1_active_idx[(size_t)p] = -1;
+            }
+            g_wss.l1_pos_of_slot[(size_t)idx] = -1;
+        } else {
+            g_wss.rearrange_touched_l1 = true;
+        }
+    }
+}
+
+void ml_whole_state_note_rearrange_move(int dst, int src)
+{
+    if(!g_wss.in_rearrange || dst == src || dst < 0 || src < 0) {return;}
+    if(g_wss.macro_active && !g_wss.rearrange_touched_l0) {
+        if((size_t)dst < g_wss.promoted_mask.size() && (size_t)src < g_wss.promoted_mask.size()) {
+            if(g_wss.promoted_mask[(size_t)dst] == WS_OWN_ACTIVE) {
+                g_wss.rearrange_touched_l0 = true;
+            } else {
+                g_wss.promoted_mask[(size_t)dst] = g_wss.promoted_mask[(size_t)src];
+                g_wss.promoted_mask[(size_t)src] = WS_OWN_NONE;
+                if(g_wss.y_res_valid_n > 0 &&
+                   (size_t)dst < g_wss.y_res_host.size() && (size_t)src < g_wss.y_res_host.size()) {
+                    g_wss.y_res_host[(size_t)dst] = g_wss.y_res_host[(size_t)src];
+                }
+            }
+        } else {
+            g_wss.rearrange_touched_l0 = true;
+        }
+    }
+    if(g_wss.l1_active && !g_wss.rearrange_touched_l1) {
+        if((size_t)dst < g_wss.l1_pos_of_slot.size() && (size_t)src < g_wss.l1_pos_of_slot.size()) {
+            const int pd = g_wss.l1_pos_of_slot[(size_t)dst];
+            if(pd >= 0 && (size_t)pd < g_wss.l1_own_state.size()) {
+                if(g_wss.l1_own_state[(size_t)pd] == WS_OWN_ACTIVE) {
+                    g_wss.rearrange_touched_l1 = true;
+                } else {
+                    g_wss.l1_own_state[(size_t)pd] = WS_OWN_NONE;
+                    g_wss.l1_active_idx[(size_t)pd] = -1;
+                }
+            }
+            if(!g_wss.rearrange_touched_l1) {
+                const int ps = g_wss.l1_pos_of_slot[(size_t)src];
+                g_wss.l1_pos_of_slot[(size_t)dst] = ps;
+                g_wss.l1_pos_of_slot[(size_t)src] = -1;
+                if(ps >= 0 && (size_t)ps < g_wss.l1_active_idx.size()) {
+                    g_wss.l1_active_idx[(size_t)ps] = dst;
+                }
+            }
+        } else {
+            g_wss.rearrange_touched_l1 = true;
+        }
+    }
+}
+
+void ml_whole_state_note_rearrange_end(int final_numpart, bool overflow_or_err)
+{
+    if(!g_wss.in_rearrange) {return;}
+    g_wss.in_rearrange = false;
+
+    int loc_abort[2] = {
+        (g_wss.macro_active && (overflow_or_err || g_wss.rearrange_touched_l0)) ? 1 : 0,
+        (g_wss.l1_active    && (overflow_or_err || g_wss.rearrange_touched_l1)) ? 1 : 0
+    };
+    int glob_abort[2]{};
+    MPI_Allreduce(loc_abort, glob_abort, 2, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+
+    long long dc = 0, rr = 0;
+    ghost_exchange_topology_stamp(&dc, &rr);
+
+    if(g_wss.macro_active) {
+        if(glob_abort[0] != 0) {
+            g_wss.macro_abort_pending = true;
+        } else {
+            const bool want_sh = g_wss.promoted_mask.is_shared();
+            if(!g_wss.promoted_mask.resize_preserve((size_t)std::max(0, final_numpart), (uint8_t)WS_OWN_NONE, want_sh)) {
+                g_wss.macro_abort_pending = true;
+            } else {
+                if(g_wss.y_res_valid_n > 0) {
+                    const WsResidual r_zero{};
+                    if(!g_wss.y_res_host.resize_preserve((size_t)std::max(0, final_numpart), r_zero, g_wss.y_res_host.is_shared())) {
+                        g_wss.macro_abort_pending = true;
+                    } else {
+                        g_wss.y_res_valid_n = final_numpart;
+                    }
+                }
+                if(!g_wss.macro_abort_pending) {
+                    g_wss.topo_decomps_t0 = dc;
+                    g_wss.rearrange_clean_survivals++;
+                }
+            }
+        }
+    }
+    if(g_wss.l1_active) {
+        if(glob_abort[1] != 0) {
+            g_wss.l1_abort_pending = true;
+        } else {
+            if((int)g_wss.l1_pos_of_slot.size() > std::max(0, final_numpart)) {
+                g_wss.l1_pos_of_slot.resize((size_t)std::max(0, final_numpart), -1);
+            }
+            g_wss.l1_topo_decomps_t0 = dc;
+        }
+    }
 }
 
 bool ml_whole_state_is_macro_active(void)   {return g_wss.macro_active;}
@@ -5885,53 +7109,111 @@ void ml_whole_state_after_opening_kick(void)
     if(!(g_wss.macro_active && All.Ti_Current == g_wss.macro_t0)) {return;}
     if(g_wss.y_res_valid_n != NumPart || (int)g_wss.y_res_host.size() < NumPart || (int)g_wss.promoted_mask.size() != NumPart) {return;}
     const double t_start = MPI_Wtime();
-    gizmo_gpu_sync_all();
-    struct DriftKickTableView tables = drift_kick_table_view_host();
-#ifdef GR_DRIFT_REINVERTS
-    struct EosTableView eos_tables   = eos_tables_view();
-#endif
     const integertime t0_step = g_wss.macro_t0;
     const integertime t1_step = g_wss.macro_t1;
+    struct DriftKickTableView tables_dev{};
+    const bool use_gpu = ws_can_run_gpu_inplace(NumPart) &&
+                         g_wss.promoted_mask.is_shared() &&
+                         g_wss.y_res_host.is_shared() &&
+                         (drift_kick_table_mirror_refresh(&g_wss.d_dk_tables, &tables_dev) == 0);
+    if(use_gpu) {
+        const particle_data *kp = P;
+        const gas_cell_data *kc = CellP;
+        const uint8_t       *pm = g_wss.promoted_mask.data();
+        WsResidual          *yr = g_wss.y_res_host.data();
+        const int ngas = N_gas;
+#ifdef GR_DRIFT_REINVERTS
+        struct EosTableView eos_tables = eos_tables_view();
+#endif
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        Kokkos::parallel_for("ws_after_open_kick_gpu", Kokkos::RangePolicy<int>(0, NumPart),
+            KOKKOS_LAMBDA(const int i) {
+                if(pm[i] != WS_OWN_ACTIVE) {return;}
+                WsResidual &r = yr[i];
+                const bool is_gas = (kp[i].Type == 0 && kc != nullptr && i < ngas);
+                particle_data p_tmp = kp[i];
+                p_tmp.Ti_current = t0_step;
+                double x1_arr[3] = {0.0, 0.0, 0.0};
+#ifdef GR_DRIFT_REINVERTS
+                gas_cell_data c_tmp{};
+                if(is_gas) {c_tmp = kc[i];}
+                drift_particle_impl(0, t1_step, &p_tmp, is_gas ? &c_tmp : nullptr, &tables_dev, &eos_tables, -1);
+                for(int d = 0; d < 3; ++d) {x1_arr[d] = (double)p_tmp.Pos[d];}
+#else
+                gas_cell_data c_ro{};
+                if(is_gas) {c_ro = kc[i];}
+                particle_motion_prediction motion(&p_tmp, is_gas ? &c_ro : nullptr, 0);
+                predict_particle_motion(motion, t1_step, &tables_dev);
+                for(int d = 0; d < 3; ++d) {x1_arr[d] = (double)motion.pos()[d];}
+#endif
+                for(int d = 0; d < 3; ++d) {
+                    const double x0 = (double)kp[i].Pos[d];
+                    const double x1 = x1_arr[d];
+                    r.x_und[d]    = x1;
+                    r.x_abs[d]    = fabs(x0) + fabs(x1 - x0);
+                    r.v_exp[d]    = (double)kp[i].Vel[d];
+                    r.v_pm_abs[d] = 0.0;
+                }
+                if(is_gas) {
+                    r.u_exp = (double)kc[i].InternalEnergy;
+#ifdef MAGNETIC
+                    for(int d = 0; d < 3; ++d) {r.B_exp[d] = (double)kc[i].B[d];}
+#endif
+                } else {
+                    r.u_exp = 0.0;
+#ifdef MAGNETIC
+                    for(int d = 0; d < 3; ++d) {r.B_exp[d] = 0.0;}
+#endif
+                }
+            });
+        Kokkos::DefaultExecutionSpace().fence("ws_after_open_kick_done");
+    } else {
+        gizmo_gpu_sync_all();
+        struct DriftKickTableView tables = drift_kick_table_view_host();
+#ifdef GR_DRIFT_REINVERTS
+        struct EosTableView eos_tables   = eos_tables_view();
+#endif
+        const uint8_t *pm = g_wss.promoted_mask.data();
+        WsResidual    *yr = g_wss.y_res_host.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-    for(int i = 0; i < NumPart; ++i) {
-        if(g_wss.promoted_mask[(size_t)i] != WS_OWN_ACTIVE) {continue;}
-        WsResidual &r = g_wss.y_res_host[(size_t)i];
-        const bool is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas);
-        particle_data p_tmp = P[i];
-        p_tmp.Ti_current = t0_step;
-        double x1_arr[3]{};
+        for(int i = 0; i < NumPart; ++i) {
+            if(pm[i] != WS_OWN_ACTIVE) {continue;}
+            WsResidual &r = yr[i];
+            const bool is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas);
+            particle_data p_tmp = P[i];
+            p_tmp.Ti_current = t0_step;
+            double x1_arr[3]{};
 #ifdef GR_DRIFT_REINVERTS
-        gas_cell_data c_tmp{};
-        if(is_gas) {c_tmp = CellP[i];}
-        drift_particle_impl(0, t1_step, &p_tmp, is_gas ? &c_tmp : nullptr, &tables, &eos_tables, -1);
-        for(int d = 0; d < 3; ++d) {x1_arr[d] = (double)p_tmp.Pos[d];}
+            gas_cell_data c_tmp{};
+            if(is_gas) {c_tmp = CellP[i];}
+            drift_particle_impl(0, t1_step, &p_tmp, is_gas ? &c_tmp : nullptr, &tables, &eos_tables, -1);
+            for(int d = 0; d < 3; ++d) {x1_arr[d] = (double)p_tmp.Pos[d];}
 #else
-        /* Canonical read-only position-only motion predictor: zero EOS/pressure/extra-physics
-         * overhead and zero EOS diagnostic counter side effects (P2-f / P2-h). */
-        particle_motion_prediction motion(&p_tmp, is_gas ? &CellP[i] : nullptr, 0);
-        predict_particle_motion(motion, t1_step, &tables);
-        for(int d = 0; d < 3; ++d) {x1_arr[d] = (double)motion.pos()[d];}
+            particle_motion_prediction motion(&p_tmp, is_gas ? &CellP[i] : nullptr, 0);
+            predict_particle_motion(motion, t1_step, &tables);
+            for(int d = 0; d < 3; ++d) {x1_arr[d] = (double)motion.pos()[d];}
 #endif
-        for(int d = 0; d < 3; ++d) {
-            const double x0 = (double)P[i].Pos[d];
-            const double x1 = x1_arr[d];
-            r.x_und[d]    = x1;
-            r.x_abs[d]    = fabs(x0) + fabs(x1 - x0);
-            r.v_exp[d]    = (double)P[i].Vel[d];
-            r.v_pm_abs[d] = 0.0;
-        }
-        if(is_gas) {
-            r.u_exp = (double)CellP[i].InternalEnergy;
+            for(int d = 0; d < 3; ++d) {
+                const double x0 = (double)P[i].Pos[d];
+                const double x1 = x1_arr[d];
+                r.x_und[d]    = x1;
+                r.x_abs[d]    = fabs(x0) + fabs(x1 - x0);
+                r.v_exp[d]    = (double)P[i].Vel[d];
+                r.v_pm_abs[d] = 0.0;
+            }
+            if(is_gas) {
+                r.u_exp = (double)CellP[i].InternalEnergy;
 #ifdef MAGNETIC
-            for(int d = 0; d < 3; ++d) {r.B_exp[d] = (double)CellP[i].B[d];}
+                for(int d = 0; d < 3; ++d) {r.B_exp[d] = (double)CellP[i].B[d];}
 #endif
-        } else {
-            r.u_exp = 0.0;
+            } else {
+                r.u_exp = 0.0;
 #ifdef MAGNETIC
-            for(int d = 0; d < 3; ++d) {r.B_exp[d] = 0.0;}
+                for(int d = 0; d < 3; ++d) {r.B_exp[d] = 0.0;}
 #endif
+            }
         }
     }
     g_wss.exp_state_ready = true;
@@ -5955,78 +7237,153 @@ void ml_whole_state_on_interior_pm_kick(double dt_gravkick)
         return;
     }
     const double t_start = MPI_Wtime();
-    gizmo_gpu_sync_all();
-    struct DriftKickTableView tables = drift_kick_table_view_host();
-#ifdef GR_DRIFT_REINVERTS
-    struct EosTableView eos_tables   = eos_tables_view();
-#endif
-    const integertime t_now = All.Ti_Current;
+    const integertime t_now   = All.Ti_Current;
     const integertime t1_step = g_wss.macro_t1;
+    struct DriftKickTableView tables_dev{};
+    const bool use_gpu = ws_can_run_gpu_inplace(NumPart) &&
+                         g_wss.promoted_mask.is_shared() &&
+                         g_wss.y_res_host.is_shared() &&
+                         (drift_kick_table_mirror_refresh(&g_wss.d_dk_tables, &tables_dev) == 0);
+    if(use_gpu) {
+        const particle_data *kp = P;
+        const gas_cell_data *kc = CellP;
+        const uint8_t       *pm = g_wss.promoted_mask.data();
+        WsResidual          *yr = g_wss.y_res_host.data();
+        const int ngas = N_gas;
+#ifdef GR_DRIFT_REINVERTS
+        struct EosTableView eos_tables = eos_tables_view();
+#endif
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        Kokkos::parallel_for("ws_interior_pm_kick_gpu", Kokkos::RangePolicy<int>(0, NumPart),
+            KOKKOS_LAMBDA(const int i) {
+                if(pm[i] != WS_OWN_ACTIVE || kp[i].Mass <= 0.0) {return;}
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+                if(CBE_INTEGRATOR_RAD_DOES_TYPE(kp[i].Type)) {return;}
+#endif
+                const bool is_gas = (kp[i].Type == 0 && kc != nullptr && i < ngas);
+                const Vec3<double> dvel = kp[i].GravPM * dt_gravkick;
+                particle_data p_after  = kp[i];
+                particle_data p_before = p_after;
+                p_before.Vel -= dvel;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                if(kp[i].Type == 4) {p_before.vel_of_nearest_special -= dvel;}
+#endif
+                p_before.Ti_current = t_now;
+                p_after.Ti_current  = t_now;
+                double dx0 = 0.0, dx1 = 0.0, dx2 = 0.0;
+#ifdef GR_DRIFT_REINVERTS
+                gas_cell_data c_after{}, c_before{};
+                if(is_gas) {
+                    c_after = kc[i];
+                    c_before = c_after;
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+                    c_before.ParticleVel -= dvel;
+#endif
+                }
+                drift_particle_impl(0, t1_step, &p_before, is_gas ? &c_before : nullptr, &tables_dev, &eos_tables, -1);
+                drift_particle_impl(0, t1_step, &p_after,  is_gas ? &c_after  : nullptr, &tables_dev, &eos_tables, -1);
+                dx0 = (double)p_after.Pos[0] - (double)p_before.Pos[0];
+                dx1 = (double)p_after.Pos[1] - (double)p_before.Pos[1];
+                dx2 = (double)p_after.Pos[2] - (double)p_before.Pos[2];
+#else
+                gas_cell_data c_after_loc{}, c_before_loc{};
+                if(is_gas) {
+                    c_after_loc  = kc[i];
+                    c_before_loc = c_after_loc;
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+                    c_before_loc.ParticleVel -= dvel;
+#endif
+                }
+                particle_motion_prediction m_before(&p_before, is_gas ? &c_before_loc : nullptr, 0);
+                particle_motion_prediction m_after(&p_after,   is_gas ? &c_after_loc  : nullptr, 0);
+                predict_particle_motion(m_before, t1_step, &tables_dev);
+                predict_particle_motion(m_after,  t1_step, &tables_dev);
+                dx0 = (double)m_after.pos()[0] - (double)m_before.pos()[0];
+                dx1 = (double)m_after.pos()[1] - (double)m_before.pos()[1];
+                dx2 = (double)m_after.pos()[2] - (double)m_before.pos()[2];
+#endif
+                NEAREST_XYZ(dx0, dx1, dx2, -1);
+                const double dx_pm[3] = {dx0, dx1, dx2};
+                WsResidual &r = yr[i];
+                for(int d = 0; d < 3; ++d) {
+                    const double dv_pm = (double)dvel[d];
+                    r.v_exp[d]    += dv_pm;
+                    r.v_pm_abs[d] += fabs(dv_pm);
+                    r.x_und[d]    += dx_pm[d];
+                    r.x_abs[d]    += fabs(dx_pm[d]);
+                }
+            });
+        Kokkos::DefaultExecutionSpace().fence("ws_interior_pm_kick_done");
+    } else {
+        gizmo_gpu_sync_all();
+        struct DriftKickTableView tables = drift_kick_table_view_host();
+#ifdef GR_DRIFT_REINVERTS
+        struct EosTableView eos_tables   = eos_tables_view();
+#endif
+        const uint8_t *pm = g_wss.promoted_mask.data();
+        WsResidual    *yr = g_wss.y_res_host.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-    for(int i = 0; i < NumPart; ++i) {
-        if(g_wss.promoted_mask[(size_t)i] != WS_OWN_ACTIVE || P[i].Mass <= 0.0) {continue;}
+        for(int i = 0; i < NumPart; ++i) {
+            if(pm[i] != WS_OWN_ACTIVE || P[i].Mass <= 0.0) {continue;}
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
-        if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) {continue;}
+            if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) {continue;}
 #endif
-        const bool is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas);
-        const Vec3<double> dvel = P[i].GravPM * dt_gravkick;
-        /* Canonical SSOT position-only difference before vs after this PM kick:
-         * automatically obeys FREEZE_HYDRO, fixed vs moving MFV mesh (HYDRO_FIX_MESH_MOTION),
-         * STELLAR_DILATION_LOCAL_FRAME, static grids, GR, shearing box, and NUMDIMS,
-         * without running EOS pressure/extra-physics or bumping EOS counters. */
-        particle_data p_after  = P[i];
-        particle_data p_before = p_after;
-        p_before.Vel -= dvel;
+            const bool is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas);
+            const Vec3<double> dvel = P[i].GravPM * dt_gravkick;
+            particle_data p_after  = P[i];
+            particle_data p_before = p_after;
+            p_before.Vel -= dvel;
 #ifdef STELLAR_DILATION_LOCAL_FRAME
-        if(P[i].Type == 4) {p_before.vel_of_nearest_special -= dvel;}
+            if(P[i].Type == 4) {p_before.vel_of_nearest_special -= dvel;}
 #endif
-        p_before.Ti_current = t_now;
-        p_after.Ti_current  = t_now;
-        double dx0 = 0.0, dx1 = 0.0, dx2 = 0.0;
+            p_before.Ti_current = t_now;
+            p_after.Ti_current  = t_now;
+            double dx0 = 0.0, dx1 = 0.0, dx2 = 0.0;
 #ifdef GR_DRIFT_REINVERTS
-        gas_cell_data c_after{}, c_before{};
-        if(is_gas) {
-            c_after = CellP[i];
-            c_before = c_after;
+            gas_cell_data c_after{}, c_before{};
+            if(is_gas) {
+                c_after = CellP[i];
+                c_before = c_after;
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
-            c_before.ParticleVel -= dvel;
+                c_before.ParticleVel -= dvel;
 #endif
-        }
-        drift_particle_impl(0, t1_step, &p_before, is_gas ? &c_before : nullptr, &tables, &eos_tables, -1);
-        drift_particle_impl(0, t1_step, &p_after,  is_gas ? &c_after  : nullptr, &tables, &eos_tables, -1);
-        dx0 = (double)p_after.Pos[0] - (double)p_before.Pos[0];
-        dx1 = (double)p_after.Pos[1] - (double)p_before.Pos[1];
-        dx2 = (double)p_after.Pos[2] - (double)p_before.Pos[2];
+            }
+            drift_particle_impl(0, t1_step, &p_before, is_gas ? &c_before : nullptr, &tables, &eos_tables, -1);
+            drift_particle_impl(0, t1_step, &p_after,  is_gas ? &c_after  : nullptr, &tables, &eos_tables, -1);
+            dx0 = (double)p_after.Pos[0] - (double)p_before.Pos[0];
+            dx1 = (double)p_after.Pos[1] - (double)p_before.Pos[1];
+            dx2 = (double)p_after.Pos[2] - (double)p_before.Pos[2];
 #else
-        gas_cell_data *c_after_ptr  = is_gas ? &CellP[i] : nullptr;
-        gas_cell_data *c_before_ptr = c_after_ptr;
+            gas_cell_data *c_after_ptr  = is_gas ? &CellP[i] : nullptr;
+            gas_cell_data *c_before_ptr = c_after_ptr;
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
-        gas_cell_data c_before_mfv{};
-        if(is_gas) {
-            c_before_mfv = CellP[i];
-            c_before_mfv.ParticleVel -= dvel;
-            c_before_ptr = &c_before_mfv;
-        }
+            gas_cell_data c_before_mfv{};
+            if(is_gas) {
+                c_before_mfv = CellP[i];
+                c_before_mfv.ParticleVel -= dvel;
+                c_before_ptr = &c_before_mfv;
+            }
 #endif
-        particle_motion_prediction m_before(&p_before, c_before_ptr, 0);
-        particle_motion_prediction m_after(&p_after,   c_after_ptr,  0);
-        predict_particle_motion(m_before, t1_step, &tables);
-        predict_particle_motion(m_after,  t1_step, &tables);
-        dx0 = (double)m_after.pos()[0] - (double)m_before.pos()[0];
-        dx1 = (double)m_after.pos()[1] - (double)m_before.pos()[1];
-        dx2 = (double)m_after.pos()[2] - (double)m_before.pos()[2];
+            particle_motion_prediction m_before(&p_before, c_before_ptr, 0);
+            particle_motion_prediction m_after(&p_after,   c_after_ptr,  0);
+            predict_particle_motion(m_before, t1_step, &tables);
+            predict_particle_motion(m_after,  t1_step, &tables);
+            dx0 = (double)m_after.pos()[0] - (double)m_before.pos()[0];
+            dx1 = (double)m_after.pos()[1] - (double)m_before.pos()[1];
+            dx2 = (double)m_after.pos()[2] - (double)m_before.pos()[2];
 #endif
-        NEAREST_XYZ(dx0, dx1, dx2, -1);
-        const double dx_pm[3] = {dx0, dx1, dx2};
-        WsResidual &r = g_wss.y_res_host[(size_t)i];
-        for(int d = 0; d < 3; ++d) {
-            const double dv_pm = (double)dvel[d];
-            r.v_exp[d]    += dv_pm;
-            r.v_pm_abs[d] += fabs(dv_pm);
-            r.x_und[d]    += dx_pm[d];
-            r.x_abs[d]    += fabs(dx_pm[d]);
+            NEAREST_XYZ(dx0, dx1, dx2, -1);
+            const double dx_pm[3] = {dx0, dx1, dx2};
+            WsResidual &r = yr[i];
+            for(int d = 0; d < 3; ++d) {
+                const double dv_pm = (double)dvel[d];
+                r.v_exp[d]    += dv_pm;
+                r.v_pm_abs[d] += fabs(dv_pm);
+                r.x_und[d]    += dx_pm[d];
+                r.x_abs[d]    += fabs(dx_pm[d]);
+            }
         }
     }
     g_wss.wall_pm_track_s += (MPI_Wtime() - t_start);
@@ -6389,202 +7746,385 @@ bool ml_whole_state_after_drift_apply_item1(void)
 #endif
 
     if(ok_loc) {
-        gizmo_gpu_sync_all();
 #ifdef HERMITE_INTEGRATION
         g_wss.l0_hermite_epoch = ws_alloc_hermite_epoch();
 #endif
-        const WsPartnerLayout &pl = g_wss.partners;
-        const double v_rel_tol = 64.0 * std::numeric_limits<double>::epsilon();
+        const WsPartnerLayout pl = g_wss.partners;
+        const double v_rel_tol   = 64.0 * std::numeric_limits<double>::epsilon();
+        const int    macro_bin   = g_wss.macro_bin;
+        const integertime macro_t0 = g_wss.macro_t0;
+        const bool   exp_ready   = g_wss.exp_state_ready;
+        const double min_u       = All.MinEgySpec;
+        const double dc0 = DomainCorner[0], dc1 = DomainCorner[1], dc2 = DomainCorner[2], dlen = DomainLen;
+#ifdef HERMITE_INTEGRATION
+        const uint64_t l0_he = g_wss.l0_hermite_epoch;
+#endif
+#ifdef PM_PLACEHIGHRESREGION
+        const double xmin_hr0 = All.Xmintot[1][0], xmin_hr1 = All.Xmintot[1][1], xmin_hr2 = All.Xmintot[1][2];
+        const double xmax_hr0 = All.Xmaxtot[1][0], xmax_hr1 = All.Xmaxtot[1][1], xmax_hr2 = All.Xmaxtot[1][2];
+#endif
         int loop_ok = 1;
         int outgrown_loc = 0;
         long long ext_comp_loc = 0;
+
+        const bool use_gpu_it1 = ws_can_run_gpu_inplace(NumPart) &&
+                                 g_wss.promoted_mask.is_shared() &&
+                                 (classical_mode || g_wss.y_res_host.is_shared());
+        if(use_gpu_it1) {
+            particle_data    *kp = P;
+            gas_cell_data    *kc = CellP;
+            const uint8_t    *pm = g_wss.promoted_mask.data();
+            const WsResidual *yr = classical_mode ? nullptr : g_wss.y_res_host.data();
+            const int ngas = N_gas;
+            WsItem1Reduce ired{};
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            Kokkos::parallel_reduce("ws_item1_gpu", Kokkos::RangePolicy<int>(0, NumPart),
+                KOKKOS_LAMBDA(const int i, WsItem1Reduce &acc) {
+                    const bool is_l0_member = (pm[i] == WS_OWN_ACTIVE) &&
+                                              (kp[i].Mass > 0.0) &&
+                                              (kp[i].TimeBin == macro_bin) &&
+                                              (kp[i].Ti_begstep == macro_t0);
+                    bool skip_item1 = classical_mode || !is_l0_member;
+#ifdef KETJU_REGULARIZATION
+                    if(kp[i].KetjuIntegrated != 0) {skip_item1 = true;}
+#endif
+                    if(!skip_item1 && yr != nullptr) {
+                        const WsResidual &r = yr[i];
+                        bool row_ok = true;
+                        bool any_ext = false;
+                        double dx_ext[3] = {0.0, 0.0, 0.0};
+                        if(exp_ready) {
+                            const double x0_live = (double)kp[i].Pos[0];
+                            const double x1_live = (double)kp[i].Pos[1];
+                            const double x2_live = (double)kp[i].Pos[2];
+                            if(!isfinite(x0_live) || !isfinite(x1_live) || !isfinite(x2_live)) {
+                                acc.loop_ok = 0;
+                                return;
+                            }
+                            double ddx = x0_live - r.x_und[0];
+                            double ddy = x1_live - r.x_und[1];
+                            double ddz = x2_live - r.x_und[2];
+                            NEAREST_XYZ(ddx, ddy, ddz, -1);
+                            const double d_raw[3] = {ddx, ddy, ddz};
+                            const double x_live_a[3] = {x0_live, x1_live, x2_live};
+                            for(int d = 0; d < 3; ++d) {
+                                const double xs1 = DMAX(fabs(x_live_a[d]), fabs(r.x_und[d]));
+                                const double x_scale = DMAX(xs1, r.x_abs[d]);
+                                if(fabs(d_raw[d]) > v_rel_tol * x_scale) {
+                                    dx_ext[d] = d_raw[d];
+                                    any_ext = true;
+                                }
+                            }
+                        }
+                        double dv_corr[3] = {0.0, 0.0, 0.0};
+                        for(int d = 0; d < 3; ++d) {
+                            const double v_live = (double)kp[i].Vel[d];
+                            if(!isfinite(v_live) || !isfinite(r.x_tgt[d]) || !isfinite(r.v_tgt[d])) {
+                                row_ok = false;
+                                break;
+                            }
+                            double dv_ext = 0.0;
+                            if(exp_ready) {
+                                const double vs1 = DMAX(fabs(v_live), fabs(r.v_exp[d]));
+                                const bool v_changed = (r.v_pm_abs[d] == 0.0)
+                                    ? (v_live != r.v_exp[d])
+                                    : (fabs(v_live - r.v_exp[d]) > v_rel_tol * DMAX(vs1, r.v_pm_abs[d]));
+                                if(v_changed) {
+                                    dv_ext = v_live - r.v_exp[d];
+                                    any_ext = true;
+                                }
+                            }
+                            const double x_final = r.x_tgt[d] + dx_ext[d];
+                            const double v_final = r.v_tgt[d] + dv_ext;
+                            if(!isfinite(x_final) || !isfinite(v_final)) {row_ok = false; break;}
+                            dv_corr[d] = v_final - v_live;
+                            kp[i].Pos[d] = (MyDouble)x_final;
+                            kp[i].Vel[d] = (MyFloat)v_final;
+                        }
+                        if(!row_ok) {acc.loop_ok = 0; return;}
+                        if(position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2],
+                                                          dc0, dc1, dc2, dlen)) {
+                            acc.outgrown = 1;
+                        }
+                        if(kp[i].Type == 0 && kc != nullptr && i < ngas) {
+                            char *c_bytes = reinterpret_cast<char *>(&kc[i]);
+                            if(pl.has_vel_pred) {
+                                auto *vp = reinterpret_cast<Vec3<MyFloat> *>(c_bytes + pl.off_vel_pred);
+                                for(int d = 0; d < 3; ++d) {(*vp)[d] += (MyFloat)dv_corr[d];}
+                            }
+                            const double u_old = (double)kc[i].InternalEnergy;
+                            if(!isfinite(u_old)) {acc.loop_ok = 0; return;}
+                            double u_new = r.u_tgt;
+                            bool u_ext_floor = false;
+                            if(exp_ready && (u_old != r.u_exp)) {
+                                u_new = r.u_tgt + (u_old - r.u_exp);
+                                if(u_new <= min_u && u_old >= min_u) {
+                                    u_new = u_old;
+                                    u_ext_floor = true;
+                                }
+                                any_ext = true;
+                            }
+                            const double scale_u = (u_old > 0.0) ? (u_new / u_old) : 1.0;
+                            double up_new = u_new;
+                            if(pl.has_u_pred) {
+                                auto *up = reinterpret_cast<MyFloat *>(c_bytes + pl.off_u_pred);
+                                up_new = (double)(*up) * scale_u;
+                            }
+                            const bool u_bad = u_ext_floor
+                                ? (!isfinite(u_new) || !isfinite(up_new) || u_new < min_u || up_new < min_u)
+                                : (!isfinite(u_new) || !isfinite(up_new) || u_new <= min_u || up_new <= min_u);
+                            if(u_bad) {acc.loop_ok = 0; return;}
+                            kc[i].InternalEnergy = (MyFloat)u_new;
+                            if(pl.has_u_pred) {
+                                *reinterpret_cast<MyFloat *>(c_bytes + pl.off_u_pred) = (MyFloat)up_new;
+                            }
+#ifdef MAGNETIC
+                            double dB_corr[3] = {0.0, 0.0, 0.0};
+                            for(int d = 0; d < 3; ++d) {
+                                const double b_live = (double)kc[i].B[d];
+                                if(!isfinite(b_live) || !isfinite(r.B_tgt[d])) {row_ok = false; break;}
+                                double b_final = r.B_tgt[d];
+#ifndef MHD_ALTERNATIVE_LEAPFROG_SCHEME
+                                if(exp_ready && (b_live != r.B_exp[d])) {
+                                    b_final = r.B_tgt[d] + (b_live - r.B_exp[d]);
+                                    any_ext = true;
+                                }
+#endif
+                                if(!isfinite(b_final)) {row_ok = false; break;}
+                                dB_corr[d] = b_final - b_live;
+                                kc[i].B[d] = (MyFloat)b_final;
+                            }
+                            if(!row_ok) {acc.loop_ok = 0; return;}
+                            if(pl.has_B_pred) {
+                                auto *bp = reinterpret_cast<Vec3<MyFloat> *>(c_bytes + pl.off_B_pred);
+                                for(int d = 0; d < 3; ++d) {
+                                    (*bp)[d] += (MyFloat)dB_corr[d];
+#ifdef MHD_ALTERNATIVE_LEAPFROG_SCHEME
+                                    kc[i].B[d] = (*bp)[d];
+#endif
+                                }
+                            }
+#if defined(MHD_ALTERNATIVE_LEAPFROG_SCHEME) && defined(DIVBCLEANING_DEDNER)
+                            if(pl.has_phi_pred) {
+                                kc[i].Phi = *reinterpret_cast<MyFloat *>(c_bytes + pl.off_phi_pred);
+                            }
+#endif
+#endif
+                        }
+                        if(any_ext) {acc.ext_comp++;}
+                    }
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+                    if(is_l0_member) {
+                        const double dt_macro_phys = get_particle_timestep_in_physical(i, kp);
+                        const double tau_check = (double)kp[i].time_since_last_treeforce + dt_macro_phys;
+                        if(tau_check >= (double)kp[i].tdyn_step_for_treeforce * ADAPTIVE_TREEFORCE_UPDATE
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+                           || (kp[i].Type == 0 && tau_check >= (double)kp[i].Min_Sink_FeedbackTime)
+#endif
+                          ) {
+                            kp[i].time_since_last_treeforce = 1.0e30;
+                        }
+                    }
+#endif
+#ifdef HERMITE_INTEGRATION
+                    if(is_l0_member) {
+                        kp[i].ml_ws_hermite_guard.guard_epoch     = l0_he;
+                        kp[i].ml_ws_hermite_guard.guard_id        = kp[i].ID;
+                        kp[i].ml_ws_hermite_guard.guard_child_num = kp[i].ID_child_number;
+                        kp[i].ml_ws_hermite_guard.guard_gen       = kp[i].ID_generation;
+                        kp[i].ml_ws_hermite_guard.guard_type      = (int32_t)kp[i].Type;
+                    }
+#endif
+#ifdef PM_PLACEHIGHRESREGION
+                    if(((1 << kp[i].Type) & (PM_PLACEHIGHRESREGION))) {
+                        if(kp[i].Pos[0] <= xmin_hr0 || kp[i].Pos[0] >= xmax_hr0 ||
+                           kp[i].Pos[1] <= xmin_hr1 || kp[i].Pos[1] >= xmax_hr1 ||
+                           kp[i].Pos[2] <= xmin_hr2 || kp[i].Pos[2] >= xmax_hr2) {
+                            acc.loop_ok = 0;
+                        }
+                    }
+#endif
+                }, ired);
+            Kokkos::DefaultExecutionSpace().fence("ws_item1_gpu_done");
+            loop_ok      = ired.loop_ok;
+            outgrown_loc = ired.outgrown;
+            ext_comp_loc = ired.ext_comp;
+        } else {
+            gizmo_gpu_sync_all();
+            const uint8_t    *pm = g_wss.promoted_mask.data();
+            const WsResidual *yr = classical_mode ? nullptr : g_wss.y_res_host.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(&:loop_ok) reduction(|:outgrown_loc) reduction(+:ext_comp_loc)
 #endif
-        for(int i = 0; i < NumPart; ++i) {
-            /* Apply Item 1 strictly to certified-stratum promoted particles that remained on the
-             * macro step through [t_0, t_1] (uncertified native sub-bin particles and woken-up
-             * particles keep their exact native trajectories). Any mid-window external write to
-             * an inactive promoted particle (feedback, local RT heating, sink accretion) is
-             * detected scale-freely and composed additively onto the ML target rather than erased
-             * or left on an uncorrected Kx native step; live P[i].Mass is never overwritten. */
-            const bool is_l0_member = (g_wss.promoted_mask[(size_t)i] == WS_OWN_ACTIVE) &&
-                                      (P[i].Mass > 0.0) &&
-                                      (P[i].TimeBin == g_wss.macro_bin) &&
-                                      (P[i].Ti_begstep == g_wss.macro_t0);
-            bool skip_item1 = classical_mode || !is_l0_member;
+            for(int i = 0; i < NumPart; ++i) {
+                const bool is_l0_member = (pm[i] == WS_OWN_ACTIVE) &&
+                                          (P[i].Mass > 0.0) &&
+                                          (P[i].TimeBin == macro_bin) &&
+                                          (P[i].Ti_begstep == macro_t0);
+                bool skip_item1 = classical_mode || !is_l0_member;
 #ifdef KETJU_REGULARIZATION
-            /* Preserve native MSTAR regularized trajectories and mergers for active Ketju members. */
-            if(P[i].KetjuIntegrated != 0) {skip_item1 = true;}
+                if(P[i].KetjuIntegrated != 0) {skip_item1 = true;}
 #endif
-            if(!skip_item1) {
-                const WsResidual &r = g_wss.y_res_host[(size_t)i];
-                bool row_ok = true;
-                bool any_ext = false;
-                double dx_ext[3] = {0.0, 0.0, 0.0};
-                if(g_wss.exp_state_ready) {
-                    const double x0_live = (double)P[i].Pos[0];
-                    const double x1_live = (double)P[i].Pos[1];
-                    const double x2_live = (double)P[i].Pos[2];
-                    if(!std::isfinite(x0_live) || !std::isfinite(x1_live) || !std::isfinite(x2_live)) {
-                        loop_ok = 0;
-                        continue;
+                if(!skip_item1 && yr != nullptr) {
+                    const WsResidual &r = yr[i];
+                    bool row_ok = true;
+                    bool any_ext = false;
+                    double dx_ext[3] = {0.0, 0.0, 0.0};
+                    if(exp_ready) {
+                        const double x0_live = (double)P[i].Pos[0];
+                        const double x1_live = (double)P[i].Pos[1];
+                        const double x2_live = (double)P[i].Pos[2];
+                        if(!std::isfinite(x0_live) || !std::isfinite(x1_live) || !std::isfinite(x2_live)) {
+                            loop_ok = 0;
+                            continue;
+                        }
+                        double ddx = x0_live - r.x_und[0];
+                        double ddy = x1_live - r.x_und[1];
+                        double ddz = x2_live - r.x_und[2];
+                        NEAREST_XYZ(ddx, ddy, ddz, -1);
+                        const double d_raw[3] = {ddx, ddy, ddz};
+                        const double x_live_a[3] = {x0_live, x1_live, x2_live};
+                        for(int d = 0; d < 3; ++d) {
+                            const double x_scale = std::max(std::max(fabs(x_live_a[d]), fabs(r.x_und[d])), r.x_abs[d]);
+                            if(fabs(d_raw[d]) > v_rel_tol * x_scale) {
+                                dx_ext[d] = d_raw[d];
+                                any_ext = true;
+                            }
+                        }
                     }
-                    double ddx = x0_live - r.x_und[0];
-                    double ddy = x1_live - r.x_und[1];
-                    double ddz = x2_live - r.x_und[2];
-                    NEAREST_XYZ(ddx, ddy, ddz, -1);
-                    const double d_raw[3] = {ddx, ddy, ddz};
-                    const double x_live_a[3] = {x0_live, x1_live, x2_live};
+                    double dv_corr[3] = {0.0, 0.0, 0.0};
                     for(int d = 0; d < 3; ++d) {
-                        const double x_scale = std::max(std::max(fabs(x_live_a[d]), fabs(r.x_und[d])), r.x_abs[d]);
-                        if(fabs(d_raw[d]) > v_rel_tol * x_scale) {
-                            dx_ext[d] = d_raw[d];
-                            any_ext = true;
+                        const double v_live = (double)P[i].Vel[d];
+                        if(!std::isfinite(v_live) || !std::isfinite(r.x_tgt[d]) || !std::isfinite(r.v_tgt[d])) {
+                            row_ok = false;
+                            break;
                         }
-                    }
-                }
-                double dv_corr[3] = {0.0, 0.0, 0.0};
-                for(int d = 0; d < 3; ++d) {
-                    const double v_live = (double)P[i].Vel[d];
-                    if(!std::isfinite(v_live) || !std::isfinite(r.x_tgt[d]) || !std::isfinite(r.v_tgt[d])) {
-                        row_ok = false;
-                        break;
-                    }
-                    double dv_ext = 0.0;
-                    if(g_wss.exp_state_ready) {
-                        const bool v_changed = (r.v_pm_abs[d] == 0.0)
-                            ? (v_live != r.v_exp[d])
-                            : (fabs(v_live - r.v_exp[d]) >
-                               v_rel_tol * std::max(std::max(fabs(v_live), fabs(r.v_exp[d])), r.v_pm_abs[d]));
-                        if(v_changed) {
-                            dv_ext = v_live - r.v_exp[d];
-                            any_ext = true;
+                        double dv_ext = 0.0;
+                        if(exp_ready) {
+                            const bool v_changed = (r.v_pm_abs[d] == 0.0)
+                                ? (v_live != r.v_exp[d])
+                                : (fabs(v_live - r.v_exp[d]) >
+                                   v_rel_tol * std::max(std::max(fabs(v_live), fabs(r.v_exp[d])), r.v_pm_abs[d]));
+                            if(v_changed) {
+                                dv_ext = v_live - r.v_exp[d];
+                                any_ext = true;
+                            }
                         }
-                    }
-                    const double x_final = r.x_tgt[d] + dx_ext[d];
-                    const double v_final = r.v_tgt[d] + dv_ext;
-                    if(!std::isfinite(x_final) || !std::isfinite(v_final)) {row_ok = false; break;}
-                    dv_corr[d] = v_final - v_live;
-                    P[i].Pos[d] = (MyDouble)x_final;
-                    P[i].Vel[d] = (MyFloat)v_final;
-                }
-                if(!row_ok) {loop_ok = 0; continue;}
-                if(position_outside_domain_extent(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2],
-                                                  DomainCorner[0], DomainCorner[1], DomainCorner[2], DomainLen)) {
-                    outgrown_loc = 1;
-                }
-                if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
-                    /* Reconcile conserved + ml_state::predicted_partner fields identically to t_0 base + residual + external delta */
-                    char *c_bytes = reinterpret_cast<char *>(&CellP[i]);
-                    if(pl.has_vel_pred) {
-                        auto *vp = reinterpret_cast<Vec3<MyFloat> *>(c_bytes + pl.off_vel_pred);
-                        for(int d = 0; d < 3; ++d) {(*vp)[d] += (MyFloat)dv_corr[d];}
-                    }
-                    const double u_old = (double)CellP[i].InternalEnergy;
-                    if(!std::isfinite(u_old)) {loop_ok = 0; continue;}
-                    double u_new = r.u_tgt;
-                    bool u_ext_floor = false;
-                    if(g_wss.exp_state_ready && (u_old != r.u_exp)) {
-                        const double du_ext = u_old - r.u_exp;
-                        u_new = r.u_tgt + du_ext;
-                        if(u_new <= All.MinEgySpec && u_old >= All.MinEgySpec) {
-                            u_new = u_old;
-                            u_ext_floor = true;
-                        }
-                        any_ext = true;
-                    }
-                    const double scale_u = (u_old > 0.0) ? (u_new / u_old) : 1.0;
-                    double up_new = u_new;
-                    if(pl.has_u_pred) {
-                        auto *up = reinterpret_cast<MyFloat *>(c_bytes + pl.off_u_pred);
-                        up_new = (double)(*up) * scale_u;
-                    }
-                    const bool u_bad = u_ext_floor
-                        ? (!std::isfinite(u_new) || !std::isfinite(up_new) || u_new < All.MinEgySpec || up_new < All.MinEgySpec)
-                        : (!std::isfinite(u_new) || !std::isfinite(up_new) || u_new <= All.MinEgySpec || up_new <= All.MinEgySpec);
-                    if(u_bad) {
-                        loop_ok = 0;
-                        continue;
-                    }
-                    CellP[i].InternalEnergy = (MyFloat)u_new;
-                    if(pl.has_u_pred) {
-                        *reinterpret_cast<MyFloat *>(c_bytes + pl.off_u_pred) = (MyFloat)up_new;
-                    }
-#ifdef MAGNETIC
-                    double dB_corr[3] = {0.0, 0.0, 0.0};
-                    for(int d = 0; d < 3; ++d) {
-                        const double b_live = (double)CellP[i].B[d];
-                        if(!std::isfinite(b_live) || !std::isfinite(r.B_tgt[d])) {row_ok = false; break;}
-                        double b_final = r.B_tgt[d];
-#ifndef MHD_ALTERNATIVE_LEAPFROG_SCHEME
-                        if(g_wss.exp_state_ready && (b_live != r.B_exp[d])) {
-                            b_final = r.B_tgt[d] + (b_live - r.B_exp[d]);
-                            any_ext = true;
-                        }
-#else
-                        /* Under MHD_ALTERNATIVE_LEAPFROG_SCHEME, drift writes B = BPred; mid-window
-                         * external B writes are not distinguished from drift-predicted B here. */
-#endif
-                        if(!std::isfinite(b_final)) {row_ok = false; break;}
-                        dB_corr[d] = b_final - b_live;
-                        CellP[i].B[d] = (MyFloat)b_final;
+                        const double x_final = r.x_tgt[d] + dx_ext[d];
+                        const double v_final = r.v_tgt[d] + dv_ext;
+                        if(!std::isfinite(x_final) || !std::isfinite(v_final)) {row_ok = false; break;}
+                        dv_corr[d] = v_final - v_live;
+                        P[i].Pos[d] = (MyDouble)x_final;
+                        P[i].Vel[d] = (MyFloat)v_final;
                     }
                     if(!row_ok) {loop_ok = 0; continue;}
-                    if(pl.has_B_pred) {
-                        auto *bp = reinterpret_cast<Vec3<MyFloat> *>(c_bytes + pl.off_B_pred);
-                        for(int d = 0; d < 3; ++d) {
-                            (*bp)[d] += (MyFloat)dB_corr[d];
-#ifdef MHD_ALTERNATIVE_LEAPFROG_SCHEME
-                            CellP[i].B[d] = (*bp)[d];
-#endif
+                    if(position_outside_domain_extent(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2],
+                                                      dc0, dc1, dc2, dlen)) {
+                        outgrown_loc = 1;
+                    }
+                    if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
+                        char *c_bytes = reinterpret_cast<char *>(&CellP[i]);
+                        if(pl.has_vel_pred) {
+                            auto *vp = reinterpret_cast<Vec3<MyFloat> *>(c_bytes + pl.off_vel_pred);
+                            for(int d = 0; d < 3; ++d) {(*vp)[d] += (MyFloat)dv_corr[d];}
                         }
-                    }
+                        const double u_old = (double)CellP[i].InternalEnergy;
+                        if(!std::isfinite(u_old)) {loop_ok = 0; continue;}
+                        double u_new = r.u_tgt;
+                        bool u_ext_floor = false;
+                        if(exp_ready && (u_old != r.u_exp)) {
+                            const double du_ext = u_old - r.u_exp;
+                            u_new = r.u_tgt + du_ext;
+                            if(u_new <= min_u && u_old >= min_u) {
+                                u_new = u_old;
+                                u_ext_floor = true;
+                            }
+                            any_ext = true;
+                        }
+                        const double scale_u = (u_old > 0.0) ? (u_new / u_old) : 1.0;
+                        double up_new = u_new;
+                        if(pl.has_u_pred) {
+                            auto *up = reinterpret_cast<MyFloat *>(c_bytes + pl.off_u_pred);
+                            up_new = (double)(*up) * scale_u;
+                        }
+                        const bool u_bad = u_ext_floor
+                            ? (!std::isfinite(u_new) || !std::isfinite(up_new) || u_new < min_u || up_new < min_u)
+                            : (!std::isfinite(u_new) || !std::isfinite(up_new) || u_new <= min_u || up_new <= min_u);
+                        if(u_bad) {
+                            loop_ok = 0;
+                            continue;
+                        }
+                        CellP[i].InternalEnergy = (MyFloat)u_new;
+                        if(pl.has_u_pred) {
+                            *reinterpret_cast<MyFloat *>(c_bytes + pl.off_u_pred) = (MyFloat)up_new;
+                        }
+#ifdef MAGNETIC
+                        double dB_corr[3] = {0.0, 0.0, 0.0};
+                        for(int d = 0; d < 3; ++d) {
+                            const double b_live = (double)CellP[i].B[d];
+                            if(!std::isfinite(b_live) || !std::isfinite(r.B_tgt[d])) {row_ok = false; break;}
+                            double b_final = r.B_tgt[d];
+#ifndef MHD_ALTERNATIVE_LEAPFROG_SCHEME
+                            if(exp_ready && (b_live != r.B_exp[d])) {
+                                b_final = r.B_tgt[d] + (b_live - r.B_exp[d]);
+                                any_ext = true;
+                            }
+#endif
+                            if(!std::isfinite(b_final)) {row_ok = false; break;}
+                            dB_corr[d] = b_final - b_live;
+                            CellP[i].B[d] = (MyFloat)b_final;
+                        }
+                        if(!row_ok) {loop_ok = 0; continue;}
+                        if(pl.has_B_pred) {
+                            auto *bp = reinterpret_cast<Vec3<MyFloat> *>(c_bytes + pl.off_B_pred);
+                            for(int d = 0; d < 3; ++d) {
+                                (*bp)[d] += (MyFloat)dB_corr[d];
+#ifdef MHD_ALTERNATIVE_LEAPFROG_SCHEME
+                                CellP[i].B[d] = (*bp)[d];
+#endif
+                            }
+                        }
 #if defined(MHD_ALTERNATIVE_LEAPFROG_SCHEME) && defined(DIVBCLEANING_DEDNER)
-                    if(pl.has_phi_pred) {
-                        CellP[i].Phi = *reinterpret_cast<MyFloat *>(c_bytes + pl.off_phi_pred);
+                        if(pl.has_phi_pred) {
+                            CellP[i].Phi = *reinterpret_cast<MyFloat *>(c_bytes + pl.off_phi_pred);
+                        }
+#endif
+#endif
                     }
-#endif
-#endif
+                    if(any_ext) {ext_comp_loc++;}
                 }
-                if(any_ext) {ext_comp_loc++;}
-            }
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
-            /* For promoted particles remaining on the uninterrupted macro interval [t_0, t_1],
-             * check conservative elapsed time (time_since_last_treeforce + dt_macro_phys) against
-             * the native adaptive threshold; woken or unpromoted particles keep native clock handling. */
-            if(is_l0_member) {
-                const double dt_macro_phys = get_particle_timestep_in_physical(i, P);
-                const double tau_check = (double)P[i].time_since_last_treeforce + dt_macro_phys;
-                if(tau_check >= (double)P[i].tdyn_step_for_treeforce * ADAPTIVE_TREEFORCE_UPDATE
+                if(is_l0_member) {
+                    const double dt_macro_phys = get_particle_timestep_in_physical(i, P);
+                    const double tau_check = (double)P[i].time_since_last_treeforce + dt_macro_phys;
+                    if(tau_check >= (double)P[i].tdyn_step_for_treeforce * ADAPTIVE_TREEFORCE_UPDATE
 #ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
-                   || (P[i].Type == 0 && tau_check >= (double)P[i].Min_Sink_FeedbackTime)
+                       || (P[i].Type == 0 && tau_check >= (double)P[i].Min_Sink_FeedbackTime)
 #endif
-                  ) {
-                    P[i].time_since_last_treeforce = 1.0e30;
+                      ) {
+                        P[i].time_since_last_treeforce = 1.0e30;
+                    }
                 }
-            }
 #endif
 #ifdef HERMITE_INTEGRATION
-            if(is_l0_member) {
-                P[i].ml_ws_hermite_guard.guard_epoch     = g_wss.l0_hermite_epoch;
-                P[i].ml_ws_hermite_guard.guard_id        = P[i].ID;
-                P[i].ml_ws_hermite_guard.guard_child_num = P[i].ID_child_number;
-                P[i].ml_ws_hermite_guard.guard_gen       = P[i].ID_generation;
-                P[i].ml_ws_hermite_guard.guard_type      = (int32_t)P[i].Type;
-            }
+                if(is_l0_member) {
+                    P[i].ml_ws_hermite_guard.guard_epoch     = l0_he;
+                    P[i].ml_ws_hermite_guard.guard_id        = P[i].ID;
+                    P[i].ml_ws_hermite_guard.guard_child_num = P[i].ID_child_number;
+                    P[i].ml_ws_hermite_guard.guard_gen       = P[i].ID_generation;
+                    P[i].ml_ws_hermite_guard.guard_type      = (int32_t)P[i].Type;
+                }
 #endif
 #ifdef PM_PLACEHIGHRESREGION
-            if(((1 << P[i].Type) & (PM_PLACEHIGHRESREGION))) {
-                for(int d = 0; d < 3; ++d) {
-                    if(P[i].Pos[d] <= All.Xmintot[1][d] || P[i].Pos[d] >= All.Xmaxtot[1][d]) {
+                if(((1 << P[i].Type) & (PM_PLACEHIGHRESREGION))) {
+                    if(P[i].Pos[0] <= xmin_hr0 || P[i].Pos[0] >= xmax_hr0 ||
+                       P[i].Pos[1] <= xmin_hr1 || P[i].Pos[1] >= xmax_hr1 ||
+                       P[i].Pos[2] <= xmin_hr2 || P[i].Pos[2] >= xmax_hr2) {
                         loop_ok = 0;
-                        break;
                     }
                 }
-            }
 #endif
-            host_walk_shadow_update_particle(i);
+            }
         }
         if(outgrown_loc) {DomainExtentOutgrownLocal = 1;}
         if(!loop_ok) {ok_loc = 0;}
@@ -6607,10 +8147,11 @@ bool ml_whole_state_after_drift_apply_item1(void)
         return false;
     }
 
+    /* O(1) spatial dirty mark + symmetric step cache + walk shadow invalidation (slots unchanged; Claude R3 P1-5). */
     if(NumPart > 0) {
-        std::vector<int> all_idx((size_t)NumPart);
-        for(int i = 0; i < NumPart; ++i) {all_idx[(size_t)i] = i;}
-        gizmo_mark_position_dirty_indices(all_idx.data(), NumPart);
+        gizmo_mark_kernel_radius_dirty_range(0, NumPart);
+        nlr_mode_b_sym_step_cache_invalidate();
+        host_walk_shadow_invalidate();
     }
     source_reach_map_drop();
     gpu_sidx_notify_owned_changed();
@@ -6753,24 +8294,51 @@ bool ml_whole_state_step_end(void)
             const double de_rel     = fabs(e_end - g_wss.l1_e_tot_t0) / DMAX(g_wss.l1_e_abs_t0, 1.0e-30);
             const double e_lim      = All.ComovingIntegrationOn ? 0.05 : 0.005;
             bool cons_ok = (dm_rel <= 1.0e-10) && (dp_pre_rel <= 1.0e-3) && (de_rel <= e_lim);
-#if defined(BOX_PERIODIC) && !defined(ANALYTIC_GRAVITY)
+#if defined(BOX_PERIODIC) && !defined(GRAVITY_ANALYTIC)
             if(cons_ok && m_end > 0.0) {
-                const double dv_can[3] = {
-                    (g_wss.l1_p_can_t0[0] - p_end[0]) / m_end,
-                    (g_wss.l1_p_can_t0[1] - p_end[1]) / m_end,
-                    (g_wss.l1_p_can_t0[2] - p_end[2]) / m_end
-                };
+                const double dv0 = (g_wss.l1_p_can_t0[0] - p_end[0]) / m_end;
+                const double dv1 = (g_wss.l1_p_can_t0[1] - p_end[1]) / m_end;
+                const double dv2 = (g_wss.l1_p_can_t0[2] - p_end[2]) / m_end;
+                if(ws_can_run_gpu_inplace(NumPart)) {
+                    particle_data *kp = P;
+                    gas_cell_data *kc = CellP;
+                    const int ngas = N_gas;
+                    Kokkos::parallel_for("ws_l1_mom_proj_gpu", Kokkos::RangePolicy<int>(0, NumPart),
+                        KOKKOS_LAMBDA(const int i) {
+                            if(kp[i].Mass <= 0.0) {return;}
+                            kp[i].Vel[0] += (MyFloat)dv0;
+                            kp[i].Vel[1] += (MyFloat)dv1;
+                            kp[i].Vel[2] += (MyFloat)dv2;
+                            if(kp[i].Type == 0 && kc != nullptr && i < ngas) {
+                                kc[i].VelPred[0] += (MyFloat)dv0;
+                                kc[i].VelPred[1] += (MyFloat)dv1;
+                                kc[i].VelPred[2] += (MyFloat)dv2;
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+                                kc[i].ParticleVel[0] += (MyFloat)dv0;
+                                kc[i].ParticleVel[1] += (MyFloat)dv1;
+                                kc[i].ParticleVel[2] += (MyFloat)dv2;
+#endif
+                            }
+                        });
+                    Kokkos::DefaultExecutionSpace().fence("ws_l1_mom_proj_done");
+                } else {
+                    gizmo_gpu_sync_all();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-                for(int i = 0; i < NumPart; ++i) {
-                    if(P[i].Mass <= 0.0) {continue;}
-                    for(int d = 0; d < 3; ++d) {P[i].Vel[d] += (MyFloat)dv_can[d];}
-                    if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
-                        for(int d = 0; d < 3; ++d) {
-                            CellP[i].VelPred[d] += (MyFloat)dv_can[d];
+                    for(int i = 0; i < NumPart; ++i) {
+                        if(P[i].Mass <= 0.0) {continue;}
+                        P[i].Vel[0] += (MyFloat)dv0;
+                        P[i].Vel[1] += (MyFloat)dv1;
+                        P[i].Vel[2] += (MyFloat)dv2;
+                        if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
+                            CellP[i].VelPred[0] += (MyFloat)dv0;
+                            CellP[i].VelPred[1] += (MyFloat)dv1;
+                            CellP[i].VelPred[2] += (MyFloat)dv2;
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
-                            CellP[i].ParticleVel[d] += (MyFloat)dv_can[d];
+                            CellP[i].ParticleVel[0] += (MyFloat)dv0;
+                            CellP[i].ParticleVel[1] += (MyFloat)dv1;
+                            CellP[i].ParticleVel[2] += (MyFloat)dv2;
 #endif
                         }
                     }
@@ -7169,24 +8737,51 @@ bool ml_whole_state_step_end(void)
     bool cons_ok = (dm_rel <= 1.0e-10) && (dp_pre_rel <= 1.0e-3) && (de_rel <= e_lim);
 
     /* Uniform canonical linear momentum projection on isolated/periodic boxes without external gravity */
-#if defined(BOX_PERIODIC) && !defined(ANALYTIC_GRAVITY)
+#if defined(BOX_PERIODIC) && !defined(GRAVITY_ANALYTIC)
     if(cons_ok && m_end > 0.0) {
-        const double dv_can[3] = {
-            (g_wss.p_can_t0[0] - p_end[0]) / m_end,
-            (g_wss.p_can_t0[1] - p_end[1]) / m_end,
-            (g_wss.p_can_t0[2] - p_end[2]) / m_end
-        };
+        const double dv0 = (g_wss.p_can_t0[0] - p_end[0]) / m_end;
+        const double dv1 = (g_wss.p_can_t0[1] - p_end[1]) / m_end;
+        const double dv2 = (g_wss.p_can_t0[2] - p_end[2]) / m_end;
+        if(ws_can_run_gpu_inplace(NumPart)) {
+            particle_data *kp = P;
+            gas_cell_data *kc = CellP;
+            const int ngas = N_gas;
+            Kokkos::parallel_for("ws_l0_mom_proj_gpu", Kokkos::RangePolicy<int>(0, NumPart),
+                KOKKOS_LAMBDA(const int i) {
+                    if(kp[i].Mass <= 0.0) {return;}
+                    kp[i].Vel[0] += (MyFloat)dv0;
+                    kp[i].Vel[1] += (MyFloat)dv1;
+                    kp[i].Vel[2] += (MyFloat)dv2;
+                    if(kp[i].Type == 0 && kc != nullptr && i < ngas) {
+                        kc[i].VelPred[0] += (MyFloat)dv0;
+                        kc[i].VelPred[1] += (MyFloat)dv1;
+                        kc[i].VelPred[2] += (MyFloat)dv2;
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+                        kc[i].ParticleVel[0] += (MyFloat)dv0;
+                        kc[i].ParticleVel[1] += (MyFloat)dv1;
+                        kc[i].ParticleVel[2] += (MyFloat)dv2;
+#endif
+                    }
+                });
+            Kokkos::DefaultExecutionSpace().fence("ws_l0_mom_proj_done");
+        } else {
+            gizmo_gpu_sync_all();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-        for(int i = 0; i < NumPart; ++i) {
-            if(P[i].Mass <= 0.0) {continue;}
-            for(int d = 0; d < 3; ++d) {P[i].Vel[d] += (MyFloat)dv_can[d];}
-            if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
-                for(int d = 0; d < 3; ++d) {
-                    CellP[i].VelPred[d] += (MyFloat)dv_can[d];
+            for(int i = 0; i < NumPart; ++i) {
+                if(P[i].Mass <= 0.0) {continue;}
+                P[i].Vel[0] += (MyFloat)dv0;
+                P[i].Vel[1] += (MyFloat)dv1;
+                P[i].Vel[2] += (MyFloat)dv2;
+                if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
+                    CellP[i].VelPred[0] += (MyFloat)dv0;
+                    CellP[i].VelPred[1] += (MyFloat)dv1;
+                    CellP[i].VelPred[2] += (MyFloat)dv2;
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
-                    CellP[i].ParticleVel[d] += (MyFloat)dv_can[d];
+                    CellP[i].ParticleVel[0] += (MyFloat)dv0;
+                    CellP[i].ParticleVel[1] += (MyFloat)dv1;
+                    CellP[i].ParticleVel[2] += (MyFloat)dv2;
 #endif
                 }
             }
@@ -7290,17 +8885,26 @@ void ml_whole_state_step_finalize(void)
 {
     if(g_wss.finalized) {return;}
     g_wss.finalized = true;
-    if(g_wss.d_ro_bins)  {gizmo_gpu_free_device(g_wss.d_ro_bins);  g_wss.d_ro_bins  = nullptr;}
-    if(g_wss.d_ro_ti)    {gizmo_gpu_free_device(g_wss.d_ro_ti);    g_wss.d_ro_ti    = nullptr;}
-    if(g_wss.d_eval_x)   {gizmo_gpu_free_device(g_wss.d_eval_x);   g_wss.d_eval_x   = nullptr;}
-    if(g_wss.d_eval_y)   {gizmo_gpu_free_device(g_wss.d_eval_y);   g_wss.d_eval_y   = nullptr;}
-    if(g_wss.d_eval_ood) {gizmo_gpu_free_device(g_wss.d_eval_ood); g_wss.d_eval_ood = nullptr;}
-    g_wss.d_ro_cap = 0;
-    g_wss.ckpt.P_buf.clear();
-    g_wss.ckpt.CellP_buf.clear();
-    g_wss.promoted_mask.clear();
-    g_wss.y_res_host.clear();
+    if(g_wss.d_ro_bins)      {gizmo_gpu_free_device(g_wss.d_ro_bins);      g_wss.d_ro_bins      = nullptr;}
+    if(g_wss.d_ro_ti)        {gizmo_gpu_free_device(g_wss.d_ro_ti);        g_wss.d_ro_ti        = nullptr;}
+    if(g_wss.d_dk_tables)    {gizmo_gpu_free_shared(g_wss.d_dk_tables);    g_wss.d_dk_tables    = nullptr;}
+    if(g_wss.d_eval_x)       {gizmo_gpu_free_device(g_wss.d_eval_x);       g_wss.d_eval_x       = nullptr;}
+    if(g_wss.d_eval_y)       {gizmo_gpu_free_device(g_wss.d_eval_y);       g_wss.d_eval_y       = nullptr;}
+    if(g_wss.d_eval_ood)     {gizmo_gpu_free_device(g_wss.d_eval_ood);     g_wss.d_eval_ood     = nullptr;}
+    if(g_wss.d_eval_basis)   {gizmo_gpu_free_device(g_wss.d_eval_basis);   g_wss.d_eval_basis   = nullptr;}
+    if(g_wss.d_eval_feat_ok) {gizmo_gpu_free_device(g_wss.d_eval_feat_ok); g_wss.d_eval_feat_ok = nullptr;}
+    if(g_wss.d_ident_ids)    {gizmo_gpu_free_device(g_wss.d_ident_ids);    g_wss.d_ident_ids    = nullptr;}
+    if(g_wss.d_ident_counts) {gizmo_gpu_free_device(g_wss.d_ident_counts); g_wss.d_ident_counts = nullptr;}
+    if(g_wss.d_ident_bloom)  {gizmo_gpu_free_device(g_wss.d_ident_bloom);  g_wss.d_ident_bloom  = nullptr;}
+    for(int op = 0; op < WS_N_OPS_L0; ++op) {g_wss.d_eval_op_idx[op].release();}
+    g_wss.d_ro_cap    = 0;
+    g_wss.d_ident_cap = 0;
+    g_wss.ckpt.P_buf.release();
+    g_wss.ckpt.CellP_buf.release();
+    g_wss.promoted_mask.release();
+    g_wss.y_res_host.release();
     g_wss.y_res_valid_n = 0;
+    g_wss.l1_pos_of_slot.clear();
     g_wss.l1_ro_idx.clear();
     g_wss.l1_ro_bins.clear();
     g_wss.l1_ro_ti.clear();
