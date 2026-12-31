@@ -1917,13 +1917,16 @@ static void ws_count_identities_active_global(const std::vector<WsIdentKey> &sor
 
 static inline int ws_l1_local_stratum(integertime dti_l1, integertime dti_i)
 {
+    /* Only called for strictly promoted particles (dti_i < dti_l1, i.e. jump factor >= 2x):
+     * maps 2x -> 0, 4x -> 1, 8x -> 2, 16x -> 3, 32x -> 4, 64x -> 5, >=128x -> 6. */
     int jb = 0;
     if(dti_l1 > dti_i && dti_i > 0) {
         const unsigned long long ul1 = (unsigned long long)dti_l1;
         const unsigned long long ui  = (unsigned long long)dti_i;
-        jb = __builtin_clzll(ui) - __builtin_clzll(ul1);
+        int lg = __builtin_clzll(ui) - __builtin_clzll(ul1);
+        if((ui << lg) > ul1 && lg > 0) {lg--;}
+        jb = (lg > 0) ? (lg - 1) : 0;
         if(jb >= WS_N_STRATA_L1) {jb = WS_N_STRATA_L1 - 1;}
-        else if((ui << jb) > ul1 && jb > 0) {jb--;}
     }
     return jb;
 }
@@ -3212,7 +3215,8 @@ static bool ws_l1_select_pivot_and_ceiling(double dt_disp,
                                            bool &out_pm_synced,
                                            integertime &out_ti_pm_nat,
                                            integertime &out_ti_pm_ceil,
-                                           long long &out_n_act_glob)
+                                           long long &out_n_act_glob,
+                                           long long out_glob_bin_cnt[TIMEBINS])
 {
     const integertime t0 = All.Ti_Current;
     /* Fuse active bin counts AND global TimeBinCount into ONE single MPI_Allreduce (P2-1). */
@@ -3231,8 +3235,9 @@ static bool ws_l1_select_pivot_and_ceiling(double dt_disp,
 
     int b_hi = 0;
     long long tot_act = 0;
-    for(int b = 1; b < TIMEBINS; ++b) {
-        if(glob_cnt[b] > 0) {
+    for(int b = 0; b < TIMEBINS; ++b) {
+        if(out_glob_bin_cnt) {out_glob_bin_cnt[b] = glob_cnt[b];}
+        if(b >= 1 && glob_cnt[b] > 0) {
             b_hi = b;
             tot_act += glob_cnt[b];
         }
@@ -3287,6 +3292,30 @@ static bool ws_l1_select_pivot_and_ceiling(double dt_disp,
     out_ti_pm_nat = ti_pm_nat;
     out_ti_pm_ceil = ti_pm_ceil;
     return true;
+}
+
+/* Pick work-dominant active bin b <= b_hi whose S-multiple jump dti_l1 = S * 2^b fits span_max
+ * and is exactly aligned at t0 (t0 % dti_l1 == 0), unlocking L1 on EVERY sub-step level! */
+static inline int ws_l1_pick_eligible_bdom(int b_hi, const long long glob_bin_cnt[TIMEBINS],
+                                           integertime t0, integertime span_max, int S)
+{
+    if(span_max <= 0 || S < 2) {return -1;}
+    int best_b = -1;
+    double best_work = -1.0;
+    for(int b = 1; b <= b_hi; ++b) {
+        if(glob_bin_cnt[b] <= 0) {continue;}
+        const integertime dti_b = GET_INTEGERTIME_FROM_TIMEBIN(b);
+        if(dti_b <= 0 || dti_b > span_max / (integertime)S) {continue;}
+        const integertime dti_l1 = (integertime)S * dti_b;
+        if((t0 % dti_l1) != 0) {continue;}
+        const int shift = std::min(b_hi - b, 30);
+        const double w = (double)glob_bin_cnt[b] * (double)(1ULL << shift);
+        if(w > best_work) {
+            best_work = w;
+            best_b = b;
+        }
+    }
+    return best_b;
 }
 
 static bool ws_l1_run_readonly_bins(double dt_disp)
@@ -3353,13 +3382,20 @@ static void ws_l1_open_capture_slots(double dt_disp)
     integertime ti_next_coarse = TIMEBASE, ti_pm_nat = 0, ti_pm_ceil = TIMEBASE;
     bool pm_synced = true;
     long long n_act_glob = 0;
+    long long glob_bin_cnt[TIMEBINS]{};
     if(!ws_l1_select_pivot_and_ceiling(dt_disp, b_hi, b_dom, ti_next_coarse,
-                                       pm_synced, ti_pm_nat, ti_pm_ceil, n_act_glob)) {return;}
+                                       pm_synced, ti_pm_nat, ti_pm_ceil, n_act_glob,
+                                       glob_bin_cnt)) {return;}
     if(n_act_glob < 64) {return;}
 
     const integertime t0 = All.Ti_Current;
-    const integertime dti_dom = GET_INTEGERTIME_FROM_TIMEBIN(b_dom);
-    if(dti_dom <= 0) {return;}
+    integertime ti_ceil = std::min(ti_next_coarse, ti_pm_ceil);
+    if(ti_ceil > TIMEBASE) {ti_ceil = TIMEBASE;}
+    if(All.Ti_nextoutput >= 0 && ti_ceil >= All.Ti_nextoutput) {
+        ti_ceil = (All.Ti_nextoutput > t0) ? (All.Ti_nextoutput - 1) : t0;
+    }
+    const integertime span_max = (ti_ceil > t0) ? (ti_ceil - t0) : 0;
+    if(span_max <= 0) {return;}
 
     /* Synchronize pending DAG work across all ranks for op 4, 5. */
     int pending_loc[WS_N_CLASSES * WS_NL1]{}, pending_glob[WS_N_CLASSES * WS_NL1]{};
@@ -3410,15 +3446,17 @@ static void ws_l1_open_capture_slots(double dt_disp)
     }
 
     bool want_open[WS_NL1]{};
+    integertime open_dti_dom[WS_NL1]{};
     bool any_open = false;
     int n_new = 0;
     for(int s = 0; s < WS_NL1; ++s) {
         if(g_wss.l1_cap_slots[s].active) {continue;}
         const int S = WS_L1_S_LIST[s];
         if(S == 8 && !s4_cert && !s2_cert) {continue;}
-        if(dti_dom > TIMEBASE / (integertime)S) {continue;}
-        const integertime dti_l1 = (integertime)S * dti_dom;
-        if(dti_l1 > TIMEBASE - t0 || (t0 % dti_l1) != 0) {continue;}
+        const int b_dom_s = ws_l1_pick_eligible_bdom(b_hi, glob_bin_cnt, t0, span_max, S);
+        if(b_dom_s <= 0) {continue;}
+        const integertime dti_dom_s = GET_INTEGERTIME_FROM_TIMEBIN(b_dom_s);
+        const integertime dti_l1 = (integertime)S * dti_dom_s;
         const integertime t1 = t0 + dti_l1;
         const bool ok_out = (All.Ti_nextoutput < 0 || t1 < All.Ti_nextoutput) && (t1 <= TIMEBASE);
         if(!ok_out || t1 > ti_next_coarse || t1 > ti_pm_ceil) {continue;}
@@ -3453,6 +3491,7 @@ static void ws_l1_open_capture_slots(double dt_disp)
             }
         }
         want_open[s] = true;
+        open_dti_dom[s] = dti_dom_s;
         any_open = true;
         n_new++;
     }
@@ -3526,7 +3565,8 @@ static void ws_l1_open_capture_slots(double dt_disp)
         if(!want_open[s]) {continue;}
         WsWindowSlot &slot = g_wss.l1_cap_slots[s];
         const int S = WS_L1_S_LIST[s];
-        const integertime dti_l1 = (integertime)S * dti_dom;
+        const integertime dti_dom_s = open_dti_dom[s];
+        const integertime dti_l1 = (integertime)S * dti_dom_s;
         const integertime t1 = t0 + dti_l1;
         const integertime pm_step_open = (pm_synced && ti_pm_nat == dti_l1) ? ti_pm_nat : 0;
         double dtk_pm_open = 0.0, dtk_pm_rem = 0.0;
@@ -3540,8 +3580,9 @@ static void ws_l1_open_capture_slots(double dt_disp)
         slot.rows.reserve(uniq_a.size());
         for(int a : uniq_a) {
             const int i = g_wss.l1_ro_idx[(size_t)a];
-            const integertime dti_i = (g_wss.l1_ro_ti[(size_t)a] > 0) ? g_wss.l1_ro_ti[(size_t)a] : dti_dom;
-            if(dti_i > dti_l1) {continue;}
+            const integertime dti_i = (g_wss.l1_ro_ti[(size_t)a] > 0) ? g_wss.l1_ro_ti[(size_t)a] : dti_dom_s;
+            /* Only capture strictly promoted particles (dti_i < dti_l1, jump factor >= 2x). */
+            if(dti_i >= dti_l1) {continue;}
             const int is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
             const int jb = ws_l1_local_stratum(dti_l1, dti_i);
             WsCapturedT0 rec{};
@@ -3588,7 +3629,7 @@ static void ws_l1_open_capture_slots(double dt_disp)
         slot.K                 = S;
         slot.t0                = t0;
         slot.t1                = t1;
-        slot.dti_top           = dti_dom;
+        slot.dti_top           = dti_dom_s;
         slot.ti_pm_nat         = ti_pm_nat;
         slot.pm_step_t0        = pm_step_open;
         slot.pm_expected_at_t1 = (pm_step_open > 0) ? 1 : 0;
@@ -3775,14 +3816,14 @@ static void ws_l1_harvest_due_capture_slots(void)
                                                         topo, nullptr);
                 }
                 g_wss.l1_captured_rows_submitted[cls][s] += n_sub_glob[cls];
-                if((g_wss.l1_captured_rows_submitted[cls][s] - g_wss.l1_last_freeze_rows[cls][s]) >= 512LL &&
+                if((g_wss.l1_captured_rows_submitted[cls][s] - g_wss.l1_last_freeze_rows[cls][s]) >= 256LL &&
                    !ml_schema_dag::slot_has_pending_work(g_wss.op_id[op], s)) {
                     if(ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[op], s, 256, topo, false, 0ULL)) {
                         g_wss.l1_last_freeze_rows[cls][s] = g_wss.l1_captured_rows_submitted[cls][s];
                     }
                 }
             }
-            g_wss.l1_cap_backoff_gap[s] = std::min(64, std::max(2, g_wss.l1_cap_backoff_gap[s] * 2));
+            g_wss.l1_cap_backoff_gap[s] = std::min(32, std::max(1, g_wss.l1_cap_backoff_gap[s] * 2));
             g_wss.l1_next_cap_substep[s] = g_wss.l1_substeps_seen + (long long)g_wss.l1_cap_backoff_gap[s];
         }
         slot.active = false;
@@ -3826,7 +3867,7 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, integertime dti_l1, integer
         if(P[i].KetjuIntegrated != 0) {all_prom_loc = 0; continue;}
 #endif
         const integertime dti_i = (g_wss.l1_ro_ti[(size_t)a] > 0) ? g_wss.l1_ro_ti[(size_t)a] : dti_dom;
-        if(dti_i > dti_l1) {continue;}
+        if(dti_i >= dti_l1) {all_prom_loc = 0; continue;}
         const int cls = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
         const int jb  = ws_l1_local_stratum(dti_l1, dti_i);
         if((cert_cls[cls] & (1ULL << jb)) != 0ULL) {
@@ -4578,9 +4619,62 @@ static void ws_l1_before_find_timesteps(double dt_disp)
     integertime ti_next_coarse = TIMEBASE, ti_pm_nat = 0, ti_pm_ceil = TIMEBASE;
     bool pm_synced = true;
     long long n_act_glob = 0;
+    long long glob_bin_cnt[TIMEBINS]{};
     if(!ws_l1_select_pivot_and_ceiling(dt_disp, b_hi, b_dom, ti_next_coarse,
-                                       pm_synced, ti_pm_nat, ti_pm_ceil, n_act_glob)) {return;}
+                                       pm_synced, ti_pm_nat, ti_pm_ceil, n_act_glob,
+                                       glob_bin_cnt)) {return;}
     if(n_act_glob < 32) {return;}
+
+    const integertime t0 = All.Ti_Current;
+    integertime ti_ceil = std::min(ti_next_coarse, ti_pm_ceil);
+    if(g_wss.macro_active && g_wss.macro_t1 < ti_ceil) {ti_ceil = g_wss.macro_t1;}
+    if(ti_ceil > TIMEBASE) {ti_ceil = TIMEBASE;}
+    if(All.Ti_nextoutput >= 0 && ti_ceil >= All.Ti_nextoutput) {
+        ti_ceil = (All.Ti_nextoutput > t0) ? (All.Ti_nextoutput - 1) : t0;
+    }
+    const integertime span_max = (ti_ceil > t0) ? (ti_ceil - t0) : 0;
+    if(span_max <= 0) {return;}
+
+    /* Compute eligible aligned pivot bin b_dom_s for each S in {2, 4, 8} BEFORE any read-only bin scan! */
+    int b_dom_for_s[WS_NL1]{-1, -1, -1};
+    bool any_s_fits = false;
+    for(int s = 0; s < WS_NL1; ++s) {
+        b_dom_for_s[s] = ws_l1_pick_eligible_bdom(b_hi, glob_bin_cnt, t0, span_max, WS_L1_S_LIST[s]);
+        if(b_dom_for_s[s] > 0) {any_s_fits = true;}
+    }
+    if(!any_s_fits) {return;}
+
+    /* Zero-waste lazy read-only bin gate: ONLY run ws_l1_run_readonly_bins() if at least one L1 slot
+     * is eligible to deploy OR open a capture window at t0 (eliminates wasted sub-step overhead!). */
+    const bool pure_for_deploy = !ws_any_capture_or_audit_active();
+    bool any_deploy_cand = false;
+    bool any_cap_cand    = false;
+    for(int s = 0; s < WS_NL1; ++s) {
+        if(b_dom_for_s[s] <= 0) {continue;}
+        for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+            const int op = WS_N_OPS_L0 + cls;
+            if(g_wss.op_id[op] < 0) {continue;}
+            uint64_t pgen = 0, pcm = 0, ptok = 0;
+            const bool have = ml_schema_dag::get_slot_published_info(g_wss.op_id[op], s, pgen, pcm, ptok);
+            const bool ret  = (have && pgen > 0) ? ws_l1_slot_is_retired(cls, s, pgen) : false;
+            if(pure_for_deploy && have && pgen > 0 && pcm != 0ULL && !ret &&
+               g_wss.l1_substeps_seen >= g_wss.l1_backoff_until_substep[s]) {
+                ws_l1_sync_gen_counters(cls, s, pgen);
+                if(!g_wss.l1_audit_suspended[cls][s] || !g_wss.macro_active || g_wss.l0_audit_forced_this_window) {
+                    any_deploy_cand = true;
+                }
+            }
+            if(!g_wss.macro_active && !g_wss.l1_pending_audit.active && n_act_glob >= 64 &&
+               !g_wss.l1_cap_slots[s].active && (!have || pgen == 0 || pcm == 0ULL || ret)) {
+                if(g_wss.l1_cap_open_attempts[s] == 0 ||
+                   g_wss.l1_substeps_seen >= g_wss.l1_next_cap_substep[s] ||
+                   (ret && g_wss.l1_audit_retired_gen[cls][s] > g_wss.l1_cap_retire_retry_gen[cls][s])) {
+                    any_cap_cand = true;
+                }
+            }
+        }
+    }
+    if(!any_deploy_cand && !any_cap_cand) {return;}
 
     if(!ws_l1_run_readonly_bins(dt_disp)) {return;}
     g_wss.l1_ro_dom_bin = b_dom;
@@ -4588,7 +4682,7 @@ static void ws_l1_before_find_timesteps(double dt_disp)
     g_wss.l1_ro_ti_next_coarse = ti_next_coarse;
 
     /* Pure-native isolation: never admit L1 deployment while any capture or audit replay is active. */
-    if(ws_any_capture_or_audit_active()) {return;}
+    if(!pure_for_deploy || !any_deploy_cand) {return;}
 
     const bool is_standalone = !g_wss.macro_active;
     if(is_standalone) {
@@ -4608,31 +4702,32 @@ static void ws_l1_before_find_timesteps(double dt_disp)
         if(!ws_check_ram_gate_nbuf1()) {return;}
     }
 
-    const integertime t0 = All.Ti_Current;
-    const integertime dti_dom = g_wss.l1_ro_dti_dom;
     const int n_act = (int)g_wss.l1_ro_idx.size();
 
     int chosen_s = -1;
+    int chosen_b_dom = -1;
+    double chosen_w_cert = -1.0;
     uint64_t chosen_cm[WS_N_CLASSES]{};
     uint64_t chosen_gen[WS_N_CLASSES]{};
     bool chosen_reserved_audit = false;
 
     for(int s = WS_NL1 - 1; s >= 0; --s) {
+        if(b_dom_for_s[s] <= 0) {continue;}
         if(g_wss.l1_substeps_seen < g_wss.l1_backoff_until_substep[s]) {
             g_wss.l1_backoff_skips[s]++;
             continue;
         }
         const int S = WS_L1_S_LIST[s];
-        if(dti_dom > TIMEBASE / (integertime)S) {continue;}
-        const integertime dti_l1 = (integertime)S * dti_dom;
-        if(dti_l1 > TIMEBASE - t0 || (t0 % dti_l1) != 0) {continue;}
+        const int b_dom_s = b_dom_for_s[s];
+        const integertime dti_dom_s = GET_INTEGERTIME_FROM_TIMEBIN(b_dom_s);
+        const integertime dti_l1 = (integertime)S * dti_dom_s;
         const integertime t1 = t0 + dti_l1;
         const bool ok_out = (All.Ti_nextoutput < 0 || t1 < All.Ti_nextoutput) && (t1 <= TIMEBASE);
         if(!ok_out || t1 > ti_next_coarse || t1 > ti_pm_ceil) {continue;}
         if(g_wss.macro_active && (t0 <= g_wss.macro_t0 || t1 > g_wss.macro_t1)) {continue;}
         if(!ws_check_physical_step_bounds(t0, t1, dt_disp)) {continue;}
 
-        /* Compute exact active sub-step particle-steps per (cls, jb_rel) inside [t0, t1) in O(N_sub). */
+        /* Compute exact active sub-step particle-steps eliminated (strictly dti_i < dti_l1) in O(N_sub). */
         double w_loc[WS_N_CLASSES * WS_N_STRATA_L1]{}, w_glob[WS_N_CLASSES * WS_N_STRATA_L1]{};
         uint64_t req_loc[WS_N_CLASSES]{}, req_glob[WS_N_CLASSES]{};
 #ifdef SUPER_TIMESTEP_DIFFUSION
@@ -4644,8 +4739,8 @@ static void ws_l1_before_find_timesteps(double dt_disp)
             if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
             if(g_wss.macro_active && (size_t)i < g_wss.promoted_mask.size() &&
                g_wss.promoted_mask[(size_t)i] != WS_OWN_NONE) {continue;}
-            const integertime dti_i = (g_wss.l1_ro_ti[(size_t)a] > 0) ? g_wss.l1_ro_ti[(size_t)a] : dti_dom;
-            if(dti_i > dti_l1) {continue;}
+            const integertime dti_i = (g_wss.l1_ro_ti[(size_t)a] > 0) ? g_wss.l1_ro_ti[(size_t)a] : dti_dom_s;
+            if(dti_i >= dti_l1) {continue;}
             const int cls = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
 #ifdef SUPER_TIMESTEP_DIFFUSION
             if(cls == 1) {
@@ -4720,17 +4815,21 @@ static void ws_l1_before_find_timesteps(double dt_disp)
         }
 
         if(!ws_l1_stratum_discard_gate_ok(s, cls_cm[0], cls_cm[1])) {continue;}
-        chosen_s = s;
-        chosen_cm[0] = cls_cm[0];   chosen_cm[1] = cls_cm[1];
-        chosen_gen[0] = cls_gen[0]; chosen_gen[1] = cls_gen[1];
-        chosen_reserved_audit = any_susp_admitted;
-        break;
+        if(w_cert > chosen_w_cert) {
+            chosen_s = s;
+            chosen_b_dom = b_dom_s;
+            chosen_w_cert = w_cert;
+            chosen_cm[0] = cls_cm[0];   chosen_cm[1] = cls_cm[1];
+            chosen_gen[0] = cls_gen[0]; chosen_gen[1] = cls_gen[1];
+            chosen_reserved_audit = any_susp_admitted;
+        }
     }
-    if(chosen_s < 0) {return;}
+    if(chosen_s < 0 || chosen_b_dom <= 0) {return;}
 
     const int S = WS_L1_S_LIST[chosen_s];
+    const integertime dti_dom = GET_INTEGERTIME_FROM_TIMEBIN(chosen_b_dom);
     const integertime dti_l1 = (integertime)S * dti_dom;
-    int l1_bin = b_dom;
+    int l1_bin = chosen_b_dom;
     for(int sh = S; sh > 1; sh >>= 1) {l1_bin++;}
     if(l1_bin <= 0 || l1_bin >= TIMEBINS) {return;}
 
@@ -4770,7 +4869,7 @@ static void ws_l1_before_find_timesteps(double dt_disp)
     g_wss.l1_s_idx             = chosen_s;
     g_wss.l1_S                 = S;
     g_wss.l1_bin               = l1_bin;
-    g_wss.l1_dom_bin           = b_dom;
+    g_wss.l1_dom_bin           = chosen_b_dom;
     g_wss.l1_dt_step           = dti_l1;
     g_wss.l1_dti_dom           = dti_dom;
     g_wss.l1_t0                = t0;
