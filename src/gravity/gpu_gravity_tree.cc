@@ -1412,6 +1412,14 @@ extern "C" void gpu_gravity_tree_mark_host_aos_stale_same_gen(void)
     g_host_aos_stale_n     = Numnodestree;
 }
 
+extern "C" void gpu_gravity_tree_retag_host_aos_stale_generation(long expected_gen, long new_gen)
+{
+    if(g_host_aos_stale && g_host_aos_stale_gen == expected_gen
+       && g_host_aos_stale_nodes == (const void *) Nodes_base) {
+        g_host_aos_stale_gen = new_gen;
+    }
+}
+
 /* A foreign-slot grow preserves the canonical local SoA prefix. */
 extern "C" void gpu_gravity_tree_rebind_stale_aos(void)
 {

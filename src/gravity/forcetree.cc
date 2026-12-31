@@ -842,7 +842,10 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     if(need_fresh_let) {
         const long prev_gen = g_force_treebuild_generation;
         g_force_treebuild_generation++;
+        gpu_gravity_tree_retag_host_aos_stale_generation(prev_gen, g_force_treebuild_generation);
         (void) gpu_topology_retag_nominal_len_generation(prev_gen, g_force_treebuild_generation);
+        gx_top_leaf_map_tree_rebuilt();
+        nlr_mode_d_packet_tree_rebuilt();
     }
     force_bump_hmax_refresh_generation();
     gpu_tree_note_local_static_mutation();

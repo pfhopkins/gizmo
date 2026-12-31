@@ -224,6 +224,7 @@ int  gpu_gravity_tree_mirror_canonical(void);
  * and the AoS was not written.  Records GlobFlag, the extNODE.Flag value a written AoS carries. */
 void gpu_gravity_tree_mark_host_aos_stale(void);
 void gpu_gravity_tree_mark_host_aos_stale_same_gen(void);
+void gpu_gravity_tree_retag_host_aos_stale_generation(long expected_gen, long new_gen);
 /* Materialize the local AoS from the mirror if stale (O(1) otherwise, and safe to ask from a threaded
  * region then).  1 = the local AoS is current.  0 = materialization failed: a controlled stop is
  * requested, the lease STAYS stale, and the caller must not read the node arrays.  Asked stale inside a
