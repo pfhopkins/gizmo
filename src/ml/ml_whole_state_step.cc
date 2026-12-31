@@ -70,7 +70,7 @@ static constexpr int WS_OUT_DIM = 13; /* 4 (dx) + 4 (dv) + 1 (dxi) + 4 (dB) */
 static constexpr int WS_OUT_DIM = 9;  /* 4 (dx) + 4 (dv) + 1 (dxi) */
 #endif
 static constexpr int WS_H_DIM = 64;
-static constexpr int WS_N_STRATA = 16;
+static constexpr int WS_N_STRATA = 2; /* 0 = collisionless (Type!=0), 1 = gas (Type==0) */
 static constexpr uint64_t WS_GLOB_CAP = 16384ULL;
 static constexpr int WS_TILE_N = 65536;
 static constexpr double WS_EPS_R = 1.0e-6;
@@ -1520,6 +1520,28 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, bool cl
     return (all_ok_glob != 0);
 }
 
+static inline int ws_particle_stratum(int i)
+{
+    return (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
+}
+
+static uint64_t ws_compute_required_strata_mask(void)
+{
+    uint64_t req_loc = 0ULL;
+    const uint64_t full_mask = (1ULL << WS_N_STRATA) - 1ULL;
+    for(int i = 0; i < NumPart; ++i) {
+        if(P[i].Mass <= 0.0) {continue;}
+#ifdef KETJU_REGULARIZATION
+        if(P[i].KetjuIntegrated != 0) {continue;}
+#endif
+        req_loc |= (1ULL << ws_particle_stratum(i));
+        if(req_loc == full_mask) {break;}
+    }
+    uint64_t req_glob = 0ULL;
+    MPI_Allreduce(&req_loc, &req_glob, 1, MPI_UNSIGNED_LONG_LONG, MPI_BOR, MPI_COMM_WORLD);
+    return req_glob;
+}
+
 /* Open aligned capture slots using the SAVED pre-find_timesteps PM sync & native PM step! */
 static void ws_open_capture_slots(double dt_disp)
 {
@@ -1540,9 +1562,11 @@ static void ws_open_capture_slots(double dt_disp)
     }
     MPI_Allreduce(pending_loc, pending_glob, WS_NK_ALL, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
 
+    const uint64_t req_strata_glob = ws_compute_required_strata_mask();
+
     /* Check which K slots want to open at t_0 so all share ONE candidate identity-uniqueness scan!
-     * Only open slots that (a) still need training (gen==0 or audit_retired), (b) are not already
-     * training a pending Engine 1 DAG, AND (c) pass physical step bounds at t_0. */
+     * Only open slots that (a) still need training (gen==0, partial cert_mask, or audit_retired),
+     * (b) are not already training a pending Engine 1 DAG, AND (c) pass physical step bounds at t_0. */
     bool want_open[WS_NK_ALL]{};
     bool any_open = false;
     for(int k = 0; k < WS_NK_ALL; ++k) {
@@ -1550,7 +1574,10 @@ static void ws_open_capture_slots(double dt_disp)
         if(g_wss.op_id >= 0) {
             uint64_t pgen = 0, pcm = 0, ptok = 0;
             (void)ml_schema_dag::get_slot_published_info(g_wss.op_id, k, pgen, pcm, ptok);
-            if(pgen > 0 && !ws_slot_is_retired(k, pgen)) {continue;}
+            if(pgen > 0 && req_strata_glob != 0ULL &&
+               (pcm & req_strata_glob) == req_strata_glob && !ws_slot_is_retired(k, pgen)) {
+                continue;
+            }
         }
         const int K = WS_K_LIST[k];
         if(dti_top > TIMEBASE / (integertime)K) {continue;}
@@ -1582,13 +1609,52 @@ static void ws_open_capture_slots(double dt_disp)
     const uint64_t loc_quota = std::max<uint64_t>(64ULL, WS_GLOB_CAP / (uint64_t)std::max(1, NTask));
     std::vector<int> cand_idx;
     if(NumPart > 0) {
-        const int stride = (NumPart > (int)loc_quota) ? (NumPart / (int)loc_quota) : 1;
-        for(int i = 0; i < NumPart && cand_idx.size() < loc_quota; i += stride) {
+        int cnt_st[WS_N_STRATA]{};
+        for(int i = 0; i < NumPart; ++i) {
             if(P[i].Mass <= 0.0) {continue;}
 #ifdef KETJU_REGULARIZATION
             if(P[i].KetjuIntegrated != 0) {continue;}
 #endif
-            cand_idx.push_back(i);
+            cnt_st[ws_particle_stratum(i)]++;
+        }
+        int n_pop = 0;
+        for(int st = 0; st < WS_N_STRATA; ++st) {if(cnt_st[st] > 0) {n_pop++;}}
+        if(n_pop > 0) {
+            size_t q_st[WS_N_STRATA]{};
+            size_t rem = (size_t)loc_quota;
+            for(int st = 0; st < WS_N_STRATA; ++st) {
+                if(cnt_st[st] > 0) {
+                    const size_t share = std::min((size_t)cnt_st[st], (size_t)loc_quota / (size_t)n_pop);
+                    q_st[st] = share;
+                    rem -= share;
+                }
+            }
+            for(int st = 0; st < WS_N_STRATA && rem > 0; ++st) {
+                const size_t avail = ((size_t)cnt_st[st] > q_st[st]) ? ((size_t)cnt_st[st] - q_st[st]) : 0;
+                const size_t add = std::min(rem, avail);
+                q_st[st] += add;
+                rem -= add;
+            }
+            int stride_st[WS_N_STRATA]{};
+            int seen_st[WS_N_STRATA]{};
+            size_t taken_st[WS_N_STRATA]{};
+            for(int st = 0; st < WS_N_STRATA; ++st) {
+                stride_st[st] = (q_st[st] > 0 && (size_t)cnt_st[st] > q_st[st])
+                              ? (int)((size_t)cnt_st[st] / q_st[st]) : 1;
+            }
+            cand_idx.reserve((size_t)loc_quota);
+            for(int i = 0; i < NumPart; ++i) {
+                if(P[i].Mass <= 0.0) {continue;}
+#ifdef KETJU_REGULARIZATION
+                if(P[i].KetjuIntegrated != 0) {continue;}
+#endif
+                const int st = ws_particle_stratum(i);
+                const int sidx = seen_st[st]++;
+                if(taken_st[st] < q_st[st] && (sidx % stride_st[st]) == 0) {
+                    cand_idx.push_back(i);
+                    taken_st[st]++;
+                }
+            }
         }
     }
 
@@ -1641,16 +1707,6 @@ static void ws_open_capture_slots(double dt_disp)
 #endif
         const integertime t1 = t0 + dti_macro;
 
-        int j_max_loc = 0;
-        for(int i : uniq_cand) {
-            const integertime dti_i = (g_wss.h_ro_ti[(size_t)i] > 0) ? g_wss.h_ro_ti[(size_t)i] : dti_top;
-            const double ratio = (double)dti_macro / (double)dti_i;
-            const int jb = (ratio > 1.0) ? (int)std::floor(std::log2(ratio)) : 0;
-            if(jb > j_max_loc) {j_max_loc = jb;}
-        }
-        int j_max_glob = 0;
-        MPI_Allreduce(&j_max_loc, &j_max_glob, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        const int n_j = std::max(1, j_max_glob + 1);
         const bool pm_open = (K >= 2 || (pm_synced_t0 && ti_pm_nat == dti_top));
 
         slot.rows.clear();
@@ -1661,12 +1717,9 @@ static void ws_open_capture_slots(double dt_disp)
             rec.key = {(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
                        (uint64_t)P[i].ID_generation, (int32_t)P[i].Type,
                        (int32_t)ThisTask, (int32_t)slot.rows.size(), 0};
-            rec.has_cell = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
+            rec.stratum  = ws_particle_stratum(i);
+            rec.has_cell = (rec.stratum == 1) ? 1 : 0;
             const integertime dti_i = (g_wss.h_ro_ti[(size_t)i] > 0) ? g_wss.h_ro_ti[(size_t)i] : dti_top;
-            const double ratio = (double)dti_macro / (double)dti_i;
-            const int jb = (ratio > 1.0) ? (int)std::floor(std::log2(ratio)) : 0;
-            const int j_mapped = (n_j <= (WS_N_STRATA / 2)) ? jb : (jb * (WS_N_STRATA / 2 - 1) / std::max(1, j_max_glob));
-            rec.stratum = (rec.has_cell ? (WS_N_STRATA / 2) : 0) + std::min(WS_N_STRATA / 2 - 1, std::max(0, j_mapped));
             if(!ws_extract_features(i, P, CellP, dti_macro, dti_i,
                                     g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
                                     rec.x_in, rec.basis)) {
@@ -1883,9 +1936,12 @@ static void ws_harvest_due_capture_slots(void)
             }
             g_wss.captured_windows[k]++;
             g_wss.captured_rows_submitted[k] += n_sub_glob;
+            const uint64_t req_strata_harv = ws_compute_required_strata_mask();
             uint64_t pgen = 0, pcm = 0, ptok = 0;
             (void)ml_schema_dag::get_slot_published_info(g_wss.op_id, k, pgen, pcm, ptok);
-            const bool need_train = (pgen == 0) || ws_slot_is_retired(k, pgen);
+            const bool need_train = (pgen == 0) ||
+                                    (req_strata_harv != 0ULL && (pcm & req_strata_harv) != req_strata_harv) ||
+                                    ws_slot_is_retired(k, pgen);
             if(need_train && (g_wss.captured_rows_submitted[k] - g_wss.last_freeze_rows[k]) >= 4096LL &&
                !ml_schema_dag::slot_has_pending_work(g_wss.op_id, k)) {
                 /* Do NOT clear audit_retired_gen[k] here (rank-local trigger): retirement clears
@@ -2107,6 +2163,9 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
     /* Select highest certified (Mode 2) or admissible (Mode 3 classical control, K <= 4) power-of-two K */
     int chosen_k = -1;
     const bool classical_mode = (g_ml_whole_state_mode_param == 3);
+    /* Exact collective bitmask of strata present in this step's inference particles so Mode 2
+     * NEVER deploys a partially certified model onto an uncertified stratum. */
+    const uint64_t req_strata_glob = classical_mode ? 0ULL : ws_compute_required_strata_mask();
     for(int k = WS_NK_ALL - 1; k >= 0; --k) {
         const int K = WS_K_LIST[k];
         if(classical_mode && K > 4) {continue;}
@@ -2142,7 +2201,8 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
         if(!classical_mode) {
             if(g_wss.op_id < 0) {continue;}
             uint64_t gen = 0, cm = 0, tok = 0;
-            if(!ml_schema_dag::get_slot_published_info(g_wss.op_id, k, gen, cm, tok) || gen == 0 || cm == 0) {
+            if(!ml_schema_dag::get_slot_published_info(g_wss.op_id, k, gen, cm, tok) ||
+               gen == 0 || req_strata_glob == 0ULL || (cm & req_strata_glob) != req_strata_glob) {
                 continue;
             }
             if(ws_slot_is_retired(k, gen)) {continue;}
