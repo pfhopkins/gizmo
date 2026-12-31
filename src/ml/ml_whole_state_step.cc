@@ -7787,6 +7787,7 @@ static void ws_l1_after_opening_kick(void)
          * (iii) t1 < Ti_nextoutput, (iv) TimeBinCount[b] == 0 outside cohort for b < l1_bin,
          * (v) n_woken_glob == 0, (vi) O(N_cohort) Item-1 buffer pre-reservation succeeds. */
         int cond_loc = 1;
+        if(g_wss.modeb.eval_deferred_for_hermite) {cond_loc = 0;}
 #ifdef PMGRID
         if(g_wss.modeb.pm_synced_at_t0 || g_wss.modeb.pm_expected_at_t1) {cond_loc = 0;}
 #endif

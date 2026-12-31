@@ -30,6 +30,7 @@
 
 #ifndef GIZMO_ML_STANDALONE_TEST
 #include "../GIZMO_config.h"
+#include "../declarations/precompiler_logic.h"
 #endif
 #include "ml_engine_schema_dag.h"
 

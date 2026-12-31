@@ -41,11 +41,13 @@
 #define GIZMO_GPU_FUNCTION KOKKOS_FUNCTION
 #endif
 #ifndef GIZMO_ML_STANDALONE_TEST
+#include "../declarations/precompiler_logic.h"
 #include "../declarations/constants.h"
 #else
 #if (defined(BOX_SPATIAL_DIMENSION) && (BOX_SPATIAL_DIMENSION == 1)) || defined(ONEDIM)
 #define NUMDIMS 1
-#elif (defined(BOX_SPATIAL_DIMENSION) && (BOX_SPATIAL_DIMENSION == 2)) || defined(TWODIMS)
+#elif (defined(BOX_SPATIAL_DIMENSION) && (BOX_SPATIAL_DIMENSION == 2)) || defined(TWODIMS) || \
+      (defined(BOX_SHEARING) && ((BOX_SHEARING == 1) || (BOX_SHEARING == 2)))
 #define NUMDIMS 2
 #else
 #define NUMDIMS 3
