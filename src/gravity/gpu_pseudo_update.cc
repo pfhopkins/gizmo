@@ -388,12 +388,13 @@ static constexpr size_t g_pseudo_pin_d2h_max = (size_t)4 * 1024 * 1024;
 struct PseudoPinBorrow {
     bool active = false;
     unsigned char *ptr = nullptr;
-    explicit PseudoPinBorrow(size_t bytes)
+    PseudoPinBorrow() = default;
+    unsigned char *acquire(size_t bytes)
     {
-        if(bytes == 0 || bytes > g_pseudo_pin_d2h_max || g_pseudo_pin_d2h_busy) {return;}
+        if(active || bytes == 0 || bytes > g_pseudo_pin_d2h_max || g_pseudo_pin_d2h_busy) {return nullptr;}
         g_pseudo_pin_d2h_busy = true;
         active = true;
-        if(g_pseudo_pin_d2h && g_pseudo_pin_d2h_cap >= bytes) {ptr = g_pseudo_pin_d2h; return;}
+        if(g_pseudo_pin_d2h && g_pseudo_pin_d2h_cap >= bytes) {ptr = g_pseudo_pin_d2h; return ptr;}
         if(g_pseudo_pin_d2h) {
             gizmo_gpu_free_pinned_host(g_pseudo_pin_d2h);
             g_pseudo_pin_d2h = nullptr;
@@ -403,6 +404,7 @@ struct PseudoPinBorrow {
         g_pseudo_pin_d2h = static_cast<unsigned char *>(gizmo_gpu_alloc_pinned_host(cap, "pseudo_small_d2h_pin"));
         g_pseudo_pin_d2h_cap = g_pseudo_pin_d2h ? cap : 0;
         ptr = g_pseudo_pin_d2h;
+        return ptr;
     }
     ~PseudoPinBorrow() {if(active) {g_pseudo_pin_d2h_busy = false;}}
 };
@@ -439,13 +441,14 @@ int gpu_gather_owned_pseudo_nodes(const int *slots, GpuPseudoTopNode *host, int 
     const int particle_slots = All.TreeParticleSlots;
     auto &pool = pseudo_top_pool;
     LetScratchBorrow borrow(pool);
+    PseudoPinBorrow pin_borrow;
     LetScratchLayout layout;
     const auto nodes_off = layout.add<GpuPseudoTopNode>(count);
     const auto slots_off = layout.add<int>(count);
     const size_t out_bytes = size_t(count) * sizeof(GpuPseudoTopNode);
     try {
         if(!pool.reserve(layout.bytes, "pseudo_top_scratch", false)) {return 1;}
-        PseudoPinBorrow pin_borrow(out_bytes);
+        pin_borrow.acquire(out_bytes);
         auto *dev = reinterpret_cast<GpuPseudoTopNode *>(pool.data + nodes_off);
         auto *keys = reinterpret_cast<int *>(pool.data + slots_off);
         if(!gizmo_gpu_copy_to_device_staged(keys, slots, size_t(count) * sizeof(int))) {return 1;}
@@ -487,10 +490,11 @@ int gpu_gather_pseudo_top_geometry(GpuPseudoTopGeometry *host)
     const auto m = *soa;
     auto &pool = pseudo_top_pool;
     LetScratchBorrow borrow(pool);
+    PseudoPinBorrow pin_borrow;
     const size_t bytes = size_t(n) * sizeof(GpuPseudoTopGeometry);
     try {
         if(!pool.reserve(bytes, "pseudo_top_scratch", false)) {return 1;}
-        PseudoPinBorrow pin_borrow(bytes);
+        pin_borrow.acquire(bytes);
         auto *dev = reinterpret_cast<GpuPseudoTopGeometry *>(pool.data);
         const Kokkos::DefaultExecutionSpace ex;
         Kokkos::parallel_for("pseudo_top_geometry", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, n),
@@ -3190,13 +3194,14 @@ extern "C" int gpu_let_patch_inspect_shortfalls(const int *local_nodes, int n_lo
     const int d_rid_cap = d_rid ? g_let_soa_async.foreign_remote_id_cap : 0;
 
     LetScratchBorrow borrow(let_patch_pool);
+    PseudoPinBorrow pin_borrow;
     LetScratchLayout layout;
     const size_t nodes_off = layout.add<int>((size_t) n_local);
     const size_t info_off  = layout.add<GpuLetPatchShortfallInfo>((size_t) n_local);
     const size_t out_bytes = (size_t) n_local * sizeof(GpuLetPatchShortfallInfo);
     try {
         if(!let_patch_pool.reserve(layout.bytes, "let_patch_inspect", false)) {return 1;}
-        PseudoPinBorrow pin_borrow(out_bytes);
+        pin_borrow.acquire(out_bytes);
         int *d_nodes = reinterpret_cast<int *>(let_patch_pool.data + nodes_off);
         GpuLetPatchShortfallInfo *d_info = reinterpret_cast<GpuLetPatchShortfallInfo *>(let_patch_pool.data + info_off);
         if(!gizmo_gpu_copy_to_device_staged(d_nodes, local_nodes, (size_t) n_local * sizeof(int))) {return 1;}
@@ -3261,13 +3266,14 @@ extern "C" int gpu_let_patch_gather_parents(const int *parent_nos, int n_parents
     const int n_local_nodes = Numnodestree;
 
     LetScratchBorrow borrow(let_patch_pool);
+    PseudoPinBorrow pin_borrow;
     LetScratchLayout layout;
     const size_t nos_off = layout.add<int>((size_t) n_parents);
     const size_t out_off = layout.add<GpuLetPatchParentInfo>((size_t) n_parents);
     const size_t out_bytes = (size_t) n_parents * sizeof(GpuLetPatchParentInfo);
     try {
         if(!let_patch_pool.reserve(layout.bytes, "let_patch_parents", false)) {return 1;}
-        PseudoPinBorrow pin_borrow(out_bytes);
+        pin_borrow.acquire(out_bytes);
         int *d_nos = reinterpret_cast<int *>(let_patch_pool.data + nos_off);
         GpuLetPatchParentInfo *d_out = reinterpret_cast<GpuLetPatchParentInfo *>(let_patch_pool.data + out_off);
         if(!gizmo_gpu_copy_to_device_staged(d_nos, parent_nos, (size_t) n_parents * sizeof(int))) {return 1;}
@@ -3324,6 +3330,7 @@ extern "C" int gpu_let_patch_gather_nodes(const int *node_nos, int n_nodes,
     const int glob_flag = GlobFlag;
 
     LetScratchBorrow borrow(let_patch_pool);
+    PseudoPinBorrow pin_borrow;
     LetScratchLayout layout;
     const size_t nos_off   = layout.add<int>((size_t) n_nodes);
     const size_t nodes_off = layout.add<NODE>((size_t) n_nodes);
@@ -3338,7 +3345,7 @@ extern "C" int gpu_let_patch_gather_nodes(const int *node_nos, int n_nodes,
     const size_t valid_bytes   = (size_t) n_nodes * sizeof(int);
     try {
         if(!let_patch_pool.reserve(layout.bytes, "let_patch_nodes", false)) {return 1;}
-        PseudoPinBorrow pin_borrow(pin_layout.bytes);
+        pin_borrow.acquire(pin_layout.bytes);
         int *d_nos       = reinterpret_cast<int *>(let_patch_pool.data + nos_off);
         NODE *d_nodes    = reinterpret_cast<NODE *>(let_patch_pool.data + nodes_off);
         extNODE *d_ext   = reinterpret_cast<extNODE *>(let_patch_pool.data + ext_off);

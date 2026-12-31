@@ -3605,6 +3605,7 @@ extern "C" int gpu_domain_trim_if_idle(void)
     if(!g_domain_scratch_idle) {return 0;}
     const bool have_dev = g_bulk.p || g_dest.p || g_small.p || g_pack.p || g_keys.p || g_xkeys.p || g_xdesc.p || g_topwalk.p || g_hist.p;
     const bool have_pin = g_pin_send_part || g_pin_send_gas || g_xdesc_pin
+                       || g_pin_small_d2h
                        || g_pin_wakeup_extract || g_pin_home_wakeups || !g_host_home_wakeups.empty();
     if(!have_dev && !have_pin) {return 0;}
     if(have_dev) {

@@ -615,6 +615,13 @@ static int topo_sort_ranges_one_pass(int ntl, int total)
         topo_rangesort_scratch_release(key_buf, val_buf, temporary_scratch);
     } else {
         topo_drain_or_abort(ex, g_lbl_topo_dp_recover, "topo_rangesort_sort");
+        if(rc == 1) {
+#if defined(__HIPCC__)
+            if(hipPeekAtLastError() == hipErrorOutOfMemory) {(void) hipGetLastError();}
+#elif defined(__CUDACC__)
+            if(cudaPeekAtLastError() == cudaErrorMemoryAllocation) {(void) cudaGetLastError();}
+#endif
+        }
         if(gizmo_gpu_check_last_error("topo_rangesort_sort", total) != 0) {rc = 2;}
         topo_rangesort_scratch_release(key_buf, val_buf, temporary_scratch);
     }
