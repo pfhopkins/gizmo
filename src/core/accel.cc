@@ -8,6 +8,7 @@
 #include "../core/proto.h"
 #if defined(ML_NEURAL_POTENTIAL) && defined(PMGRID)
 #include "../ml/ml_pm_predictor.h"
+#include "../ml/ml_whole_state_step.h"
 #endif
 #include "../hydro/hydro_corridor.h" /* gizmo_hydro_corridor_mg_step */
 #include "../mesh/ghost_symlist_lifecycle.h" /* gizmo_hydro_discard_symlist_and_ghosts */
@@ -47,6 +48,13 @@ void compute_grav_accelerations(void)
   {
     if(All.PM_Ti_endstep == All.Ti_Current)
       {
+#ifdef ML_NEURAL_POTENTIAL
+        if(ml_whole_state_is_macro_active())
+          {
+            gizmo_full_drift_to(All.Ti_Current);
+            cpu_charge(CPU_DRIFT, measure_time());
+          }
+#endif
         long_range_force();
         cpu_charge(CPU_MESH, measure_time());
       }
