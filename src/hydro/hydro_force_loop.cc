@@ -2482,11 +2482,16 @@ void hydro_force(bool allow_defer_hf_final)
         if(corridor_csr != nullptr) {
             gizmo_hydro_corridor_bind_rows(args, *corridor_csr);
 #ifndef EOS_ELASTIC
-            if(hf_uses_native_reverse() && !gizmo_gpu_memory_is_host_coherent()
-               && corridor_csr->device && gpu_ngb_resident_count_valid(corridor_csr->device)) {
-                args.mode_a_stack_tail_enabled = true;
-                args.mode_a_tail_dependencies = {corridor_csr->device,
-                                                 corridor_csr->layout, corridor_csr->row_order};
+            /* Stack-tail defer disabled: forces hydro_reverse_extract_small on zero-wakeup
+             * MFM steps and stalls reverse-comm p2p/coll while pair kernels are in flight. */
+            constexpr bool kEnableHydroModeAStackTail = false;
+            if constexpr (kEnableHydroModeAStackTail) {
+                if(hf_uses_native_reverse() && !gizmo_gpu_memory_is_host_coherent()
+                   && corridor_csr->device && gpu_ngb_resident_count_valid(corridor_csr->device)) {
+                    args.mode_a_stack_tail_enabled = true;
+                    args.mode_a_tail_dependencies = {corridor_csr->device,
+                                                     corridor_csr->layout, corridor_csr->row_order};
+                }
             }
 #endif
         } else {

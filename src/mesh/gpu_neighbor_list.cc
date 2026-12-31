@@ -15170,20 +15170,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         j_kernel_radius_scale, raw_query_kernel_radius, canonical_query_rows, radii_bytes, srcpos_bytes,
         t_now, !pool_current, !own_frame.exact, chain_completed, recycle_csr};
     if(!ngl_complete_drift_trim(gnl, completion_args)) {return;}
-    /* Publish validated resident_count for all recycled discrete-HBM CSRs whose exact
-     * device tail is committed, deliberately opting >128-row HydroForceSpec calls into
-     * async mode_a_stack_tail (edge-packed path preserved via prefer_row_over_edge). */
-    if(!gnl->resident_count.validated && recycle_csr && canonical_query_rows
-       && !host_ngl && !gizmo_gpu_memory_is_host_coherent()
-       && gnl->host_count_ready && gnl->num_active == num_active && num_active > 0
-       && gnl->offsets && gnl->d_active && gnl->d_radii && gnl->neighbors
-       && gnl->pair_capacity > 0 && gnl->total_pairs >= 0 && gnl->total_pairs <= gnl->pair_capacity
-       && !gizmo_controlled_stop_local_reason()) {
-        gnl->resident_count = {gnl->offsets + num_active, num_active,
-            gnl->pair_capacity, (int64_t)t_now,
-            particle_arena::layout_stamp().generation,
-            (uint64_t)ghost_provenance_epoch(), true};
-    }
     query_lease.release();
 
     /* Release this call's own index now, so its fence and frees are charged to this

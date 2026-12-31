@@ -10735,15 +10735,14 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
         && ctx.P == P_gpu && ctx.P_write == P_gpu && ctx.CellP == CellP_gpu
         && !_nlr_hbm_mirror_guard.owns_alloc && !_nlr_hbm_mirror_guard.pinned_use
         && !gizmo_gpu_memory_is_host_coherent();
-    // Small (<=128) or device-count-only retained resident rows use the row evaluator
-    // without edge partial buffers; larger host-count-ready retained rows keep edge-packed
-    // evaluation (edge_defer_fence) and still chain writeback/wakeup into stack_tail.
+    // Device-count-only retained resident rows use the row evaluator without edge partial
+    // buffers; host-count-ready rows always keep edge-packed evaluation.
     const bool can_retain_writeback = NlrHasPrepareDeviceContextEnd<Spec>::value
         && std::is_copy_assignable_v<DeviceCtx> && stack_tail && args.mode_a_stack_tail_enabled
         && resident_row_assignment && K == N && !batch_host_result
         && dep.borrowed_csr == external->device && dep.row_order == external->row_order
         && dep.layout.generation == external->layout.generation;
-    const bool prefer_row_over_edge = can_retain_writeback && (!gnl.host_count_ready || N <= 128);
+    const bool prefer_row_over_edge = can_retain_writeback && !gnl.host_count_ready;
     bool whole_batch_wb_pending = false;
     for(int c0 = 0; !probe_exc && c0 < N; c0 += K) {
         const int n = (N - c0 < K) ? (N - c0) : K;
@@ -19063,7 +19062,10 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     }
 
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
-    ModeBNativeRowsLease<Spec> native_rows_lease(NTask > 1 && path != DispatchPath::ModeA_GPU_NGL,
+    /* Native Mode-B rows stay disabled while ForeignWire is off so K >= 256 peer
+     * batches keep the raw-leaf 1-fence GPU fused filter+drift+eval path. */
+    constexpr bool kEnableModeBNativeRows = false;
+    ModeBNativeRowsLease<Spec> native_rows_lease(kEnableModeBNativeRows && NTask > 1 && path != DispatchPath::ModeA_GPU_NGL,
                                                 (size_t)args.num_subgroups * 2u);
 #endif
 
