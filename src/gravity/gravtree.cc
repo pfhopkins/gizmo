@@ -1262,7 +1262,12 @@ gravity_walk_attempt:
                 refresh_old_acceleration_for_tree_opening();
                 gizmo_exit_bad_stop_if_requested("gravtree:before_repair_treebuild");
                 /* This rebuild stands on the tree just built here, whose attachments are intact, so it
-                 * cannot ask for ownership to be restored -- and must not, with a walk in progress. */
+                 * cannot ask for ownership to be restored -- and must not, with a walk in progress.
+                 * Force a full LET selection rather than re-entering in-place refit on repair. */
+                domain_light_clear_skipped_migration();
+#ifdef TREE_IMPORTS_FOREIGN_SUBTREES
+                let_invalidate_direct_refresh();
+#endif
                 int repair_status = force_treebuild_gravity();
                 if(repair_status == FORCE_TREE_NEEDS_DOMAIN_REBUILD)
                 {
@@ -1650,6 +1655,8 @@ gravity_walk_attempt:
 #else
         false;
 #endif
+    (void) gravwork_new;
+    (void) want_gravwork_check;
 #ifndef SELFGRAVITY_OFF
     {
         StepActiveDeviceView work_active;

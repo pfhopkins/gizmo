@@ -51,6 +51,7 @@ static Vec3<double> merged_position(int i, int j);
 #include "../gravity/forcetree.h"         /* force_tree_swap_attachment_slots: the standing tree's attachment record */
 #include "../gravity/let_data.h"          /* let_note_particle_slots_rearranged: invalidate cached LET bucket heads on slot move */
 #include "../gravity/gpu_gravity_tree.h"  /* gpu_gravity_tree_ensure_host_aos: the rearrange scan reads the local node links */
+#include "../gravity/gpu_topology_build.h" /* gpu_topology_forget_nominal_lens: slot swaps invalidate standing refit snapshot */
 #include "../mesh/source_reach_map.h"     /* its per-slot record follows the particles */
 #ifdef GENERAL_RELATIVITY
 #include "../gr/gr_kick_functions.h" /* gr_primitives_of_cell (the GR merge works on the conserved variables) */
@@ -3031,6 +3032,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                                || tree_batch.failed || orig_numpart != NumPart || orig_ngas != N_gas) ? 1 : 0;
     if(local_mutated) {
         gravity_last_ninter_invalidate();
+        gpu_topology_forget_nominal_lens();
     }
     int red_in[2] = {flag, local_mutated}, red_out[2] = {0, 0};
     MPI_Allreduce(red_in, red_out, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);

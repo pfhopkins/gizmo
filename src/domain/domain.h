@@ -19,6 +19,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
                           bool prefer_host_rearrange = false, bool preserve_work_history = false);
 void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_key, bool preserve_work_history = false);
 int  domain_light_last_skipped_migration(void);
+void domain_light_clear_skipped_migration(void);
 int domain_decompose(void);
 int domain_segments_per_rank_for_particles(long long total_particles, int *lowered_by_leaf_request);
 int domain_determineTopTree(void);

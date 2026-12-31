@@ -152,12 +152,12 @@ int gpu_topology_check_retained_attachment(int npart, int topology_valid,
                                            long *n_crossed_out, long *n_unrecovered_out,
                                            long *n_outside_extent_out);
 
-/* Persistent nominal node-length snapshot for OTH-04 in-place GPU tree refit.
+/* Persistent nominal node-length snapshot for in-place GPU tree refit.
  * Snapshot runs once at the end of a full whole-tree build; refit copies nominal
  * lengths back to soa->len, grows every ancestor cube to enclose drifted particle
  * positions via nearest_xyz, and reports the maximum bloat ratio len / nominal_len. */
-int gpu_topology_snapshot_nominal_lens(int numnodes, long gen);
-int gpu_topology_has_nominal_lens(int numnodes, long gen);
+int gpu_topology_snapshot_nominal_lens(int npart, int numnodes, long gen);
+int gpu_topology_has_nominal_lens(int npart, int numnodes, long gen);
 void gpu_topology_forget_nominal_lens(void);
 int gpu_topology_refit_node_lens(int npart, int numnodes, long expected_gen, double *max_bloat_out);
 

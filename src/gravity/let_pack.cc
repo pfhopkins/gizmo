@@ -5258,7 +5258,7 @@ void let_release_foreign_receive_buffer(void)
     if(g_flat_recv_pinned) {gizmo_gpu_free_pinned_host(g_flat_recv_pinned); g_flat_recv_pinned = NULL; g_flat_recv_pinned_cap = 0;}
 }
 
-/* Receiver-side refresh cache for OTH-04 Option A1 in-place foreign LET moment refresh. */
+/* Receiver-side refresh cache for in-place foreign LET moment refresh. */
 struct LetDirectRecvRefreshCache {
     bool valid = false;
     long generation = -1;
@@ -5268,6 +5268,7 @@ struct LetDirectRecvRefreshCache {
     std::vector<int> recv_records;
     std::vector<int> slot_prefix;
     std::vector<LETSubtreeHeader> recv_headers_flat;
+    std::vector<int> recv_exit_links;
 };
 static LetDirectRecvRefreshCache g_let_recv_refresh;
 
@@ -5775,7 +5776,8 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     const int *sc, const int *rc, const int *const *send_chunks,
     const GizmoLetMpiWindows *device_aliases,
     bool refresh_same_gen = false,
-    const std::vector<LETSubtreeHeader> *cached_recv_headers = nullptr)
+    const std::vector<LETSubtreeHeader> *cached_recv_headers = nullptr,
+    const std::vector<int> *cached_recv_exit_links = nullptr)
 {
     const auto &device_windows = device_aliases ? *device_aliases : windows;
     struct Chunk {int end, bytes;};
@@ -5822,7 +5824,8 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         if(!failed) {
             chunk_recv.resize(nc);
             if(refresh_same_gen) {
-                if(!cached_recv_headers || cached_recv_headers->size() != (size_t) nr) {failed = 1;}
+                if(!cached_recv_headers || cached_recv_headers->size() != (size_t) nr ||
+                   !cached_recv_exit_links || cached_recv_exit_links->size() != (size_t) nr) {failed = 1;}
                 else {header_recv = *cached_recv_headers;}
             } else {
                 header_send.resize((size_t) ns);
@@ -5888,8 +5891,20 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     };
     const int n_headers = int(header_recv.size());
     bool link_no_room = false;
-    if(!refresh_same_gen && !failed && !gpu_let_direct_topleaves(leaf_links.data(), n_headers, tree_base, false, false,
-                                           &link_no_room)) {failed = 1;}
+    std::vector<int> saved_exit_links;
+    if(!refresh_same_gen && !failed) {
+        if(!gpu_let_direct_topleaves(leaf_links.data(), n_headers, tree_base, false, false, &link_no_room)) {
+            failed = 1;
+        } else if(!device_aliases && NTask > 1) {
+            /* Snapshot each foreign topleaf's sibling exit link before post-exchange redirect overwrites it. */
+            try {
+                saved_exit_links.resize((size_t) n_headers);
+                for(int j = 0; j < n_headers; ++j) {saved_exit_links[(size_t) j] = leaf_links[2 * j + 1];}
+            } catch(const std::bad_alloc &) {
+                saved_exit_links.clear();
+            }
+        }
+    }
     const int first_end = local_window_end(1);
     const auto multiple_chunks = [](int count) {return count > 1;};
     const int has_multi_chunk = (std::any_of(sc, sc + NTask, multiple_chunks) ||
@@ -6065,7 +6080,8 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
                     if(h < h_end) {
                         const auto &hdr = header_recv[h];
                         if(hdr.wire_offset <= j) {
-                            lo = hdr.wire_offset; hi = lo + hdr.count; exit = leaf_links[2 * h + 1];
+                            lo = hdr.wire_offset; hi = lo + hdr.count;
+                            exit = refresh_same_gen ? (*cached_recv_exit_links)[h] : leaf_links[2 * h + 1];
                             stop = std::min(stop, hi);
                         } else {stop = std::min(stop, hdr.wire_offset);}
                     }
@@ -6523,7 +6539,8 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     if(refresh_same_gen) {
         gpu_tree_note_foreign_mutation();
         grav_host_tree_invalidate();
-    } else if(!device_aliases && NTask > 1 && Numforeignnodes == (int) foreign_needed) {
+    } else if(!device_aliases && NTask > 1 && Numforeignnodes == (int) foreign_needed &&
+              saved_exit_links.size() == (size_t) n_headers) {
         try {
             g_let_recv_refresh.generation = force_treebuild_generation() + 1;
             g_let_recv_refresh.horizon_bin_mask = tree_horizon_bin_mask();
@@ -6532,6 +6549,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
             g_let_recv_refresh.recv_records.assign(recv_records, recv_records + NTask);
             g_let_recv_refresh.slot_prefix.assign(slot_prefix, slot_prefix + NTask);
             g_let_recv_refresh.recv_headers_flat = header_recv;
+            g_let_recv_refresh.recv_exit_links = std::move(saved_exit_links);
             g_let_recv_refresh.valid = true;
         } catch(const std::bad_alloc &) {
             g_let_recv_refresh.valid = false;
@@ -10434,7 +10452,9 @@ int let_try_refresh_direct(long long *foreign_needed_out)
         g_let_recv_refresh.foreign_needed,
         capacity_refused,
         send_cc.data(), recv_cc.data(), send_chunks.data(),
-        nullptr, /*refresh_same_gen=*/true, &g_let_recv_refresh.recv_headers_flat);
+        nullptr, /*refresh_same_gen=*/true,
+        &g_let_recv_refresh.recv_headers_flat,
+        &g_let_recv_refresh.recv_exit_links);
     if(native_output.lease != 0) {gpu_let_pack_native_release(native_output.lease);}
     if(st != LET_OK) {
         let_invalidate_direct_refresh();

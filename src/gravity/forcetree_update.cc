@@ -692,15 +692,13 @@ void force_kick_top_shadow_on_treebuild(void)
 
 void force_kick_top_shadow_on_refit(void)
 {
-    /* In-place tree refit keeps force_treebuild_generation() and top-tree topology
-     * (father, BITFLAG_DEPENDS_ON_LOCAL_ELEMENT, NTopnodes, TreeNodeIndexBase)
-     * unchanged. Only invalidate host shadow slots if host AoS is materialized and
-     * could be touched; GPU kick_children checks generation + soa->father lazily. */
-    if(!gpu_gravity_tree_host_aos_stale()) {
-        if(++g_kick_top_valid_gen == 0u) {
-            std::fill(g_kick_top_valid.begin(), g_kick_top_valid.end(), 0u);
-            g_kick_top_valid_gen = 1u;
-        }
+    /* In-place tree refit keeps force_treebuild_generation() unchanged while refreshing
+     * top-tree moments, lengths, and flags in the device mirror. Unconditionally bump
+     * g_kick_top_valid_gen so any subsequent lazy host rematerialization or shadow read
+     * at the same generation reloads fresh entries rather than serving pre-refit slots. */
+    if(++g_kick_top_valid_gen == 0u) {
+        std::fill(g_kick_top_valid.begin(), g_kick_top_valid.end(), 0u);
+        g_kick_top_valid_gen = 1u;
     }
 }
 namespace {

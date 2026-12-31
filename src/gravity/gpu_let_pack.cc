@@ -2060,6 +2060,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
     out->malformed = out->invalid = out->kicked = INT_MAX;
     out->decline = GpuLetDeclineAvail;
 #if GIZMO_GPU_LET_NATIVE_ENABLED
+    let_direct_refresh.valid = false;
     if(!gpu_let_pack_native_available() || in->nruns <= 0 || in->ntop <= 0 || in->nranks <= 0) {return 0;}
     const double t_select = my_second();
     LetExSpace ex;
@@ -2982,9 +2983,11 @@ extern "C" int gpu_let_refresh_direct(integertime ti_build, double lifetime_drif
 
     LetExSpace ex;
     const double t_encode = my_second();
+    /* Keep host upload staging alive across catch() so recovery fencing finishes before destruction. */
+    std::vector<LetNativePeerLayout> peer;
     try {
         GIZMO_GPU_ENSURE_ALL_FRESH();
-        std::vector<LetNativePeerLayout> peer = ref.peer;
+        peer = ref.peer;
         const size_t n_peer = peer.size();
         const size_t n_cp = plan.chunk_prefix.size();
         const size_t n_ch = plan.chunks.size();

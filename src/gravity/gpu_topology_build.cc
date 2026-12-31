@@ -1164,29 +1164,34 @@ extern "C" void gpu_topology_forget_prepared(void)
 static const std::string g_lbl_topo_retained_grow("topo_retained_grow");
 static const std::string g_lbl_topo_retained_grow_recover("topo_retained_grow_recover");
 
-/* Device-resident snapshot of nominal build-time soa->len[0..Numnodestree) for OTH-04
- * in-place tree refit. Invalidated on tree free/release or if HBM is unavailable. */
+/* Device-resident snapshot of nominal build-time soa->len[0..Numnodestree) for
+ * in-place tree refit. Invalidated on tree free/release, particle rearrange, or layout change. */
 static MyFloat *g_nominal_len_dev = NULL;
 static int      g_nominal_len_cap = 0;
 static int      g_nominal_len_n   = 0;
+static int      g_nominal_len_npart = -1;
 static long     g_nominal_len_gen = -1;
+static uint64_t g_nominal_len_layout_gen = 0;
 
 extern "C" void gpu_topology_forget_nominal_lens(void)
 {
-    g_nominal_len_n   = 0;
-    g_nominal_len_gen = -1;
+    g_nominal_len_n          = 0;
+    g_nominal_len_npart      = -1;
+    g_nominal_len_gen        = -1;
+    g_nominal_len_layout_gen = 0;
 }
 
-extern "C" int gpu_topology_has_nominal_lens(int numnodes, long gen)
+extern "C" int gpu_topology_has_nominal_lens(int npart, int numnodes, long gen)
 {
-    return (g_nominal_len_dev && g_nominal_len_n == numnodes && numnodes > 0 && g_nominal_len_gen == gen) ? 1 : 0;
+    return (g_nominal_len_dev && g_nominal_len_n == numnodes && numnodes > 0
+            && g_nominal_len_npart == npart && g_nominal_len_gen == gen
+            && g_nominal_len_layout_gen == particle_arena::layout_stamp().generation) ? 1 : 0;
 }
 
-extern "C" int gpu_topology_snapshot_nominal_lens(int numnodes, long gen)
+extern "C" int gpu_topology_snapshot_nominal_lens(int npart, int numnodes, long gen)
 {
-    g_nominal_len_n = 0;
-    g_nominal_len_gen = -1;
-    if(numnodes <= 0 || gizmo_gpu_default_space_is_host()) {return 0;}
+    gpu_topology_forget_nominal_lens();
+    if(npart < 0 || numnodes <= 0 || gizmo_gpu_default_space_is_host()) {return 0;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !soa->len || !gpu_gravity_tree_valid() || gpu_gravity_tree_capacity() < numnodes) {return 0;}
     const size_t bytes = (size_t) numnodes * sizeof(MyFloat);
@@ -1209,8 +1214,10 @@ extern "C" int gpu_topology_snapshot_nominal_lens(int numnodes, long gen)
             Kokkos::View<const MyFloat *, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(soa->len, numnodes));
         ex.fence("topo_nominal_len_snapshot");
         if(gizmo_gpu_check_last_error("topo_nominal_len_snapshot", numnodes) != 0) {return 0;}
-        g_nominal_len_n   = numnodes;
-        g_nominal_len_gen = gen;
+        g_nominal_len_n          = numnodes;
+        g_nominal_len_npart      = npart;
+        g_nominal_len_gen        = gen;
+        g_nominal_len_layout_gen = particle_arena::layout_stamp().generation;
         return 1;
     } catch(...) {
         return 0;
@@ -1220,7 +1227,7 @@ extern "C" int gpu_topology_snapshot_nominal_lens(int numnodes, long gen)
 extern "C" int gpu_topology_refit_node_lens(int npart, int numnodes, long expected_gen, double *max_bloat_out)
 {
     if(max_bloat_out) {*max_bloat_out = 999.0;}
-    if(!gpu_topology_has_nominal_lens(numnodes, expected_gen) || npart < 0) {return 1;}
+    if(!gpu_topology_has_nominal_lens(npart, numnodes, expected_gen) || npart < 0) {return 1;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !soa->center || !soa->len || !soa->father || !Father
        || !gpu_gravity_tree_valid() || gpu_gravity_tree_capacity() < numnodes) {return 1;}
@@ -1243,8 +1250,10 @@ extern "C" int gpu_topology_refit_node_lens(int npart, int numnodes, long expect
         Kokkos::deep_copy(ex,
             Kokkos::View<MyFloat *, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(soa_len, numnodes),
             Kokkos::View<const MyFloat *, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(nom_len, numnodes));
+        int depth_overflow = 0;
         if(npart > 0) {
-            Kokkos::parallel_for("topo_refit_node_lens", Kokkos::RangePolicy<>(ex, 0, npart), KOKKOS_LAMBDA(int i) {
+            Kokkos::parallel_reduce("topo_refit_node_lens", Kokkos::RangePolicy<>(ex, 0, npart),
+                KOKKOS_LAMBDA(int i, int &ovf) {
                 int no = father[i];
                 for(int guard = 0; guard < GIZMO_GPU_MORTON_MAX_DEPTH + 16; guard++) {
                     if(no < tbase || no >= tbase + numnodes) {break;}
@@ -1260,20 +1269,23 @@ extern "C" int gpu_topology_refit_node_lens(int npart, int numnodes, long expect
                     if(need > nom_len[k]) {Kokkos::atomic_max(&soa_len[k], need);}
                     no = soa_father[k];
                 }
-            });
+                if(no >= tbase && no < tbase + numnodes) {ovf = 1;}
+            }, Kokkos::Max<int>(depth_overflow));
         }
         double max_bloat = 1.0;
-        Kokkos::parallel_reduce("topo_refit_max_bloat", Kokkos::RangePolicy<>(ex, 0, numnodes),
-            KOKKOS_LAMBDA(int k, double &mx) {
-                const double nl = (double) nom_len[k];
-                const double cl = (double) soa_len[k];
-                if(nl > 0.0) {
-                    const double r = cl / nl;
-                    if(r > mx) {mx = r;}
-                }
-            }, Kokkos::Max<double>(max_bloat));
+        if(!depth_overflow) {
+            Kokkos::parallel_reduce("topo_refit_max_bloat", Kokkos::RangePolicy<>(ex, 0, numnodes),
+                KOKKOS_LAMBDA(int k, double &mx) {
+                    const double nl = (double) nom_len[k];
+                    const double cl = (double) soa_len[k];
+                    if(nl > 0.0) {
+                        const double r = cl / nl;
+                        if(r > mx) {mx = r;}
+                    }
+                }, Kokkos::Max<double>(max_bloat));
+        }
         ex.fence("topo_refit_node_lens");
-        if(gizmo_gpu_check_last_error("topo_refit_node_lens", npart) != 0) {return 1;}
+        if(depth_overflow || gizmo_gpu_check_last_error("topo_refit_node_lens", npart) != 0) {return 1;}
         if(max_bloat_out) {*max_bloat_out = max_bloat;}
         return 0;
     } catch(...) {

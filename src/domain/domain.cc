@@ -1884,7 +1884,8 @@ void oth_b0_print(const uint64_t *counts)
  *  the routine-driven decompositions of the main loop set it, while startup, restart and group finding order every time. */
 static int g_consecutive_zero_churn_light = 0;
 static int g_domain_light_last_skipped_migration = 0;
-int domain_light_last_skipped_migration(void) {return g_domain_light_last_skipped_migration;}
+int  domain_light_last_skipped_migration(void) {return g_domain_light_last_skipped_migration;}
+void domain_light_clear_skipped_migration(void) {g_domain_light_last_skipped_migration = 0;}
 
 void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_mergesplit_key, int allow_peano_order_cadence,
                           bool prefer_host_rearrange, bool preserve_work_history)
@@ -3445,19 +3446,24 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         {ConsecutiveNonCand1Light++;}
     } /* !fast_cand1_accepted */
 
-    /* Zero-churn migration skip gate (OTH-05): when fast_cand1 kept every segment with its
-     * existing owner, no particles wrapped/rearranged, imbalance is <1.10, and read-only
-     * retained-attachment verification confirms <1% crossers and 0 unrecoverable/out-of-extent
-     * particles, skip domain_exchange + tree retirement so gravity_tree() can run an exact
-     * in-place device tree refit + foreign LET moment refresh on the intact topology. */
+#if !(defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS))
+    /* Zero-churn migration skip gate: when fast_cand1 kept every segment with its
+     * existing owner, no particles wrapped/rearranged, imbalance stays within the
+     * tolerance ceiling, and read-only retained-attachment verification confirms
+     * crossers are bounded with 0 unrecoverable/out-of-extent particles, skip
+     * domain_exchange + tree retirement so gravity_tree() can run an exact in-place
+     * device tree refit + foreign LET moment refresh on the intact topology. */
     {
+        constexpr int    kZeroChurnMaxConsec      = 6;
+        constexpr double kZeroChurnMaxImbal       = 1.10;
+        constexpr double kZeroChurnMaxCrossedFrac = 0.01;
         const int zc_pre_ok = (fast_cand1_accepted && fast_moved_segments == 0
                                && UseAllTimeBins == 0 && !preserve_work_history
                                && !rearrange_changed && !any_wrapped_global
                                && force_tree_global_topology_valid()
                                && DomainCallsSincePeanoOrder < MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS
-                               && g_consecutive_zero_churn_light < 6
-                               && (ThisTask != 0 || fast_max_qty_imbal < 1.10)) ? 1 : 0;
+                               && g_consecutive_zero_churn_light < kZeroChurnMaxConsec
+                               && (ThisTask != 0 || fast_max_qty_imbal < kZeroChurnMaxImbal)) ? 1 : 0;
         int zc_pre_all = 0;
         MPI_Allreduce(&zc_pre_ok, &zc_pre_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         if(zc_pre_all)
@@ -3465,7 +3471,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             long n_crossed = 0, n_unrec = 0, n_out = 0;
             const int chk_rc = gpu_topology_check_retained_attachment(NumPart, 1, &n_crossed, &n_unrec, &n_out);
             const int zc_loc_ok = (chk_rc == 0 && n_unrec == 0 && n_out == 0
-                                   && (NumPart <= 0 || (double) n_crossed < 0.01 * (double) NumPart)) ? 1 : 0;
+                                   && (NumPart <= 0 || (double) n_crossed < kZeroChurnMaxCrossedFrac * (double) NumPart)) ? 1 : 0;
             int zc_all_ok = 0;
             MPI_Allreduce(&zc_loc_ok, &zc_all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
             if(zc_all_ok)
@@ -3500,6 +3506,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             }
         }
     }
+#endif
 
     /* Migration is proceeding: apply deferred tree/SRM/SIDX invalidations now. */
     g_consecutive_zero_churn_light = 0;

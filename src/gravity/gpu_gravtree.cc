@@ -1101,6 +1101,7 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
                             Kokkos::deep_copy(exec,
                                 Kokkos::View<GravWorkEstBinMeans *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_last_means_dev, 1),
                                 Kokkos::View<const GravWorkEstBinMeans *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&init_m, 1));
+                            exec.fence("grav_last_means_init");
                         }
                     }
                     const bool do_async_means = async_dev_means && (g_last_means_dev != nullptr);
@@ -1211,6 +1212,7 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
                     }
                     if(do_async_means) {
                         g_last_means_host_stale = true;
+                        g_grav_fin_fence_pending = true;
                         return;
                     }
                     if(g_grav_means_h_out_pin) {
@@ -1325,6 +1327,7 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
             Kokkos::deep_copy(exec,
                 Kokkos::View<GravWorkEstBinMeans *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_last_means_dev, 1),
                 Kokkos::View<const GravWorkEstBinMeans *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_sync, 1));
+            exec.fence("grav_last_means_sync_dev");
             g_last_means_host_stale = false;
         } catch(...) {}
     }
@@ -6439,7 +6442,6 @@ static GravS3State g_s3 = {};
 static inline long long grav_s3_particle_work(int p)
 {
     if(!gravity_last_ninter_is_enabled()) {return 100LL;}
-    gravity_last_means_sync_host_if_stale();
     const unsigned int known = gravity_last_ninter_get(p);
     if(known > 0u) {return (long long) known;}
     const int tb = P[p].TimeBin;
@@ -7331,6 +7333,7 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
         } catch(...) {
             return decline_early();
         }
+        gravity_last_means_sync_host_if_stale();
         w_pref[0] = 0LL;
         for(int a = 0; a < num_active; a++) {
             w_pref[(size_t) a + 1u] = w_pref[(size_t) a] + grav_s3_particle_work(idx_host[a]);
@@ -11064,12 +11067,6 @@ extern "C" int gpu_gravtree_prewalk_init(const int *active_list, int n_active, i
     int ok = 0;
     if(alloc_ok) {
         const Kokkos::DefaultExecutionSpace exec;
-        const particle_arena::FieldMask fin_writes =
-            particle_arena::fields(particle_arena::FG_GEOM)
-            | particle_arena::fields(particle_arena::FG_TIDAL)
-            | particle_arena::fields(particle_arena::FG_RT);
-        particle_arena::DevicePhase fin_phase =
-            particle_arena::device_begin(fin_writes, fin_writes, "gpu_gravtree_finalize");
         try {
             GIZMO_GPU_ENSURE_ALL_FRESH();
             if(d_act_alloc) {
@@ -11142,7 +11139,6 @@ extern "C" int gpu_gravtree_prewalk_init(const int *active_list, int n_active, i
                                   Kokkos::View<const MyFloat*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sc, n));
             }
             exec.fence("gpu_gravtree_prewalk_init");
-            g_grav_fin_fence_pending = false;
             if(!gizmo_gpu_check_last_error("gpu_gravtree_prewalk_init", n_active, 0)) {ok = 1;}
         } catch(const std::exception &) {
             try {exec.fence("gpu_gravtree_prewalk_init_err");}
@@ -11471,7 +11467,8 @@ extern "C" int gpu_gravtree_finalize_ex(const int *active_list, int n_active, in
             }
             ok = 0;
         }
-        particle_arena::device_end(fin_phase);
+        if(finalize_attempted) {particle_arena::device_end(fin_phase);}
+        else {particle_arena::device_cancel(fin_phase);}
         if(!ok && finalize_attempted) {
             /* Gravity has readers before the next collective stop poll. */
             gizmo_fatal_hard_exit_reviewed(90009001, "gravity finalization failed after submitting particle writes",

@@ -639,30 +639,36 @@ const GpuPseudoTopGeometry *force_exchange_pseudodata_top_geometry()
 
 static int g_consecutive_tree_refits = 0;
 
-/* OTH-04 Persistent Device Tree Refit + Option A1 In-Place Foreign LET Moment Refresh:
- * When domain_Decomposition_light skipped migration (0 moved segments, <1% crossers,
- * 0 wraps, 0 rearranges) and the standing tree + direct LET refresh cache are intact,
- * refit soa->len, local moments, per-type hmax, pseudo-particles, topnode resum, and
- * foreign LET moments in place on GPU at the same force_treebuild_generation().
+/* Persistent device tree refit + in-place foreign LET moment refresh:
+ * When domain_Decomposition_light skipped migration (0 moved segments, bounded
+ * crossers, 0 wraps, 0 rearranges) and the standing tree + direct LET refresh
+ * cache are intact, refit soa->len, local moments, per-type hmax, pseudo-particles,
+ * topnode resum, and foreign LET moments in place on GPU at the same
+ * force_treebuild_generation(). Consumes the one-shot skip flag unconditionally
+ * so subsequent non-domain rebuilds never inherit an earlier skip authorization.
  * Returns Numnodestree on success, or 0 to fall through cleanly to full force_treebuild(). */
 static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
 {
+    const int skipped_migration = domain_light_last_skipped_migration();
+    domain_light_clear_skipped_migration();
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
-    (void)npart; (void)mp;
+    (void)npart; (void)mp; (void)skipped_migration;
     return 0;
 #else
+    constexpr int    kTreeRefitMaxConsec   = 6;
+    constexpr double kTreeRefitMaxLenBloat = 1.5;
     uint64_t active_bin_mask = 0ULL;
     for(int b = 0; b < TIMEBINS && b < 64; b++) {
         if(TimeBinActive[b]) {active_bin_mask |= (1ULL << b);}
     }
     int elig_local = (mp == NULL && npart == NumPart && building_gravity_tree != 0
                       && !g_let_force_full_horizon
-                      && domain_light_last_skipped_migration()
+                      && skipped_migration
                       && g_force_global_topology_valid && tree_allocated_flag && Numnodestree > 0
                       && gpu_gravity_tree_aos_canonical_retired() && gpu_gravity_tree_mirror_canonical()
                       && gizmo_full_drift_ti() == All.Ti_Current
-                      && g_consecutive_tree_refits < 6
-                      && gpu_topology_has_nominal_lens(Numnodestree, g_force_treebuild_generation)) ? 1 : 0;
+                      && g_consecutive_tree_refits < kTreeRefitMaxConsec
+                      && gpu_topology_has_nominal_lens(npart, Numnodestree, g_force_treebuild_generation)) ? 1 : 0;
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
     if(elig_local && NTask > 1 && !let_can_refresh_direct(npart, Numnodestree, g_force_treebuild_generation, active_bin_mask)) {
         elig_local = 0;
@@ -679,7 +685,7 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     double bloat_max[2] = {999.0, 1.0};
     MPI_Allreduce(bloat_loc, bloat_max, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     const double len_s = timediff(t_ref_total, my_second());
-    if(bloat_max[1] > 0.5 || bloat_max[0] >= 2.5) {return 0;}
+    if(bloat_max[1] > 0.5 || bloat_max[0] >= kTreeRefitMaxLenBloat) {return 0;}
 
     const double t_mom = my_second();
     if(gpu_moment_refresh_ex(-1, 0, /*complete=*/0) != 0) {endrun(90000068);}
@@ -1382,7 +1388,7 @@ let_build_attempt:
         g_gpu_publication_ti = All.Ti_Current;
         g_gpu_publication_generation = g_force_treebuild_generation;
         g_gpu_publication_membership_valid = true;
-        (void) gpu_topology_snapshot_nominal_lens(Numnodestree, g_force_treebuild_generation);
+        (void) gpu_topology_snapshot_nominal_lens(npart, Numnodestree, g_force_treebuild_generation);
     }
     static double tree_phase_cum[4] = {0, 0, 0, 0};
     tree_phase_cum[0] += host_topo_s;
@@ -6764,7 +6770,9 @@ void force_tree_retire_for_repartition(void)
     g_force_global_topology_valid = 0;
     g_consecutive_tree_refits = 0;
     gpu_topology_forget_nominal_lens();
+#ifdef TREE_IMPORTS_FOREIGN_SUBTREES
     let_invalidate_direct_refresh();
+#endif
     gizmo_mem_account_set(GIZMO_MEM_TREE_NODES, retained_pool_bytes(&g_retained_tree_pool));
 }
 

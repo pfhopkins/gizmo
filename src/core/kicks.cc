@@ -62,6 +62,11 @@ void do_first_halfstep_kick(bool defer_completion)
 #endif
     if(!kick_ran_gpu)
     {
+    particle_arena::wait_host_ready(
+        particle_arena::fields(particle_arena::FG_GEOM)
+        | particle_arena::fields(particle_arena::FG_TIDAL)
+        | particle_arena::fields(particle_arena::FG_RT),
+        "do_first_halfstep_kick_host");
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
     step_materialize_active();
 #endif
