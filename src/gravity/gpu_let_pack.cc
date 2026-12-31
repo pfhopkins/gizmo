@@ -2896,13 +2896,17 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
 
 int gpu_let_pack_direct(const GpuLetPackInput *in, GpuLetPackOutput *out, bool refreshed)
 {
+#if GIZMO_GPU_LET_NATIVE_ENABLED
     let_direct_refresh.valid = false;
+#endif
     return let_pack_native(in, out, true, refreshed);
 }
 
 extern "C" void gpu_let_refresh_direct_invalidate(void)
 {
+#if GIZMO_GPU_LET_NATIVE_ENABLED
     let_direct_refresh.valid = false;
+#endif
 }
 
 extern "C" int gpu_let_refresh_direct_available(int npart, int live_nodes)
@@ -2957,8 +2961,8 @@ extern "C" int gpu_let_refresh_direct(integertime ti_build, double lifetime_drif
     auto projection = plan.projection;
     projection.source.tree = *tree;
     projection.source.ti_build = ti_build;
-    projection.source.lifetime_drift = lifetime_drift;
-    projection.source.lifetime_dti = lifetime_dti;
+    (void)lifetime_drift;
+    (void)lifetime_dti;
     if(projection.precomputed.valid) {
         projection.precomputed = gpu_moment_refresh_precomputed_view();
         if(!projection.precomputed.valid || projection.precomputed.npart != projection.source.npart) {return 0;}

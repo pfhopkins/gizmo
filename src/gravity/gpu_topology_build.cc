@@ -1205,8 +1205,8 @@ extern "C" int gpu_topology_snapshot_nominal_lens(int numnodes, long gen)
     try {
         Kokkos::DefaultExecutionSpace ex;
         Kokkos::deep_copy(ex,
-            Kokkos::View<MyFloat *, GIZMO_KOKKOS_DEV_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_nominal_len_dev, numnodes),
-            Kokkos::View<const MyFloat *, GIZMO_KOKKOS_DEV_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(soa->len, numnodes));
+            Kokkos::View<MyFloat *, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_nominal_len_dev, numnodes),
+            Kokkos::View<const MyFloat *, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(soa->len, numnodes));
         ex.fence("topo_nominal_len_snapshot");
         if(gizmo_gpu_check_last_error("topo_nominal_len_snapshot", numnodes) != 0) {return 0;}
         g_nominal_len_n   = numnodes;
@@ -1241,8 +1241,8 @@ extern "C" int gpu_topology_refit_node_lens(int npart, int numnodes, long expect
     try {
         GIZMO_GPU_ENSURE_ALL_FRESH();
         Kokkos::deep_copy(ex,
-            Kokkos::View<MyFloat *, GIZMO_KOKKOS_DEV_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(soa_len, numnodes),
-            Kokkos::View<const MyFloat *, GIZMO_KOKKOS_DEV_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(nom_len, numnodes));
+            Kokkos::View<MyFloat *, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(soa_len, numnodes),
+            Kokkos::View<const MyFloat *, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(nom_len, numnodes));
         if(npart > 0) {
             Kokkos::parallel_for("topo_refit_node_lens", Kokkos::RangePolicy<>(ex, 0, npart), KOKKOS_LAMBDA(int i) {
                 int no = father[i];
