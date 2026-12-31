@@ -832,7 +832,14 @@ void star_formation_parent_routine(void)
         for(double M_star : sf_event_mass)
         {
             int i_star = spawn_star_from_gas(i, 0, stars_spawned);
-            if(i_star >= 0) {single_star_attach_to_new_star(i_star, i, M_star); stars_spawned++; stars_awaiting_gas_collection++;}
+            if(i_star >= 0) {
+#ifdef ML_NEURAL_POTENTIAL
+                ml_whole_state_note_slot_mutated(i);
+#endif
+                single_star_attach_to_new_star(i_star, i, M_star);
+                stars_spawned++;
+                stars_awaiting_gas_collection++;
+            }
         }
         return !sf_event_mass.empty();
     };
