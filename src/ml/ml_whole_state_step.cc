@@ -24,6 +24,9 @@
 
 #include "ml_whole_state_step.h"
 #include "ml_neural_pot_rollout.h"
+#ifndef ML_ANY_GRAVITY_ACTIVE
+#error "ML_ANY_GRAVITY_ACTIVE must be defined by ml_neural_pot_rollout.h"
+#endif
 #include "ml_engine.h"
 #include "ml_engine_schema_dag.h"
 #include "ml_state_registry.h"
@@ -683,6 +686,7 @@ struct WsModeBStage {
     std::vector<int>           cohort_ro_bins;
     std::vector<integertime>   cohort_dti;
     std::vector<uint8_t>       cohort_has_gas;
+    std::vector<uint8_t>       cohort_hermite_elig;
     std::vector<gas_cell_data> staged_gas_end; /* exact :549 drifted & validated CellP predicted state */
     std::vector<int>           item1_dirty_buf;
 
@@ -704,6 +708,7 @@ struct WsModeBStage {
         cohort_ro_bins.clear();
         cohort_dti.clear();
         cohort_has_gas.clear();
+        cohort_hermite_elig.clear();
         staged_gas_end.clear();
         item1_dirty_buf.clear();
     }
@@ -719,6 +724,7 @@ struct WsL1CapT0Snap {
     std::vector<particle_data> P_t0;
     std::vector<gas_cell_data> C_t0;
     std::vector<uint8_t>       has_gas;
+    std::vector<uint8_t>       hermite_elig;
     std::vector<double>        soft_t0;
     std::vector<double>        dt_prev_phys;
     void clear() {
@@ -731,6 +737,7 @@ struct WsL1CapT0Snap {
         P_t0.clear();
         C_t0.clear();
         has_gas.clear();
+        hermite_elig.clear();
         soft_t0.clear();
         dt_prev_phys.clear();
     }
@@ -760,6 +767,10 @@ struct WsStepState {
     std::vector<Vec3<double>> l1_grav_com_roll;
     std::vector<Vec3<double>> l1_grav_comp_dx_roll;
     std::vector<Vec3<double>> l1_grav_comp_dv_roll;
+#ifdef BOX_SHEARING
+    integertime pre_coriolis_ti = -1;
+    std::vector<std::pair<WsIdentKey, Vec3<double>>> pre_coriolis_grav;
+#endif
     /* Step B zero-rollback shadow audit state for standalone Mode B */
     bool        l1_shadow_active          = false;
     int         l1_shadow_s_idx           = -1;
@@ -4981,20 +4992,20 @@ static void ws_sync_neural_pot_published_frame(void)
 {
 #if ML_ANY_GRAVITY_ACTIVE
     if(g_wss.op_id[WS_OP_L1_POT] < 0) {return;}
-    uint64_t pgen = 0, pcm = 0, ptok = 0;
-    const bool have = ml_schema_dag::get_slot_published_info(g_wss.op_id[WS_OP_L1_POT], 0, pgen, pcm, ptok);
+    uint64_t pgen = 0, pcm = 0, ptok = 0, pctx = 0;
+    const bool have = ml_schema_dag::get_slot_published_info(g_wss.op_id[WS_OP_L1_POT], 0, pgen, pcm, ptok, &pctx);
     uint64_t loc_gen = (have && pcm != 0ULL) ? pgen : 0ULL;
     uint64_t min_gen = 0ULL;
     MPI_Allreduce(&loc_gen, &min_gen, 1, MPI_UNSIGNED_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
     if(min_gen > 0ULL) {
         g_wss.l1_pot_last_pub_gen = min_gen;
-        /* Only bind pending frame when published request token matches pending submission token. */
-        int tok_ok_loc = (have && pgen == min_gen && ptok != 0ULL &&
-                          ptok == g_wss.l1_pot_frame_pending_tok &&
+        /* Bind pending frame strictly when published context hash matches pending frame hash. */
+        int ctx_ok_loc = (have && pgen == min_gen && pctx != 0ULL &&
+                          pctx == g_wss.l1_pot_frame_pending_tok &&
                           g_wss.l1_pot_frame_pending.valid) ? 1 : 0;
-        int tok_ok_all = 0;
-        MPI_Allreduce(&tok_ok_loc, &tok_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-        if(tok_ok_all &&
+        int ctx_ok_all = 0;
+        MPI_Allreduce(&ctx_ok_loc, &ctx_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(ctx_ok_all &&
            (!g_wss.l1_pot_frame_active.valid || min_gen > g_wss.l1_pot_frame_active.generation)) {
             g_wss.l1_pot_frame_active = g_wss.l1_pot_frame_pending;
             g_wss.l1_pot_frame_active.generation = min_gen;
@@ -5004,15 +5015,51 @@ static void ws_sync_neural_pot_published_frame(void)
 #endif
 }
 
+#ifdef BOX_SHEARING
+void ml_whole_state_record_pre_coriolis_grav(void)
+{
+    if(g_ml_whole_state_mode_param != 2) {return;}
+    g_wss.pre_coriolis_grav.clear();
+    g_wss.pre_coriolis_ti = All.Ti_Current;
+    const size_t n_act = ActiveParticleList.size();
+    g_wss.pre_coriolis_grav.reserve(n_act);
+    for(size_t ii = 0; ii < n_act; ++ii) {
+        const int i = ActiveParticleList[ii];
+        if(i < 0 || i >= NumPart) {continue;}
+        const WsIdentKey key{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
+                             (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
+        g_wss.pre_coriolis_grav.emplace_back(
+            key, Vec3<double>{(double)P[i].GravAccel[0], (double)P[i].GravAccel[1], (double)P[i].GravAccel[2]});
+    }
+    std::sort(g_wss.pre_coriolis_grav.begin(), g_wss.pre_coriolis_grav.end(),
+              [](const std::pair<WsIdentKey, Vec3<double>> &a, const std::pair<WsIdentKey, Vec3<double>> &b) {
+                  return ws_ident_less(a.first, b.first);
+              });
+}
+#endif
+
 static inline bool ws_extract_grav_sr_part(const particle_data &p, const gas_cell_data *c, double aout[3])
 {
     aout[0] = (double)p.GravAccel[0];
     aout[1] = (double)p.GravAccel[1];
     aout[2] = (double)p.GravAccel[2];
 #ifdef BOX_SHEARING
+    if(g_wss.pre_coriolis_ti == All.Ti_Current && !g_wss.pre_coriolis_grav.empty()) {
+        const WsIdentKey key{(uint64_t)p.ID, (uint64_t)p.ID_child_number,
+                             (uint64_t)p.ID_generation, (int32_t)p.Type, 0};
+        auto it = std::lower_bound(g_wss.pre_coriolis_grav.begin(), g_wss.pre_coriolis_grav.end(), key,
+                                   [](const std::pair<WsIdentKey, Vec3<double>> &e, const WsIdentKey &k) {
+                                       return ws_ident_less(e.first, k);
+                                   });
+        if(it != g_wss.pre_coriolis_grav.end() && ws_ident_eq(it->first, key)) {
+            aout[0] = it->second[0];
+            aout[1] = it->second[1];
+            aout[2] = it->second[2];
+            return std::isfinite(aout[0]) && std::isfinite(aout[1]) && std::isfinite(aout[2]);
+        }
+    }
     {
-        /* Exact algebraic 2x2 inverse of shearing_sheet_coriolis_boris_accel (including gas
-         * HydroAccel/TurbAccel/Rad_Accel that participated in the native Boris step). */
+        /* Fallback algebraic 2x2 inverse of shearing_sheet_coriolis_boris_accel when not cached. */
         const int ph = BOX_SHEARING_PHI_COORDINATE;
         const double omega = BOX_SHEARING_OMEGA_BOX_CENTER;
         const double dt_p = get_particle_timestep_in_physical(0, const_cast<particle_data *>(&p));
@@ -5057,7 +5104,7 @@ static inline bool ws_extract_grav_sr_part(const particle_data &p, const gas_cel
 
 /* Pure on-the-fly ML direct live (Pos, GravAccel) sampling for Head::Potential (WS_OP_L1_POT).
  * Runs strictly O(N_active) on active particles, computes empirical r_25 quantile & RMS a0,
- * stratifies across 4 empirical log-radius bins with 1/(|a|^2 + (0.1*a0)^2) weighting,
+ * stratifies across 4 empirical log-radius bins with 1/(|g| + 0.1)^1.5 weighting,
  * and queues idle-GPU training immediately (collective-safe for 0-particle ranks). */
 static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx)
 {
@@ -5298,7 +5345,12 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
                                             topo, nullptr);
     }
     g_wss.l1_pot_rows_submitted += np_glob;
-    if(ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 1024, topo, false, fhash)) {
+    /* Use Engine 1's clean monotonic request token (custom_req_tok = 0ULL); frame identity is bound
+     * via pool_context_hash = fhash, and trigger status is MPI_LOR-synced across all ranks. */
+    int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 1024, topo, false, 0ULL) ? 1 : 0;
+    int trig_glob = 0;
+    MPI_Allreduce(&trig_loc, &trig_glob, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    if(trig_glob) {
         g_wss.l1_pot_last_freeze_rows = g_wss.l1_pot_rows_submitted;
         g_wss.l1_pot_retrain_needed   = false;
     }
@@ -5309,16 +5361,17 @@ static bool ws_run_neural_pot_rollout_collective(
     const std::vector<particle_data> &P_t0,
     const std::vector<gas_cell_data> &C_t0,
     const std::vector<uint8_t> &has_gas,
+    const std::vector<uint8_t> &herm_elig_in,
     integertime t0, integertime t1, integertime dti_l1, int S_sub,
-    bool pm_synced, integertime ti_pm_nat,
+    bool pm_kick_open, double dtk_pm_open,
     bool pot_binding_enforced, uint64_t required_pot_gen,
     WsNeuralPotResult &res)
 {
     res = WsNeuralPotResult{};
 #if !ML_ANY_GRAVITY_ACTIVE
-    (void)P_t0; (void)C_t0; (void)has_gas;
+    (void)P_t0; (void)C_t0; (void)has_gas; (void)herm_elig_in;
     (void)t0; (void)t1; (void)dti_l1; (void)S_sub;
-    (void)pm_synced; (void)ti_pm_nat;
+    (void)pm_kick_open; (void)dtk_pm_open;
     (void)pot_binding_enforced; (void)required_pot_gen;
     return false;
 #else
@@ -5329,7 +5382,9 @@ static bool ws_run_neural_pot_rollout_collective(
     uint64_t pgen = 0, pcm = 0, ptok = 0;
     const bool have = ml_schema_dag::get_slot_published_info(g_wss.op_id[WS_OP_L1_POT], 0, pgen, pcm, ptok);
     const bool match_ok = (!pot_binding_enforced) || (required_pot_gen == 0ULL) || (pgen == required_pot_gen);
-    int want_loc = (have && pgen > 0ULL && pcm != 0ULL && g_wss.l1_pot_frame_active.valid && match_ok) ? 1 : 0;
+    int want_loc = (have && pgen > 0ULL && pcm != 0ULL &&
+                    g_wss.l1_pot_frame_active.valid &&
+                    g_wss.l1_pot_frame_active.generation == pgen && match_ok) ? 1 : 0;
     int want_all = 0;
     MPI_Allreduce(&want_loc, &want_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(!want_all) {
@@ -5433,7 +5488,11 @@ static bool ws_run_neural_pot_rollout_collective(
         az_pm[(size_t)a] = (double)p.GravPM[2];
 #endif
 #ifdef HERMITE_INTEGRATION
-        hermite_elig[(size_t)a] = eligible_for_hermite(a, P_t0.data()) ? 1u : 0u;
+        hermite_elig[(size_t)a] = ((size_t)a < herm_elig_in.size())
+                                ? herm_elig_in[(size_t)a]
+                                : (eligible_for_hermite(a, P_t0.data()) ? 1u : 0u);
+#else
+        (void)herm_elig_in;
 #endif
 #if defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)
         sts_flag[(size_t)a] = (p.SuperTimestepFlag > 0) ? (uint8_t)std::min(255, (int)p.SuperTimestepFlag) : 0u;
@@ -5483,11 +5542,10 @@ static bool ws_run_neural_pot_rollout_collective(
     cfg.periodic   = true;
 #endif
 #ifdef PMGRID
-    cfg.pm_synced_at_t0 = pm_synced;
-    cfg.dtk_pm_open     = (pm_synced && ti_pm_nat > 0)
-                        ? ::get_gravkick_factor(t0, t0 + ti_pm_nat / 2, -1, 0) : 0.0;
+    cfg.pm_synced_at_t0 = pm_kick_open;
+    cfg.dtk_pm_open     = pm_kick_open ? dtk_pm_open : 0.0;
 #else
-    (void)pm_synced; (void)ti_pm_nat;
+    (void)pm_kick_open; (void)dtk_pm_open;
 #endif
 #ifdef BOX_SHEARING
     cfg.box_shearing       = true;
@@ -5934,11 +5992,13 @@ static void ws_l1_open_capture_slots(double dt_disp)
             std::vector<particle_data> cP;
             std::vector<gas_cell_data> cC;
             std::vector<uint8_t>       cG;
+            std::vector<uint8_t>       cH;
             std::vector<int>           cBins;
             snap_pos_of_a.assign((size_t)n_act, -1);
             cP.reserve(sn.idx.size());
             cC.reserve(sn.idx.size());
             cG.reserve(sn.idx.size());
+            cH.reserve(sn.idx.size());
             cBins.reserve(sn.idx.size());
             for(size_t a = 0; a < sn.idx.size() && a < (size_t)n_act; ++a) {
                 const integertime dti_i = (g_wss.l1_ro_ti[a] > 0) ? g_wss.l1_ro_ti[a] : dti_dom_s;
@@ -5947,11 +6007,12 @@ static void ws_l1_open_capture_slots(double dt_disp)
                 cP.push_back(sn.P_t0[a]);
                 cC.push_back(sn.C_t0[a]);
                 cG.push_back(sn.has_gas[a]);
+                cH.push_back((a < sn.hermite_elig.size()) ? sn.hermite_elig[a] : 0u);
                 cBins.push_back(sn.bins[a]);
             }
             if(ws_run_neural_pot_rollout_collective(
-                   cP, cC, cG,
-                   t0, t1, dti_l1, S, sn.pm_synced, sn.ti_pm_nat,
+                   cP, cC, cG, cH,
+                   t0, t1, dti_l1, S, (pm_step_open > 0), dtk_pm_open,
                    g_wss.l1_pot_binding_set[s], g_wss.l1_pot_gen_bound[s], grav_res)) {
                 slot_reg = 2;
                 use_grav_base = true;
@@ -6388,13 +6449,17 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
         std::vector<particle_data> cP;
         std::vector<gas_cell_data> cC;
         std::vector<uint8_t>       cG;
+        std::vector<uint8_t>       cH;
         int grav_alloc_loc = 1;
         if(!from_snap) {
             try {
-                cP.resize(nc); cC.resize(nc); cG.assign(nc, 0u);
+                cP.resize(nc); cC.resize(nc); cG.assign(nc, 0u); cH.assign(nc, 0u);
                 for(size_t a = 0; a < nc; ++a) {
                     const int i = g_wss.l1_active_idx[a];
                     cP[a] = P[i];
+#ifdef HERMITE_INTEGRATION
+                    cH[a] = eligible_for_hermite(i, P) ? 1u : 0u;
+#endif
                     if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
                         cG[a] = 1u;
                         cC[a] = CellP[i];
@@ -6414,10 +6479,18 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
         const auto &refP = from_snap ? hermite_snap->cohort_t0_P : cP;
         const auto &refC = from_snap ? hermite_snap->cohort_t0_C : cC;
         const auto &refG = from_snap ? hermite_snap->cohort_has_gas : cG;
+        const auto &refH = from_snap ? hermite_snap->cohort_hermite_elig : cH;
         const int S_roll = (s_idx >= 0 && s_idx < WS_NL1) ? WS_L1_S_LIST[s_idx] : 2;
+        const bool pm_kick_open_np = (pm_synced && ti_pm_nat == dti_l1);
+        double dtk_pm_open_np = 0.0;
+#ifdef PMGRID
+        if(pm_kick_open_np) {
+            dtk_pm_open_np = get_gravkick_factor(All.Ti_Current, All.Ti_Current + dti_l1 / 2, -1, 0);
+        }
+#endif
         const bool ok_npot = ws_run_neural_pot_rollout_collective(
-            refP, refC, refG,
-            All.Ti_Current, All.Ti_Current + dti_l1, dti_l1, S_roll, pm_synced, ti_pm_nat,
+            refP, refC, refG, refH,
+            All.Ti_Current, All.Ti_Current + dti_l1, dti_l1, S_roll, pm_kick_open_np, dtk_pm_open_np,
             g_wss.l1_pot_binding_set[s_idx], g_wss.l1_pot_gen_bound[s_idx], grav_res);
         if(!ok_npot) {
             if(grav_res.pot_gen_superseded) {
@@ -7544,6 +7617,7 @@ static void ws_l1_before_find_timesteps(double dt_disp)
             sn.P_t0.resize(n_ro);
             sn.C_t0.resize(n_ro);
             sn.has_gas.assign(n_ro, 0u);
+            sn.hermite_elig.assign(n_ro, 0u);
             sn.soft_t0.resize(n_ro, 0.0);
             sn.dt_prev_phys.resize(n_ro, 0.0);
             for(size_t a = 0; a < n_ro; ++a) {
@@ -7551,6 +7625,9 @@ static void ws_l1_before_find_timesteps(double dt_disp)
                 sn.idx[a]  = i;
                 sn.bins[a] = (a < g_wss.l1_ro_bins.size()) ? g_wss.l1_ro_bins[a] : (int)P[i].TimeBin;
                 sn.P_t0[a] = P[i];
+#ifdef HERMITE_INTEGRATION
+                sn.hermite_elig[a] = eligible_for_hermite(i, P) ? 1u : 0u;
+#endif
                 sn.soft_t0[a] = (double)ForceSoftening_KernelRadius_P(i, P);
                 sn.dt_prev_phys[a] = get_particle_timestep_in_physical(i, P);
                 if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
@@ -7912,12 +7989,16 @@ static void ws_l1_before_find_timesteps(double dt_disp)
             g_wss.modeb.cohort_t0_C.resize(n_l1);
             g_wss.modeb.cohort_dt_prev_phys.resize(n_l1, 0.0);
             g_wss.modeb.cohort_has_gas.assign(n_l1, 0u);
+            g_wss.modeb.cohort_hermite_elig.assign(n_l1, 0u);
             gizmo_gpu_sync_all();
             for(size_t a = 0; a < n_l1; ++a) {
                 const int i = g_wss.l1_active_idx[a];
                 if(i >= 0 && i < NumPart) {
                     g_wss.modeb.cohort_t0_P[a] = P[i];
                     g_wss.modeb.cohort_dt_prev_phys[a] = get_particle_timestep_in_physical(i, P);
+#ifdef HERMITE_INTEGRATION
+                    g_wss.modeb.cohort_hermite_elig[a] = eligible_for_hermite(i, P) ? 1u : 0u;
+#endif
                     if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
                         g_wss.modeb.cohort_t0_C[a] = CellP[i];
                         g_wss.modeb.cohort_has_gas[a] = 1u;

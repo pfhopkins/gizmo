@@ -371,7 +371,8 @@ bool trigger_freeze_attempt(int op_id, int slot_id, int total_train_steps,
 bool slot_has_pending_work(int op_id, int slot_id);
 void cancel_slot_attempt(int op_id, int slot_id);
 bool get_slot_published_info(int op_id, int slot_id,
-                             uint64_t &out_gen, uint64_t &out_cert_mask, uint64_t &out_req_tok);
+                             uint64_t &out_gen, uint64_t &out_cert_mask, uint64_t &out_req_tok,
+                             uint64_t *out_ctx_hash = nullptr);
 uint64_t max_committed_request_token(void);
 bool has_runnable_work(void);
 bool any_slot_quarantined(void);

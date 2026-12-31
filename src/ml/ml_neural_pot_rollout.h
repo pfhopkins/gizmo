@@ -6,6 +6,23 @@
 #include <cstdint>
 #include <mpi.h>
 
+#ifndef GIZMO_ML_STANDALONE_TEST
+#include "../GIZMO_config.h"
+#include "../declarations/precompiler_logic.h"
+#endif
+
+/* Single-Source-of-Truth gravity admission predicate (Law 1: off ONLY when literally zero gravity exists). */
+#if !defined(SELFGRAVITY_OFF) || defined(GRAVITY_ANALYTIC) || \
+    defined(STARFORGE_GMC_TURBINIT) || defined(STARFORGE_FILAMENT_TURBINIT) || \
+    defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES) || \
+    defined(BOX_SHEARING) || defined(GRAIN_RDI_TESTPROBLEM) || \
+    defined(GRAVITY_ANALYTIC_HARMONIC) || defined(GRAVITY_ANALYTIC_3D_KEPLER) || \
+    defined(GRAVITY_ANALYTIC_3D_CUSPQ)
+#define ML_ANY_GRAVITY_ACTIVE 1
+#else
+#define ML_ANY_GRAVITY_ACTIVE 0
+#endif
+
 namespace ml_schema_dag {
 struct SchemaModelLease;
 }

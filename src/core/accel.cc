@@ -7,9 +7,11 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "boris_coriolis_helper.h"
-#if defined(ML_NEURAL_POTENTIAL) && defined(PMGRID)
-#include "../ml/ml_pm_predictor.h"
+#if defined(ML_NEURAL_POTENTIAL)
 #include "../ml/ml_whole_state_step.h"
+#if defined(PMGRID)
+#include "../ml/ml_pm_predictor.h"
+#endif
 #endif
 #include "../hydro/hydro_corridor.h" /* gizmo_hydro_corridor_mg_step */
 #include "../mesh/ghost_symlist_lifecycle.h" /* gizmo_hydro_discard_symlist_and_ghosts */
@@ -363,6 +365,9 @@ void compute_additional_forces_for_all_particles(void)
     apply_grain_dragforce(); /* if we are solving a coupled set of grains via aerodynamic drag, this is where their acceleration should be calculated */
 #endif
 #ifdef BOX_SHEARING
+#ifdef ML_NEURAL_POTENTIAL
+    ml_whole_state_record_pre_coriolis_grav();
+#endif
     shearing_sheet_coriolis_boris(); /* last: it needs every other acceleration */
 #endif
 }

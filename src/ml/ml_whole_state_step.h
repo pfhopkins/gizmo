@@ -65,6 +65,10 @@ bool        ml_whole_state_override_pm_step(integertime *out_ti_step_pm);
 void        ml_whole_state_after_hermite_opening_pass(void);
 void        ml_whole_state_after_opening_kick(void);
 void        ml_whole_state_on_interior_pm_kick(double dt_gravkick);
+#ifdef BOX_SHEARING
+/* Record exact pre-Coriolis short-range GravAccel right before shearing_sheet_coriolis_boris(). */
+void        ml_whole_state_record_pre_coriolis_grav(void);
+#endif
 
 /* Pre-find_timesteps entry (after storage adaptive step and find_dt_displacement_constraint()):
  * runs portable GPU read-only native bin pass, admission, pre-move GPU SO(3) inference,

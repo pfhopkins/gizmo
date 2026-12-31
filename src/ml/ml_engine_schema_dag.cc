@@ -464,7 +464,10 @@ struct SchemaSlotState {
     uint64_t       pending_pub_gen          = 0;
     uint64_t       pending_pub_req_tok      = 0;
     uint64_t       pending_pub_cert_mask    = 0;
+    uint64_t       pending_pub_ctx_hash     = 0;
     uint64_t       published_cert_mask      = 0;
+    uint64_t       published_ctx_hash       = 0;
+    uint64_t       active_attempt_ctx_hash  = 0;
     uint64_t       n_train                  = 0;
     uint64_t       n_hold                   = 0;
     std::vector<double> pub_wire_host;
@@ -492,6 +495,7 @@ struct SchemaSlotState {
     uint64_t            staged_parent_gen        = 0;
     uint64_t            staged_topo_epoch        = 0;
     uint64_t            staged_content_hash      = 0;
+    uint64_t            staged_ctx_hash          = 0;
     std::vector<double> staged_params;
     std::vector<double> staged_aux;
     std::vector<double> staged_lower;
@@ -1604,6 +1608,7 @@ static bool freeze_begin_device(SchemaSlotState &sl, const SchemaOpState &op, co
     p0.schema              = rule.schema;
     p0.units               = rule.units;
     p0.context             = pb.pool_context_hash ? pb.pool_context_hash : (sv.spec.context ? sv.spec.context : 1ULL);
+    sl.active_attempt_ctx_hash = p0.context;
     p0.topology_epoch      = sl.active_topology_ep;
     p0.rule                = p0_rule;
     p0.flags               = ml_freeze::pool_ready | ml_freeze::pool_new;
@@ -3471,8 +3476,9 @@ static bool publish_stage_finalize_host(SchemaSlotState &sl, const SchemaOpState
     sl.has_staged_cand    = true;
     sl.staged_req_tok     = sl.active_request_tok;
     sl.staged_parent_gen  = sl.published_gen;
-    sl.staged_topo_epoch  = sl.active_topology_ep;
+    sl.staged_topo_epoch   = sl.active_topology_ep;
     sl.staged_content_hash = chash;
+    sl.staged_ctx_hash     = sl.active_attempt_ctx_hash;
     sl.staged_params      = sl.work_params;
     sl.staged_aux         = sl.work_aux;
     sl.staged_lower       = sl.work_lower;
@@ -4763,7 +4769,10 @@ bool submit_samples(int op_id, int slot_id,
         const double ht_w = static_cast<double>(std::max<uint64_t>(1ULL, n_active_local)) /
                             static_cast<double>(std::max<uint64_t>(1ULL, n_rows));
         std::vector<SampleRowMeta> m_adj(meta_host, meta_host + n_rows);
-        for(auto &m : m_adj) {m.weight = ht_w;}
+        for(auto &m : m_adj) {
+            const double rw = (std::isfinite(m.weight) && m.weight > 0.0) ? m.weight : 1.0;
+            m.weight = rw * ht_w;
+        }
 
         if(sl.collecting_train) {
             if(values_on_device) {
@@ -4786,7 +4795,10 @@ bool submit_samples(int op_id, int slot_id,
     const double ht_w = static_cast<double>(std::max<uint64_t>(1ULL, n_active_local)) /
                         static_cast<double>(std::max<uint64_t>(1ULL, n_rows));
     std::vector<SampleRowMeta> m_adj(meta_host, meta_host + n_rows);
-    for(auto &m : m_adj) {m.weight = ht_w;}
+    for(auto &m : m_adj) {
+        const double rw = (std::isfinite(m.weight) && m.weight > 0.0) ? m.weight : 1.0;
+        m.weight = rw * ht_w;
+    }
 
     if(values_on_device) {
         const ExecSpace &ex = prod_exec_space ? *static_cast<const ExecSpace *>(prod_exec_space) : ExecSpace();
@@ -5280,9 +5292,11 @@ void cancel_slot_attempt(int op_id, int slot_id)
 }
 
 bool get_slot_published_info(int op_id, int slot_id,
-                             uint64_t &out_gen, uint64_t &out_cert_mask, uint64_t &out_req_tok)
+                             uint64_t &out_gen, uint64_t &out_cert_mask, uint64_t &out_req_tok,
+                             uint64_t *out_ctx_hash)
 {
     out_gen = 0ULL; out_cert_mask = 0ULL; out_req_tok = 0ULL;
+    if(out_ctx_hash) {*out_ctx_hash = 0ULL;}
     if(op_id < 0 || op_id >= static_cast<int>(g_ops.size())) {return false;}
     const auto &op = g_ops[static_cast<size_t>(op_id)];
     if(op.deferred || slot_id < 0 || slot_id >= op.n_slots) {return false;}
@@ -5292,6 +5306,7 @@ bool get_slot_published_info(int op_id, int slot_id,
     out_gen       = sl.published_gen;
     out_cert_mask = sl.published_cert_mask;
     out_req_tok   = sl.last_committed_req_tok;
+    if(out_ctx_hash) {*out_ctx_hash = sl.published_ctx_hash;}
     return true;
 }
 
@@ -5623,10 +5638,10 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
         if(stg == ML_DAG_TRAIN_QUANTUM) {
             const int rem = std::max(1, sl.train_steps_total - sl.train_steps_done);
             if(check_budget) {
-                /* Cap single-dispatch GPU training burst while trusting ml_engine's closed-loop
-                 * p10-bounded q_budget_ms/q_hard_ms so larger models train cleanly inside roomy
-                 * idle phases (TREEBUILD/DOMAIN/GHOST) without starving or spilling into tiny phases. */
-                const double kMaxSchemaSingleLaunchMs = (sl.train_lat_measured && q_budget_ms >= 8.00) ? 8.00 : 4.00;
+                /* Keep single-dispatch GPU training bursts <= 2 ms on short phases (preventing SM/HBM
+                 * contention with GPU treebuild/hydro), scaling up to 4 ms only inside measured
+                 * long host-idle windows (q_budget_ms >= 25 ms, e.g. large-N LET pack / domain). */
+                const double kMaxSchemaSingleLaunchMs = (sl.train_lat_measured && q_budget_ms >= 25.00) ? 4.00 : 2.00;
                 const double eff_budget_ms = std::min(q_budget_ms, kMaxSchemaSingleLaunchMs);
                 const double eff_hard_ms   = std::min(q_hard_ms,   kMaxSchemaSingleLaunchMs);
                 const double per_step = std::max(0.02, sl.est_stage_ms[ML_DAG_TRAIN_QUANTUM]);
@@ -6051,6 +6066,7 @@ int collective_publish_schema_slots(MPI_Comm comm, uint64_t current_topology_epo
                 sl.published_gen            = sl.pending_pub_gen;
                 sl.last_committed_req_tok   = sl.pending_pub_req_tok;
                 sl.published_cert_mask      = sl.pending_pub_cert_mask;
+                sl.published_ctx_hash       = sl.pending_pub_ctx_hash;
                 sl.pub_h2d_semantic_pending = false;
                 sl.pub_h2d_local_busy       = false;
                 sl.pub_h2d_ev_valid         = false;
@@ -6076,6 +6092,7 @@ int collective_publish_schema_slots(MPI_Comm comm, uint64_t current_topology_epo
             uint64_t shape_hash;
             uint64_t content_hash;
             uint64_t cert_mask;
+            uint64_t ctx_hash;
             uint64_t n_params;
             uint64_t n_aux;
             uint64_t n_in;
@@ -6093,6 +6110,7 @@ int collective_publish_schema_slots(MPI_Comm comm, uint64_t current_topology_epo
             hdr.shape_hash          = sv.hash;
             hdr.content_hash        = sl.staged_content_hash;
             hdr.cert_mask           = sl.certified_strata_mask;
+            hdr.ctx_hash            = sl.staged_ctx_hash;
             hdr.n_params            = sv.parameters;
             hdr.n_aux               = sv.auxiliary;
             hdr.n_in                = sv.spec.input;
@@ -6214,6 +6232,7 @@ int collective_publish_schema_slots(MPI_Comm comm, uint64_t current_topology_epo
             sl.pending_pub_gen          = hdr.parent_gen + 1ULL;
             sl.pending_pub_req_tok      = hdr.req_tok;
             sl.pending_pub_cert_mask    = hdr.cert_mask;
+            sl.pending_pub_ctx_hash     = hdr.ctx_hash;
             const int st = sl.pub_h2d_ev.query();
             int loc_done = (st == GIZMO_GPU_EVENT_COMPLETE) ? 1 : ((st == GIZMO_GPU_EVENT_NOT_READY) ? 0 : -1);
             int glob_done = 0;
@@ -6236,6 +6255,7 @@ int collective_publish_schema_slots(MPI_Comm comm, uint64_t current_topology_epo
                 sl.published_gen            = hdr.parent_gen + 1ULL;
                 sl.last_committed_req_tok   = hdr.req_tok;
                 sl.published_cert_mask      = hdr.cert_mask;
+                sl.published_ctx_hash       = hdr.ctx_hash;
                 sl.pub_h2d_semantic_pending = false;
                 sl.pub_h2d_local_busy       = false;
                 sl.pub_h2d_ev_valid         = false;
