@@ -1101,12 +1101,15 @@ void set_eos_pressure_impl(int i, struct particle_data *pp, struct gas_cell_data
        cell holds right now. anything wanting another energy derives it with gas_temperature_from_u */
     cell[i].Temperature = temp;
     /* after the temperature write: gamma_eos_value() reads Temperature under EOS_SUBSTELLAR_ISM */
-    if(All.Time > All.TimeBegin) {gamma_eos_index = cell[i].gamma_eos_value();} /* can only safely set this after initial startup, not on first call before proper cooling pass */
+    {
+        const double g_eos = cell[i].gamma_eos_value();
+        if(All.Time > All.TimeBegin) {gamma_eos_index = g_eos;} /* can only safely set this after initial startup, not on first call before proper cooling pass */
 #ifdef COOLING
-    cell[i].Gamma = cell[i].gamma_eos_value(); /* the stored index goes with this temperature, at startup too: gas_temperature_from_u reads the pair */
+        cell[i].Gamma = g_eos; /* the stored index goes with this temperature, at startup too: gas_temperature_from_u reads the pair */
 #else
-    cell[i].Gamma = gamma_eos_index;
+        cell[i].Gamma = gamma_eos_index;
 #endif
+    }
     press = (gamma_eos_index-1) * cell[i].InternalEnergyPred * cell[i].density_for_energy();
 #ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
     cell[i].u_anchor = cell[i].InternalEnergyPred; /* re-anchor along the tangent so the pair stays coherent */

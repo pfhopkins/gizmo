@@ -499,11 +499,36 @@ int spawn_star_from_gas(int i, double mass_of_star, int stars_spawned)
 /* parent routine for star formation. for 'effective equation of state' models for star-forming gas, this also updates their effective EOS parameters */
 void star_formation_parent_routine(void)
 {
-    /* Agree on the pending stop in the existing integer count vote. Keep the
-     * stop-code MAX and cleanup on the error path, before any rank logs SF totals. */
-    auto reduce_counts = [](long long (&counts)[5]) {
+    /* Agree on the pending stop in the existing count vote; when logging SFR on the same
+     * step (!GALSF_RESOLVEDISM_SAMPLE_IMF), fuse the 3 log doubles into the same Allreduce
+     * so we avoid a second global collective on every logged step (OTH-02/08 2D). */
+#ifndef GALSF_RESOLVEDISM_SAMPLE_IMF
+#ifndef OUTPUT_ADDITIONAL_RUNINFO
+    const bool fuse_sfr_log = (All.HighestActiveTimeBin == All.HighestOccupiedTimeBin);
+#else
+    const bool fuse_sfr_log = true;
+#endif
+#else
+    const bool fuse_sfr_log = false;
+#endif
+    double fused_total_log[3] = {0.0, 0.0, 0.0};
+    auto reduce_counts = [&](long long (&counts)[5], const double *local_log_opt) {
         counts[4] = (gizmo_controlled_stop_local_reason() != nullptr);
-        MPI_Allreduce(MPI_IN_PLACE, counts, 5, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        if(fuse_sfr_log) {
+            double pack[8] = {
+                (double)counts[0], (double)counts[1], (double)counts[2], (double)counts[3], (double)counts[4],
+                local_log_opt ? local_log_opt[0] : 0.0,
+                local_log_opt ? local_log_opt[1] : 0.0,
+                local_log_opt ? local_log_opt[2] : 0.0
+            };
+            MPI_Allreduce(MPI_IN_PLACE, pack, 8, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            for(int k = 0; k < 5; ++k) {counts[k] = llround(pack[k]);}
+            fused_total_log[0] = pack[5];
+            fused_total_log[1] = pack[6];
+            fused_total_log[2] = pack[7];
+        } else {
+            MPI_Allreduce(MPI_IN_PLACE, counts, 5, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        }
         if(counts[4]) {gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr");}
     };
     if(gizmo_controlled_stop_local_reason() != nullptr
@@ -512,7 +537,7 @@ void star_formation_parent_routine(void)
         cooling_scoped_finish_scatter();
 #endif
         long long counts[5] = {};
-        reduce_counts(counts);
+        reduce_counts(counts, nullptr);
         return;
     }
     const bool measure_split = (ThisTask == 0);
@@ -1101,7 +1126,14 @@ void star_formation_parent_routine(void)
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
     counts[3] = stars_awaiting_gas_collection;
 #endif
-    reduce_counts(counts);
+    double local_log_fused[3] = {0.0, 0.0, 0.0};
+    if(fuse_sfr_log) {
+        for(bin = 0, sfrrate = 0; bin < TIMEBINS; bin++) {if(TimeBinCount[bin]) {sfrrate += TimeBinSfr[bin];}}
+        local_log_fused[0] = sum_sm;
+        local_log_fused[1] = sfrrate;
+        local_log_fused[2] = sum_mass_stars;
+    }
+    reduce_counts(counts, fuse_sfr_log ? local_log_fused : nullptr);
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
     tot_awaiting_gas_collection = counts[3];
 #endif
@@ -1121,6 +1153,9 @@ void star_formation_parent_routine(void)
         All.TotNumPart += tot_spawned;
         All.TotN_gas -= tot_converted;
         /* The insertion and type-change hooks already refreshed existing slots. */
+        if(stars_converted > 0 || num_sink_formed > 0) {
+            ghost_exchange_gas_eligibility_changed("sfr_converted");
+        }
         if(stars_spawned) {host_walk_shadow_update_or_grow_indices(nullptr, 0, NumPart + stars_spawned);}
         NumPart += stars_spawned;
         /* Note: N_gas is only reduced once rearrange_particle_sequence is called */
@@ -1138,11 +1173,15 @@ void star_formation_parent_routine(void)
     if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin)
 #endif
     {
-        for(bin = 0, sfrrate = 0; bin < TIMEBINS; bin++) {if(TimeBinCount[bin]) {sfrrate += TimeBinSfr[bin];}}
-        double local_log[3] = {sum_sm, sfrrate, sum_mass_stars}, total_log[3] = {0};   /* read only by rank 0's log line */
-        MPI_Reduce(local_log, total_log, 3, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        if(fuse_sfr_log) {
+            total_sm = fused_total_log[0]; totsfrrate = fused_total_log[1]; total_sum_mass_stars = fused_total_log[2];
+        } else {
+            for(bin = 0, sfrrate = 0; bin < TIMEBINS; bin++) {if(TimeBinCount[bin]) {sfrrate += TimeBinSfr[bin];}}
+            double local_log[3] = {sum_sm, sfrrate, sum_mass_stars}, total_log[3] = {0};   /* read only by rank 0's log line */
+            MPI_Reduce(local_log, total_log, 3, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+            total_sm = total_log[0]; totsfrrate = total_log[1]; total_sum_mass_stars = total_log[2];
+        }
         split.log_reduce_s += elapsed();
-        total_sm = total_log[0]; totsfrrate = total_log[1]; total_sum_mass_stars = total_log[2];
         if(ThisTask == 0)
         {
             if(All.TimeStep > 0) {rate = total_sm / (All.TimeStep / (All.cf_atime*All.cf_hubble_a));} else {rate = 0;}

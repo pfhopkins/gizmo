@@ -330,13 +330,15 @@ struct SinkSwkDelta {
 struct Ctx {
     SinkSwkSnap *snap;
     int          num_ghosts;
+    std::vector<int> s2_kicked_gas;
 };
 
-static Ctx s_ctx{nullptr, 0};
+static Ctx s_ctx{nullptr, 0, {}};
 
 static void snapshot_fn(void *vctx, int num_ghosts, int num_local)
 {
     Ctx *c = static_cast<Ctx*>(vctx);
+    c->s2_kicked_gas.clear();
     c->num_ghosts = num_ghosts;
     if(num_ghosts <= 0) { c->snap = nullptr; return; }
     c->snap = (SinkSwkSnap*) malloc(num_ghosts * sizeof(SinkSwkSnap));
@@ -462,7 +464,7 @@ static void pack_fn(void *vctx, int g, int num_local, void *out_delta)
 
 static void apply_fn(void *vctx, const void *in_delta)
 {
-    (void)vctx;
+    Ctx *c = static_cast<Ctx*>(vctx);
     const SinkSwkDelta *d = static_cast<const SinkSwkDelta*>(in_delta);
     int idx = d->home_index;
     const double old_mass = P[idx].Mass;
@@ -477,7 +479,12 @@ static void apply_fn(void *vctx, const void *in_delta)
         P[idx].dp[k]  += d->ddp[k];
     }
     if(P[idx].Type == 0 && (d->dVel[0] != 0 || d->dVel[1] != 0 || d->dVel[2] != 0)) {
-        ghost_s2_note_gas_vel_mutated_host(&idx, 1);
+        if(c) {
+            try { c->s2_kicked_gas.push_back(idx); }
+            catch(const std::bad_alloc &) { ghost_s2_invalidate("sink_swk_oom"); }
+        } else {
+            ghost_s2_invalidate("sink_swk_noctx");
+        }
     }
     host_walk_shadow_update_particle(idx);
     P[idx].Sink_Mass += d->dSink_Mass;
@@ -519,6 +526,10 @@ static void apply_fn(void *vctx, const void *in_delta)
 static void cleanup_fn(void *vctx)
 {
     Ctx *c = static_cast<Ctx*>(vctx);
+    if(!c->s2_kicked_gas.empty()) {
+        ghost_s2_note_gas_vel_mutated_host(c->s2_kicked_gas.data(), (int)c->s2_kicked_gas.size());
+        c->s2_kicked_gas.clear();
+    }
     if(c->snap) { free(c->snap); c->snap = nullptr; }
     c->num_ghosts = 0;
 }

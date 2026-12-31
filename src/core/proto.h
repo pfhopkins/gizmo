@@ -1738,9 +1738,9 @@ int  gpu_s2_check_active_and_certify_send(const int *device_gas_ids, int n_act,
                                           int *all_contained_out, int *drift_ok_out);
 void gpu_s2_propagate_outside_extent_after_fence(void);
 void gpu_s2_cert_advance_time(integertime ti_now);
-void gpu_s2_cert_note_kicked_device(const int *ids_dev, int count);
-void gpu_s2_cert_note_kicked_host(const int *ids_host, int count);
-void gpu_s2_cert_note_gas_vel_mutated_host(const int *ids_host, int count);
+int  gpu_s2_cert_note_kicked_device(const int *ids_dev, int count);
+int  gpu_s2_cert_note_kicked_host(const int *ids_host, int count);
+int  gpu_s2_cert_note_gas_vel_mutated_host(const int *ids_host, int count);
 void gpu_s2_cert_invalidate(void);
 void gpu_s2_cert_release_all(void);
 /* Set the live ghost pool aside (NumPart back to local, provenance held privately), restore it

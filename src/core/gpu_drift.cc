@@ -5405,8 +5405,12 @@ struct GhostS2DeviceCert {
     int       cap_seen_gen = 0;
     uint32_t  seen_gen = 0;
 
+    /* Reusable device ID scratch for batched O(K) host-side velocity-kick merges. */
+    int      *d_host_kick_ids = nullptr;
+    int       cap_host_kick_ids = 0;
+
     void free_all_device() {
-        if(d_pos0 || d_h0 || d_halo_q_gen || d_build_queries || d_bins || d_flags || h_outside_pin || d_unique_send || d_seen_gen) {
+        if(d_pos0 || d_h0 || d_halo_q_gen || d_build_queries || d_bins || d_flags || h_outside_pin || d_unique_send || d_seen_gen || d_host_kick_ids) {
             try { Kokkos::fence("s2_cert_release_all"); } catch(...) {}
         }
         if(d_pos0)          {gizmo_gpu_free_device_unfenced(d_pos0);          d_pos0 = nullptr;}
@@ -5418,7 +5422,8 @@ struct GhostS2DeviceCert {
         if(h_outside_pin)   {gizmo_gpu_free_pinned_host(h_outside_pin);       h_outside_pin = nullptr;}
         if(d_unique_send)   {gizmo_gpu_free_device_unfenced(d_unique_send);   d_unique_send = nullptr;}
         if(d_seen_gen)      {gizmo_gpu_free_device_unfenced(d_seen_gen);      d_seen_gen = nullptr;}
-        cap_gas = cap_queries = cap_unique_send = n_unique_send = cap_seen_gen = 0;
+        if(d_host_kick_ids) {gizmo_gpu_free_device_unfenced(d_host_kick_ids); d_host_kick_ids = nullptr;}
+        cap_gas = cap_queries = cap_unique_send = n_unique_send = cap_seen_gen = cap_host_kick_ids = 0;
         seen_gen = 0;
         active = false;
         t_cert = -1;
@@ -5815,13 +5820,13 @@ void gpu_s2_cert_advance_time(integertime ti_now)
     s2_advance_bins_to_time(exec, ti_now);
 }
 
-void gpu_s2_cert_note_kicked_device(const int *ids_dev, int count)
+int gpu_s2_cert_note_kicked_device(const int *ids_dev, int count)
 {
     auto &c = g_s2_cert;
-    if(!c.active || !ids_dev || count <= 0 || !c.d_pos0 || !c.d_h0 || !c.d_bins || !c.d_flags) {return;}
+    if(!c.active || !ids_dev || count <= 0 || !c.d_pos0 || !c.d_h0 || !c.d_bins || !c.d_flags) {return c.active ? 1 : 0;}
     const Kokkos::DefaultExecutionSpace exec;
     s2_advance_bins_to_time(exec, All.Ti_Current);
-    if(!c.active) {return;}
+    if(!c.active) {return 0;}
 
     using namespace particle_arena;
     DevicePhase phase{};
@@ -5873,27 +5878,60 @@ void gpu_s2_cert_note_kicked_device(const int *ids_dev, int count)
             });
         device_end(phase);
         phase_open = false;
+        return c.active ? 1 : 0;
     } catch(...) {
         try { exec.fence("s2_note_kicked_err"); } catch(...) {}
         if(phase_open) {device_end(phase);}
         c.active = false;
+        return 0;
     }
 }
 
-void gpu_s2_cert_note_kicked_host(const int *ids_host, int count)
+static int s2_note_kicked_host_impl(const int *ids_host, int count)
 {
     auto &c = g_s2_cert;
-    if(!c.active || !ids_host || count <= 0) {return;}
-    /* Host-only fallback kick path is rare; fail-closed invalidate to avoid host/device sync. */
-    c.active = false;
+    if(!c.active || !ids_host || count <= 0) {return c.active ? 1 : 0;}
+    static constexpr int kMaxHostKickMerge = 16384;
+    if(count > kMaxHostKickMerge) {
+        c.active = false;
+        return 0;
+    }
+    if(c.cap_host_kick_ids < count) {
+        int new_cap = (c.cap_host_kick_ids > 0) ? c.cap_host_kick_ids : 256;
+        while(new_cap < count) {new_cap *= 2;}
+        if(new_cap > kMaxHostKickMerge) {new_cap = kMaxHostKickMerge;}
+        const size_t bytes = (size_t)new_cap * sizeof(int);
+        if(!gizmo_device_has_room(bytes, 0.5)) {
+            c.active = false;
+            return 0;
+        }
+        int *nb = static_cast<int *>(gizmo_gpu_alloc_device(bytes, "s2_host_kick_ids"));
+        if(!nb) {
+            c.active = false;
+            return 0;
+        }
+        if(c.d_host_kick_ids) {
+            try { Kokkos::DefaultExecutionSpace{}.fence("s2_grow_host_ids"); } catch(...) {}
+            gizmo_gpu_free_device_unfenced(c.d_host_kick_ids);
+        }
+        c.d_host_kick_ids = nb;
+        c.cap_host_kick_ids = new_cap;
+    }
+    if(!gizmo_gpu_copy_to_device_staged(c.d_host_kick_ids, ids_host, (size_t)count * sizeof(int))) {
+        c.active = false;
+        return 0;
+    }
+    return gpu_s2_cert_note_kicked_device(c.d_host_kick_ids, count);
 }
 
-void gpu_s2_cert_note_gas_vel_mutated_host(const int *ids_host, int count)
+int gpu_s2_cert_note_kicked_host(const int *ids_host, int count)
 {
-    auto &c = g_s2_cert;
-    if(!c.active || !ids_host || count <= 0) {return;}
-    /* Fail-closed invalidate on host-only j-side kicks without reading device-resident P[] from host. */
-    c.active = false;
+    return s2_note_kicked_host_impl(ids_host, count);
+}
+
+int gpu_s2_cert_note_gas_vel_mutated_host(const int *ids_host, int count)
+{
+    return s2_note_kicked_host_impl(ids_host, count);
 }
 
 int gpu_s2_check_active_and_certify_send(const int *device_gas_ids, int n_act,
@@ -6090,9 +6128,9 @@ int  gpu_s2_check_active_and_certify_send(const int *, int, integertime, int *v,
 }
 void gpu_s2_propagate_outside_extent_after_fence(void) {}
 void gpu_s2_cert_advance_time(integertime) {}
-void gpu_s2_cert_note_kicked_device(const int *, int) {}
-void gpu_s2_cert_note_kicked_host(const int *, int) {}
-void gpu_s2_cert_note_gas_vel_mutated_host(const int *, int) {}
+int  gpu_s2_cert_note_kicked_device(const int *, int) { return 0; }
+int  gpu_s2_cert_note_kicked_host(const int *, int) { return 0; }
+int  gpu_s2_cert_note_gas_vel_mutated_host(const int *, int) { return 0; }
 void gpu_s2_cert_invalidate(void) {}
 void gpu_s2_cert_release_all(void) {}
 

@@ -490,9 +490,11 @@ static double chimes_heating_rate_conversion(double density_cgs)
     return density_cgs * (HYDROGEN_MASSFRAC / PROTONMASS_CGS);
 }
 #endif
-static COOLING_SOLVE_INLINE_FUNCTION int do_the_cooling_for_particle_inline(int i, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon = CoolingAbandonQueue());
+template <bool SplitMolec = false>
+static COOLING_SOLVE_INLINE_FUNCTION int do_the_cooling_for_particle_inline(int i, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon = CoolingAbandonQueue(), struct CoolingFinalState *split_final_state_out = nullptr);
 COOLING_SOLVE_FUNCTION int do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon = CoolingAbandonQueue());
-static COOLING_SOLVE_INLINE_FUNCTION int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon);
+template <bool SplitMolec = false>
+static COOLING_SOLVE_INLINE_FUNCTION int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon, struct CoolingFinalState *split_final_state_out = nullptr);
 static COOLING_DOCOOLING_FUNCTION double DoCooling_inline(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr, int eval_budget = INT_MAX, int *evals_out = nullptr);
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
@@ -834,6 +836,25 @@ static bool cooling_prepare_cr_buckets(const Kokkos::DefaultExecutionSpace &ex, 
 }
 #endif
 
+#if defined(COOL_MOLECFRAC_NONEQM) && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+static struct CoolingFinalState *g_cool_final_states = nullptr;
+static int g_cool_final_states_cap = 0;
+
+static struct CoolingFinalState *cooling_reserve_final_states(int needed)
+{
+    if(needed <= 0) {return g_cool_final_states;}
+    if(needed <= g_cool_final_states_cap && g_cool_final_states) {return g_cool_final_states;}
+    const int cap = cooling_idx_capacity(needed);
+    auto *buf = static_cast<struct CoolingFinalState *>(
+        gizmo_gpu_alloc_device((size_t)cap * sizeof(struct CoolingFinalState), "cool_final_states"));
+    if(!buf) {return nullptr;}
+    if(g_cool_final_states) {gizmo_gpu_free_device_unfenced(g_cool_final_states);}
+    g_cool_final_states = buf;
+    g_cool_final_states_cap = cap;
+    return g_cool_final_states;
+}
+#endif
+
 static void cooling_trim_oversized_idx_buffers(void)
 {
     if(g_cool_map_cap > COOL_IDX_RETAIN_CAP) {
@@ -844,6 +865,12 @@ static void cooling_trim_oversized_idx_buffers(void)
         gizmo_gpu_free_device_unfenced(g_cool_bkt_map);
         g_cool_bkt_map = nullptr; g_cool_bkt_cap = 0;
     }
+#if defined(COOL_MOLECFRAC_NONEQM) && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    if(g_cool_final_states_cap > COOL_IDX_RETAIN_CAP) {
+        gizmo_gpu_free_device_unfenced(g_cool_final_states);
+        g_cool_final_states = nullptr; g_cool_final_states_cap = 0;
+    }
+#endif
 }
 
 KOKKOS_INLINE_FUNCTION
@@ -1557,6 +1584,54 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
                                     CoolingCRAbandonQueue cr_abandon = CoolingCRAbandonQueue())
 {
     (void)kdt; (void)cr_maps; (void)cr_counts; (void)cr_abandon;
+#if defined(COOL_MOLECFRAC_NONEQM) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    constexpr bool kSplitMolec = true;
+#else
+    constexpr bool kSplitMolec = false;
+#endif
+#if defined(COOL_MOLECFRAC_NONEQM) && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    struct CoolingFinalState *final_states = cooling_reserve_final_states(count);
+#else
+    struct CoolingFinalState *final_states = nullptr;
+#endif
+#if defined(COOL_MOLECFRAC_NONEQM) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    try {
+        Kokkos::parallel_for("pre_cooling_molec", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, count), KOKKOS_LAMBDA(int j) {
+            if((packed_count && j >= *packed_count) || gizmo_gpu_device_has_error()) {return;}
+            const int i = kmap ? kmap[j] : j;
+#ifdef HYDRO_MULTIFLUID_DM
+            if(kp[i].FluidType == FLUID_DM) {return;}
+#endif
+            double dtime = get_particle_timestep_in_physical(i, kp);
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+            dtime *= All.Transport_Subcycle_dt_fraction;
+#endif
+            if((dtime > 0) && (kc[i].Mass > 0) && (kp[i].Type == 0)) {
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) && !(GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
+                if(kc[i].DelayTimeHII < 0) {
+                    kc[i].DelayTimeHII = 0;
+#ifndef CHIMES
+                    kc[i].InternalEnergy *= MEAN_MOLECULAR_WEIGHT_IONIZED / MEAN_MOLECULAR_WEIGHT_ATOMIC;
+                    kc[i].MeanMolecularWeight = MEAN_MOLECULAR_WEIGHT_ATOMIC;
+                    kc[i].Ne = DMIN(kc[i].Ne, 0.01);
+                    kc[i].InternalEnergyPred = kc[i].InternalEnergy;
+                    kc[i].HI = DMAX(0, DMIN(1, 1. - kc[i].Ne / 1.2));
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+                    kc[i].u_anchor = kc[i].InternalEnergy;
+#endif
+#endif
+                }
+#endif
+                update_explicit_molecular_fraction_impl(i, 0.5 * dtime * UNIT_TIME_IN_CGS, kp, kc, nullptr);
+            }
+        });
+    } catch(const std::exception &e) {
+        if(failed_tag_out) {*failed_tag_out = "pre_cooling_molec";}
+        snprintf(err_buf, err_cap, "cooling: kernel 'pre_cooling_molec' launch failed: %s", e.what());
+        return 0;
+    }
+    if(!peek_gpu_launch_error("pre_cooling_molec", err_buf, err_cap, failed_tag_out)) { return 0; }
+#endif
 #if defined(KOKKOS_ENABLE_HIP)
     using CoolingMainPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>;
 #else
@@ -1566,7 +1641,8 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
         Kokkos::parallel_for("cooling_loop", CoolingMainPolicy(ex, 0, count), KOKKOS_LAMBDA(int j) {
             if((packed_count && j >= *packed_count) || gizmo_gpu_device_has_error()) {return;}
             /* a queued cell is finished on the host, after its own tail below would have run: unmark it here */
-            const int queued = do_the_cooling_for_particle_inline(kmap ? kmap[j] : j, kp, kc, abandon);
+            const int queued = do_the_cooling_for_particle_inline<kSplitMolec>(
+                kmap ? kmap[j] : j, kp, kc, abandon, final_states ? &final_states[j] : nullptr);
             if(eligible) {eligible[j] = !queued;}
         });
     } catch(const std::exception &e) {
@@ -1575,6 +1651,41 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
         return 0;
     }
     if(!peek_gpu_launch_error("cooling_loop", err_buf, err_cap, failed_tag_out)) { return 0; }
+#if defined(COOL_MOLECFRAC_NONEQM) && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    try {
+        Kokkos::parallel_for("post_cooling_molec", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
+            if((packed_count && jslot >= *packed_count) || (eligible && !eligible[jslot]) || gizmo_gpu_device_has_error()) {return;}
+            const int i = kmap ? kmap[jslot] : jslot;
+#ifdef HYDRO_MULTIFLUID_DM
+            if(kp[i].FluidType == FLUID_DM) {return;}
+#endif
+            double dtime = get_particle_timestep_in_physical(i, kp);
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+            dtime *= All.Transport_Subcycle_dt_fraction;
+#endif
+            if((dtime > 0) && (kc[i].Mass > 0) && (kp[i].Type == 0)) {
+                update_explicit_molecular_fraction_impl(i, 0.5 * dtime * UNIT_TIME_IN_CGS, kp, kc,
+                                                        final_states ? &final_states[jslot] : nullptr);
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING)
+                if(kc[i].DelayTimeHII > 0) {
+                    kc[i].DelayTimeHII -= dtime;
+#if ((GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION))
+                    if(kc[i].DelayTimeHII <= 0) {kc[i].DelayTimeHII = -DMAX(fabs(kc[i].DelayTimeHII), fabs(dtime));}
+#endif
+                }
+#if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
+                if(kc[i].DelayTimeHII < 0) {kc[i].DelayTimeHII = 0;}
+#endif
+#endif
+            }
+        });
+    } catch(const std::exception &e) {
+        if(failed_tag_out) {*failed_tag_out = "post_cooling_molec";}
+        snprintf(err_buf, err_cap, "cooling: kernel 'post_cooling_molec' launch failed: %s", e.what());
+        return 0;
+    }
+    if(!peek_gpu_launch_error("post_cooling_molec", err_buf, err_cap, failed_tag_out)) { return 0; }
+#endif
 #if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
 #if defined(KOKKOS_ENABLE_HIP)
     constexpr bool use_cr_buckets = false;
@@ -2224,6 +2335,9 @@ static void cooling_gpu_buffers_release(void)
 #endif
     if(g_cool_map_buf)   {gizmo_gpu_free_device_unfenced(g_cool_map_buf); g_cool_map_buf = NULL; g_cool_map_cap = 0;}
     if(g_cool_bkt_map)   {gizmo_gpu_free_device_unfenced(g_cool_bkt_map); g_cool_bkt_map = nullptr; g_cool_bkt_cap = 0;}
+#if defined(COOL_MOLECFRAC_NONEQM) && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    if(g_cool_final_states) {gizmo_gpu_free_device_unfenced(g_cool_final_states); g_cool_final_states = nullptr; g_cool_final_states_cap = 0;}
+#endif
     if(g_cool_bkt_hist)  {gizmo_gpu_free_device_unfenced(g_cool_bkt_hist); g_cool_bkt_hist = nullptr;}
     if(g_cool_idx_pin)   {gizmo_gpu_free_pinned_host(g_cool_idx_pin); g_cool_idx_pin = NULL; g_cool_idx_pin_cap = 0;}
     std::vector<int>().swap(g_cool_host_indices);
@@ -3402,6 +3516,48 @@ void cooling_parent_routine(void)
                     return 0;
                 }
                 if(!peek_gpu_launch_error("cool_compact_unpack", err_buf, err_cap, failed_tag_out)) {return 0;}
+#if defined(COOL_MOLECFRAC_NONEQM) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+                constexpr bool kCompactSplitMolec = true;
+                struct CoolingFinalState *compact_final_states = cooling_reserve_final_states(count);
+                try {
+                    Kokkos::parallel_for("pre_cooling_molec", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, count), KOKKOS_LAMBDA(int j) {
+                        if(gizmo_gpu_device_has_error()) {return;}
+#ifdef HYDRO_MULTIFLUID_DM
+                        if(kp[j].FluidType == FLUID_DM) {return;}
+#endif
+                        double dtime = get_particle_timestep_in_physical(j, kp);
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+                        dtime *= All.Transport_Subcycle_dt_fraction;
+#endif
+                        if((dtime > 0) && (kc[j].Mass > 0) && (kp[j].Type == 0)) {
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) && !(GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
+                            if(kc[j].DelayTimeHII < 0) {
+                                kc[j].DelayTimeHII = 0;
+#ifndef CHIMES
+                                kc[j].InternalEnergy *= MEAN_MOLECULAR_WEIGHT_IONIZED / MEAN_MOLECULAR_WEIGHT_ATOMIC;
+                                kc[j].MeanMolecularWeight = MEAN_MOLECULAR_WEIGHT_ATOMIC;
+                                kc[j].Ne = DMIN(kc[j].Ne, 0.01);
+                                kc[j].InternalEnergyPred = kc[j].InternalEnergy;
+                                kc[j].HI = DMAX(0, DMIN(1, 1. - kc[j].Ne / 1.2));
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+                                kc[j].u_anchor = kc[j].InternalEnergy;
+#endif
+#endif
+                            }
+#endif
+                            update_explicit_molecular_fraction_impl(j, 0.5 * dtime * UNIT_TIME_IN_CGS, kp, kc, nullptr);
+                        }
+                    });
+                } catch(const std::exception &e) {
+                    if(failed_tag_out) {*failed_tag_out = "pre_cooling_molec";}
+                    snprintf(err_buf, err_cap, "cooling: kernel 'pre_cooling_molec' launch failed: %s", e.what());
+                    return 0;
+                }
+                if(!peek_gpu_launch_error("pre_cooling_molec", err_buf, err_cap, failed_tag_out)) {return 0;}
+#else
+                constexpr bool kCompactSplitMolec = false;
+                struct CoolingFinalState *compact_final_states = nullptr;
+#endif
 #if defined(KOKKOS_ENABLE_HIP)
                 using CoolingCompactMainPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>;
 #else
@@ -3410,7 +3566,9 @@ void cooling_parent_routine(void)
                 try {
                     Kokkos::parallel_for("cooling_loop", CoolingCompactMainPolicy(exec, 0, count), KOKKOS_LAMBDA(int j) {
                         if(gizmo_gpu_device_has_error()) { return; }
-                        do_the_cooling_for_particle_inline(j, kp, kc);
+                        do_the_cooling_for_particle_inline<kCompactSplitMolec>(
+                            j, kp, kc, CoolingAbandonQueue(),
+                            compact_final_states ? &compact_final_states[j] : nullptr);
                     });
                 } catch(const std::exception &e) {
                     if(failed_tag_out) {*failed_tag_out = "cooling_loop";}
@@ -3418,6 +3576,40 @@ void cooling_parent_routine(void)
                     return 0;
                 }
                 if(!peek_gpu_launch_error("cooling_loop", err_buf, err_cap, failed_tag_out)) {return 0;}
+#if defined(COOL_MOLECFRAC_NONEQM) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+                try {
+                    Kokkos::parallel_for("post_cooling_molec", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, count), KOKKOS_LAMBDA(int j) {
+                        if(gizmo_gpu_device_has_error()) {return;}
+#ifdef HYDRO_MULTIFLUID_DM
+                        if(kp[j].FluidType == FLUID_DM) {return;}
+#endif
+                        double dtime = get_particle_timestep_in_physical(j, kp);
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+                        dtime *= All.Transport_Subcycle_dt_fraction;
+#endif
+                        if((dtime > 0) && (kc[j].Mass > 0) && (kp[j].Type == 0)) {
+                            update_explicit_molecular_fraction_impl(j, 0.5 * dtime * UNIT_TIME_IN_CGS, kp, kc,
+                                                                    compact_final_states ? &compact_final_states[j] : nullptr);
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING)
+                            if(kc[j].DelayTimeHII > 0) {
+                                kc[j].DelayTimeHII -= dtime;
+#if ((GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION))
+                                if(kc[j].DelayTimeHII <= 0) {kc[j].DelayTimeHII = -DMAX(fabs(kc[j].DelayTimeHII), fabs(dtime));}
+#endif
+                            }
+#if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
+                            if(kc[j].DelayTimeHII < 0) {kc[j].DelayTimeHII = 0;}
+#endif
+#endif
+                        }
+                    });
+                } catch(const std::exception &e) {
+                    if(failed_tag_out) {*failed_tag_out = "post_cooling_molec";}
+                    snprintf(err_buf, err_cap, "cooling: kernel 'post_cooling_molec' launch failed: %s", e.what());
+                    return 0;
+                }
+                if(!peek_gpu_launch_error("post_cooling_molec", err_buf, err_cap, failed_tag_out)) {return 0;}
+#endif
                 /* Fuse post_cooling_tail (set_eos_pressure_impl; ISMDUSTCHEM & ELASTIC are disabled
                  * by COOLING_COMPACT_STAGING_SUPPORTED) directly with compact output packing so
                  * each cell's kc[j] stays register/L1-hot with one fewer kernel launch. */
@@ -3863,8 +4055,9 @@ void cooling_parent_routine(void)
 
 /* Inline core called directly from GPU cooling_loop kernels (avoids ABI caller-save stack frame);
  * do_the_cooling_for_particle below remains the external ABI entry point. */
+template <bool SplitMolec>
 static COOLING_SOLVE_INLINE_FUNCTION
-int do_the_cooling_for_particle_inline(int i, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon)
+int do_the_cooling_for_particle_inline(int i, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon, struct CoolingFinalState *split_final_state_out)
 {
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     cell[i].CRShockCoolingPayment = 0.;
@@ -3904,6 +4097,7 @@ int do_the_cooling_for_particle_inline(int i, struct particle_data *pp, struct g
 #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
         double uion=HIIRegion_Temp/(MEAN_MOLECULAR_WEIGHT_IONIZED*(GAMMA_DEFAULT-1.)*U_TO_TEMP_UNITS); if(cell[i].DelayTimeHII>0) {if(uold<uion) {uold=uion;}} /* u_old should be >= ionized temp if used here [unless using newer model] */
 #else
+        if constexpr (!SplitMolec) {
         if(cell[i].DelayTimeHII < 0) { // this cell re-combined at the end of the previous timestep and has not been re-ionized yet, so we need to recombine it correctly given our sub-grid model (at fixed T not fixed U)
             cell[i].DelayTimeHII = 0;
 #ifndef CHIMES /* the energy rescaling below holds the temperature through a change of composition that CHIMES carries in its own abundances */
@@ -3915,6 +4109,7 @@ int do_the_cooling_for_particle_inline(int i, struct particle_data *pp, struct g
 #endif
 #endif
             }
+        }
 #endif
 #endif
 
@@ -3923,7 +4118,9 @@ int do_the_cooling_for_particle_inline(int i, struct particle_data *pp, struct g
 #endif
 
 #ifdef COOL_MOLECFRAC_NONEQM
-        update_explicit_molecular_fraction(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
+        if constexpr (!SplitMolec) {
+            update_explicit_molecular_fraction(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
+        }
 #endif
 
 #ifndef COOLING_OPERATOR_SPLIT
@@ -4003,7 +4200,7 @@ int do_the_cooling_for_particle_inline(int i, struct particle_data *pp, struct g
         shock_debit.heating_rate_before_debit *= heating_rate_conversion;
         if(cell[i].CoolingIsOperatorSplitThisTimestep==0) {cell[i].DtInternalEnergy = DtInternalEnergyEffCGS;} // if unsplit, send this converted variable to cooling below
 #endif
-        return cooling_particle_solve(entry, pp, cell, abandon);
+        return cooling_particle_solve<SplitMolec>(entry, pp, cell, abandon, split_final_state_out);
     } // closes if((dt>0)&&(cell[i].Mass>0)&&(pp[i].Type==0)) check
     return 0;
 }
@@ -4012,14 +4209,15 @@ int do_the_cooling_for_particle_inline(int i, struct particle_data *pp, struct g
 COOLING_SOLVE_FUNCTION
 int do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon)
 {
-    return do_the_cooling_for_particle_inline(i, pp, cell, abandon);
+    return do_the_cooling_for_particle_inline<false>(i, pp, cell, abandon);
 }
 
 
 /* The cooling solve of one cell and every update after it, from the record do_the_cooling_for_particle prepared. Returns 1
    if the solve stopped at the queue's budget and was queued (nothing has been committed to the cell), 0 once it is done. */
+template <bool SplitMolec>
 static COOLING_SOLVE_INLINE_FUNCTION
-int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon)
+int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon, struct CoolingFinalState *split_final_state_out)
 {
     const int i = entry.i;
     const double dtime = entry.dtime, uold = entry.uold;
@@ -4261,29 +4459,49 @@ int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *p
 #endif
 
 #if !defined(GALSF_ISMDUSTCHEM_MODEL)
+        if constexpr (SplitMolec) {
 #ifdef COOL_MOLECFRAC_NONEQM
-        {
-            const struct CoolingFinalState *fs_opt =
-                (docooling_state.valid
-                 && cell[i].InternalEnergy == u_after_docooling
-                 && docooling_state.temperature > 0.0
-                 && isfinite(docooling_state.temperature))
-                ? &docooling_state : nullptr;
-            update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, fs_opt); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
-        }
+            if(split_final_state_out) {
+                if(docooling_state.valid
+                   && cell[i].InternalEnergy == u_after_docooling
+                   && docooling_state.temperature > 0.0
+                   && isfinite(docooling_state.temperature)) {
+                    *split_final_state_out = docooling_state;
+                } else {
+                    split_final_state_out->valid = 0;
+                }
+            }
+#else
+            (void)split_final_state_out;
+#endif
+        } else {
+            (void)split_final_state_out;
+#ifdef COOL_MOLECFRAC_NONEQM
+            {
+                const struct CoolingFinalState *fs_opt =
+                    (docooling_state.valid
+                     && cell[i].InternalEnergy == u_after_docooling
+                     && docooling_state.temperature > 0.0
+                     && isfinite(docooling_state.temperature))
+                    ? &docooling_state : nullptr;
+                update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, fs_opt); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
+            }
 #endif
 
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING) /* count off time which has passed since ionization 'clock' */
-        if(cell[i].DelayTimeHII > 0) {
-            cell[i].DelayTimeHII -= dtime;
+            if(cell[i].DelayTimeHII > 0) {
+                cell[i].DelayTimeHII -= dtime;
 #if ((GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION))
-            if(cell[i].DelayTimeHII <= 0) {cell[i].DelayTimeHII = -DMAX(fabs(cell[i].DelayTimeHII),fabs(dtime));} // in new versions, allow this to run over to a negative number as a flag to reset the value at the beginning of the -next- timestep
+                if(cell[i].DelayTimeHII <= 0) {cell[i].DelayTimeHII = -DMAX(fabs(cell[i].DelayTimeHII),fabs(dtime));} // in new versions, allow this to run over to a negative number as a flag to reset the value at the beginning of the -next- timestep
 #endif
-        }
+            }
 #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
-        if(cell[i].DelayTimeHII < 0) {cell[i].DelayTimeHII = 0;} // older versions simply dont allow negative values here
+            if(cell[i].DelayTimeHII < 0) {cell[i].DelayTimeHII = 0;} // older versions simply dont allow negative values here
 #endif
 #endif // GALSF_FB_FIRE_RT_HIIHEATING
+        }
+#else
+        (void)split_final_state_out;
 #endif // !defined(GALSF_ISMDUSTCHEM_MODEL)
         (void)u_after_docooling;
         (void)docooling_state;

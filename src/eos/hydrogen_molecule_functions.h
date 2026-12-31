@@ -10,7 +10,7 @@
 
 #ifdef EOS_SUBSTELLAR_ISM
 
-template <bool NeedZ0>
+template <bool NeedZ0, bool NeedE = true, bool NeedCv = true>
 KOKKOS_INLINE_FUNCTION
 void hydrogen_molecule_zrot_mixture_impl(double temp, double result[3]) {
     if (!(temp > 0.0) || !isfinite(temp)) {
@@ -81,11 +81,11 @@ void hydrogen_molecule_zrot_mixture_impl(double temp, double result[3]) {
             const double t2 = 2.0 * t;
             double eb0 = 0.0, eb1 = 0.0, cb0 = 0.0, cb1 = 0.0;
             for (int k = 14; k >= 1; --k) {
-                const double eb2 = eb1; eb1 = eb0; eb0 = t2 * eb1 - eb2 + cheb_e[p][k];
-                const double cb2 = cb1; cb1 = cb0; cb0 = t2 * cb1 - cb2 + cheb_cv[p][k];
+                if constexpr (NeedE)  { const double eb2 = eb1; eb1 = eb0; eb0 = t2 * eb1 - eb2 + cheb_e[p][k]; }
+                if constexpr (NeedCv) { const double cb2 = cb1; cb1 = cb0; cb0 = t2 * cb1 - cb2 + cheb_cv[p][k]; }
             }
-            const double e_dim  = t * eb0 - eb1 + cheb_e[p][0];
-            const double cv_dim = t * cb0 - cb1 + cheb_cv[p][0];
+            const double e_dim  = NeedE  ? (t * eb0 - eb1 + cheb_e[p][0]) : 0.0;
+            const double cv_dim = NeedCv ? (t * cb0 - cb1 + cheb_cv[p][0]) : 0.0;
             result[0] = 0.0;
             result[1] = BOLTZMANN_CGS * temp * e_dim;
             result[2] = BOLTZMANN_CGS * cv_dim;
@@ -188,7 +188,7 @@ double hydrogen_molecule_energy(double temp) {
         return 3.5 * BOLTZMANN_CGS * temp; // all DOF excited
     }
     double zrot[3], zvib[3];
-    hydrogen_molecule_zrot_mixture_impl<false>(temp, zrot);
+    hydrogen_molecule_zrot_mixture_impl<false, true, false>(temp, zrot);
     hydrogen_molecule_zvib(temp, zvib);
     double etot = 1.5 * BOLTZMANN_CGS * temp; // translation
     etot += zrot[1];                          // rotation
@@ -201,7 +201,7 @@ double hydrogen_molecule_gamma(double temp) {
     if (temp < 12.5) { return 5. / 3; }
     else if (temp > 1e5) { return 9. / 7; }
     double zrot[3], zvib[3];
-    hydrogen_molecule_zrot_mixture_impl<false>(temp, zrot);
+    hydrogen_molecule_zrot_mixture_impl<false, false, true>(temp, zrot);
     hydrogen_molecule_zvib(temp, zvib);
     double cv = 1.5 + zrot[2] / BOLTZMANN_CGS + zvib[2] / BOLTZMANN_CGS;
     return (cv + 1) / cv;
