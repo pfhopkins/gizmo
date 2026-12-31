@@ -2399,8 +2399,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     {
         constexpr int kZeroChurnMaxConsecPre = 6;
         /* GPU-parallel walk-link compaction + per-octant bucket-head remap (Stage 157 Pillar B)
-         * runs in O(1) GPU launches regardless of merge/split op count. */
-        constexpr int kZeroChurnMaxMergeSplitOps = 65536;
+         * runs in O(1) GPU launches regardless of merge/split op count; keep 0 cap on host-only
+         * backends so serial repair_walk_links=1 never runs on high-merge steps. */
+        const int kZeroChurnMaxMergeSplitOps = gpu_domain_device_storage_active() ? 65536 : 0;
         int zc_maint_loc = (UseAllTimeBins == 0 && !preserve_work_history
                             && force_tree_global_topology_valid()
                             && pre_ms_rearrange_epoch == 0ULL

@@ -8291,12 +8291,21 @@ static void transport_substep_kick_inplace_gpu_release(void)
 #endif
 }
 
+#if defined(TSUB_CR_BIN_KICK_GPU) && defined(SINK_CR_INJECTION_AT_TERMINATION)
+static int *g_tsub_sink_cr_rem_pin = nullptr;
+static int *g_tsub_sink_cr_rem_dev = nullptr;
+static int  g_tsub_sink_cr_rem_armed = 0;
+#endif
+
 void transport_substep_kick_inplace_gpu_invalidate(void)
 {
     transport_substep_async_drain("tsub_inplace_invalidate");
     g_tsub_inplace_kick_valid = 0;
     g_tsub_inplace_active_n = 0;
     g_tsub_inplace_borrow_dev_csr = 0;
+#if defined(TSUB_CR_BIN_KICK_GPU) && defined(SINK_CR_INJECTION_AT_TERMINATION)
+    g_tsub_sink_cr_rem_armed = 0;
+#endif
     if(g_tsub_inplace_active_device && g_tsub_inplace_active_cap > TSUB_INPLACE_ACTIVE_RETAIN_CAP) {
         gizmo_gpu_free_device(g_tsub_inplace_active_device);
         g_tsub_inplace_active_device = nullptr;
@@ -8361,6 +8370,7 @@ struct TransportSubstepCrKickSinkEpilogue {
     double sub_frac;
     struct transport_level_rows levels_now;
     int use_levels_d;
+    int *rem_flag_d;
 
     KOKKOS_INLINE_FUNCTION
     void operator()(int q_idx) const
@@ -8371,7 +8381,10 @@ struct TransportSubstepCrKickSinkEpilogue {
         if(!(C_d[i].Sink_CR_Energy_Available_For_Injection > 0)) {return;}
         const int span = use_levels_d ? transport_level_span_of_row(levels_now, aa) : 1;
         const double sub_dt = get_particle_timestep_in_physical(i, P_d) * sub_frac;
-        if(!(sub_dt > 0)) {return;}
+        if(!(sub_dt > 0)) {
+            if(rem_flag_d) {*rem_flag_d = 1;}
+            return;
+        }
         for(int s_cov = 0; s_cov < span; s_cov++) {
             CosmicRay_Update_DriftKick(i, sub_dt, 0, P_d, C_d);
             for(int kb = 0; kb < N_CR_PARTICLE_BINS; kb++) {
@@ -8379,6 +8392,7 @@ struct TransportSubstepCrKickSinkEpilogue {
                 C_d[i].CosmicRayFluxPred[kb] = C_d[i].CosmicRayFlux[kb];
             }
         }
+        if(rem_flag_d && C_d[i].Sink_CR_Energy_Available_For_Injection > 0) {*rem_flag_d = 1;}
     }
 };
 #endif
@@ -8538,6 +8552,9 @@ int transport_substep_kick_inplace_gpu_prepare(const int *active, int n_act, int
     g_tsub_inplace_kick_valid = 0;
     g_tsub_inplace_active_n = 0;
     g_tsub_inplace_borrow_dev_csr = 0;
+#if defined(TSUB_CR_BIN_KICK_GPU) && defined(SINK_CR_INJECTION_AT_TERMINATION)
+    g_tsub_sink_cr_rem_armed = 0;
+#endif
 #ifdef TSUB_CR_INPLACE_ASYNC_OVERLAP
     g_tsub_inplace_part_valid = 0;
     g_tsub_inplace_has_sink_cr = 1;
@@ -8655,9 +8672,51 @@ int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct trans
                 && (!g_tsub_inplace_part_valid || g_tsub_inplace_has_sink_cr != 0)
 #endif
                 ;
+            /* Exact post-fullstep reservoir proof (zero blind clears): on a full-step final
+             * non-split launch covering all active gas cells, arm rem_flag_d so the epilogue
+             * proves whether any cell still holds Sink_CR_Energy_Available_For_Injection > 0
+             * (wind cells keep reservoir energy until vmag drops below termination threshold). */
+            const bool arm_fullstep_clear = (Flag_FullStep && async_next_class < 0
+                                             && orig_rows_d == nullptr && count == g_tsub_inplace_active_n);
             if(run_sink_epilogue) {
-                const TransportSubstepCrKickSinkEpilogue sink_epilogue{P_d, C_d, active_d, orig_rows_d, sub_frac, levels_now, use_levels_d};
+                int *rem_flag_d = nullptr;
+                if(arm_fullstep_clear) {
+                    constexpr bool pin_rem_ok =
+                        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+                    if(!g_tsub_sink_cr_rem_pin) {
+                        g_tsub_sink_cr_rem_pin = (int *)gizmo_gpu_alloc_pinned_host(sizeof(int), "tsub_sink_cr_rem_pin");
+                    }
+                    if constexpr (!pin_rem_ok) {
+                        if(!g_tsub_sink_cr_rem_dev) {
+                            g_tsub_sink_cr_rem_dev = (int *)gizmo_gpu_alloc_device(sizeof(int), "tsub_sink_cr_rem_dev");
+                        }
+                    }
+                    if(g_tsub_sink_cr_rem_pin && (pin_rem_ok || g_tsub_sink_cr_rem_dev)) {
+                        *g_tsub_sink_cr_rem_pin = 0;
+                        if constexpr (pin_rem_ok) {
+                            rem_flag_d = g_tsub_sink_cr_rem_pin;
+                        } else {
+                            using DevI = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                            Kokkos::deep_copy(exec, DevI(g_tsub_sink_cr_rem_dev, 1), 0);
+                            rem_flag_d = g_tsub_sink_cr_rem_dev;
+                        }
+                        g_tsub_sink_cr_rem_armed = 1;
+                    }
+                }
+                const TransportSubstepCrKickSinkEpilogue sink_epilogue{P_d, C_d, active_d, orig_rows_d, sub_frac, levels_now, use_levels_d, rem_flag_d};
                 Kokkos::parallel_for(sink_lbl, CrKickSinkPolicy(exec, 0, count), sink_epilogue);
+                if(rem_flag_d) {
+                    constexpr bool pin_rem_ok =
+                        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+                    if constexpr (!pin_rem_ok) {
+                        using DevI = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                        using PinI = Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                        Kokkos::deep_copy(exec, PinI(g_tsub_sink_cr_rem_pin, 1), DevI(g_tsub_sink_cr_rem_dev, 1));
+                    }
+                }
+            } else if(arm_fullstep_clear && transport_substep_get_sink_cr_injection_pending() != 0) {
+                /* Part scan already proved 0 active cells had reservoir energy on this full step. */
+                g_tsub_sink_cr_rem_armed = 2;
             }
 #else
             (void)sink_lbl;
@@ -8823,6 +8882,19 @@ int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct trans
         return 1;
     }
     return 1;
+}
+
+void transport_substep_cr_sink_finish_fullstep_check(void)
+{
+#if defined(TSUB_CR_BIN_KICK_GPU) && defined(SINK_CR_INJECTION_AT_TERMINATION)
+    const int armed = g_tsub_sink_cr_rem_armed;
+    g_tsub_sink_cr_rem_armed = 0;
+    if(armed == 2) {
+        transport_substep_set_sink_cr_injection_pending(0);
+    } else if(armed == 1 && g_tsub_sink_cr_rem_pin) {
+        transport_substep_set_sink_cr_injection_pending((*g_tsub_sink_cr_rem_pin != 0) ? 1 : 0);
+    }
+#endif
 }
 #endif
 #if defined(TSUB_RT_GPU_PIPELINE_ELIGIBLE) && !defined(TRANSPORT_SUBSTEP_KICK_INPLACE_GPU)

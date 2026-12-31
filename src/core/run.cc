@@ -1558,6 +1558,7 @@ void calculate_non_standard_physics(void)
     const double finish_t0 = (ThisTask == 0) ? MPI_Wtime() : 0.0;
     cooling_subcycle_finish();
     cooling_poll_device();
+    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
     gizmo_exit_bad_stop_if_requested("run:after_cooling_subcycle_finish");
     if(ThisTask == 0) {
         cooling_finish_s += MPI_Wtime() - finish_t0;

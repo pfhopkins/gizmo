@@ -11788,7 +11788,7 @@ extern "C" void let_fold_deferred_patch_kicks(integertime ti_now)
     }
     g_let_patch_deferred_kicks.resize(keep);
     if(due.empty()) {return;}
-    if(!gizmo_gpu_is_host_backend() && gpu_let_patch_install_supported())
+    if(gpu_let_patch_install_supported())
     {
         if(gpu_let_patch_fold_kicks_soa(due.data(), (int)due.size()) != 0)
         {
@@ -11815,6 +11815,7 @@ extern "C" void let_fold_deferred_patch_kicks(integertime ti_now)
             const node_motion_in_arrays mnode = {Nodes, Extnodes, no};
             node_motion_fold_kick(mnode);
             Nodes[no].u.d.bitflags &= ~(1u << BITFLAG_NODEHASBEENKICKED);
+            grav_host_tree_sync_node(no);
         }
     }
 }

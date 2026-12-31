@@ -4292,7 +4292,7 @@ void transport_subcycle_kick(int transport_sub)
             transport_level_clear_strides();
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
             if(Flag_FullStep && gizmo_controlled_stop_local_reason() == NULL) {
-                transport_substep_set_sink_cr_injection_pending(0);
+                transport_substep_cr_sink_finish_fullstep_check();
             }
 #endif
         }

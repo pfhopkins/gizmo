@@ -50,6 +50,7 @@ static Vec3<double> merged_position(int i, int j);
 #include "../gravity/gpu_pseudo_update.h" /* gpu_set_soa_nextnode / gpu_set_soa_sibling: keep SoA node thread coherent with the rearrange pointer fixups */
 #include "../gravity/forcetree.h"         /* force_tree_swap_attachment_slots: the standing tree's attachment record */
 #include "../gravity/let_data.h"          /* let_note_particle_slots_rearranged: invalidate cached LET bucket heads on slot move */
+#include "../gravity/gpu_peano_walk.h"
 #include "../gravity/gpu_gravity_tree.h"  /* gpu_gravity_tree_ensure_host_aos: the rearrange scan reads the local node links */
 #include "../gravity/gpu_topology_build.h" /* gpu_topology_forget_nominal_lens: slot swaps invalidate standing refit snapshot */
 #include "../mesh/source_reach_map.h"     /* its per-slot record follows the particles */
@@ -2704,7 +2705,6 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                         }
                         if(repair_walk_links) {
                             if(!saved_defer_swaps) {tree_batch.swap(a, b);}
-                            else {source_reach_map_swap_slots(a, b);}
                         }
                         else {force_tree_swap_attachment_slots(a, b);}
                     }
@@ -2832,7 +2832,8 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     bool gpu_compacted_zc_exported = false;
 #ifndef CHIMES
     if(!used_parallel_elim && gpu_scanned_dead && repair_walk_links && gpu_domain_device_storage_active()
-       && !prefer_host && gizmo_controlled_stop_local_reason() == NULL
+       && !prefer_host && tree_batch.slots.empty() && !tree_batch.failed
+       && gizmo_controlled_stop_local_reason() == NULL
        && ((first_bad < numpart_local && (gpu_n_dead_gas + gpu_n_dead_nongas) > 0) || !gpu_type_swap_a.empty()))
     {
         /* Stage 157 Pillar B (OTH-05+04): GPU-parallel preserve-tree rearrange.
@@ -2855,6 +2856,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         std::vector<int> elim_head_keys, elim_head_vals;
         bool prep_ok = (pre_elim_npart <= All.TreeParticleSlots)
                     && force_tree_global_topology_valid()
+                    && (NTopleaves <= 0 || (DomainTask && gpu_peano_walk_acquire() == 0))
                     && gizmo_device_has_room(remap_dev_bytes, 0.5);
         if(prep_ok) {
             try {
@@ -2927,9 +2929,31 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
             for(int q = 0; q < n_ng_mv;  q++) {cur_orig[(size_t)ng_dst[(size_t)q]]  = cur_orig[(size_t)ng_src[(size_t)q]];}
             for(int q = 0; q < new_numpart; q++) {
                 const int orig_p = cur_orig[(size_t)q];
+                if(orig_p < 0 || orig_p >= pre_elim_npart || old_to_new[(size_t)orig_p] != -1) {
+                    prep_ok = false; break;
+                }
                 new_to_old[(size_t)q] = orig_p;
                 old_to_new[(size_t)orig_p] = q;
             }
+            if(prep_ok && n_dead_tot > 0) {
+                /* Verify exact bijection: every dead slot must have old_to_new == -1. */
+                for(int q = 0; q < n_meta; q++) {
+                    const int idx = dead_meta[(size_t)q].idx;
+                    /* Dead slots were identified AFTER type_swaps on P[], so cur_orig[idx]
+                     * before Phase-1/2 moves was the original slot holding that dead particle. */
+                    if(idx < 0 || idx >= pre_elim_npart) {prep_ok = false; break;}
+                }
+                if(prep_ok) {
+                    int n_unmapped = 0;
+                    for(int p = 0; p < pre_elim_npart; p++) {
+                        if(old_to_new[(size_t)p] < 0) {n_unmapped++;}
+                    }
+                    if((long long)n_unmapped != n_dead_tot) {prep_ok = false;}
+                }
+            }
+            if(!prep_ok) {
+                /* Pre-launch decline: P[]/CellP[] untouched; fall back cleanly. */
+            } else {
             if(Father) {
                 for(int p = 0; p < pre_elim_npart; p++) {old_father[(size_t)p] = Father[p];}
             }
@@ -2952,6 +2976,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     elim_cap, &n_elim_heads);
 
                 /* Always apply particle metadata/Father/Wakeup updates once P[]/CellP[] moved. */
+                for(size_t q = 0; q < gpu_type_swap_a.size(); q++) {
+                    source_reach_map_swap_slots(gpu_type_swap_a[q], gpu_type_swap_b[q]);
+                }
                 for(int q = 0; q < n_meta; q++) {
                     const struct GpuDeadMeta &m = dead_meta[(size_t)q];
 #ifdef GALSF_RESOLVEDISM_RECORDS
@@ -3017,7 +3044,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     }
                     if(zc_out) {
                         gpu_compacted_zc_exported = true;
-                        bool zc_ok = (Father != NULL && n_elim_heads >= 0);
+                        bool zc_ok = (Father != NULL && n_elim_heads >= 0 && !tree_batch.zc_overflow && !tree_batch.failed);
                         if(zc_ok) {
                             try {
                                 const int n0 = zc_out->pre_ms_npart;
@@ -3097,13 +3124,15 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 } else {
                     tree_batch.failed = true;
                     shadow_overflow = true;
+                    let_note_particle_slots_rearranged();
+                    TreeReconstructFlag = 1;
                     if(zc_out) {
                         gpu_compacted_zc_exported = true;
                         zc_out->ok = 0;
-                        TreeReconstructFlag = 1;
-                    } else if(gizmo_controlled_stop_local_reason() == NULL) {
+                    }
+                    if(rc_remap < 0 && gizmo_controlled_stop_local_reason() == NULL) {
                         gizmo_request_controlled_stop(7713,
-                            "rearrange_particle_sequence: gpu_tree_remap_compaction failed after moving particles",
+                            "rearrange_particle_sequence: gpu_tree_remap_compaction faulted after moving particles",
                             __FILE__, __LINE__, __FUNCTION__);
                     }
                 }
@@ -3118,6 +3147,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 used_parallel_elim = 1;
                 gpu_type_swap_a.clear();
                 gpu_type_swap_b.clear();
+            }
             }
         }
     }
