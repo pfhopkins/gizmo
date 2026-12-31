@@ -211,6 +211,7 @@ static struct LeafChainRecord *g_leaf_chain = NULL;
 static int   g_leaf_chain_count = 0;    /* records written by the last emit; counted on the device (TOPO_CTR_LEAF_CHAIN) */
 static int   g_last_build_leaf_chain_count = 0; /* persists across gpu_leaf_chain_materialize() for LET pack gating */
 static int   g_leaf_chain_cap = 0;
+static bool  g_leaf_chain_in_use = false; /* guards g_leaf_chain against mid-BFS HBM-retry trim while count == 0 */
 #endif
 
 #if TREE_LEAF_BUCKET_SIZE > 1
@@ -1465,6 +1466,10 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         g_leaf_chain_count = 0;
         g_last_build_leaf_chain_count = 0;
     }
+    struct LeafChainUseGuard {
+        LeafChainUseGuard()  { g_leaf_chain_in_use = true; }
+        ~LeafChainUseGuard() { g_leaf_chain_in_use = false; }
+    } leaf_chain_guard;
     struct LeafChainRecord *chain_out = g_leaf_chain;
     int *chain_n   = g_counters_dev + TOPO_CTR_LEAF_CHAIN;   /* device memory: see g_counters_dev */
     int  chain_cap = g_leaf_chain_cap;
@@ -2250,7 +2255,7 @@ extern "C" void gpu_topology_build_release_leaf_chain(void)
 extern "C" int gpu_topology_build_trim_leaf_chain_if_idle(void)
 {
 #if TREE_LEAF_BUCKET_SIZE > 1
-    if(g_leaf_chain && g_leaf_chain_count == 0) {
+    if(!g_leaf_chain_in_use && g_leaf_chain && g_leaf_chain_count == 0) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_leaf_chain);
         g_leaf_chain = NULL;
         g_leaf_chain_cap = 0;

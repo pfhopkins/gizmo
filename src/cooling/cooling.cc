@@ -394,9 +394,15 @@ struct Chimes_depletion_data_structure *ChimesDepletionData;
 #define COOLING_SOLVE_IN_HOST_LIBRARY
 #define COOLING_SOLVE_FUNCTION
 #define COOLING_SOLVE_INLINE_FUNCTION inline
+#define COOLING_DOCOOLING_FUNCTION
 #else
 #define COOLING_SOLVE_FUNCTION KOKKOS_FUNCTION
 #define COOLING_SOLVE_INLINE_FUNCTION KOKKOS_FORCEINLINE_FUNCTION
+#if defined(KOKKOS_ENABLE_HIP)
+#define COOLING_DOCOOLING_FUNCTION KOKKOS_FORCEINLINE_FUNCTION
+#else
+#define COOLING_DOCOOLING_FUNCTION KOKKOS_FUNCTION
+#endif
 #endif
 #if defined(KOKKOS_ENABLE_CUDA)
 #define COOLING_NOINLINE_FUNCTION __noinline__ KOKKOS_FUNCTION
@@ -487,8 +493,7 @@ static double chimes_heating_rate_conversion(double density_cgs)
 static COOLING_SOLVE_INLINE_FUNCTION int do_the_cooling_for_particle_inline(int i, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon = CoolingAbandonQueue());
 COOLING_SOLVE_FUNCTION int do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon = CoolingAbandonQueue());
 static COOLING_SOLVE_INLINE_FUNCTION int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon);
-static COOLING_SOLVE_INLINE_FUNCTION double DoCooling_inline(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr, int eval_budget = INT_MAX, int *evals_out = nullptr);
-COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr, int eval_budget = INT_MAX, int *evals_out = nullptr);
+static COOLING_DOCOOLING_FUNCTION double DoCooling_inline(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr, int eval_budget = INT_MAX, int *evals_out = nullptr);
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
@@ -4386,7 +4391,7 @@ static COOLING_NOINLINE_FUNCTION double CoolingRateFromU_cached(double u, double
 /* returns new internal energy per unit mass.
  * Arguments are passed in code units, density is proper density.
  */
-static COOLING_SOLVE_INLINE_FUNCTION
+static COOLING_DOCOOLING_FUNCTION
 double DoCooling_inline(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out, int eval_budget, int *evals_out)
 {
     double u, du; u=0; du=0;
@@ -5031,14 +5036,6 @@ double DoCooling_inline(double u_old, double rho, double dt, double ne_guess, do
     return specific_energy_codeunits_toreturn;
 #endif // CHIMES
 }
-
-COOLING_SOLVE_FUNCTION
-double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out, int eval_budget, int *evals_out)
-{
-    return DoCooling_inline(u_old, rho, dt, ne_guess, ne_eval, target, pp, cell, shock_debit, final_state_out, eval_budget, evals_out);
-}
-
-
 
 #ifndef CHIMES
 /* returns cooling time.

@@ -539,12 +539,16 @@ static void srm_pin_slab_release(void)
  * `exec` BEFORE returning (and BEFORE local device buffers are destroyed or
  * the persistent pinned slab can be reused/freed). */
 struct SrmPinnedCursor {
-    const SrmExec &exec;
+    SrmExec exec;
     size_t off = 0;
     bool armed = false;
-    bool enabled = !gizmo_gpu_default_space_is_host();
+    bool enabled = false;
 
-    explicit SrmPinnedCursor(const SrmExec &e) : exec(e) { ++g_srm_pin_in_flight; }
+    explicit SrmPinnedCursor(const SrmExec &e)
+        : exec(e), enabled(!gizmo_gpu_default_space_is_host() && (g_srm_pin_in_flight == 0))
+    {
+        ++g_srm_pin_in_flight;
+    }
     SrmPinnedCursor(const SrmPinnedCursor &) = delete;
     SrmPinnedCursor &operator=(const SrmPinnedCursor &) = delete;
 
@@ -1986,7 +1990,7 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         unsigned long long h_ctrl_all[5] = {0, 0, 0, 0, 0};
         int *h_err_pin = pin.download_async(d_error, 1);
         unsigned long long *h_ctrl_pin = pin.download_async(d_ctrl_all, 5);
-        if(!complete("srm_count_candidates", n_own > 0 ? n_own : nl)) {return decline();}
+        if(!complete("srm_scan_candidates", n_own > 0 ? n_own : nl)) {return decline();}
         if(h_err_pin) {
             error = h_err_pin[0];
         } else if(!gizmo_gpu_copy_from_device_staged(&error, d_error, sizeof(error))) {

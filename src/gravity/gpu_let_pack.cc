@@ -695,6 +695,13 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                 }
             });
 
+            if(gizmo_gpu_check_last_error("gpu_let_cover_compact_owned", n_owned) != 0) {
+                let_device_wait(ex);
+                free(h_orphans);
+                free_dev_all();
+                return 0;
+            }
+
             Kokkos::View<uint64_t *, LetDevSpace, LetUnmanaged> keys_v(d_keys, (size_t) n_owned);
             Kokkos::View<int *,      LetDevSpace, LetUnmanaged> pidx_v(d_pidx, (size_t) n_owned);
             Kokkos::Experimental::sort_by_key(ex, keys_v, pidx_v);
@@ -795,6 +802,7 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                 Kokkos::deep_copy(ex,
                                   Kokkos::View<struct LETClusterWire *, Kokkos::HostSpace, LetUnmanaged>(h_clusters, (size_t) n_clusters),
                                   Kokkos::View<const struct LETClusterWire *, LetDevSpace, LetUnmanaged>(d_clusters, (size_t) n_clusters));
+                let_device_wait(ex);
             }
             if(gizmo_gpu_check_last_error("gpu_let_cover_fold", n_clusters) != 0) {
                 free(h_clusters); h_clusters = NULL;
@@ -873,14 +881,13 @@ extern "C" int gpu_let_pack_trim_if_idle(void)
 extern "C" void gpu_let_pack_release(void) {(void) gpu_let_pack_trim_if_idle();}
 
 static int let_native_trim_above_budget_if_idle(void);
+static void let_native_clear_leased_flags(void);
 
 extern "C" void gpu_let_pack_native_release(uint64_t lease)
 {
     if(lease && lease == let_send_lease) {
         let_send_lease = 0;
-#if GIZMO_GPU_LET_NATIVE_ENABLED
-        let_native_device.clear_leased_flags();
-#endif
+        let_native_clear_leased_flags();
         if(let_send_lease_direct) {let_native_trim_above_budget_if_idle();}
         let_send_lease_direct = false;
     }
@@ -1194,6 +1201,13 @@ struct LetNativeDeviceBuffers {
 static LetNativeDeviceBuffers let_native_device;
 static bool let_native_active;
 
+static size_t let_native_retain_cap(void)
+{
+    if(!gizmo_gpu_let_hbm_fits(0)) {return 0ULL;}
+    return gizmo_device_has_room(1024ULL << 20, 0.5) ? (384ULL << 20)
+         : gizmo_device_has_room(512ULL << 20, 0.5) ? (128ULL << 20) : 0ULL;
+}
+
 /* Pack calls are rank-local and serialized. Protect in-flight storage from
  * the idle-memory reclamation hook, including allocations made by this pack. */
 struct LetNativeScratch {
@@ -1217,8 +1231,7 @@ struct LetNativeScratch {
             if(out.decline == GpuLetDeclineHbmCap || out.decline == GpuLetDeclineAlloc) {
                 let_native_device.clear();
             } else {
-                const size_t retain_cap = gizmo_device_has_room(1024ULL << 20, 0.5) ? (384ULL << 20)
-                                        : gizmo_device_has_room(512ULL << 20, 0.5) ? (128ULL << 20) : 0ULL;
+                const size_t retain_cap = let_native_retain_cap();
                 for(size_t i = let_native_device.slots.size(); i > 0 && let_native_device.resident > retain_cap; --i) {
                     let_native_device.release(let_native_device.slots[i - 1]);
                 }
@@ -1932,12 +1945,18 @@ extern "C" void gpu_let_compact_cover_release(void)
 #endif
 }
 
+static void let_native_clear_leased_flags(void)
+{
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    let_native_device.clear_leased_flags();
+#endif
+}
+
 static int let_native_trim_above_budget_if_idle(void)
 {
 #if GIZMO_GPU_LET_NATIVE_ENABLED
     if(!let_native_active && !let_send_lease && let_native_device.resident) {
-        const size_t retain_cap = gizmo_device_has_room(1024ULL << 20, 0.5) ? (384ULL << 20)
-                                : gizmo_device_has_room(512ULL << 20, 0.5) ? (128ULL << 20) : 0ULL;
+        const size_t retain_cap = let_native_retain_cap();
         if(let_native_device.resident > retain_cap) {
             int trimmed = 0;
             for(size_t i = let_native_device.slots.size(); i > 0 && let_native_device.resident > retain_cap; --i) {
@@ -2716,8 +2735,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
             plan.kinds = d_kinds;
             plan.offsets = d_offsets;
             plan.failed = d_failed;
-            const size_t retain_cap = gizmo_device_has_room(1024ULL << 20, 0.5) ? (384ULL << 20)
-                                    : gizmo_device_has_room(512ULL << 20, 0.5) ? (128ULL << 20) : 0ULL;
+            const size_t retain_cap = let_native_retain_cap();
             buffers.trim_unkept_to(retain_cap, plan.selections, plan.kinds, plan.offsets, plan.failed, plan.device_slices
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
                                    , plan.device_headers
