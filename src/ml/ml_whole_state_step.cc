@@ -175,8 +175,12 @@ struct WsResidual {
     double x_tgt[3];
     double v_tgt[3];
     double u_tgt;
+    double m_exp;
+    double v_exp[3];
+    double u_exp;
 #ifdef MAGNETIC
     double B_tgt[3];
+    double B_exp[3];
 #endif
 };
 
@@ -213,7 +217,6 @@ struct WsWindowSlot {
     uint64_t    req_strata_t0 = 0ULL;
     int         top_bin = 0;
     int         pm_expected_at_t1 = 0;
-    uint64_t    event_epoch_t0 = 0;
     long long   tot_numpart_t0 = 0;
     long long   tot_ngas_t0    = 0;
     std::vector<WsCapturedT0> rows;
@@ -343,10 +346,11 @@ struct WsStepState {
     integertime macro_t0             = -1;
     integertime macro_t1             = -1;
     bool        macro_override_pm    = false;
+    bool        macro_pm_expected_at_t1 = false;
+    bool        exp_state_ready      = false;
     uint64_t    macro_cert_mask[WS_N_CLASSES]{};
     long long   topo_decomps_t0      = 0;
     long long   topo_rearranges_t0   = 0;
-    uint64_t    macro_event_epoch_t0 = 0;
     long long   macro_tot_numpart_t0 = 0;
     long long   macro_tot_ngas_t0    = 0;
     integertime blocked_t0           = -1;
@@ -360,7 +364,7 @@ struct WsStepState {
     WsRollbackCkpt          ckpt;
     WsPendingAudit          pending_audit;
 
-    /* Aligned capture slots (1 per K in {1, 2, 4, 8}), split across 2 physics classes (cl/gas) */
+    /* Aligned capture slots (1 per K in {2, 4, 8, 16}), split across 2 physics classes (cl/gas) */
     WsWindowSlot cap_slots[WS_NK_ALL];
     uint64_t     obs_seq = 1ULL;
     long long    preimage_ok_stratum[WS_NK_ALL][WS_N_STRATA]{};
@@ -394,6 +398,8 @@ struct WsStepState {
     long long n_macro_rej_item1[WS_NK_ALL]{};
     long long n_macro_rej_post[WS_NK_ALL]{};
     long long n_macro_audits[WS_NK_ALL]{};
+    long long n_ood_demoted_tot = 0;
+    long long n_item1_ext_skip_tot = 0;
     double    wall_ro_bins_s  = 0.0;
     double    wall_prop_s     = 0.0;
     double    wall_ckpt_s     = 0.0;
@@ -489,7 +495,7 @@ static bool ws_check_ram_gate_nbuf1(void)
     if(g_wss.node_comm == MPI_COMM_NULL) {return false;}
     const double b_part = (double)All.MaxPart * (double)sizeof(particle_data);
     const double b_cell = (double)All.MaxPartGas * (double)sizeof(gas_cell_data);
-    const double b_yres = (double)All.MaxPart * (double)sizeof(WsResidual);
+    const double b_yres = (double)All.MaxPart * ((double)sizeof(WsResidual) + (double)sizeof(uint8_t));
     const double b_cap_t0 = (double)WS_NK_ALL * (double)WS_GLOB_CAP * (double)sizeof(WsCapturedT0)
                           / (double)std::max(1, NTask);
     const double b_keys = (double)WS_NK_ALL * (double)WS_GLOB_CAP * (double)sizeof(WsCaptureKey);
@@ -1202,6 +1208,7 @@ static void ws_restore_rollback_ckpt(void)
     g_wss.blocked_t0         = c.saved_all.Ti_Current;
     g_wss.macro_active       = false;
     g_wss.macro_all_promoted = false;
+    g_wss.exp_state_ready    = false;
     g_wss.promoted_mask.clear();
     g_wss.y_res_host.clear();
     c.valid = false;
@@ -1278,7 +1285,7 @@ static bool ws_eval_macro_close(const particle_data &p_pre, const gas_cell_data 
     for(int b = 0; b < TIMEBINS; ++b) {all_active[b] = 1;}
 #ifdef PMGRID
     if(ti_pm_close > 0) {
-        const integertime t_pm_start = (ti_pm_close < dti) ? (t1 - ti_pm_close / 2) : tmid;
+        const integertime t_pm_start = t1 - ti_pm_close / 2;
         const double dtk_pm = get_gravkick_factor(t_pm_start, t1, -1, 0);
         for(int d = 0; d < 3; ++d) {p_out.Vel[d] += p_out.GravPM[d] * dtk_pm;}
     }
@@ -1627,7 +1634,9 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
         std::vector<double>  h_x((size_t)WS_TILE_N * WS_IN_DIM);
         std::vector<double>  h_y((size_t)WS_TILE_N * WS_OUT_DIM);
         std::vector<uint8_t> h_o((size_t)WS_TILE_N);
+        std::vector<uint8_t> h_feat_ok((size_t)WS_TILE_N);
         std::vector<WsBasis> h_b((size_t)WS_TILE_N);
+        long long n_demoted_loc = 0;
 
         for(int cls = 0; cls < WS_N_CLASSES && all_ok_loc; ++cls) {
             const std::vector<int> &idx_vec = cls_idx[cls];
@@ -1638,19 +1647,22 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
 
             for(int base = 0; base < n_cls && all_ok_loc; base += WS_TILE_N) {
                 const int n_tile = std::min(WS_TILE_N, n_cls - base);
-                int tile_ok = 1;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(&:tile_ok)
+#pragma omp parallel for schedule(static) reduction(+:n_demoted_loc)
 #endif
                 for(int t = 0; t < n_tile; ++t) {
                     const int i = idx_vec[(size_t)(base + t)];
-                    if(!ws_extract_features(i, P, CellP, dti_macro, g_wss.h_ro_ti[(size_t)i],
-                                            g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
-                                            &h_x[(size_t)t * WS_IN_DIM], h_b[(size_t)t])) {
-                        tile_ok = 0;
+                    if(ws_extract_features(i, P, CellP, dti_macro, g_wss.h_ro_ti[(size_t)i],
+                                           g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
+                                           &h_x[(size_t)t * WS_IN_DIM], h_b[(size_t)t])) {
+                        h_feat_ok[(size_t)t] = 1u;
+                    } else {
+                        h_feat_ok[(size_t)t] = 0u;
+                        for(int d = 0; d < WS_IN_DIM; ++d) {h_x[(size_t)t * WS_IN_DIM + (size_t)d] = 0.0;}
+                        g_wss.promoted_mask[(size_t)i] = 0u;
+                        n_demoted_loc++;
                     }
                 }
-                if(!tile_ok) {all_ok_loc = 0; break;}
                 if(!gizmo_gpu_copy_to_device_staged(d_x, h_x.data(), (size_t)n_tile * WS_IN_DIM * sizeof(double)) ||
                    !ml_schema_dag::eval_batch_device(leases[cls], d_x, d_y, d_o, (uint64_t)n_tile, 0.15, nullptr) ||
                    !gizmo_gpu_copy_from_device_staged(h_y.data(), d_y, (size_t)n_tile * (size_t)d_out * sizeof(double)) ||
@@ -1658,19 +1670,23 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                     all_ok_loc = 0;
                     break;
                 }
-                int unpack_ok = 1;
                 const integertime t0_step = All.Ti_Current;
                 const integertime t1_step = t0_step + dti_macro;
                 const integertime pm_step_base = g_wss.ti_pm_nat_at_t0;
                 const gas_cell_data c_zero{};
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(&:unpack_ok)
+#pragma omp parallel for schedule(static) reduction(+:n_demoted_loc)
 #endif
                 for(int t = 0; t < n_tile; ++t) {
-                    if(!h_o[(size_t)t]) {unpack_ok = 0; continue;}
+                    const int i = idx_vec[(size_t)(base + t)];
+                    if(!h_feat_ok[(size_t)t]) {continue;}
+                    if(!h_o[(size_t)t]) {
+                        g_wss.promoted_mask[(size_t)i] = 0u;
+                        n_demoted_loc++;
+                        continue;
+                    }
                     const double *yo = &h_y[(size_t)t * (size_t)d_out];
                     const WsBasis &b = h_b[(size_t)t];
-                    const int i = idx_vec[(size_t)(base + t)];
                     WsResidual &r = g_wss.y_res_host[(size_t)i];
                     double dx[3] = {0.0, 0.0, 0.0}, dv[3] = {0.0, 0.0, 0.0};
                     for(int m = 0; m < WS_NVEC; ++m) {
@@ -1686,43 +1702,52 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                     const bool is_gas_row = (cls == 1 && CellP != nullptr && i < N_gas);
                     ws_eval_macro_base(P[i], is_gas_row ? CellP[i] : c_zero, is_gas_row,
                                        t0_step, t1_step, pm_step_base, p_base, c_base);
-                    bool row_fin = true;
+                    bool row_ok = true;
                     for(int d = 0; d < 3; ++d) {
                         const double xt = (double)p_base.Pos[d] + dx[d] * b.h_i;
                         const double vt = (double)p_base.Vel[d] + dv[d] * b.v_sig;
-                        if(!std::isfinite(xt) || !std::isfinite(vt)) {row_fin = false; break;}
+                        if(!std::isfinite(xt) || !std::isfinite(vt)) {row_ok = false; break;}
                         r.x_tgt[d] = xt;
                         r.v_tgt[d] = vt;
                     }
-                    if(is_gas_row) {
+                    if(row_ok && is_gas_row) {
                         const double dxi = ws_asinh_decode(yo[2 * WS_NVEC]);
-                        if(!std::isfinite(dxi) || fabs(dxi) > 1.5) {unpack_ok = 0; continue;}
-                        const double ut = (double)c_base.InternalEnergy * exp(dxi);
-                        if(!std::isfinite(ut) || ut <= All.MinEgySpec) {unpack_ok = 0; continue;}
-                        r.u_tgt = ut;
+                        if(!std::isfinite(dxi) || fabs(dxi) > 1.5) {
+                            row_ok = false;
+                        } else {
+                            const double ut = (double)c_base.InternalEnergy * exp(dxi);
+                            if(!std::isfinite(ut) || ut <= All.MinEgySpec) {
+                                row_ok = false;
+                            } else {
+                                r.u_tgt = ut;
 #ifdef MAGNETIC
-                        double dB[3] = {0.0, 0.0, 0.0};
-                        for(int m = 0; m < WS_NVEC; ++m) {
-                            const double cb = ws_asinh_decode(yo[2 * WS_NVEC + 1 + m]);
-                            for(int d = 0; d < 3; ++d) {dB[d] += cb * b.w[m][d];}
-                        }
-                        for(int d = 0; d < 3; ++d) {
-                            const double bt = (double)c_base.B[d] + dB[d] * b.b_scale;
-                            if(!std::isfinite(bt)) {row_fin = false; break;}
-                            r.B_tgt[d] = bt;
-                        }
+                                double dB[3] = {0.0, 0.0, 0.0};
+                                for(int m = 0; m < WS_NVEC; ++m) {
+                                    const double cb = ws_asinh_decode(yo[2 * WS_NVEC + 1 + m]);
+                                    for(int d = 0; d < 3; ++d) {dB[d] += cb * b.w[m][d];}
+                                }
+                                for(int d = 0; d < 3; ++d) {
+                                    const double bt = (double)c_base.B[d] + dB[d] * b.b_scale;
+                                    if(!std::isfinite(bt)) {row_ok = false; break;}
+                                    r.B_tgt[d] = bt;
+                                }
 #endif
-                    } else {
+                            }
+                        }
+                    } else if(row_ok) {
                         r.u_tgt = 0.0;
 #ifdef MAGNETIC
                         for(int d = 0; d < 3; ++d) {r.B_tgt[d] = 0.0;}
 #endif
                     }
-                    if(!row_fin) {unpack_ok = 0;}
+                    if(!row_ok) {
+                        g_wss.promoted_mask[(size_t)i] = 0u;
+                        n_demoted_loc++;
+                    }
                 }
-                if(!unpack_ok) {all_ok_loc = 0; break;}
             }
         }
+        g_wss.n_ood_demoted_tot += n_demoted_loc;
     }
     for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
         if(has_lease_loc[cls]) {(void)ml_schema_dag::release_lease(leases[cls], nullptr);}
@@ -1730,6 +1755,51 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
 
     int all_ok_glob = 0;
     MPI_Allreduce(&all_ok_loc, &all_ok_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(all_ok_glob) {
+        /* Recount promoted particles after per-particle OOD/bounds demotion so a single flagged
+         * row demotes only itself to exact native evolution instead of aborting the whole window. */
+        long long final_prom_loc = 0;
+        int final_all_loc = 1;
+        int first_prom_i = -1;
+        for(int i = 0; i < NumPart; ++i) {
+            if(P[i].Mass <= 0.0) {continue;}
+#ifdef KETJU_REGULARIZATION
+            if(P[i].KetjuIntegrated != 0) {final_all_loc = 0; continue;}
+#endif
+            if(g_wss.promoted_mask[(size_t)i] != 0u) {
+                if(first_prom_i < 0) {first_prom_i = i;}
+                final_prom_loc++;
+            } else {
+                final_all_loc = 0;
+            }
+        }
+        long long final_prom_glob = 0;
+        int final_all_glob = 0;
+        MPI_Allreduce(&final_prom_loc, &final_prom_glob, 1, MPI_LONG_LONG, MPI_SUM,  MPI_COMM_WORLD);
+        MPI_Allreduce(&final_all_loc,  &final_all_glob,  1, MPI_INT,       MPI_LAND, MPI_COMM_WORLD);
+#ifdef PMGRID
+        /* Never enter untested zero-active-particle interior PM sync points: if every single
+         * particle in the box was promoted while native PM cadence has interior ticks
+         * (ti_pm_nat < dti_macro), retain 1 anchor particle on its native TimeBin (<= dti_top <= ti_pm_nat)
+         * so GlobNumForceUpdate >= 1 is mathematically guaranteed at every interior PM boundary. */
+        if(final_all_glob && g_wss.ti_pm_nat_at_t0 > 0 && g_wss.ti_pm_nat_at_t0 < dti_macro) {
+            if(final_prom_glob <= 1) {
+                all_ok_glob = 0;
+            } else {
+                int cand_rank = (first_prom_i >= 0) ? ThisTask : NTask;
+                int anchor_rank = NTask;
+                MPI_Allreduce(&cand_rank, &anchor_rank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                if(ThisTask == anchor_rank && first_prom_i >= 0) {
+                    g_wss.promoted_mask[(size_t)first_prom_i] = 0u;
+                }
+                final_prom_glob--;
+                final_all_glob = 0;
+            }
+        }
+#endif
+        if(final_prom_glob <= 0) {all_ok_glob = 0;}
+        all_prom_glob = final_all_glob;
+    }
     if(!all_ok_glob) {
         g_wss.y_res_host.clear();
         g_wss.promoted_mask.clear();
@@ -1831,8 +1901,8 @@ static void ws_open_capture_slots(double dt_disp)
         } else {
             if(!pm_synced_t0) {continue;}
 #ifdef PMGRID
-            /* Only open K>=2 capture if native PM steps divide dti_macro so PM_Ti_endstep == t1 is achievable. */
-            if(ti_pm_nat <= 0 || ti_pm_nat > dti_macro || (dti_macro % ti_pm_nat) != 0) {continue;}
+            /* Only open K>=2 capture if native PM steps are >= dti_top and divide dti_macro so PM_Ti_endstep == t1 is achievable. */
+            if(ti_pm_nat < dti_top || ti_pm_nat > dti_macro || (dti_macro % ti_pm_nat) != 0) {continue;}
 #endif
         }
         want_open[k] = true;
@@ -2026,7 +2096,6 @@ static void ws_open_capture_slots(double dt_disp)
         slot.req_strata_t0     = req_strata_glob;
         slot.top_bin           = g_wss.ro_top_bin;
         slot.pm_expected_at_t1 = pm_open ? 1 : 0;
-        slot.event_epoch_t0    = g_wss.discrete_event_epoch;
         slot.tot_numpart_t0    = All.TotNumPart;
         slot.tot_ngas_t0       = All.TotN_gas;
     }
@@ -2124,6 +2193,9 @@ static void ws_harvest_due_capture_slots(void)
                 hits.push_back({i, wk.origin_rank, wk.origin_slot});
             }
 #endif
+            /* Sort hits deterministically by local particle index after parallel merge. */
+            std::sort(hits.begin(), hits.end(),
+                      [](const WsMatchHit &a, const WsMatchHit &b) {return a.p_idx < b.p_idx;});
             for(const auto &h : hits) {
                 WsEndpointRow er{};
                 er.origin_slot = h.origin_slot;
@@ -2181,9 +2253,8 @@ static void ws_harvest_due_capture_slots(void)
         std::vector<int>     row_st(n_recv, 0);
         integertime ti_pm_close = 0;
 #ifdef PMGRID
-        if(slot.pm_expected_at_t1 != 0) {
-            ti_pm_close = (All.PM_Ti_endstep == slot.t1 && All.PM_Ti_endstep > All.PM_Ti_begstep)
-                        ? (All.PM_Ti_endstep - All.PM_Ti_begstep) : slot.ti_pm_nat;
+        if(slot.pm_expected_at_t1 != 0 && All.PM_Ti_endstep == slot.t1 && All.PM_Ti_endstep > All.PM_Ti_begstep) {
+            ti_pm_close = All.PM_Ti_endstep - All.PM_Ti_begstep;
         }
 #endif
 #ifdef _OPENMP
@@ -2367,11 +2438,16 @@ static void ws_emit_summary(const char *tag)
         }
     }
 
+    long long dem_loc[2] = {g_wss.n_ood_demoted_tot, g_wss.n_item1_ext_skip_tot};
+    long long dem_glob[2]{};
+    MPI_Allreduce(dem_loc, dem_glob, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+
     if(ThisTask == 0) {
         printf("==================== [ML_WS_STEP] Whole-State Summary (%s, mode=%d) ====================\n",
                tag ? tag : "final", g_ml_whole_state_mode_param);
-        printf("[ML_WS_STEP] readonly_bin_parity: checked_full_steps=%lld total_mismatches=%lld failed=%d\n",
-               g_wss.parity_checked_steps, g_wss.parity_mismatch_tot, g_wss.parity_failed ? 1 : 0);
+        printf("[ML_WS_STEP] readonly_bin_parity: checked_full_steps=%lld total_mismatches=%lld failed=%d ood_demoted=%lld item1_ext_skip=%lld\n",
+               g_wss.parity_checked_steps, g_wss.parity_mismatch_tot, g_wss.parity_failed ? 1 : 0,
+               dem_glob[0], dem_glob[1]);
         printf("[ML_WS_STEP] maxrank_overhead_s: ro_bins=%.3f prop=%.3f ckpt=%.3f item1=%.3f restore=%.3f capture=%.3f\n",
                max_w[0], max_w[1], max_w[2], max_w[3], max_w[4], max_w[5]);
 #ifdef SUPER_TIMESTEP_DIFFUSION
@@ -2482,7 +2558,7 @@ bool ml_whole_state_skip_hermite_particle(int i)
      * unpromoted native particle can receive (TimeBin == macro_bin && Ti_begstep == macro_t0).
      * Checking P[i] directly is therefore exact and invariant across endpoint domain_Decomposition,
      * Peano reordering, and MPI migration between Item-1 (run.cc) and Hermite (run.cc). */
-    return g_wss.macro_active && (g_wss.macro_K >= 2) &&
+    return g_wss.macro_active && (g_wss.macro_K >= 2) && (g_wss.macro_bin > g_wss.ro_top_bin) &&
            (i >= 0) && (i < NumPart) &&
            (P[i].TimeBin == g_wss.macro_bin) && (P[i].Ti_begstep == g_wss.macro_t0);
 }
@@ -2507,6 +2583,60 @@ bool ml_whole_state_override_pm_step(integertime *out_ti_step_pm)
     if(!ml_whole_state_is_assigning_t0() || !g_wss.macro_override_pm || !out_ti_step_pm) {return false;}
     *out_ti_step_pm = g_wss.macro_dt_step;
     return true;
+}
+
+void ml_whole_state_after_opening_kick(void)
+{
+    if(g_ml_whole_state_mode_param != 2 || !ml_whole_state_is_assigning_t0()) {return;}
+    if((int)g_wss.y_res_host.size() != NumPart || (int)g_wss.promoted_mask.size() != NumPart) {return;}
+    gizmo_gpu_sync_all();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for(int i = 0; i < NumPart; ++i) {
+        if(g_wss.promoted_mask[(size_t)i] == 0u) {continue;}
+        WsResidual &r = g_wss.y_res_host[(size_t)i];
+        r.m_exp = (double)P[i].Mass;
+        for(int d = 0; d < 3; ++d) {r.v_exp[d] = (double)P[i].Vel[d];}
+        if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
+            r.u_exp = (double)CellP[i].InternalEnergy;
+#ifdef MAGNETIC
+            for(int d = 0; d < 3; ++d) {r.B_exp[d] = (double)CellP[i].B[d];}
+#endif
+        } else {
+            r.u_exp = 0.0;
+#ifdef MAGNETIC
+            for(int d = 0; d < 3; ++d) {r.B_exp[d] = 0.0;}
+#endif
+        }
+    }
+    g_wss.exp_state_ready = true;
+}
+
+void ml_whole_state_on_interior_pm_kick(double dt_gravkick)
+{
+#ifdef PMGRID
+    if(g_ml_whole_state_mode_param != 2 || !g_wss.macro_active || !g_wss.exp_state_ready) {return;}
+    if(All.Ti_Current <= g_wss.macro_t0 || All.Ti_Current >= g_wss.macro_t1) {return;}
+    long long dc = 0, rr = 0;
+    ghost_exchange_topology_stamp(&dc, &rr);
+    if(dc != g_wss.topo_decomps_t0 || rr != g_wss.topo_rearranges_t0) {return;}
+    if((int)g_wss.y_res_host.size() != NumPart || (int)g_wss.promoted_mask.size() != NumPart) {return;}
+    gizmo_gpu_sync_all();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for(int i = 0; i < NumPart; ++i) {
+        if(g_wss.promoted_mask[(size_t)i] == 0u || P[i].Mass <= 0.0) {continue;}
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) {continue;}
+#endif
+        WsResidual &r = g_wss.y_res_host[(size_t)i];
+        for(int d = 0; d < 3; ++d) {r.v_exp[d] += (double)P[i].GravPM[d] * dt_gravkick;}
+    }
+#else
+    (void)dt_gravkick;
+#endif
 }
 
 void ml_whole_state_before_find_timesteps(double dt_disp)
@@ -2607,8 +2737,8 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
         } else {
             if(!pm_synced_t0) {continue;}
 #ifdef PMGRID
-            /* Match capture PM divisibility regime so deployed K>=2 never enters an unseen PM regime. */
-            if(ti_pm_nat <= 0 || ti_pm_nat > dti_macro || (dti_macro % ti_pm_nat) != 0) {continue;}
+            /* Match capture PM divisibility regime (>= dti_top and dividing dti_macro). */
+            if(ti_pm_nat < dti_top || ti_pm_nat > dti_macro || (dti_macro % ti_pm_nat) != 0) {continue;}
 #endif
         }
         if(!classical_mode) {
@@ -2697,11 +2827,12 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
     /* Mode 2 preserves native PM cadence so uncertified particles never have their PM clock
      * extended and capture/deploy share one identical PM operator; Mode 3 (classical all-promoted)
      * keeps K>=2 PM override. */
-    g_wss.macro_override_pm    = classical_mode && (K >= 2);
-    g_wss.macro_cert_mask[0]   = chosen_cm[0];
-    g_wss.macro_cert_mask[1]   = chosen_cm[1];
-    g_wss.macro_event_epoch_t0 = g_wss.discrete_event_epoch;
-    g_wss.macro_tot_numpart_t0 = All.TotNumPart;
+    g_wss.macro_override_pm       = classical_mode && (K >= 2);
+    g_wss.macro_pm_expected_at_t1 = (K >= 2 || (pm_synced_t0 && ti_pm_nat == dti_top));
+    g_wss.exp_state_ready         = false;
+    g_wss.macro_cert_mask[0]      = chosen_cm[0];
+    g_wss.macro_cert_mask[1]      = chosen_cm[1];
+    g_wss.macro_tot_numpart_t0    = All.TotNumPart;
     g_wss.macro_tot_ngas_t0    = All.TotN_gas;
 }
 
@@ -2757,20 +2888,26 @@ bool ml_whole_state_after_drift_apply_item1(void)
                   dc == g_wss.topo_decomps_t0 && rr == g_wss.topo_rearranges_t0 &&
                   (int)g_wss.y_res_host.size() == NumPart &&
                   (int)g_wss.promoted_mask.size() == NumPart) ? 1 : 0;
+#ifdef PMGRID
+    if(g_wss.macro_pm_expected_at_t1 && All.PM_Ti_endstep != g_wss.macro_t1) {ok_loc = 0;}
+#endif
 
     if(ok_loc) {
         gizmo_gpu_sync_all();
         const bool classical_mode = (g_ml_whole_state_mode_param == 3);
         const WsPartnerLayout &pl = g_wss.partners;
+        const double ext_rel_tol = (sizeof(MyFloat) < 8) ? 1.0e-5 : 1.0e-10;
         int loop_ok = 1;
         int outgrown_loc = 0;
+        long long ext_skip_loc = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(&:loop_ok) reduction(|:outgrown_loc)
+#pragma omp parallel for schedule(static) reduction(&:loop_ok) reduction(|:outgrown_loc) reduction(+:ext_skip_loc)
 #endif
         for(int i = 0; i < NumPart; ++i) {
             /* Apply Item 1 strictly to certified-stratum promoted particles that remained on the
-             * macro step through [t_0, t_1] (uncertified native sub-bin particles and any particle
-             * woken up early during interior sub-steps keep their exact native trajectories). */
+             * macro step through [t_0, t_1] (uncertified native sub-bin particles, woken particles,
+             * and any promoted particle modified mid-window by external physics such as feedback,
+             * local RT heating, or sink accretion keep their exact native trajectories). */
             bool skip_item1 = classical_mode ||
                               (g_wss.promoted_mask[(size_t)i] == 0u) ||
                               (P[i].TimeBin != g_wss.macro_bin) ||
@@ -2779,6 +2916,31 @@ bool ml_whole_state_after_drift_apply_item1(void)
             /* Preserve native MSTAR regularized trajectories and mergers for active Ketju members. */
             if(P[i].KetjuIntegrated != 0) {skip_item1 = true;}
 #endif
+            if(!skip_item1 && g_wss.exp_state_ready) {
+                const WsResidual &r = g_wss.y_res_host[(size_t)i];
+                bool ext_written = (fabs((double)P[i].Mass - r.m_exp) > ext_rel_tol * DMAX(1.0, fabs(r.m_exp)));
+                for(int d = 0; d < 3 && !ext_written; ++d) {
+                    if(fabs((double)P[i].Vel[d] - r.v_exp[d]) > ext_rel_tol * DMAX(1.0, fabs(r.v_exp[d]))) {
+                        ext_written = true;
+                    }
+                }
+                if(!ext_written && P[i].Type == 0 && CellP != nullptr && i < N_gas) {
+                    if(fabs((double)CellP[i].InternalEnergy - r.u_exp) > ext_rel_tol * DMAX(1.0, fabs(r.u_exp))) {
+                        ext_written = true;
+                    }
+#ifdef MAGNETIC
+                    for(int d = 0; d < 3 && !ext_written; ++d) {
+                        if(fabs((double)CellP[i].B[d] - r.B_exp[d]) > ext_rel_tol * DMAX(1.0, fabs(r.B_exp[d]))) {
+                            ext_written = true;
+                        }
+                    }
+#endif
+                }
+                if(ext_written) {
+                    skip_item1 = true;
+                    ext_skip_loc++;
+                }
+            }
             if(!skip_item1) {
                 const WsResidual &r = g_wss.y_res_host[(size_t)i];
                 bool row_ok = true;
@@ -2859,12 +3021,14 @@ bool ml_whole_state_after_drift_apply_item1(void)
         }
         if(outgrown_loc) {DomainExtentOutgrownLocal = 1;}
         if(!loop_ok) {ok_loc = 0;}
+        g_wss.n_item1_ext_skip_tot += ext_skip_loc;
     }
 
     int ok_all = 0;
     MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     g_wss.y_res_host.clear();
     g_wss.promoted_mask.clear();
+    g_wss.exp_state_ready = false;
     g_wss.wall_item1_s += (MPI_Wtime() - t_start);
 
     if(!ok_all) {
@@ -3151,6 +3315,7 @@ bool ml_whole_state_step_end(void)
     }
     g_wss.macro_active       = false;
     g_wss.macro_all_promoted = false;
+    g_wss.exp_state_ready    = false;
     g_wss.promoted_mask.clear();
     g_wss.ckpt.valid         = false;
     g_wss.n_full_steps_seen++;

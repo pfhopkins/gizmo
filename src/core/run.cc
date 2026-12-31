@@ -541,6 +541,9 @@ void run(void)
 #endif
         do_first_halfstep_kick();	/* half-step kick at beginning of timestep for synchronous particles */
 #ifdef ML_NEURAL_POTENTIAL
+        if(ml_whole_state_is_assigning_t0()) {ml_whole_state_after_opening_kick();}
+#endif
+#ifdef ML_NEURAL_POTENTIAL
         /* Synchronized all-rank publication boundary bound to authoritative ghost_exchange topology epoch:
          * enters collective publish ONLY when the piggybacked readiness bit reports >=1 staged candidate
          * (zero extra MPI collectives when idle or when only local_only=1 models train). */

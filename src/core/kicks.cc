@@ -312,7 +312,13 @@ void apply_long_range_kick(integertime tstart, integertime tend, int mode)
 {
     int i;
     double dt_gravkick = get_gravkick_factor(tstart, tend, -1, 0);
-    if(gpu_pm_kick_run(NumPart, dt_gravkick, mode)) {return;}
+    if(gpu_pm_kick_run(NumPart, dt_gravkick, mode))
+    {
+#ifdef ML_NEURAL_POTENTIAL
+        ml_whole_state_on_interior_pm_kick(dt_gravkick);
+#endif
+        return;
+    }
 #ifdef STELLAR_DILATION_LOCAL_FRAME
     std::vector<int> pm_dilated_stars;
 #endif
@@ -380,6 +386,9 @@ void apply_long_range_kick(integertime tstart, integertime tend, int mode)
     if(!pm_dilated_stars.empty()) {
         gravity_note_motion_bound(pm_dilated_stars.data(), (int)pm_dilated_stars.size());
     }
+#endif
+#ifdef ML_NEURAL_POTENTIAL
+    ml_whole_state_on_interior_pm_kick(dt_gravkick);
 #endif
 }
 #endif

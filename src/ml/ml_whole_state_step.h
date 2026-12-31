@@ -39,6 +39,10 @@ int         ml_whole_state_active_bin(void);
 integertime ml_whole_state_active_dt_step(void);
 /* Returns true if macro-step overrides PM ti_step at t_0 (K>=2); false preserves native PM clock. */
 bool        ml_whole_state_override_pm_step(integertime *out_ti_step_pm);
+/* Post-opening-kick snapshot & interior PM-kick tracker (preserves mid-window external
+ * writes from feedback/sinks/fluxes without erasing them in Item-1). */
+void        ml_whole_state_after_opening_kick(void);
+void        ml_whole_state_on_interior_pm_kick(double dt_gravkick);
 
 /* Pre-find_timesteps entry (after storage adaptive step and find_dt_displacement_constraint()):
  * runs portable GPU read-only native bin pass, admission, pre-move GPU SO(3) inference,
