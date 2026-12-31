@@ -5004,26 +5004,53 @@ static void ws_sync_neural_pot_published_frame(void)
 #endif
 }
 
-static inline bool ws_extract_grav_sr_part(const particle_data &p, double aout[3])
+static inline bool ws_extract_grav_sr_part(const particle_data &p, const gas_cell_data *c, double aout[3])
 {
     aout[0] = (double)p.GravAccel[0];
     aout[1] = (double)p.GravAccel[1];
     aout[2] = (double)p.GravAccel[2];
 #ifdef BOX_SHEARING
     {
+        /* Exact algebraic 2x2 inverse of shearing_sheet_coriolis_boris_accel (including gas
+         * HydroAccel/TurbAccel/Rad_Accel that participated in the native Boris step). */
         const int ph = BOX_SHEARING_PHI_COORDINATE;
         const double omega = BOX_SHEARING_OMEGA_BOX_CENTER;
         const double dt_p = get_particle_timestep_in_physical(0, const_cast<particle_data *>(&p));
-        if(dt_p > 0.0) {
-            const double u[3] = {(double)p.Vel[0], (double)p.Vel[1], (double)p.Vel[2]};
-            double a_cor[3] = {0.0, 0.0, 0.0};
-            bool det_ok = true;
-            ws_grav_hook_boris(u, aout, dt_p, ph, omega, a_cor, &det_ok);
-            if(!det_ok) {return false;}
-            aout[0] -= a_cor[0];
-            aout[ph] -= a_cor[ph];
+        double ng_x = 0.0, ng_ph = 0.0;
+        if(p.Type == 0 && c != nullptr) {
+            ng_x  += (double)c->HydroAccel[0];
+            ng_ph += (double)c->HydroAccel[ph];
+#ifdef TURB_DRIVING
+            ng_x  += (double)c->TurbAccel[0];
+            ng_ph += (double)c->TurbAccel[ph];
+#endif
+#ifdef RT_RAD_PRESSURE_OUTPUT
+            ng_x  += (double)c->Rad_Accel[0];
+            ng_ph += (double)c->Rad_Accel[ph];
+#endif
+        }
+        if(dt_p <= 0.0) {
+            const double ux  = (p.Type == 0 && c != nullptr) ? (double)c->VelPred[0]  : (double)p.Vel[0];
+            const double uph = (p.Type == 0 && c != nullptr) ? (double)c->VelPred[ph] : (double)p.Vel[ph];
+            aout[0]  -=  2.0 * omega * uph;
+            aout[ph] -= -2.0 * omega * ux;
+        } else {
+            const double ux  = (double)p.Vel[0];
+            const double uph = (double)p.Vel[ph];
+            const double t = omega * dt_p;
+            const double s = (2.0 * t) / (1.0 + t * t);
+            const double cx  =  (s / dt_p) * (uph - t * ux);
+            const double cph = -(s / dt_p) * (ux  + t * uph);
+            const double rx  = (aout[0]  + ng_x)  - cx;
+            const double rph = (aout[ph] + ng_ph) - cph;
+            const double a_tot_non_x  = rx - t * rph;
+            const double a_tot_non_ph = t * rx + rph;
+            aout[0]  = a_tot_non_x  - ng_x;
+            aout[ph] = a_tot_non_ph - ng_ph;
         }
     }
+#else
+    (void)c;
 #endif
     return std::isfinite(aout[0]) && std::isfinite(aout[1]) && std::isfinite(aout[2]);
 }
@@ -5112,7 +5139,8 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
         const double r = sqrt(dx * dx + dy * dy + dz * dz);
         if(std::isfinite(r) && r > rmax_loc) {rmax_loc = r;}
         double ag[3];
-        if(ws_extract_grav_sr_part(P[i], ag)) {
+        const gas_cell_data *ci = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? &CellP[i] : nullptr;
+        if(ws_extract_grav_sr_part(P[i], ci, ag)) {
             asq_loc[0] += ag[0] * ag[0] + ag[1] * ag[1] + ag[2] * ag[2];
             asq_loc[1] += 1.0;
         }
@@ -5215,7 +5243,8 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
             const int sidx = seen_b[b]++;
             if(taken_b[b] >= q_b[b] || (sidx % str_b[b]) != 0) {continue;}
             double ag[3];
-            if(!ws_extract_grav_sr_part(P[i], ag)) {continue;}
+            const gas_cell_data *ci = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? &CellP[i] : nullptr;
+            if(!ws_extract_grav_sr_part(P[i], ci, ag)) {continue;}
             const double tx = dx * inv_r0, ty = dy * inv_r0, tz = dz * inv_r0;
             const double gx = ag[0] * inv_a0, gy = ag[1] * inv_a0, gz = ag[2] * inv_a0;
             if(!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz) ||
@@ -5324,7 +5353,7 @@ static bool ws_run_neural_pot_rollout_collective(
     const int n_loc = (int)P_t0.size();
     std::vector<double> x0, y0, z0, vx0, vy0, vz0, ax0, ay0, az0;
     std::vector<double> ax_pm, ay_pm, az_pm;
-    std::vector<int>    ptype;
+    std::vector<uint8_t> hermite_elig;
     std::vector<uint8_t> sts_flag;
     std::vector<double> cdx0, cdy0, cdz0, cdvx0, cdvy0, cdvz0;
     int alloc_ok_loc = 1;
@@ -5333,7 +5362,7 @@ static bool ws_run_neural_pot_rollout_collective(
         vx0.resize((size_t)n_loc); vy0.resize((size_t)n_loc); vz0.resize((size_t)n_loc);
         ax0.resize((size_t)n_loc); ay0.resize((size_t)n_loc); az0.resize((size_t)n_loc);
         ax_pm.assign((size_t)n_loc, 0.0); ay_pm.assign((size_t)n_loc, 0.0); az_pm.assign((size_t)n_loc, 0.0);
-        ptype.assign((size_t)n_loc, 0);
+        hermite_elig.assign((size_t)n_loc, 0u);
 #if defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)
         sts_flag.assign((size_t)n_loc, 0u);
         cdx0.assign((size_t)n_loc, 0.0);  cdy0.assign((size_t)n_loc, 0.0);  cdz0.assign((size_t)n_loc, 0.0);
@@ -5372,7 +5401,8 @@ static bool ws_run_neural_pot_rollout_collective(
         vy0[(size_t)a] = (double)p.Vel[1];
         vz0[(size_t)a] = (double)p.Vel[2];
         double ag_sr[3] = {0.0, 0.0, 0.0};
-        if(!ws_extract_grav_sr_part(p, ag_sr)) {sr_ok_loc = 0;}
+        const gas_cell_data *ca = (has_gas[(size_t)a] && (size_t)a < C_t0.size()) ? &C_t0[(size_t)a] : nullptr;
+        if(!ws_extract_grav_sr_part(p, ca, ag_sr)) {sr_ok_loc = 0;}
         ax0[(size_t)a] = ag_sr[0];
         ay0[(size_t)a] = ag_sr[1];
         az0[(size_t)a] = ag_sr[2];
@@ -5381,9 +5411,11 @@ static bool ws_run_neural_pot_rollout_collective(
         ay_pm[(size_t)a] = (double)p.GravPM[1];
         az_pm[(size_t)a] = (double)p.GravPM[2];
 #endif
-        ptype[(size_t)a] = (int)p.Type;
+#ifdef HERMITE_INTEGRATION
+        hermite_elig[(size_t)a] = eligible_for_hermite(a, P_t0.data()) ? 1u : 0u;
+#endif
 #if defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)
-        sts_flag[(size_t)a] = (p.SuperTimestepFlag != 0) ? 1u : 0u;
+        sts_flag[(size_t)a] = (p.SuperTimestepFlag > 0) ? (uint8_t)std::min(255, (int)p.SuperTimestepFlag) : 0u;
         cdx0[(size_t)a]     = (double)p.comp_dx[0];
         cdy0[(size_t)a]     = (double)p.comp_dx[1];
         cdz0[(size_t)a]     = (double)p.comp_dx[2];
@@ -5430,7 +5462,6 @@ static bool ws_run_neural_pot_rollout_collective(
 #endif
 #ifdef HERMITE_INTEGRATION
     cfg.hermite_active     = true;
-    cfg.hermite_type_mask  = HERMITE_INTEGRATION;
 #endif
 #if defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)
     cfg.single_star_binary = true;
@@ -5461,11 +5492,11 @@ static bool ws_run_neural_pot_rollout_collective(
     in.ax0     = ax0.empty() ? nullptr : ax0.data();
     in.ay0     = ay0.empty() ? nullptr : ay0.data();
     in.az0     = az0.empty() ? nullptr : az0.data();
-    in.ax_pm0  = ax_pm.empty() ? nullptr : ax_pm.data();
-    in.ay_pm0  = ay_pm.empty() ? nullptr : ay_pm.data();
-    in.az_pm0  = az_pm.empty() ? nullptr : az_pm.data();
-    in.ptype   = ptype.empty() ? nullptr : ptype.data();
-    in.has_gas = has_gas.empty() ? nullptr : has_gas.data();
+    in.ax_pm0       = ax_pm.empty() ? nullptr : ax_pm.data();
+    in.ay_pm0       = ay_pm.empty() ? nullptr : ay_pm.data();
+    in.az_pm0       = az_pm.empty() ? nullptr : az_pm.data();
+    in.hermite_elig = hermite_elig.empty() ? nullptr : hermite_elig.data();
+    in.has_gas      = has_gas.empty() ? nullptr : has_gas.data();
 #if defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)
     in.super_timestep_flag = sts_flag.empty() ? nullptr : sts_flag.data();
     in.comp_dx0  = cdx0.empty() ? nullptr : cdx0.data();
@@ -9028,18 +9059,18 @@ void ml_whole_state_step_register(void)
             pspec.shape_spec.derivative_inputs = 3ULL;
             pspec.shape_spec.value_targets     = 0ULL;
             pspec.shape_spec.gradient_targets  = 3ULL;
-            pspec.shape_spec.schema            = 283ULL;
+            pspec.shape_spec.schema            = 284ULL;
             pspec.shape_spec.units             = 1ULL;
             pspec.shape_spec.context           = 1ULL;
             pspec.shape_spec.extra_auxiliary   = 4ULL;
             pspec.standardize_outputs          = true;
             /* C-infinity AsinhRadial(3->4) + 1/w-damped F3(0.5pi..2pi) + H=48 SiLU ResNet: 3,793 params (30.3 KB shmem). */
             pspec.layers = {
-                {ml_schema::LayerKind::AsinhRadial, ml_schema::Activation::Linear, 3ULL,  4ULL,  0ULL},
-                {ml_schema::LayerKind::Fourier,     ml_schema::Activation::Linear, 4ULL,  28ULL, 3ULL},
-                {ml_schema::LayerKind::Dense,       ml_schema::Activation::Silu,   28ULL, 48ULL, 0ULL},
-                {ml_schema::LayerKind::Residual,    ml_schema::Activation::Silu,   48ULL, 48ULL, 0ULL},
-                {ml_schema::LayerKind::Dense,       ml_schema::Activation::Linear, 48ULL, 1ULL,  0ULL}
+                {ml_schema::LayerKind::AsinhRadial,   ml_schema::Activation::Linear, 3ULL,  4ULL,  0ULL},
+                {ml_schema::LayerKind::FourierDamped, ml_schema::Activation::Linear, 4ULL,  28ULL, 3ULL},
+                {ml_schema::LayerKind::Dense,         ml_schema::Activation::Silu,   28ULL, 48ULL, 0ULL},
+                {ml_schema::LayerKind::Residual,      ml_schema::Activation::Silu,   48ULL, 48ULL, 0ULL},
+                {ml_schema::LayerKind::Dense,         ml_schema::Activation::Linear, 48ULL, 1ULL,  0ULL}
             };
             pspec.n_global_target    = 4096;
             pspec.n_slots            = 1;
@@ -9051,9 +9082,9 @@ void ml_whole_state_step_register(void)
             pspec.weight_decay       = 0.0;
             pspec.grad_clip_norm     = 10.0;
             pspec.huber_delta        = 4.0;
-            pspec.gate_tol_med       = 0.15;
-            pspec.gate_tol_p95       = 0.45;
-            pspec.gate_tol_max       = 1.50;
+            pspec.gate_tol_med       = 0.05;
+            pspec.gate_tol_p95       = 0.20;
+            pspec.gate_tol_max       = 1.00;
             g_wss.op_id[op] = ml_schema_dag::register_schema_operator(pspec, MPI_COMM_WORLD);
             if(g_wss.op_id[op] >= 0) {
                 (void)ml_schema_dag::set_schema_slot_owner(g_wss.op_id[op], 0, (NTask > 1 ? 1 : 0));

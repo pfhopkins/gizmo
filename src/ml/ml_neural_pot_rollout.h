@@ -55,7 +55,6 @@ struct RolloutConfig {
     int      shearing_phi_coord = 1;
     double   shearing_omega     = 0.0;
     bool     hermite_active     = false;
-    int      hermite_type_mask  = 0;
     bool     single_star_binary = false;
     double   ood_pad_frac       = 0.05;
     double   max_da_t0_rms      = 0.08;
@@ -70,7 +69,7 @@ struct RolloutInput {
     const double *vx0 = nullptr, *vy0 = nullptr, *vz0 = nullptr;
     const double *ax0 = nullptr, *ay0 = nullptr, *az0 = nullptr; /* pure short-range GravAccel at t0 */
     const double *ax_pm0 = nullptr, *ay_pm0 = nullptr, *az_pm0 = nullptr;
-    const int    *ptype = nullptr;
+    const uint8_t *hermite_elig = nullptr;
     const uint8_t *has_gas = nullptr;
     const uint8_t *super_timestep_flag = nullptr;
     const double *comp_dx0 = nullptr, *comp_dy0 = nullptr, *comp_dz0 = nullptr;

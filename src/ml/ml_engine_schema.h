@@ -17,7 +17,7 @@ namespace ml_schema {
 using Count = std::uint64_t;
 template<class T> struct Span { T *data = nullptr; Count count = 0; };
 enum class Status { Ready, Invalid, Overflow, NeedsPreparation, Corrupt, Incompatible };
-enum class LayerKind : std::uint32_t { Dense, Residual, Fourier, Affine, AsinhRadial };
+enum class LayerKind : std::uint32_t { Dense, Residual, Fourier, Affine, AsinhRadial, FourierDamped };
 enum class Activation : std::uint32_t { Linear, Tanh, Silu, GeluTanh };
 enum class Head : std::uint32_t { Vector, Potential, SymmetricTensor };
 struct LayerSpec {
@@ -366,6 +366,16 @@ GIZMO_ML_SCHEMA_INLINE void residual_reverse(double output_adjoint, double &inpu
 GIZMO_ML_SCHEMA_INLINE Derivatives affine_d012(double x, double mean, double inverse_scale)
 {return {(x-mean)*inverse_scale,inverse_scale,0.0};}
 GIZMO_ML_SCHEMA_INLINE Derivatives fourier_d012(double x, Count frequency, bool cosine)
+{
+    constexpr double pi=3.14159265358979323846;
+    // Beyond binary64's representable exponent the result is nonfinite, to be
+    // reported by the existing numerical validity stage, not a schema refusal.
+    const double omega=frequency>Count(INT_MAX) ? HUGE_VAL : ::ldexp(pi,int(frequency));
+    const double arg=omega*x;
+    const double s=::sin(arg),c=::cos(arg);
+    return cosine ? Derivatives{c,-omega*s,-omega*omega*c} : Derivatives{s,omega*c,-omega*omega*s};
+}
+GIZMO_ML_SCHEMA_INLINE Derivatives fourier_damped_d012(double x, Count frequency, bool cosine)
 {
     constexpr double half_pi=1.57079632679489661923;
     // 1/omega-damped low-base harmonic features (0.5*pi * 2^f): O(1) first derivative

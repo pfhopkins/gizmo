@@ -686,11 +686,13 @@ static bool build_shape_at_level(const SchemaOpSpec &spec, ShapeLadderLevel lvl,
         for(size_t i = 0; i + 1 < layers.size(); i++) {
             if(layers[i].kind == ml_schema::LayerKind::Affine ||
                layers[i].kind == ml_schema::LayerKind::Fourier ||
+               layers[i].kind == ml_schema::LayerKind::FourierDamped ||
                layers[i].kind == ml_schema::LayerKind::AsinhRadial) {
                 continue;
             }
             if(layers[i + 1].kind == ml_schema::LayerKind::Affine ||
                layers[i + 1].kind == ml_schema::LayerKind::Fourier ||
+               layers[i + 1].kind == ml_schema::LayerKind::FourierDamped ||
                layers[i + 1].kind == ml_schema::LayerKind::AsinhRadial) {
                 continue;
             }
@@ -699,6 +701,7 @@ static bool build_shape_at_level(const SchemaOpSpec &spec, ShapeLadderLevel lvl,
         /* Pass 2: propagate adjacent layer input widths cleanly */
         for(size_t i = 0; i + 1 < layers.size(); i++) {
             if(layers[i + 1].kind == ml_schema::LayerKind::Fourier ||
+               layers[i + 1].kind == ml_schema::LayerKind::FourierDamped ||
                layers[i + 1].kind == ml_schema::LayerKind::AsinhRadial) {
                 continue;
             }
@@ -2289,14 +2292,17 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                     for(int o = 0; o < 4; o++) {tape_b[bi][off_out + (uint64_t)o] = q[o];}
                                 }
                             });
-                        } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
+                        } else if(L.spec.kind == ml_schema::LayerKind::Fourier ||
+                                  L.spec.kind == ml_schema::LayerKind::FourierDamped) {
+                            const bool damped = (L.spec.kind == ml_schema::LayerKind::FourierDamped);
                             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                                 [&](const uint64_t o) {
                                     const auto ff = ml_schema::math::fourier_feature(o, L.spec.input);
                                     for(uint64_t bi = 0; bi < nb; bi++) {
                                         const double xv = tape_b[bi][off_in + ff.input];
                                         tape_b[bi][off_out + o] = ff.identity ? xv
-                                                                              : ml_schema::math::fourier_d012(xv, ff.frequency, ff.cosine).value;
+                                                                              : (damped ? ml_schema::math::fourier_damped_d012(xv, ff.frequency, ff.cosine).value
+                                                                                        : ml_schema::math::fourier_d012(xv, ff.frequency, ff.cosine).value);
                                     }
                                 });
                         } else {
@@ -2378,8 +2384,10 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                         if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
                             continue;
                         }
-                        if(L.spec.kind == ml_schema::LayerKind::Fourier) {
+                        if(L.spec.kind == ml_schema::LayerKind::Fourier ||
+                           L.spec.kind == ml_schema::LayerKind::FourierDamped) {
                             if(l > 0) {
+                                const bool damped = (L.spec.kind == ml_schema::LayerKind::FourierDamped);
                                 const uint64_t off_in = d_tape_offs[l];
                                 const uint64_t in_cnt = L.spec.input;
                                 const uint64_t n_freq = L.spec.frequencies;
@@ -2391,8 +2399,8 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                             for(uint64_t f = 0; f < n_freq; f++) {
                                                 const uint64_t o_sin = in_cnt + f * 2ULL * in_cnt + 2ULL * j;
                                                 const uint64_t o_cos = o_sin + 1ULL;
-                                                acc += adj_cur[bi][o_sin] * ml_schema::math::fourier_d012(xv, f, false).first;
-                                                acc += adj_cur[bi][o_cos] * ml_schema::math::fourier_d012(xv, f, true).first;
+                                                acc += adj_cur[bi][o_sin] * (damped ? ml_schema::math::fourier_damped_d012(xv, f, false).first : ml_schema::math::fourier_d012(xv, f, false).first);
+                                                acc += adj_cur[bi][o_cos] * (damped ? ml_schema::math::fourier_damped_d012(xv, f, true).first  : ml_schema::math::fourier_d012(xv, f, true).first);
                                             }
                                             adj_nxt[bi][j] = acc;
                                         }
@@ -2570,7 +2578,9 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                     }
                                 }
                             });
-                        } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
+                        } else if(L.spec.kind == ml_schema::LayerKind::Fourier ||
+                                  L.spec.kind == ml_schema::LayerKind::FourierDamped) {
+                            const bool damped = (L.spec.kind == ml_schema::LayerKind::FourierDamped);
                             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                                 [&](const uint64_t o) {
                                     const auto ff = ml_schema::math::fourier_feature(o, L.spec.input);
@@ -2581,7 +2591,9 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                             tape[c_off + off_out + o] = tape[c_off + off_in + ff.input];
                                         }
                                     } else {
-                                        const auto fd = ml_schema::math::fourier_d012(tape[off_in + ff.input], ff.frequency, ff.cosine);
+                                        const auto fd = damped
+                                            ? ml_schema::math::fourier_damped_d012(tape[off_in + ff.input], ff.frequency, ff.cosine)
+                                            : ml_schema::math::fourier_d012(tape[off_in + ff.input], ff.frequency, ff.cosine);
                                         tape[off_out + o] = fd.value;
                                         for(uint64_t dr = 0; dr < d_deriv; dr++) {
                                             const uint64_t c_off = (1ULL + dr) * tape_scalar_el;
@@ -2678,8 +2690,10 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                         if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
                             continue;
                         }
-                        if(L.spec.kind == ml_schema::LayerKind::Fourier) {
+                        if(L.spec.kind == ml_schema::LayerKind::Fourier ||
+                           L.spec.kind == ml_schema::LayerKind::FourierDamped) {
                             if(l > 0) {
+                                const bool damped = (L.spec.kind == ml_schema::LayerKind::FourierDamped);
                                 const uint64_t off_in = d_tape_offs[l];
                                 const uint64_t in_cnt = L.spec.input;
                                 const uint64_t n_freq = L.spec.frequencies;
@@ -2693,8 +2707,8 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                         for(uint64_t f = 0; f < n_freq; f++) {
                                             const uint64_t o_sin = in_cnt + f * 2ULL * in_cnt + 2ULL * j;
                                             const uint64_t o_cos = o_sin + 1ULL;
-                                            const auto fs = ml_schema::math::fourier_d012(xv, f, false);
-                                            const auto fc = ml_schema::math::fourier_d012(xv, f, true);
+                                            const auto fs = damped ? ml_schema::math::fourier_damped_d012(xv, f, false) : ml_schema::math::fourier_d012(xv, f, false);
+                                            const auto fc = damped ? ml_schema::math::fourier_damped_d012(xv, f, true)  : ml_schema::math::fourier_d012(xv, f, true);
                                             bv += adj_cur[o_sin] * fs.first + adj_cur[o_cos] * fc.first;
                                             for(uint64_t dr = 0; dr < d_deriv; dr++) {
                                                 const double dxj = tape[(1ULL + dr) * tape_scalar_el + off_in + j];
@@ -3044,7 +3058,9 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                                 }
                             }
                         });
-                    } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
+                    } else if(L.spec.kind == ml_schema::LayerKind::Fourier ||
+                              L.spec.kind == ml_schema::LayerKind::FourierDamped) {
+                        const bool damped = (L.spec.kind == ml_schema::LayerKind::FourierDamped);
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                             [&](const uint64_t o) {
                                 const auto ff = ml_schema::math::fourier_feature(o, L.spec.input);
@@ -3056,7 +3072,9 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                                         }
                                     }
                                 } else {
-                                    const auto fd = ml_schema::math::fourier_d012(cur[ff.input], ff.frequency, ff.cosine);
+                                    const auto fd = damped
+                                        ? ml_schema::math::fourier_damped_d012(cur[ff.input], ff.frequency, ff.cosine)
+                                        : ml_schema::math::fourier_d012(cur[ff.input], ff.frequency, ff.cosine);
                                     nxt[o] = fd.value;
                                     if(is_potential) {
                                         for(uint64_t dr = 0; dr < d_deriv; dr++) {
@@ -4258,10 +4276,11 @@ bool init_runtime_collective(MPI_Comm world_comm, int legacy_n_ops,
             char lstr[32]{};
             for(uint64_t l = 0; l < sv.layers.count && l + 1 < sizeof(lstr); l++) {
                 const auto lk = sv.layers.data[l].spec.kind;
-                lstr[l] = (lk == ml_schema::LayerKind::Affine)      ? 'A' :
-                          (lk == ml_schema::LayerKind::AsinhRadial) ? 'S' :
-                          (lk == ml_schema::LayerKind::Fourier)     ? 'F' :
-                          (lk == ml_schema::LayerKind::Residual)    ? 'R' : 'D';
+                lstr[l] = (lk == ml_schema::LayerKind::Affine)        ? 'A' :
+                          (lk == ml_schema::LayerKind::AsinhRadial)   ? 'S' :
+                          (lk == ml_schema::LayerKind::Fourier)       ? 'F' :
+                          (lk == ml_schema::LayerKind::FourierDamped) ? 'G' :
+                          (lk == ml_schema::LayerKind::Residual)      ? 'R' : 'D';
             }
             const auto m_dev = compute_slot_peak_memory(sv, op.spec, op.agreed_n_global_target, true, false);
             printf("ML_ENGINE_SCHEMA op_init: op=%zu name=%s ladder=%d deferred=%d n_target=%llu "
@@ -6443,14 +6462,17 @@ bool eval_batch_device(const SchemaModelLease &lease,
                                 for(int o = 0; o < 4; o++) {nxt[bi][o] = q[o];}
                             }
                         });
-                    } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
+                    } else if(L.spec.kind == ml_schema::LayerKind::Fourier ||
+                              L.spec.kind == ml_schema::LayerKind::FourierDamped) {
+                        const bool damped = (L.spec.kind == ml_schema::LayerKind::FourierDamped);
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                             [&](const uint64_t o) {
                                 const auto ff = ml_schema::math::fourier_feature(o, L.spec.input);
                                 for(uint64_t bi = 0; bi < nb; bi++) {
                                     const double xv = cur[bi][ff.input];
                                     nxt[bi][o] = ff.identity ? xv
-                                                             : ml_schema::math::fourier_d012(xv, ff.frequency, ff.cosine).value;
+                                                             : (damped ? ml_schema::math::fourier_damped_d012(xv, ff.frequency, ff.cosine).value
+                                                                       : ml_schema::math::fourier_d012(xv, ff.frequency, ff.cosine).value);
                                 }
                             });
                     } else {
@@ -6586,6 +6608,8 @@ static bool try_eval_potential_fast_reverse_device(
             meta.L[l].kind = 2;
         } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
             meta.L[l].kind = 3;
+        } else if(L.spec.kind == ml_schema::LayerKind::FourierDamped) {
+            meta.L[l].kind = 5;
         } else if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
             if(l != 0 || L.spec.input != 3ULL || L.spec.output != 4ULL) {return false;}
             meta.L[l].kind = 4;
@@ -6709,7 +6733,8 @@ static bool try_eval_potential_fast_reverse_device(
                     double q[4], J[4][3];
                     ml_schema::math::asinh_radial_3to4(xv, q, J);
                     for(int o = 0; o < 4; o++) {act_val[l + 1][o] = q[o];}
-                } else if(L.kind == 3) {
+                } else if(L.kind == 3 || L.kind == 5) {
+                    const bool damped = (L.kind == 5);
                     for(int o = 0; o < L.out_dim; o++) {
                         const auto ff = ml_schema::math::fourier_feature(
                             static_cast<uint64_t>(o), static_cast<uint64_t>(L.in_dim));
@@ -6717,8 +6742,9 @@ static bool try_eval_potential_fast_reverse_device(
                             act_val[l + 1][o] = act_val[l][ff.input];
                             act_d1[l][o]      = 1.0;
                         } else {
-                            const auto fd = ml_schema::math::fourier_d012(
-                                act_val[l][ff.input], ff.frequency, ff.cosine);
+                            const auto fd = damped
+                                ? ml_schema::math::fourier_damped_d012(act_val[l][ff.input], ff.frequency, ff.cosine)
+                                : ml_schema::math::fourier_d012(act_val[l][ff.input], ff.frequency, ff.cosine);
                             act_val[l + 1][o] = fd.value;
                             act_d1[l][o]      = fd.first;
                         }
@@ -6756,7 +6782,7 @@ static bool try_eval_potential_fast_reverse_device(
                         for(int o = 0; o < 4; o++) {s += g_cur[o] * J[o][j];}
                         g_nxt[j] = s;
                     }
-                } else if(L.kind == 3) {
+                } else if(L.kind == 3 || L.kind == 5) {
                     for(int k = 0; k < L.in_dim; k++) {g_nxt[k] = 0.0;}
                     for(int o = 0; o < L.out_dim; o++) {
                         const auto ff = ml_schema::math::fourier_feature(
@@ -6953,7 +6979,9 @@ bool eval_potential_batch_device(const SchemaModelLease &lease,
                                 }
                             }
                         });
-                    } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
+                    } else if(L.spec.kind == ml_schema::LayerKind::Fourier ||
+                              L.spec.kind == ml_schema::LayerKind::FourierDamped) {
+                        const bool damped = (L.spec.kind == ml_schema::LayerKind::FourierDamped);
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                             [&](const uint64_t o) {
                                 const auto ff = ml_schema::math::fourier_feature(o, L.spec.input);
@@ -6963,7 +6991,9 @@ bool eval_potential_batch_device(const SchemaModelLease &lease,
                                         nxt[(1ULL + dr) * mw + o] = cur[(1ULL + dr) * mw + ff.input];
                                     }
                                 } else {
-                                    const auto fd = ml_schema::math::fourier_d012(cur[ff.input], ff.frequency, ff.cosine);
+                                    const auto fd = damped
+                                        ? ml_schema::math::fourier_damped_d012(cur[ff.input], ff.frequency, ff.cosine)
+                                        : ml_schema::math::fourier_d012(cur[ff.input], ff.frequency, ff.cosine);
                                     nxt[o] = fd.value;
                                     for(uint64_t dr = 0; dr < d_deriv; dr++) {
                                         nxt[(1ULL + dr) * mw + o] = fd.first * cur[(1ULL + dr) * mw + ff.input];

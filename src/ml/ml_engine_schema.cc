@@ -161,7 +161,7 @@ Status build_shape(const ShapeSpec &spec,Span<const LayerSpec> layers,Shape &out
         Count current=spec.input;
         Writer hash(false); put_spec(hash,spec); hash.u64(layers.count);
         for(Count i=0;i<layers.count;++i) {
-            const auto &s=layers.data[i]; require(s.input==current && s.output && std::uint32_t(s.kind)<=4 && std::uint32_t(s.activation)<=3);
+            const auto &s=layers.data[i]; require(s.input==current && s.output && std::uint32_t(s.kind)<=5 && std::uint32_t(s.activation)<=3);
             Layer l; l.spec=s;
             if(s.kind==LayerKind::Dense || s.kind==LayerKind::Residual) {
                 require(!s.frequencies && (s.kind!=LayerKind::Residual || s.input==s.output));
@@ -173,6 +173,7 @@ Status build_shape(const ShapeSpec &spec,Span<const LayerSpec> layers,Shape &out
             } else if(s.kind==LayerKind::AsinhRadial) {
                 require(i==0 && !s.frequencies && s.input==3 && s.output==4 && s.activation==Activation::Linear);
             } else {
+                /* Fourier or FourierDamped */
                 require(s.frequencies && s.activation==Activation::Linear);
                 require(s.output==multiply(s.input,add(1,multiply(2,s.frequencies))));
             }
