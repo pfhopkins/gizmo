@@ -499,6 +499,9 @@ void GradientsSpec::apply_active_writeback(const neighbor_loop_args& args,
     {
         int j, k;
         MAX_ADD(passer[i].MaxDistance, out->MaxDistance, 0);
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+        CellP[i].MedianDensity = median_density_from_counts(out->DensityCounts, CellP[i].Density);
+#endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
         if(out->MetalExchangeNumPairs > 0 && __atomic_fetch_add(&CellP[i].MetalExchangeNumPairs, out->MetalExchangeNumPairs, __ATOMIC_RELAXED) == 0) {metal_exchange_record_touched(i);} /* added: neighbours' counts are already in */
 #endif
@@ -815,6 +818,9 @@ struct GradCompactIn {
 
 struct GradCompactOut {
     decltype(CellP[0].Gradients) Gradients;
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+    MyFloat MedianDensity;
+#endif
 #ifdef MHD_NON_IDEAL
     MyFloat Eta_MHD_OhmicResistivity_Coeff;
     MyFloat Eta_MHD_HallEffect_Coeff;
@@ -1263,6 +1269,10 @@ void GradientsSpec::apply_active_writeback_device(const neighbor_loop_args& args
 
         auto &G = in_place ? CellP_canon[i].Gradients : d_out[aa].Gradients;
         if(out.MaxDistance > pass.MaxDistance) { pass.MaxDistance = out.MaxDistance; }
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+        if(in_place) { CellP_canon[i].MedianDensity = median_density_from_counts(out.DensityCounts, CellP_canon[i].Density); }
+        else         { d_out[aa].MedianDensity = median_density_from_counts(out.DensityCounts, d_in[aa].Density); }
+#endif
 
         if(out.Maxima.Density  > pass.Maxima.Density)  { pass.Maxima.Density  = out.Maxima.Density; }
         if(out.Minima.Density  < pass.Minima.Density)  { pass.Minima.Density  = out.Minima.Density; }
@@ -2499,6 +2509,9 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
         if(!in_place && gizmo_controlled_stop_local_reason() == NULL) {
             auto unpack_out = [](int i, const GradCompactOut &out) {
                 CellP[i].Gradients = out.Gradients;
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+                CellP[i].MedianDensity = out.MedianDensity;
+#endif
 #ifdef MHD_NON_IDEAL
                 CellP[i].Eta_MHD_OhmicResistivity_Coeff = out.Eta_MHD_OhmicResistivity_Coeff;
                 CellP[i].Eta_MHD_HallEffect_Coeff = out.Eta_MHD_HallEffect_Coeff;

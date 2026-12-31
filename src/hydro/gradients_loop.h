@@ -668,6 +668,9 @@ struct GradientsSpec
 #endif
         }
 
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+        for(int b = 0; b < DENSITY_COUNT_BINS; b++) { MERGE_ADD(DensityCounts[b]); }
+#endif
         /* Maxima/Minima — element-wise MAX/MIN. */
         MERGE_MAX(Maxima.Density);  MERGE_MIN(Minima.Density);
         MERGE_MAX(Maxima.Pressure); MERGE_MIN(Minima.Pressure);

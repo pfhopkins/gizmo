@@ -149,6 +149,30 @@ struct GasGraddata_in_
 };
 
 
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+/* The median density in the kernel of a cell, from counts of neighbours in bins of rho_j/rho_i a factor sqrt(2) wide, centred on 1. Counts add up over tasks. */
+#define DENSITY_COUNT_BINS 16
+KOKKOS_INLINE_FUNCTION
+int density_count_bin(double rho_ratio)
+{
+    const double b = 2.*log(DMAX(rho_ratio, 1.e-10))/M_LN2 + 0.5*DENSITY_COUNT_BINS + 0.5;
+    return (b > 0) ? ((b < DENSITY_COUNT_BINS) ? (int)b : DENSITY_COUNT_BINS - 1) : 0;
+}
+KOKKOS_INLINE_FUNCTION
+double median_density_from_counts(const int *count, double rho_i)
+{
+    const int b_i = density_count_bin(1.); double half = 0.5, below = 0; /* the cell itself is one of the values */
+    for(int b = 0; b < DENSITY_COUNT_BINS; b++) {half += 0.5*count[b];}
+    for(int b = 0; b < DENSITY_COUNT_BINS; b++)
+    {
+        const double n = count[b] + ((b == b_i) ? 1 : 0);
+        if(below + n >= half) {return rho_i * exp(0.5*M_LN2 * (b + (half - below)/n - 0.5*DENSITY_COUNT_BINS - 0.5));}
+        below += n;
+    }
+    return rho_i;
+}
+#endif
+
 /* output struct: data accumulated across neighbor pairs */
 struct GasGraddata_out_
 {
@@ -191,6 +215,9 @@ struct GasGraddata_out_
     struct Quantities_for_Gradients Maxima;
     struct Quantities_for_Gradients Minima;
     MyFloat MaxDistance;
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+    int DensityCounts[DENSITY_COUNT_BINS];
+#endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
     int MetalExchangeNumPairs; /* pairs of this cell visited (the hydro pass visits the same pairs) */
 #endif
@@ -628,6 +655,9 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
     /* ---- Difference & slope limiting: track min/max of quantities in kernel ---- */
     if(kernel->r > out->MaxDistance) {out->MaxDistance = kernel->r;}
 
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+    if((kernel->r < kernel->h_i) && (CellP[j].Density > 0) && (local->GQuant.Density > 0)) {out->DensityCounts[density_count_bin(CellP[j].Density / local->GQuant.Density)]++;}
+#endif
     double d_rho = CellP[j].Density - local->GQuant.Density;
     MINMAX_CHECK(d_rho, out->Minima.Density, out->Maxima.Density);
 #ifdef GENERAL_RELATIVITY

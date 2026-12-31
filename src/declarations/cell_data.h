@@ -319,6 +319,9 @@ extern struct gas_cell_data
 #endif
     
     MyFloat MaxSignalVel;           /*!< maximum signal velocity (needed for time-stepping) */
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+    MyFloat MedianDensity;          /*!< median density of the cells in the kernel, from the last gradient pass (0: none yet); decides splits and mergers at the maximum size */
+#endif
     int recent_refinement_flag;     /*!< key that tells the code this cell was just refined or de-refined, to know to treat some other operations with care */
     
 #ifdef GALSF_FB_FIRE_RT_LONGRANGE
