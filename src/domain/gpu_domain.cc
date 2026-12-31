@@ -2028,15 +2028,27 @@ int gpu_domain_export_order(int n, int ntask, const int *togo, const int *togo_g
     if(slot_order && !gpu_domain_copy_export_indices(slot_order, order, m)) {return 0;}
 
     /* 2. Sort.  Keys are distinct, so any sort yields the one order. */
+    const size_t order_bytes = (size_t) m * sizeof(unsigned long long);
+    char *pin_out = dd_pin_small_reserve(order_bytes);
     try {
+        const DdExec ex;
         Kokkos::View<unsigned long long *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> v(order, (size_t) m);
-        Kokkos::sort(DdExec(), v);
-        Kokkos::fence("gpu_domain_export_sort");
+        Kokkos::sort(ex, v);
+        if(pin_out) {
+            Kokkos::deep_copy(ex,
+                Kokkos::View<unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    reinterpret_cast<unsigned char *>(pin_out), order_bytes),
+                Kokkos::View<const unsigned char *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    reinterpret_cast<const unsigned char *>(order), order_bytes));
+        }
+        ex.fence("gpu_domain_export_sort");
     } catch(...) {dd_recover(); return 0;}
     if(gizmo_gpu_check_last_error("gpu_domain_export_sort", m)) {return 0;}
-    if(slot_order) {
+    if(pin_out) {
+        memcpy(order_out, pin_out, order_bytes);
+    } else if(slot_order) {
         if(!gpu_domain_copy_export_indices(order_out, order, m)) {return 0;}
-    } else if(!gizmo_gpu_copy_from_device_staged(order_out, order, (size_t) m * sizeof(unsigned long long))) {return 0;}
+    } else if(!gizmo_gpu_copy_from_device_staged(order_out, order, order_bytes)) {return 0;}
 
     /* A sorted bucket occupies one contiguous interval. Matching both endpoints
      * of every nonempty expected interval also detects surplus or missing rows. */
@@ -3486,14 +3498,20 @@ int gpu_domain_peano_reorder(const peanokey *keys_host, int lo, int n, int with_
     (void) keys_host; (void) lo; (void) n; (void) with_cells; (void) moved_out;
     return 0;   /* ChimesGasVars moves with the cells and holds host pointers: the host reorder carries it */
 #else
-    if(!keys_host || !moved_out || lo < 0 || n < 2 || !gpu_domain_takes(n) || !P || (with_cells && !CellP)) {return 0;}
+    if(!moved_out || lo < 0 || n < 2 || !gpu_domain_takes(n) || !P || (with_cells && !CellP)) {return 0;}
+    const peanokey *keys_dev = nullptr;
+    if(!keys_host) {
+        if(!g_keys.p || g_keys_n < lo + n) {return 0;}
+        /* Subrange offset: dd_sort_key_slots reads kd[j] for slot lo + j. */
+        keys_dev = static_cast<const peanokey *>(g_keys.p) + lo;
+    }
     *moved_out = 0;
     /* Until the first write-back, P[]/CellP[] are untouched: a decline hands the host path a clean slate -- unless the
      * device cannot even fence, which is a failure. */
     auto decline = [](int r) {return dd_sort_release() ? r : dd_reorder_fail("gpu_domain_peano_reorder: cleanup fence failed");};
     DdKeySlot *spare = nullptr;
     void *extra = nullptr;
-    const DdKeySlot *srt = dd_sort_key_slots(nullptr, keys_host, lo, n, 0, &spare, &extra);
+    const DdKeySlot *srt = dd_sort_key_slots(keys_dev, keys_host, lo, n, 0, &spare, &extra);
     uint32_t *perm = srt ? (uint32_t *) dd_buf_reserve(g_perm, (size_t) n * sizeof(uint32_t), "gpu_domain_peano_perm") : nullptr;
     if(!perm) {return decline(0);}
 
@@ -3507,7 +3525,55 @@ int gpu_domain_peano_reorder(const peanokey *keys_host, int lo, int n, int with_
         if(j > 0 && srt[j].hi == srt[j - 1].hi && srt[j].lo == srt[j - 1].lo) {acc += (1ull << 32);}
     }, Kokkos::Sum<uint64_t>(packed))) {return decline(0);}
     const long long moved = (long long) (packed & 0xFFFFFFFFull), n_equal = (long long) (packed >> 32);
-    if(n_equal > 0) {return decline(0);}   /* the host path scans equal keys for coincident particles */
+    if(n_equal > 0) {
+        /* Equal 63-bit Peano keys are routine in collapsed cores without particle coincidence.
+         * Scan every contiguous equal-key run on device using a conservative 2x upper bound on
+         * peano.cc's positions_are_coincident() threshold (COINCIDENT_DETECT_FRACTION = 1e-2);
+         * fall back to host only if a run exceeds 64 members or any pair is potentially coincident. */
+        const struct particle_data *pp_chk = P;
+        double type_soft[6];
+        for(int t = 0; t < 6; ++t) {type_soft[t] = (double) All.ForceSoftening[t];}
+        const double tol_mult = 2.0e-2 * (double) EPSILON_FOR_TREERND_SUBNODE_SPLITTING;
+        int coinc_or_long = 0;
+        if(!dd_reduce("gpu_domain_peano_coinc", n, KOKKOS_LAMBDA(const int j, int &flag) {
+            if(flag) {return;}
+            const bool is_head = (j == 0) || (srt[j].hi != srt[j - 1].hi) || (srt[j].lo != srt[j - 1].lo);
+            if(!is_head) {return;}
+            if(j + 1 >= n || srt[j].hi != srt[j + 1].hi || srt[j].lo != srt[j + 1].lo) {return;}
+            int run_end = j + 2;
+            while(run_end < n && srt[run_end].hi == srt[j].hi && srt[run_end].lo == srt[j].lo) {
+                ++run_end;
+                if(run_end - j > 64) {flag = 1; return;}
+            }
+            for(int u = j; u < run_end; ++u) {
+                const int iu = (int) srt[u].slot;
+                const double ux = (double) pp_chk[iu].Pos[0];
+                const double uy = (double) pp_chk[iu].Pos[1];
+                const double uz = (double) pp_chk[iu].Pos[2];
+                const double hu = (double) pp_chk[iu].ForceSoftening;
+                const int tu = pp_chk[iu].Type;
+                const double su = (tu >= 0 && tu < 6) ? type_soft[tu] : 0.0;
+                for(int v = u + 1; v < run_end; ++v) {
+                    const int iv = (int) srt[v].slot;
+                    const double dx = ux - (double) pp_chk[iv].Pos[0];
+                    const double dy = uy - (double) pp_chk[iv].Pos[1];
+                    const double dz = uz - (double) pp_chk[iv].Pos[2];
+                    const double r2 = dx * dx + dy * dy + dz * dz;
+                    if(r2 == 0.0) {flag = 1; return;}
+                    const double hv = (double) pp_chk[iv].ForceSoftening;
+                    const int tv = pp_chk[iv].Type;
+                    const double sv = (tv >= 0 && tv < 6) ? type_soft[tv] : 0.0;
+                    double s_hi = (hu > hv) ? hu : hv;
+                    if(su > s_hi) {s_hi = su;}
+                    if(sv > s_hi) {s_hi = sv;}
+                    if(!(s_hi > 0.0)) {flag = 1; return;}
+                    const double tol = tol_mult * s_hi;
+                    if(r2 < tol * tol) {flag = 1; return;}
+                }
+            }
+        }, Kokkos::Max<int>(coinc_or_long))) {return decline(0);}
+        if(coinc_or_long) {return decline(0);}
+    }
     if(moved == 0) {return decline(1);}
 
     /* Only perm[] outlives the sort: the radix buffers are freed before the record scratch is admitted. */
@@ -3644,4 +3710,75 @@ void gpu_domain_release(void)
     g_dest_n = -1;
     g_keys_n = g_walk_n = -1;
     g_order_n = g_order_m = -1;
+}
+
+namespace {
+
+struct DdDispAcc {
+    double v[6];
+    double mim[6];
+    double mnm[6];
+    long long count[6];
+};
+
+struct DdDispReducer {
+    using reducer          = DdDispReducer;
+    using value_type       = DdDispAcc;
+    using result_view_type = Kokkos::View<value_type, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    value_type &val;
+
+    KOKKOS_INLINE_FUNCTION explicit DdDispReducer(value_type &v_) : val(v_) {}
+    KOKKOS_INLINE_FUNCTION void init(value_type &dst) const
+    {
+        for(int t = 0; t < 6; ++t) {
+            dst.v[t] = 0.0;
+            dst.mim[t] = 1.0e30;
+            dst.mnm[t] = 0.0;
+            dst.count[t] = 0;
+        }
+    }
+    KOKKOS_INLINE_FUNCTION void join(value_type &dst, const value_type &src) const
+    {
+        for(int t = 0; t < 6; ++t) {
+            dst.v[t] += src.v[t];
+            if(src.mim[t] < dst.mim[t]) {dst.mim[t] = src.mim[t];}
+            dst.mnm[t] += src.mnm[t];
+            dst.count[t] += src.count[t];
+        }
+    }
+    KOKKOS_INLINE_FUNCTION value_type &reference() const {return val;}
+    KOKKOS_INLINE_FUNCTION result_view_type view() const {return result_view_type(&val);}
+    KOKKOS_INLINE_FUNCTION bool references_scalar() const {return true;}
+};
+
+} // namespace
+
+int gpu_domain_displacement_stats(int n, double v[6], double mim[6], double mnm[6], long long count[6])
+{
+    if(n <= 0 || !v || !mim || !mnm || !count || !P || !gpu_domain_takes(n) || gizmo_gpu_default_space_is_host()) {return 0;}
+    const struct particle_data *pp = P;
+    DdDispAcc acc;
+    for(int t = 0; t < 6; ++t) {acc.v[t] = 0.0; acc.mim[t] = 1.0e30; acc.mnm[t] = 0.0; acc.count[t] = 0;}
+    if(!dd_reduce("gpu_domain_displacement_stats", n, KOKKOS_LAMBDA(const int i, DdDispAcc &a) {
+        const double m = (double) pp[i].Mass;
+        if(m > 0.0) {
+            const double v2 = pp[i].Vel.norm_sq();
+            if(v2 > 0.0 && isfinite(v2)) {
+                const int t = pp[i].Type;
+                if(t >= 0 && t < 6) {
+                    a.count[t] += 1;
+                    a.v[t] += (t == 0) ? (m * v2) : v2;
+                    if(a.mim[t] > m) {a.mim[t] = m;}
+                    a.mnm[t] += m;
+                }
+            }
+        }
+    }, DdDispReducer(acc))) {return 0;}
+    for(int t = 0; t < 6; ++t) {
+        v[t] = acc.v[t];
+        mim[t] = acc.mim[t];
+        mnm[t] = acc.mnm[t];
+        count[t] = acc.count[t];
+    }
+    return 1;
 }

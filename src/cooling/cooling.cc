@@ -501,6 +501,7 @@ COOLING_NOINLINE_FUNCTION static void update_explicit_molecular_fraction_impl(in
 #else
 #define KOKKOS_INLINE_FUNCTION
 #endif
+KOKKOS_FUNCTION double return_electron_fraction_from_heavy_ions_cached(int target, double temperature, double density_cgs, double n_elec_HHe, struct particle_data *pp, struct gas_cell_data *cell, double zeta_cr_opt);
 #include "cooling_functions.h"
 
 #if !defined(CHIMES)
@@ -2713,31 +2714,33 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
                 gather_ok = !gizmo_gpu_check_last_error("cool_sc_gather", active.count);
                 if(gather_ok) {n_elig = *g_cool_sc.h_cnt;}
             } else {
-                Kokkos::parallel_for("cool_sc_elig", Kokkos::RangePolicy<>(exec, 0, active.count),
-                    KOKKOS_LAMBDA(const int k) {
-                        mask[k] = 0;
-                        const int i = ids[k];
-                        if(!cooling_native_candidate(i, owned, kp, kc)) {return;}
-#ifdef GALSF_FB_TURNOFF_COOLING
-                        if(kc[i].DelayTimeCoolingSNe > 0) {
-#if defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
-                            kc[i].InternalEnergy += kc[i].InternalEnergy_FromIR_Pending;
-                            kc[i].InternalEnergyPred += kc[i].InternalEnergy_FromIR_Pending;
-                            kc[i].InternalEnergy_FromIR_Pending = 0;
-                            set_eos_pressure_impl(i, kp, kc, &eos);
-#endif
-                            return;
-                        }
-#endif
-                        mask[k] = 1;
-                    });
                 Kokkos::parallel_scan("cool_sc_compact", Kokkos::RangePolicy<>(exec, 0, active.count),
                     KOKKOS_LAMBDA(const int k, int &count, bool final) {
-                        const int keep = mask[k];
-                        if(final && keep) {packed_ids[count] = ids[k];}
+                        const int i = ids[k];
+                        int keep = 0;
+                        if(cooling_native_candidate(i, owned, kp, kc)) {
+#ifdef GALSF_FB_TURNOFF_COOLING
+                            if(kc[i].DelayTimeCoolingSNe > 0) {
+#if defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
+                                if(final) {
+                                    kc[i].InternalEnergy += kc[i].InternalEnergy_FromIR_Pending;
+                                    kc[i].InternalEnergyPred += kc[i].InternalEnergy_FromIR_Pending;
+                                    kc[i].InternalEnergy_FromIR_Pending = 0;
+                                    set_eos_pressure_impl(i, kp, kc, &eos);
+                                }
+#endif
+                            } else {
+                                keep = 1;
+                            }
+#else
+                            keep = 1;
+#endif
+                        }
+                        if(final && keep) {packed_ids[count] = i;}
                         count += keep;
                         if(final && k == active.count - 1) {*packed_cnt = count;}
                     });
+                (void)mask;
                 Kokkos::deep_copy(exec, PinCnt(g_cool_sc.h_cnt), DevCnt(packed_cnt));
                 submit_gather(reserve_rows, kp, kc);
                 exec.fence("cool_sc_gather");
@@ -4283,6 +4286,50 @@ static double cooling_gas_phase_Z(int k, int target, const struct particle_data 
     return pp[target].Metallicity[k];
 #endif
 }
+#ifdef COOL_METAL_LINES_BY_SPECIES
+struct MetalLineCellCache {
+    int valid;
+    long ix0_off;
+    long ix1_off;
+    double dx;
+    double mdx;
+    double dz;
+    double mdz;
+    double z_wt[NUM_LIVE_SPECIES_FOR_COOLTABLES];
+};
+static KOKKOS_INLINE_FUNCTION void metal_line_cell_cache_init(struct MetalLineCellCache &mc, double nHcgs, int target, const struct particle_data *pp, const struct gas_cell_data *cell)
+{
+    mc.valid = 0;
+    if(!(nHcgs > 0.0 && isfinite(nHcgs))) {return;}
+    const int ixmax = 40, iymax = 175;
+    const long i_T = iymax + 1;
+    double dz = 0.0, mdz = 1.0;
+    if(All.ComovingIntegrationOn && All.SpeciesTableInUse < 48) {
+        dz = log10(1.0 / All.Time) * 48.0;
+        dz = dz - (int)dz;
+        mdz = 1.0 - dz;
+    }
+    double dx = (log10(nHcgs) - (-8.0)) / (0.0 - (-8.0)) * ixmax;
+    if(!(dx >= 0.0)) {dx = 0.0;} else if(dx > ixmax) {dx = ixmax;}
+    const int ix0 = (int)dx;
+    const int ix1 = (ix0 + 1 > ixmax) ? ixmax : (ix0 + 1);
+    dx = dx - ix0;
+    mc.ix0_off = (long)ix0 * i_T;
+    mc.ix1_off = (long)ix1 * i_T;
+    mc.dx = dx;
+    mc.mdx = 1.0 - dx;
+    mc.dz = dz;
+    mc.mdz = mdz;
+    const double inv_zfac = All.SolarAbundances[0] / 0.0127;
+    const int N_species_active = (int)NUM_LIVE_SPECIES_FOR_COOLTABLES;
+    mc.z_wt[0] = 0.0;
+    for(int k = 1; k < N_species_active; ++k) {
+        mc.z_wt[k] = cooling_gas_phase_Z(k + 1, target, pp, cell) * inv_zfac / All.SolarAbundances[k + 1];
+    }
+    mc.valid = 1;
+}
+static KOKKOS_FUNCTION double GetCoolingRateWSpeciesCached(double nHcgs, double logT, int target, const struct MetalLineCellCache &mc);
+#endif
 static KOKKOS_FUNCTION double GetCoolingRateWSpeciesCell(double nHcgs, double logT, int target, const struct particle_data *pp, const struct gas_cell_data *cell);
 #endif
 struct CoolingCRHeatCache {
@@ -4298,6 +4345,10 @@ struct CoolingCRHeatCache {
 #if defined(COOL_LOW_TEMPERATURES)
     double column_cgs;
     double gradv_norm_kms_pc;
+    struct CoolingChemCellCache chem_cache;
+#endif
+#if defined(COOL_METAL_LINES_BY_SPECIES)
+    struct MetalLineCellCache metal_cache;
 #endif
 #if defined(RT_INFRARED)
     double surface_density_fromcenter;
@@ -4465,6 +4516,14 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 #if defined(COOL_LOW_TEMPERATURES)
         cr_heat_cache.column_cgs = evaluate_NH_from_GradRho(cell[target].Gradients.Density, pp[target].KernelRadius, cell[target].Density, pp[target].NumNgb, 1, target, pp) * UNIT_SURFDEN_IN_CGS;
         cr_heat_cache.gradv_norm_kms_pc = cell[target].velocity_gradient_norm() * UNIT_VEL_IN_KMS / UNIT_LENGTH_IN_PC;
+        cr_heat_cache.chem_cache.zeta_cr = Get_CosmicRayIonizationRate_cgs(target, pp, cell);
+        cr_heat_cache.chem_cache.valid = 1;
+#ifdef SIMPLE_STEADYSTATE_CHEMISTRY
+        simple_chem_cell_cache_init(cr_heat_cache.chem_cache.sc, target, nHcgs, cr_heat_cache.chem_cache.zeta_cr, pp, cell);
+#endif
+#endif
+#if defined(COOL_METAL_LINES_BY_SPECIES)
+        metal_line_cell_cache_init(cr_heat_cache.metal_cache, nHcgs, target, pp, cell);
 #endif
 #if defined(RT_INFRARED)
         cr_heat_cache.surface_density_fromcenter = 0.5 * (cell[target].Density * All.cf_a3inv) * (pp[target].Get_Particle_Size() * All.cf_atime);
@@ -4981,7 +5040,13 @@ double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne
         nullptr;
 #endif
     const double lgm_u = have_cell_cache ? cr_cache->local_gammamultiplier : -1.0;
-    double temp = convert_u_to_temp_impl(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell, &tables_view_u, rt_sums_u, lgm_u, -1.0, evals, eval_budget);
+    const struct CoolingChemCellCache *chem_u =
+#if defined(COOL_LOW_TEMPERATURES)
+        (have_cell_cache && cr_cache->chem_cache.valid) ? &cr_cache->chem_cache : nullptr;
+#else
+        nullptr;
+#endif
+    double temp = convert_u_to_temp_impl(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell, &tables_view_u, rt_sums_u, lgm_u, -1.0, evals, eval_budget, chem_u);
     if(evals && *evals > eval_budget) {return 0.;}
     double Lambda = CoolingRate_cached(log10(temp), rho, ne_guess, ne_eval, target, pp, cell, cr_cache, temp);
     return Lambda;
@@ -5076,7 +5141,13 @@ double CoolingRate_cached(double logT,  double rho, double n_elec_guess, double 
 #else
                 nullptr;
 #endif
-            Lambda += find_abundances_and_rates_impl(logT, rho, target, shieldfac, 1, &n_elec, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF, pp, cell, &tables_view_ab, rt_sums_opt, local_gammamultiplier, nullptr, evals, eval_budget, T);
+            const struct CoolingChemCellCache *chem_ab =
+#if defined(COOL_LOW_TEMPERATURES)
+                (have_cell_cache && cr_cache->chem_cache.valid) ? &cr_cache->chem_cache : nullptr;
+#else
+                nullptr;
+#endif
+            Lambda += find_abundances_and_rates_impl(logT, rho, target, shieldfac, 1, &n_elec, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF, pp, cell, &tables_view_ab, rt_sums_opt, local_gammamultiplier, nullptr, evals, eval_budget, T, chem_ab);
             if(evals && *evals > eval_budget) {return 0.;}
         }
         *n_elec_eval = n_elec; /* save this value for the output cycle */
@@ -5136,7 +5207,9 @@ double CoolingRate_cached(double logT,  double rho, double n_elec_guess, double 
 #endif
         {
             /* cooling rates tabulated for each species from Wiersma, Schaye, & Smith tables (2008) */
-            LambdaMetal = GetCoolingRateWSpeciesCell(nHcgs, logT, target, pp, cell); //* nHcgs*nHcgs;
+            LambdaMetal = (have_cell_cache && cr_cache->metal_cache.valid)
+                ? GetCoolingRateWSpeciesCached(nHcgs, logT, target, cr_cache->metal_cache)
+                : GetCoolingRateWSpeciesCell(nHcgs, logT, target, pp, cell); //* nHcgs*nHcgs;
             /* tables normalized so ne*ni/(nH*nH) included already, so just multiply by nH^2 */
             /* (sorry, -- dont -- multiply by nH^2 here b/c that's how everything is normalized in this function) */
             LambdaMetal *= n_elec;
@@ -6093,6 +6166,54 @@ static double GetCoolingRateWSpeciesImpl(double nHcgs, double logT, int target, 
 }
 
 static KOKKOS_FUNCTION
+double GetCoolingRateWSpeciesCached(double nHcgs, double logT, int target, const struct MetalLineCellCache &mc)
+{
+    if(!((nHcgs > 0) && isfinite(nHcgs) && isfinite(logT)))
+    {
+        GIZMO_DEVICE_DIAG_PRINTF("GetCoolingRateWSpecies: cell=%d reached the metal-line tables with unusable state "
+               "nHcgs=%g logT=%g -- invalid upstream, stopping\n", target, nHcgs, logT);
+        endrun(90001019);
+        return 0;
+    }
+    const int ixmax = 40, iymax = 175;
+    const long i_T = iymax + 1, inHT = i_T * (ixmax + 1);
+    double dy = (logT - 2.0) / (9.0 - 2.0) * iymax;
+    if(!(dy >= 0)) {dy = 0;} else {if(dy > iymax) {dy = iymax;}}
+    const int iy0 = (int)dy;
+    const int iy1 = (iy0 + 1 > iymax) ? iymax : (iy0 + 1);
+    dy = dy - iy0;
+    const long index_x0y0 = iy0 + mc.ix0_off, index_x0y1 = iy1 + mc.ix0_off;
+    const long index_x1y0 = iy0 + mc.ix1_off, index_x1y1 = iy1 + mc.ix1_off;
+    const double mdy = 1.0 - dy;
+    const double w00 = mc.mdx * mdy, w01 = mc.mdx * dy, w10 = mc.dx * mdy, w11 = mc.dx * dy;
+    const struct cooling_tables_t &ct = cooling_tables_active();
+    const double dz = mc.dz, mdz = mc.mdz;
+    auto interp_species = [&](long k_index) -> double {
+        const long x0y0 = index_x0y0 + k_index, x0y1 = index_x0y1 + k_index;
+        const long x1y0 = index_x1y0 + k_index, x1y1 = index_x1y1 + k_index;
+        const double v0 = w00 * ct.SpCoolTable0[x0y0] + w01 * ct.SpCoolTable0[x0y1]
+                        + w10 * ct.SpCoolTable0[x1y0] + w11 * ct.SpCoolTable0[x1y1];
+        if(dz > 0) {
+            const double v1 = w00 * ct.SpCoolTable1[x0y0] + w01 * ct.SpCoolTable1[x0y1]
+                            + w10 * ct.SpCoolTable1[x1y0] + w11 * ct.SpCoolTable1[x1y1];
+            return mdz * v0 + dz * v1;
+        }
+        return v0;
+    };
+    const double ne_over_nh_tbl = interp_species(0);
+    double Lambda = 0.0;
+    if(ne_over_nh_tbl > 0) {
+        const int N_species_active = (int)NUM_LIVE_SPECIES_FOR_COOLTABLES;
+        for(int k = 1; k < N_species_active; ++k) {
+            const double zw = mc.z_wt[k];
+            if(zw != 0.0) {Lambda += interp_species((long)k * inHT) * zw;}
+        }
+        Lambda /= ne_over_nh_tbl;
+    }
+    return Lambda;
+}
+
+static KOKKOS_FUNCTION
 double GetCoolingRateWSpeciesCell(double nHcgs, double logT, int target, const struct particle_data *pp, const struct gas_cell_data *cell)
 {
     return GetCoolingRateWSpeciesImpl(nHcgs, logT, target, [target, pp, cell](int idx) {return cooling_gas_phase_Z(idx, target, pp, cell);});
@@ -6681,11 +6802,11 @@ KOKKOS_FUNCTION MyFloat get_FUV_G0(int target, MyFloat shieldfac, int mode, stru
 }
 
 /* this function estimates the free electron fraction from heavy ions, assuming a simple mix of cold molecular gas, Mg, and dust, with the ions from singly-ionized Mg, to prevent artificially low free electron fractions */
-KOKKOS_FUNCTION double return_electron_fraction_from_heavy_ions(int target, double temperature, double density_cgs, double n_elec_HHe, struct particle_data *pp, struct gas_cell_data *cell)
+KOKKOS_FUNCTION double return_electron_fraction_from_heavy_ions_cached(int target, double temperature, double density_cgs, double n_elec_HHe, struct particle_data *pp, struct gas_cell_data *cell, double zeta_cr_opt)
 {
     if(All.ComovingIntegrationOn) {double rhofac=density_cgs/(1000.*COSMIC_BARYON_DENSITY_CGS); if(rhofac<0.2) {return 0;}} // ignore these reactions in the IGM
     double zeta_cr=1.0e-17, f_dustgas=0.01, n_ion_max=4.1533e-5, XH=HYDROGEN_MASSFRAC; // cosmic ray ionization rate (fixed as constant for non-CR runs) and dust-to-gas ratio
-    if(target >= 0) {zeta_cr = Get_CosmicRayIonizationRate_cgs(target, pp, cell);} // convert to ionization rate, using models as in Cummings et al. 2016
+    if(target >= 0) {zeta_cr = (zeta_cr_opt >= 0.0) ? zeta_cr_opt : Get_CosmicRayIonizationRate_cgs(target, pp, cell);} // convert to ionization rate, using models as in Cummings et al. 2016
 #ifdef METALS
     if(target>=0) {f_dustgas=0.5*pp[target].Metallicity[0]*return_dust_to_metals_ratio_vs_solar(target,0, pp, cell) + 1.e-15;} // constant dust-to-metals ratio [floor purely numerical here, needed to avoid a spurious divergence below]
 #ifdef COOL_METAL_LINES_BY_SPECIES
@@ -6694,25 +6815,42 @@ KOKKOS_FUNCTION double return_electron_fraction_from_heavy_ions(int target, doub
 #endif
     /* Regime I: highly/photo-ionized, any contributions here would be negligible -- no need to continue */
     if(n_elec_HHe > 0.01) {return n_ion_max;} // contribute something negligible, doesn't matter here //
-    double a_grain_micron=0.1, m_ion=24.305*PROTONMASS_CGS, mu_eff=2.38, m_neutrals=mu_eff*PROTONMASS_CGS, m_grain=4.189e-12*(2.4)*a_grain_micron*a_grain_micron*a_grain_micron, ngrain_ngas=(m_neutrals/m_grain)*f_dustgas; // effective size of grains that matter at these densities, and ions [here Mg] that dominate
-    double k_ei=9.77e-8, y0=sqrt(m_ion/ELECTRONMASS_CGS);
-    double y = exp(1.)*y0, ln_oneplusy=log(1.+y), psi_0 = 1.-ln_oneplusy + ln_oneplusy/(1.+ln_oneplusy) * log(ln_oneplusy*(1.+1./y)); // changed convention: using second-order expansion to solve for psi, psi should be < 0, and electron absorption should be suppressed for larger psi because of grain charge leading to coulomb repulsion
-    double k_eg_00=0.0195*a_grain_micron*a_grain_micron*sqrt(temperature), k_eg_0=k_eg_00*exp(psi_0);
-    double n_crit=k_ei*zeta_cr/(k_eg_0*ngrain_ngas*k_eg_0*ngrain_ngas), n_eff=density_cgs/m_neutrals;
+    constexpr double a_grain_micron = 0.1, mu_eff = 2.38;
+    constexpr double m_neutrals = mu_eff * PROTONMASS_CGS;
+    constexpr double m_grain = 4.189e-12 * 2.4 * a_grain_micron * a_grain_micron * a_grain_micron;
+    const double ngrain_ngas = (m_neutrals / m_grain) * f_dustgas; // effective size of grains that matter at these densities, and ions [here Mg] that dominate
+    constexpr double k_ei = 9.77e-8;
+    /* Exact 17-digit IEEE-754 constants for m_ion = 24.305 * PROTONMASS_CGS (1.6726e-24), ELECTRONMASS_CGS (9.10953e-28):
+     * y0 = sqrt(m_ion/m_e), y = exp(1)*y0, ln1y = log(1+y), psi_0 = 1 - ln1y + ln1y/(1+ln1y)*log(ln1y*(1+1/y)),
+     * exp_psi_0 = exp(psi_0), psi_xmin = 0.5*(1 - sqrt(1 + 4*y0*0.02)). */
+    constexpr double y0        = 211.24958950794081;
+    constexpr double psi_0     = -3.7554988790989432;
+    constexpr double exp_psi_0 = 0.023388779524968321;
+    constexpr double psi_xmin  = -1.6154176396538853;
+    const double k_eg_00 = 0.0195 * a_grain_micron * a_grain_micron * sqrt(temperature);
+    const double k_eg_0  = k_eg_00 * exp_psi_0;
+    const double n_crit = k_ei * zeta_cr / (k_eg_0 * ngrain_ngas * k_eg_0 * ngrain_ngas), n_eff = density_cgs / m_neutrals;
 
     /* Regime II: CR-ionized with high enough ionization fraction that gas-phase recombinations dominate */
-    if(n_eff < 0.01*n_crit) {return DMIN(n_ion_max , sqrt(zeta_cr / (k_ei * n_eff)) / (XH*mu_eff) );} // CR-dominated off gas with recombination via ions -- put into appropriate units here, but basically just what we would expect here. mu_eff factor transforms from n_e/n_neutrals to n_e/n_H because neutrals if molecular not as numerous
-    if(n_eff < 100.*n_crit) {return DMIN(n_ion_max , 0.5 * (sqrt(4.*n_crit/n_eff + 1.) - 1.) * (k_eg_0*ngrain_ngas)/(k_ei*XH*mu_eff));} // interpolates between gas-recombination and dust-dominated regimes (just a simple interpolation function)
+    if(n_eff < 0.01*n_crit) {return DMIN(n_ion_max , sqrt(zeta_cr / (k_ei * n_eff)) / (XH*mu_eff) );}
+    if(n_eff < 100.*n_crit) {return DMIN(n_ion_max , 0.5 * (sqrt(4.*n_crit/n_eff + 1.) - 1.) * (k_eg_0*ngrain_ngas)/(k_ei*XH*mu_eff));}
     
-    /* Regime III: recombination dominated by dust, but dust has a 'normal' efficiency of absorbing grains, and most of the charge is still free+ion (n_ions ~ n_free_electrons >> Z_grains*n_grains, even if -rate- of grain absorption of free e- dominates over k_ei) */
-    double psi_fac=16.71/(a_grain_micron*temperature), alpha=zeta_cr*psi_fac/(k_eg_00 * ngrain_ngas*ngrain_ngas * n_eff), alpha_min=0.02, alpha_max=10.; /* Z*psi_fac = Z*e^2/(a_grain*kB*T) to dimensionless [psi] units; alpha=prefactor in charge equation: psi = alpha*(exp[-psi] - y/(1-psi)); this alpha factor gives n_e/n_charge_summed_grains = (this)/(exp[psi]*psi) -- when this gets to smaller than ~10, can start to deplete all the charge onto grains, need to move to the next regime [note here psi only puts you more-safely into free e- regime, so dont need solution below if psi very small, hence ignore it here to be conservative */
-    if(alpha > alpha_max) {return DMIN(n_ion_max , zeta_cr / (k_eg_0*ngrain_ngas * XH*mu_eff*n_eff ) );} // regime III limit above: here XH*mu_eff factor again just converts to the correct units. here balancing ionization [zeta_cr*n_neutrals] with absorption by dust grains [k_eg_0*ngrain_ngas*n_neutrals*x_e*n_neutrals]
+    /* Regime III: recombination dominated by dust, but dust has a 'normal' efficiency of absorbing grains, and most of the charge is still free+ion */
+    const double psi_fac = 16.71 / (a_grain_micron * temperature);
+    const double alpha = zeta_cr * psi_fac / (k_eg_00 * ngrain_ngas * ngrain_ngas * n_eff);
+    constexpr double alpha_min = 0.02, alpha_max = 10.;
+    if(alpha > alpha_max) {return DMIN(n_ion_max , zeta_cr / (k_eg_0*ngrain_ngas * XH*mu_eff*n_eff ) );}
     
-    /* Regime IV: recombination dominated by dust and grains dominate the charge, strongly suppressing the free charges (n_ion ~ Z_grains*n_grains >> n_free_electrons) */
-    if(alpha < 1.e-4) {return DMIN(n_ion_max , zeta_cr / (k_eg_00*ngrain_ngas * XH*mu_eff*n_eff) );} // alpha very small means that there is a very tiny number of free e- per dust grain to potentially absorb. this means the mean grain charge must be << 1, so psi->small, negligible correction here, just same expression as above with k_eg_0 (no psi correction, or k_eg calculated without any charge correction here. note in this limit, the ion fraction is larger than the free electron fraction by a ratio sqrt[m_ion/m_e] ~ k_eg/k_ig [see Keith+Wardle 2014, section 3.2, which adopts this limit
-    if(alpha < alpha_min) {double psi=0.5*(1.-sqrt(1.+4.*y0*alpha)); return DMIN(n_ion_max , zeta_cr / (k_eg_00*exp(psi)*ngrain_ngas * XH*mu_eff*n_eff) );} // small-psi-limit. when alpha is sufficiently small, here in limit where [already above] can safely neglect k_ei, so solution for x_e is same as above/below, but with a different psi, here need to solve psi = exp[-psi]*alpha - y0*alpha/(1-psi). if alpha is small, psi should also be small, can drop the exp[-psi]*alpha term and this becomes a reasonable approximation here.
-    double psi_xmin=0.5*(1.-sqrt(1.+4.*y0*alpha_min)), psi=psi_0 + (psi_xmin-psi_0)*2./(1.+alpha/alpha_min); // this interpolates between the asymptotic limmits at low and high alpha, where we can obtain high-accuracy solutions here. this is a completely ad-hoc fitting function for the numerical solutions in this intermediate range, which only relates to a rather modest range of alpha and is ensured to interpolate correctly to the extremes we already pulled out above.
+    /* Regime IV: recombination dominated by dust and grains dominate the charge, strongly suppressing the free charges */
+    if(alpha < 1.e-4) {return DMIN(n_ion_max , zeta_cr / (k_eg_00*ngrain_ngas * XH*mu_eff*n_eff) );}
+    if(alpha < alpha_min) {double psi=0.5*(1.-sqrt(1.+4.*y0*alpha)); return DMIN(n_ion_max , zeta_cr / (k_eg_00*exp(psi)*ngrain_ngas * XH*mu_eff*n_eff) );}
+    const double psi = psi_0 + (psi_xmin - psi_0) * 2. / (1. + alpha / alpha_min);
     return DMIN(n_ion_max , zeta_cr / (k_eg_00*exp(psi)*ngrain_ngas * XH*mu_eff*n_eff));
+}
+
+KOKKOS_FUNCTION double return_electron_fraction_from_heavy_ions(int target, double temperature, double density_cgs, double n_elec_HHe, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    return return_electron_fraction_from_heavy_ions_cached(target, temperature, density_cgs, n_elec_HHe, pp, cell, -1.0);
 }
 
 

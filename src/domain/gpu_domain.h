@@ -132,4 +132,7 @@ bool gpu_domain_reset_work_history(int n, float decay = 0.0f);
 int  gpu_domain_pack_exports_reusing_order(int n, long count_togo, long count_togo_gas,
                                            struct particle_data *part_host, struct gas_cell_data *gas_host);
 
+/* Device reduction for find_dt_displacement_constraint (avoids full-arena host P[] XNACK scan). */
+int  gpu_domain_displacement_stats(int n, double v[6], double mim[6], double mnm[6], long long count[6]);
+
 #endif

@@ -938,9 +938,16 @@ static inline double domain_subcycle_work(int i)
     return w * domain_subcycle_freq_scale((int) dp_timebin(i), SubcycleWorkRefBin);
 }
 
-static void domain_init_subcycle_work_total(void)
+static void domain_init_subcycle_work_total(const double *pre_glob_pack = NULL)
 {
 #if !(DOMAIN_TIMEBINS == 1)
+    double glob_pack[2 * TIMEBINS];
+    if(pre_glob_pack)
+    {
+        memcpy(glob_pack, pre_glob_pack, sizeof(glob_pack));
+    }
+    else
+    {
     double local_pack[2 * TIMEBINS];
     for(int b = 0; b < 2 * TIMEBINS; b++) {local_pack[b] = 0.0;}
     double *local_raw    = local_pack;
@@ -1015,8 +1022,8 @@ static void domain_init_subcycle_work_total(void)
             }
         }
     }
-    double glob_pack[2 * TIMEBINS];
     MPI_Allreduce(local_pack, glob_pack, 2 * TIMEBINS, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    }
     const double *glob_raw    = glob_pack;
     const double *glob_hi_raw = glob_pack + TIMEBINS;
     double tot_raw_sum = 0.0, hi_raw_sum = 0.0;
@@ -1131,8 +1138,15 @@ static inline double domain_cooling_work(int i)
     return w * domain_gas_freq_scale((int) dp_timebin(i), GasWorkRefBin);
 }
 
-static void domain_init_cooling_work_total(void)
+static void domain_init_cooling_work_total(const double *pre_glob_buf = NULL)
 {
+    double glob_buf[TIMEBINS + 2];
+    if(pre_glob_buf)
+    {
+        memcpy(glob_buf, pre_glob_buf, sizeof(glob_buf));
+    }
+    else
+    {
     double local_buf[TIMEBINS + 2];
     for(int b = 0; b < TIMEBINS + 2; b++) {local_buf[b] = 0.0;}
     if(g_domain_gpu_light_cost_active)
@@ -1195,8 +1209,8 @@ static void domain_init_cooling_work_total(void)
         local_buf[TIMEBINS + 1] = (double) local_gas;
     }
 
-    double glob_buf[TIMEBINS + 2];
     MPI_Allreduce(local_buf, glob_buf, TIMEBINS + 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    }
     const double glob_hinted = glob_buf[TIMEBINS];
     const double glob_gas    = glob_buf[TIMEBINS + 1];
 #ifdef SUBFIND
@@ -2542,12 +2556,52 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             gpu_tot_ok = gpu_domain_cost_totals(NumPart, prepay, -1, active_mask, sub_ref, &ct);
         }
 #endif
-        int gpu_tot_all_ok = 0;
-        MPI_Allreduce(&gpu_tot_ok, &gpu_tot_all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        /* Fuse gpu_tot_ok + sums[5] + extra_all + NtypeLocal[6] + optional subcycle/cooling bin totals
+         * into ONE stack-allocated MPI_Allreduce(MPI_DOUBLE, MPI_SUM), replacing up to 6 collectives. */
+        constexpr int kLightBase = 13;
+#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)
+        constexpr int kLightSubOff = kLightBase;
+        constexpr int kLightSubLen = 2 * TIMEBINS;
+#else
+        constexpr int kLightSubOff = kLightBase;
+        constexpr int kLightSubLen = 0;
+#endif
+#ifdef DOMAIN_COOLING_WORK_BALANCED
+        constexpr int kLightCoolOff = kLightSubOff + kLightSubLen;
+        constexpr int kLightCoolLen = TIMEBINS + 2;
+#else
+        constexpr int kLightCoolOff = kLightSubOff + kLightSubLen;
+        constexpr int kLightCoolLen = 0;
+#endif
+        constexpr int kLightPackLen = kLightCoolOff + kLightCoolLen;
+        double light_pack[kLightPackLen];
+        for(int j = 0; j < kLightPackLen; j++) {light_pack[j] = 0.0;}
+        if(gpu_tot_ok)
+        {
+            light_pack[0] = 1.0;
+            for(int j = 0; j < 5; j++) {light_pack[1 + j] = ct.sums[j];}
+            light_pack[6] = ct.extra_all;
+            for(int t = 0; t < 6; t++) {light_pack[7 + t] = (double) ct.ntype[t];}
+#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)
+            for(int b = 0; b < TIMEBINS; b++)
+            {
+                light_pack[kLightSubOff + b]            = ct.subcycle_raw_by_bin[b];
+                light_pack[kLightSubOff + TIMEBINS + b] = ct.subcycle_hifreq_raw_by_bin[b];
+            }
+#endif
+#ifdef DOMAIN_COOLING_WORK_BALANCED
+            for(int b = 0; b < TIMEBINS; b++) {light_pack[kLightCoolOff + b] = ct.cooling_raw_by_bin[b];}
+            light_pack[kLightCoolOff + TIMEBINS]     = (double) ct.cooling_hinted_count;
+            light_pack[kLightCoolOff + TIMEBINS + 1] = (double) ct.cooling_gas_count;
+#endif
+        }
+        MPI_Allreduce(MPI_IN_PLACE, light_pack, kLightPackLen, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        const int gpu_tot_all_ok = (llround(light_pack[0]) == NTask) ? 1 : 0;
+        int light_fused_glob_ready = 0;
         if(gpu_tot_all_ok)
         {
-            double sums[5] = {ct.sums[0], ct.sums[1], ct.sums[2], ct.sums[3], ct.sums[4]};
-            MPI_Allreduce(MPI_IN_PLACE, sums, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            const double *sums = light_pack + 1;
+            const double extra_all_sum = light_pack[6];
             if(sums[4] > 0.0)
             {
                 domain_no_work_recorded = 0;
@@ -2558,7 +2612,14 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 gravcost = (ct.sums[2] + domain_stellar_prior_scale * ct.extra_all) * inv_grav_total
                          + ct.sums[3] * inv_hydro_total;
                 gascost  = ct.sums[3];
-                for(int t = 0; t < 6; t++) {NtypeLocal[t] = ct.ntype[t];}
+                totgravcost = (sums[2] + domain_stellar_prior_scale * extra_all_sum) * inv_grav_total
+                            + sums[3] * inv_hydro_total;
+                totgascost  = sums[3];
+                for(int t = 0; t < 6; t++)
+                {
+                    NtypeLocal[t] = ct.ntype[t];
+                    Ntype[t]      = llround(light_pack[7 + t]);
+                }
                 g_domain_gpu_light_cost_active    = 1;
                 g_domain_gpu_light_prepay         = prepay;
                 g_domain_gpu_light_active_mask    = active_mask;
@@ -2577,6 +2638,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 g_domain_gpu_light_cool_hinted = ct.cooling_hinted_count;
                 g_domain_gpu_light_cool_gas    = ct.cooling_gas_count;
 #endif
+                light_fused_glob_ready = 1;
                 g_domain_phase_diag.gpu_cost_ok++;
             }
             else
@@ -2608,25 +2670,30 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             particle_hydro_cost = (float *) mymalloc("particle_hydro_cost", NumPart * sizeof(float));
             if(!domain_compute_particle_costs()) {light_host_touched_particles = 1;}
         }
-    }
-    sumup_large_ints(6, NtypeLocal, Ntype);
-    for(i = 0, totpartcount = 0; i < 6; i++) {totpartcount += Ntype[i];}
+    if(!light_fused_glob_ready)
     {
+        sumup_large_ints(6, NtypeLocal, Ntype);
         double loc_cg[2] = {gravcost, gascost}, glob_cg[2] = {0.0, 0.0};
         MPI_Allreduce(loc_cg, glob_cg, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         totgravcost = glob_cg[0];
         totgascost  = glob_cg[1];
     }
+    for(i = 0, totpartcount = 0; i < 6; i++) {totpartcount += Ntype[i];}
 
 #if (DOMAIN_TIMEBINS == 1)
     domain_init_timebin_costs();
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+#if !(DOMAIN_TIMEBINS == 1)
+    domain_init_subcycle_work_total(light_fused_glob_ready ? (light_pack + kLightSubOff) : NULL);
+#else
     domain_init_subcycle_work_total();
 #endif
-#ifdef DOMAIN_COOLING_WORK_BALANCED
-    domain_init_cooling_work_total();
 #endif
+#ifdef DOMAIN_COOLING_WORK_BALANCED
+    domain_init_cooling_work_total(light_fused_glob_ready ? (light_pack + kLightCoolOff) : NULL);
+#endif
+    }
 
     /* allocate work/count and list arrays in exact LIFO order matching domain_light_free_work_arrays() */
     domainWork = (float *) mymalloc("domainWork", NTopnodes * sizeof(float));
@@ -3405,9 +3472,13 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     {
         if(DomainCallsSincePeanoOrder >= MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS)
         {
-            Key = PersistentKey;
-            if(!gpu_domain_peano_keys(Key, NumPart))
+            if(gpu_domain_build_keys(NumPart))
             {
+                Key = NULL; /* resident in device g_keys; peano_hilbert_order reads g_keys directly on GPU */
+            }
+            else
+            {
+                Key = PersistentKey;
                 light_host_touched_particles = 1;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))

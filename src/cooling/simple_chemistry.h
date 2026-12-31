@@ -124,32 +124,108 @@ struct CplusIterCache {
     int valid;
 };
 
+/* T-independent per-cell invariants hoisted once per DoCooling solve out of
+ * find_abundances_and_rates_impl (eliminates redundant evaluate_NH_from_GradRho,
+ * Get_CosmicRayIonizationRate_cgs, and exp(-tau_C) evaluations across all T trials
+ * while still reading live cell[i].MolecularMassFraction on every trial). */
+struct SimpleChemCellCache {
+    int valid;
+    double zeta_cr;
+    double column_cgs;
+    double G0_base;
+    double tau_C_exp;
+    double nHcgs;
+    double cplus_prefac;
+    double k_gr_num;
+    double x_K;
+    double alkali_prefac;
+    double oplus_prefac;
+};
+
 KOKKOS_INLINE_FUNCTION
-void cplus_iter_cache_init(struct CplusIterCache &c, int i, MyFloat temp, MyFloat shieldfac, struct particle_data *pp, struct gas_cell_data *cell)
+void simple_chem_cell_cache_init(struct SimpleChemCellCache &sc, int i, double nHcgs_in, double zeta_cr_in,
+                                 struct particle_data *pp, struct gas_cell_data *cell)
+{
+    sc.valid = 0;
+    if(i < 0) {return;}
+    const double column = evaluate_NH_from_GradRho(pp[i].GradRho, pp[i].KernelRadius, cell[i].Density, pp[i].NumNgb, 1, i, pp) * UNIT_SURFDEN_IN_CGS;
+    double G0_base = 0.0;
+#if defined(GALSF_FB_FIRE_RT_LONGRANGE) && !defined(CHIMES)
+    G0_base += cell[i].Rad_Flux_UV;
+#endif
+#ifdef RT_PHOTOELECTRIC
+    G0_base += cell[i].Rad_E_gamma[RT_FREQ_BIN_PHOTOELECTRIC] * (cell[i].Density * All.cf_a3inv / cell[i].Mass) * UNIT_EGY_DENSITY_IN_HABING;
+#endif
+#if defined(RT_ISRF_BACKGROUND) && (!defined(RADTRANSFER) || defined(RT_USE_GRAVTREE))
+    G0_base += All.InterstellarRadiationFieldStrength * 1.7 * exp(-DMAX(pp[i].Metallicity[0] / All.SolarAbundances[0], 1e-4) * column * 500.);
+#endif
+    const double tau_C = DMIN(column * pp[i].Metallicity[2] / (12 * PROTONMASS_CGS) * 1.6e-17, 100.);
+    const double Z_solar = pp[i].Metallicity[0] / All.SolarAbundances[0];
+    const double x_K = 1e-7 * Z_solar;
+    sc.zeta_cr       = zeta_cr_in;
+    sc.column_cgs    = column;
+    sc.G0_base       = G0_base;
+    sc.tau_C_exp     = exp(-tau_C);
+    sc.nHcgs         = nHcgs_in;
+    sc.cplus_prefac  = pp[i].Metallicity[2] / All.SolarAbundances[2] * 1.6e-4;
+    sc.k_gr_num      = Z_solar * 1e-14 * 45.58;
+    sc.x_K           = x_K;
+    sc.alkali_prefac = (nHcgs_in > 0.0 && x_K > 0.0)
+        ? (6.47e-13 * sqrt(x_K / 1e-7) * sqrt(2.4e15 / nHcgs_in) / 1.15e-11) : 0.0;
+    sc.oplus_prefac  = pp[i].Metallicity[4] / All.SolarAbundances[4] * 3.2e-4;
+    sc.valid         = 1;
+}
+
+KOKKOS_INLINE_FUNCTION
+void cplus_iter_cache_init(struct CplusIterCache &c, int i, MyFloat temp, MyFloat shieldfac,
+                           struct particle_data *pp, struct gas_cell_data *cell,
+                           const struct SimpleChemCellCache *sc_opt = nullptr, double gJH0_uvb = 0.0)
 {
     c.valid = 0;
     if(i < 0) {return;}
-    const MyFloat ionization_rate = total_ionization_rate_C(i, shieldfac, pp, cell);
-    const MyFloat alpha = sqrt(temp / 6.67e-3), beta = sqrt(temp / 1.943e6), gamma = 0.7849 + 0.1597 * exp(-49550 / temp);
+    const MyFloat sqrt_T = sqrt(temp);
+    const MyFloat inv_T = 1.0 / temp;
+    const MyFloat ln_T = log(temp);
+    MyFloat ionization_rate, nHcgs, G0_gr, cplus_prefac, k_gr_num;
+    if(sc_opt && sc_opt->valid) {
+        double G0_raw = sc_opt->G0_base;
+#if defined(GALSF_FB_FIRE_RT_LONGRANGE) && !defined(CHIMES)
+        if(gJH0_uvb > 0.0 && shieldfac > 0.0) {G0_raw += sqrt(shieldfac) * (gJH0_uvb / 2.29e-10);}
+#else
+        (void)gJH0_uvb;
+#endif
+        G0_gr = DMAX(MIN_REAL_NUMBER, DMIN(G0_raw, 1e8));
+        const double f_mol = cell[i].MolecularMassFraction;
+        const double r_H2 = DMIN(2.8e-22 * f_mol * sc_opt->column_cgs * HYDROGEN_MASSFRAC / (2 * PROTONMASS_CGS), 100.);
+        const double G0_m1 = DMAX(MIN_REAL_NUMBER, DMIN(G0_raw * sc_opt->tau_C_exp * exp(-r_H2) / (1.0 + r_H2), 1e8));
+        ionization_rate = 3.43e-10 * G0_m1 + (520.0 * f_mol + 3.85) * sc_opt->zeta_cr;
+        nHcgs        = sc_opt->nHcgs;
+        cplus_prefac = sc_opt->cplus_prefac;
+        k_gr_num     = sc_opt->k_gr_num;
+    } else {
+        (void)gJH0_uvb;
+        ionization_rate = total_ionization_rate_C(i, shieldfac, pp, cell);
+        nHcgs = HYDROGEN_MASSFRAC * cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS / PROTONMASS_CGS;
+        G0_gr = get_FUV_G0(i, shieldfac, 0, pp, cell);
+        cplus_prefac = pp[i].Metallicity[2] / All.SolarAbundances[2] * 1.6e-4;
+        k_gr_num = (pp[i].Metallicity[0] / All.SolarAbundances[0]) * 1e-14 * 45.58;
+    }
+    const MyFloat alpha = sqrt(temp / 6.67e-3), beta = sqrt(temp / 1.943e6), gamma = 0.7849 + 0.1597 * exp(-49550.0 * inv_T);
     const MyFloat k_rr = 2.995e-9 / (alpha * pow(1 + alpha, 1. - gamma) * pow(1 + beta, 1 + gamma));
-    const MyFloat k_dr = pow(temp, -1.5) * (6.346e-9 * exp(-12.17 / temp) + 9.793e-9 * exp(-73.8 / temp) + 1.634e-6 * exp(-15230 / temp));
-    const MyFloat k_cplus_H2 = 2.31e-13 * pow(temp, -1.3) * exp(-23 / temp);
-    const MyFloat nHcgs = HYDROGEN_MASSFRAC * cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS / PROTONMASS_CGS;
-    const MyFloat nHcgs_psi = cell[i].Density * All.cf_a3inv * HYDROGEN_MASSFRAC * UNIT_DENSITY_IN_CGS / PROTONMASS_CGS;
+    const MyFloat k_dr = (inv_T / sqrt_T) * (6.346e-9 * exp(-12.17 * inv_T) + 9.793e-9 * exp(-73.8 * inv_T) + 1.634e-6 * exp(-15230.0 * inv_T));
+    const MyFloat k_cplus_H2 = 2.31e-13 * exp(-1.3 * ln_T - 23.0 * inv_T);
     const MyFloat nH2 = 0.5 * nHcgs * cell[i].MolecularMassFraction;
-    const MyFloat G0_gr = get_FUV_G0(i, shieldfac, 0, pp, cell);
-    const MyFloat Z = pp[i].Metallicity[0] / All.SolarAbundances[0];
     /* Weingartner & Draine 2001 Table 3 row 2 (C+): {45.58, 6.089E-3, 1.128, 4.331E2, 4.845E-2, 0.8120, 1.333E-4} */
-    c.prefac          = pp[i].Metallicity[2] / All.SolarAbundances[2] * 1.6e-4;
+    c.prefac          = cplus_prefac;
     c.ionization_rate = ionization_rate;
     c.k_rr_plus_dr    = k_rr + k_dr;
     c.k_cplus_H2_nH2  = k_cplus_H2 * nH2;
     c.nHcgs           = nHcgs;
-    c.nHcgs_psi       = nHcgs_psi;
-    c.psi_num         = G0_gr * sqrt(temp);
-    c.k_gr_num        = Z * 1e-14 * 45.58;
-    c.gr_temp_fac     = 4.331E2 * pow(temp, 4.845E-2);
-    c.gr_psi_exp      = -0.8120 - 1.333E-4 * log(temp);
+    c.nHcgs_psi       = nHcgs;
+    c.psi_num         = G0_gr * sqrt_T;
+    c.k_gr_num        = k_gr_num;
+    c.gr_temp_fac     = 4.331E2 * exp(4.845E-2 * ln_T);
+    c.gr_psi_exp      = -0.8120 - 1.333E-4 * ln_T;
     c.valid           = 1;
 }
 
@@ -159,7 +235,8 @@ MyFloat return_electron_fraction_from_Cplus_cached(const struct CplusIterCache &
     if(!c.valid) {return 0;}
     const MyFloat ne = c.nHcgs * x_elec;
     const MyFloat psi = c.psi_num / (c.nHcgs_psi * x_elec) + 50;
-    const MyFloat k_gr = c.k_gr_num / (1 + 6.089E-3 * pow(psi, 1.128) * (1 + c.gr_temp_fac * pow(psi, c.gr_psi_exp)));
+    const MyFloat ln_psi = log(psi);
+    const MyFloat k_gr = c.k_gr_num / (1 + 6.089E-3 * exp(1.128 * ln_psi) * (1 + c.gr_temp_fac * exp(c.gr_psi_exp * ln_psi)));
     const MyFloat f_cp = c.ionization_rate / (c.ionization_rate + k_gr * c.nHcgs + c.k_rr_plus_dr * ne + c.k_cplus_H2_nH2);
     return c.prefac * f_cp;
 }

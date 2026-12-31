@@ -374,7 +374,8 @@ static size_t kick_send_host_cap = 0;
 static long kick_children_generation = -1;
 static unsigned int kick_claim_epoch = 0;
 static ForceKickClaims *kick_claims_host = nullptr;
-static constexpr int kRemoteTreeFusedLimit = 256;
+static constexpr int kRemoteTreeFusedLimit = 1024;
+static constexpr int kModeBInlineNodeLimit = 512;
 static constexpr int kDirectSendPinLimit = 2048;
 static constexpr int kRemoteTreeReceiptMinLimit = 16384;
 static constexpr int kRemoteTreeReceiptMaxLimit = 262144;
@@ -647,7 +648,7 @@ static ForceKickModeB force_kick_modeb_prepare(int n, bool drift, bool zero_coun
 {
     if(!mode_b_host_tree_has_pinned_nodes() || n == 0) {return {};}
     try {
-        if(allow_inline && mirror) {
+        if(allow_inline && mirror && n <= kModeBInlineNodeLimit) {
             int inline_num = 0;
             ModeBHostNode *const inline_nodes = gpu_force_modeb_inline_nodes_if_ready(*mirror, base, inline_num);
             if(inline_nodes) {

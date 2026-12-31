@@ -336,7 +336,7 @@ int peano_hilbert_order(int *touched_on_host)
       for(i = 0; i < N_gas; i++)
 	{
 	  mp[i].index = i;
-	  mp[i].key = Key[i];
+	  mp[i].key = Key ? Key[i] : domain_peano_key(i);
 	}
 
       mysort_peano(mp, N_gas, sizeof(struct peano_hilbert_data), peano_compare_key);
@@ -426,7 +426,7 @@ int peano_hilbert_order(int *touched_on_host)
       for(i = N_gas; i < NumPart; i++)
 	{
 	  mp[i].index = i;
-	  mp[i].key = Key[i];
+	  mp[i].key = Key ? Key[i] : domain_peano_key(i);
 	}
 
       mysort_peano(mp + N_gas, n_nongas, sizeof(struct peano_hilbert_data), peano_compare_key);

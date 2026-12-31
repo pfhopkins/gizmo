@@ -12,6 +12,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
+#include "../domain/gpu_domain.h"
 #include "../system/gpu_particles_arena.h"
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/kernel.h"
@@ -522,32 +523,49 @@ void find_dt_displacement_constraint(double hfac /*!<  should be  a^2*H(a)  */ )
 
     if(All.ComovingIntegrationOn)
     {
+        long long count_ll[6];
         for(type = 0; type < 6; type++)
         {
             count[type] = 0;
+            count_ll[type] = 0;
             v[type] = 0;
             mim[type] = 1.0e30;
             mnm[type] = 0;
         }
 
-        for(i = 0; i < NumPart; i++)
+        if(!gpu_domain_displacement_stats(NumPart, v, mim, mnm, count_ll))
         {
-            if(P[i].Mass > 0)
+            for(i = 0; i < NumPart; i++)
             {
-                double v2 = P[i].Vel.norm_sq();
-                if(v2 > 0 && isfinite(v2)) {
-                    count[P[i].Type]++;
-                    if(P[i].Type == 0) {v[P[i].Type] += P[i].Mass * v2;} else {v[P[i].Type] += v2;} /* for gas use a weighted average to deal with extreme cell-mass difference situations */
-                    if(mim[P[i].Type] > P[i].Mass) {mim[P[i].Type] = P[i].Mass;}
-                    mnm[P[i].Type] += P[i].Mass;
+                if(P[i].Mass > 0)
+                {
+                    double v2 = P[i].Vel.norm_sq();
+                    if(v2 > 0 && isfinite(v2)) {
+                        count_ll[P[i].Type]++;
+                        if(P[i].Type == 0) {v[P[i].Type] += P[i].Mass * v2;} else {v[P[i].Type] += v2;} /* for gas use a weighted average to deal with extreme cell-mass difference situations */
+                        if(mim[P[i].Type] > P[i].Mass) {mim[P[i].Type] = P[i].Mass;}
+                        mnm[P[i].Type] += P[i].Mass;
+                    }
                 }
             }
         }
-
-        MPI_Allreduce(v, v_sum, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        (void) count;
+        /* Fuse v[6], mnm[6], count[6] SUM collectives into 1 MPI_Allreduce (counts <= 2^53 exact in IEEE-754 double). */
+        double sum_loc[18], sum_glob[18];
+        for(type = 0; type < 6; type++)
+        {
+            sum_loc[type]      = v[type];
+            sum_loc[6 + type]  = mnm[type];
+            sum_loc[12 + type] = (double) count_ll[type];
+        }
+        MPI_Allreduce(sum_loc, sum_glob, 18, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(mim, min_mass, 6, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(mnm, mean_mass, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        sumup_large_ints(6, count, count_sum);
+        for(type = 0; type < 6; type++)
+        {
+            v_sum[type]     = sum_glob[type];
+            mean_mass[type] = sum_glob[6 + type];
+            count_sum[type] = llround(sum_glob[12 + type]);
+        }
         if(mean_mass[0] > 0) {v_sum[0] /= mean_mass[0];} /* for gas use a weighted average to deal with extreme cell-mass difference situations */
 
 #ifdef GALSF

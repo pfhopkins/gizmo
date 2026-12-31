@@ -4875,7 +4875,7 @@ int gizmo_gpu_merge_split_collect_candidates(int **out_cands, int *out_n_cands)
     if(NumPart <= 0) {return 1;}
     if(!P || (N_gas > 0 && !CellP)) {return 0;}
     if(gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_is_device_resident()) {return 0;}
-    if(!(bin_membership_valid && bin_links_dirty) || !membership_current()) {return 0;}
+    if(!membership_current()) {return 0;}
     const int count = bin_ranges(TimeBinCount, TimeBinActive).offset[TIMEBINS];
     if(count <= 0) {return 1;}
     if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, count)) {return 0;}
@@ -4907,7 +4907,6 @@ int gizmo_gpu_merge_split_collect_candidates(int **out_cands, int *out_n_cands)
                 if(final_pass && take) {d_cands[running_pos] = ip;}
                 running_pos += take;
             }, n_cand);
-        exec.fence("gpu_merge_split_collect_cands");
         if(!gizmo_gpu_check_last_error("gpu_merge_split_collect_cands", count, 0)
            && n_cand >= 0 && n_cand <= count) {
             ok = true;

@@ -134,12 +134,22 @@ void cooling_rt_photoion_band_sums(int target, struct gas_cell_data *cell,
 }
 #endif
 
+/* T-independent chemistry/ionization cell invariants hoisted once per DoCooling solve. */
+struct CoolingChemCellCache {
+    int valid;
+    double zeta_cr;
+#ifdef SIMPLE_STEADYSTATE_CHEMISTRY
+    struct SimpleChemCellCache sc;
+#endif
+};
+
 KOKKOS_INLINE_FUNCTION
 double find_abundances_and_rates_impl(double logT, double rho, int target, double shieldfac, int return_cooling_mode,
                                  double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess,
                                  double *mu_guess, double *LambdaExc_return, double *LambdaIon_return, double *LambdaRec_return, double *LambdaFF_return,
                                  struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
-                                 const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0, double *ne_map_out = nullptr, int *evals_opt = nullptr, int eval_budget = INT_MAX, double T_lin_opt = -1.0)
+                                 const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0, double *ne_map_out = nullptr, int *evals_opt = nullptr, int eval_budget = INT_MAX, double T_lin_opt = -1.0,
+                                 const struct CoolingChemCellCache *chem_opt = nullptr)
 {
     int j, jp, niter;
     double Tlow, Thi, flow, fhi, t, gJH0ne, gJHe0ne, gJHepne, logT_input, rho_input, ne_input, neold, nenew;
@@ -243,15 +253,32 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     (void)rt_ion_sums_opt;
 #endif
 #ifdef COOL_LOW_TEMPERATURES
+    const double zeta_cr_opt = (chem_opt && chem_opt->valid) ? chem_opt->zeta_cr : -1.0;
     double heavy_ions_lo_val = 0.0, heavy_ions_hi_val = 0.0;
     int heavy_ions_lo_ready = 0, heavy_ions_hi_ready = 0;
 #ifdef SIMPLE_STEADYSTATE_CHEMISTRY
-    const double alkali_elec = (target >= 0) ? return_electron_fraction_from_alkali(target, T_lin, pp, cell) : 0.0;
-    const double mol_ion_elec = (target >= 0) ? return_electron_fraction_from_molecular_ions(target, T_lin, pp, cell) : 0.0;
-    const double oplus_prefac = (target >= 0) ? (pp[target].Metallicity[4] / All.SolarAbundances[4] * 3.2e-4) : 0.0;
+    const struct SimpleChemCellCache *sc_opt = (chem_opt && chem_opt->valid && chem_opt->sc.valid) ? &chem_opt->sc : nullptr;
+    double alkali_elec = 0.0, mol_ion_elec = 0.0, oplus_prefac = 0.0;
+    if(target >= 0) {
+        if(sc_opt) {
+            if(T_lin >= 100.0 && sc_opt->x_K > 0.0 && sc_opt->alkali_prefac > 0.0) {
+                const double xe_a = sc_opt->alkali_prefac * sqrt(sqrt(T_lin * T_lin * T_lin / 1e9)) * exp(-25188.0 / T_lin);
+                alkali_elec = 1.0 / (1.0 / sc_opt->x_K + 1.0 / xe_a);
+            }
+            const double beta_rec = 3e-6 / sqrt(DMAX(All.MinGasTemp, T_lin));
+            mol_ion_elec = sqrt(sc_opt->zeta_cr / (beta_rec * DMAX(1e2, sc_opt->nHcgs)));
+            oplus_prefac = sc_opt->oplus_prefac;
+        } else {
+            alkali_elec = return_electron_fraction_from_alkali(target, T_lin, pp, cell);
+            mol_ion_elec = return_electron_fraction_from_molecular_ions(target, T_lin, pp, cell);
+            oplus_prefac = pp[target].Metallicity[4] / All.SolarAbundances[4] * 3.2e-4;
+        }
+    }
     struct CplusIterCache cplus_cache;
-    cplus_iter_cache_init(cplus_cache, target, T_lin, shieldfac, pp, cell);
+    cplus_iter_cache_init(cplus_cache, target, T_lin, shieldfac, pp, cell, sc_opt, tables->cooling->gJH0);
 #endif
+#else
+    (void)chem_opt;
 #endif
 
     double damped_err_old = 0.0;
@@ -334,13 +361,13 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 #ifdef COOL_LOW_TEMPERATURES
         if(n_elec > 0.01) {
             if(!heavy_ions_hi_ready) {
-                heavy_ions_hi_val = return_electron_fraction_from_heavy_ions(target, T_lin, rho, n_elec, pp, cell);
+                heavy_ions_hi_val = return_electron_fraction_from_heavy_ions_cached(target, T_lin, rho, n_elec, pp, cell, zeta_cr_opt);
                 heavy_ions_hi_ready = 1;
             }
             n_elec += heavy_ions_hi_val;
         } else {
             if(!heavy_ions_lo_ready) {
-                heavy_ions_lo_val = return_electron_fraction_from_heavy_ions(target, T_lin, rho, n_elec, pp, cell);
+                heavy_ions_lo_val = return_electron_fraction_from_heavy_ions_cached(target, T_lin, rho, n_elec, pp, cell, zeta_cr_opt);
                 heavy_ions_lo_ready = 1;
             }
             n_elec += heavy_ions_lo_val;
@@ -450,9 +477,10 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 #if defined(EOS_SUBSTELLAR_ISM)
 KOKKOS_INLINE_FUNCTION
 double convert_temp_to_u_impl(double temp, double rho, int target, double *cv, double *ne, double *nH0, double *nHp, double *nHe0, double *nHep, double *nHepp, double *mu, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
-                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0, double *ne_map_out = nullptr, int *evals_opt = nullptr, int eval_budget = INT_MAX) {
+                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0, double *ne_map_out = nullptr, int *evals_opt = nullptr, int eval_budget = INT_MAX,
+                              const struct CoolingChemCellCache *chem_opt = nullptr) {
     double dummy;
-    find_abundances_and_rates_impl(log10(temp), rho, target, -1, 0, ne, nH0, nHp, nHe0, nHep, nHepp, mu, &dummy, &dummy, &dummy,&dummy, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt, ne_map_out, evals_opt, eval_budget, temp);
+    find_abundances_and_rates_impl(log10(temp), rho, target, -1, 0, ne, nH0, nHp, nHe0, nHep, nHepp, mu, &dummy, &dummy, &dummy,&dummy, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt, ne_map_out, evals_opt, eval_budget, temp, chem_opt);
     if(evals_opt && *evals_opt > eval_budget) {return 0.;}
     double X = HYDROGEN_MASSFRAC, Y = 1. - X, Z = 0, fmol = 0;
 #ifdef METALS
@@ -518,7 +546,8 @@ static inline __attribute__((noinline)) KOKKOS_FUNCTION
 KOKKOS_INLINE_FUNCTION
 #endif
 double convert_u_to_temp_impl(double u, double rho, int target, double *ne, double *nH0, double *nHp, double *nHe0, double *nHep, double *nHepp, double *mu, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
-                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0, double temp_guess_opt = -1.0, int *evals_opt = nullptr, int eval_budget = INT_MAX) {
+                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0, double temp_guess_opt = -1.0, int *evals_opt = nullptr, int eval_budget = INT_MAX,
+                              const struct CoolingChemCellCache *chem_opt = nullptr) {
     double du=1e100, du_prev=0, temp_prev=0, temp = 0.9 * u * PROTONMASS_CGS / BOLTZMANN_CGS, cv, u_from_temp;
     double temp_min_0 = DMAX(DMIN(1.e-3,pow(10.,tables->cooling->Tmin)), 0.1*temp), temp_max_0=DMIN(DMAX(1.e12,pow(10.,tables->cooling->Tmax)),temp*10), temp_min=temp_min_0, temp_max=temp_max_0;
     if(temp_guess_opt > 0) { temp = temp_guess_opt; } /* a caller's seed, e.g. a nearby inversion within the same cooling solve */
@@ -546,7 +575,7 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne, doub
     do {
         if(evals_opt && ++*evals_opt > eval_budget) {return 0.;}
         if(iter > 0 && ne_map > 0 && isfinite(ne_map)) {*ne = ne_map;}
-        u_from_temp = convert_temp_to_u_impl(temp, rho, target, &cv, ne, nH0, nHp, nHe0, nHep, nHepp, mu, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt, &ne_map, evals_opt, eval_budget);
+        u_from_temp = convert_temp_to_u_impl(temp, rho, target, &cv, ne, nH0, nHp, nHe0, nHep, nHepp, mu, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt, &ne_map, evals_opt, eval_budget, chem_opt);
         if(evals_opt && *evals_opt > eval_budget) {return 0.;}
         du = u_from_temp - u;
         if(fabs(du) <= tolerance * u) {break;} // return the temperature and abundances from the converged iterate
@@ -616,7 +645,8 @@ static inline __attribute__((noinline)) KOKKOS_FUNCTION
 KOKKOS_INLINE_FUNCTION
 #endif
 double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess, double *mu_guess, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
-                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0, double temp_guess_opt = -1.0, int *evals_opt = nullptr, int eval_budget = INT_MAX)
+                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0, double temp_guess_opt = -1.0, int *evals_opt = nullptr, int eval_budget = INT_MAX,
+                              const struct CoolingChemCellCache *chem_opt = nullptr)
 {
     (void)temp_guess_opt; /* this inversion starts from the temperature implied by the electron-fraction guess, so a separate temperature seed is not needed */
     int iter = 0;
@@ -636,7 +666,7 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess
         prefac_fun_old = prefac_fun;
         err_old = err_new;
         if(evals_opt && ++*evals_opt > eval_budget) {return 0.;}
-        find_abundances_and_rates_impl(log10(temp), rho, target, -1, 0, ne_guess, nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu_guess, &Lambda_filler, &Lambda_filler, &Lambda_filler, &Lambda_filler, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt, nullptr, evals_opt, eval_budget, temp);
+        find_abundances_and_rates_impl(log10(temp), rho, target, -1, 0, ne_guess, nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu_guess, &Lambda_filler, &Lambda_filler, &Lambda_filler, &Lambda_filler, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt, nullptr, evals_opt, eval_budget, temp, chem_opt);
         if(evals_opt && *evals_opt > eval_budget) {return 0.;}
         gamma_minus1 = (target >= 0 ? cell[target].gamma_eos_value() : GAMMA_DEFAULT) - 1.;
         prefac_fun = gamma_minus1 * (*mu_guess);
