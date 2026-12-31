@@ -386,7 +386,7 @@ struct WsStepState {
     long long    preimage_discard_stratum[WS_NK_ALL][WS_N_STRATA]{};
     long long    captured_windows[WS_NK_ALL]{};
     long long    cap_open_attempts[WS_NK_ALL]{};
-    uint64_t     cap_retire_retry_sig[WS_NK_ALL]{};
+    uint64_t     cap_retire_retry_gen[WS_N_OPS][WS_NK_ALL]{};
     long long    captured_rows_submitted[WS_N_OPS][WS_NK_ALL]{};
     long long    last_freeze_rows[WS_N_OPS][WS_NK_ALL]{};
     uint64_t     last_pub_gen[WS_N_OPS][WS_NK_ALL]{};
@@ -2126,8 +2126,8 @@ static void ws_open_capture_slots(double dt_disp)
         const bool sts_block_gas = false;
 #endif
         bool need_any_cls = false;
-        bool any_retired  = false;
-        uint64_t ret_sig  = 0ULL;
+        bool ret_exempt   = false;
+        unsigned int ret_ops_mask = 0u;
         for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
             if(cls == 1 && sts_block_gas) {continue;}
             const uint64_t req_c = ws_class_req_mask(req_strata_glob, cls);
@@ -2139,9 +2139,9 @@ static void ws_open_capture_slots(double dt_disp)
             uint64_t pgen = 0, pcm = 0, ptok = 0;
             (void)ml_schema_dag::get_slot_published_info(g_wss.op_id[op], sl, pgen, pcm, ptok);
             const bool ret = ws_slot_is_retired(op, k, pgen);
-            if(ret) {
-                any_retired = true;
-                ret_sig ^= (g_wss.audit_retired_gen[op][k] + 0x9e3779b97f4a7c15ULL * (uint64_t)(op + 1));
+            if(ret && g_wss.audit_retired_gen[op][k] > g_wss.cap_retire_retry_gen[op][k]) {
+                ret_exempt = true;
+                ret_ops_mask |= (1u << op);
             }
             if(pgen == 0 || (pcm & req_op) != req_op || ret) {
                 need_any_cls = true;
@@ -2149,7 +2149,6 @@ static void ws_open_capture_slots(double dt_disp)
         }
         if(!need_any_cls) {continue;}
         const bool init_exempt = (g_wss.cap_open_attempts[k] == 0);
-        const bool ret_exempt  = any_retired && (ret_sig != 0ULL) && (ret_sig != g_wss.cap_retire_retry_sig[k]);
         if(!init_exempt && !ret_exempt) {
             if(g_wss.n_full_steps_seen < g_wss.next_cap_full_step[k]) {
                 continue;
@@ -2176,10 +2175,14 @@ static void ws_open_capture_slots(double dt_disp)
             if(ti_pm_nat < dti_top || ti_pm_nat > dti_macro || (dti_macro % ti_pm_nat) != 0) {continue;}
 #endif
         }
-        /* Consume single initial / per-retirement exemption immediately upon admission so
-         * zero-row or discarded attempts never retain unbounded exemptions. */
+        /* Consume single initial / per-(op,k)-retirement exemption monotonically upon admission so
+         * zero-row, discarded, or oscillating-pending attempts never repeat exemptions. */
         g_wss.cap_open_attempts[k]++;
-        if(ret_exempt) {g_wss.cap_retire_retry_sig[k] = ret_sig;}
+        for(int op = 0; op < WS_N_OPS; ++op) {
+            if((ret_ops_mask & (1u << op)) != 0u) {
+                g_wss.cap_retire_retry_gen[op][k] = g_wss.audit_retired_gen[op][k];
+            }
+        }
         want_open[k] = true;
         any_open = true;
         if(K >= 2) {any_open_kge1 = true;}
