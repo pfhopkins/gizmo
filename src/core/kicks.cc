@@ -13,6 +13,9 @@
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"
 #endif
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_whole_state_step.h"
+#endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 #include "../gravity/fewbody_multiples.h"
 #endif
@@ -242,6 +245,9 @@ void do_hermite_prediction(void)
 #endif
     for (int _apl = 0; _apl < (int)ActiveParticleList.size(); _apl++) {
         int i = ActiveParticleList[_apl];
+#ifdef ML_NEURAL_POTENTIAL
+        if(ml_whole_state_skip_hermite_particle(i)) {continue;}
+#endif
 	if(eligible_for_hermite(i, P)) { /* check if we're actually eligible */
 	    if(P[i].Mass > 0) { /* skip massless particles scheduled for deletion */
 		ti_step = P[i].integertime_step();
@@ -273,6 +279,9 @@ void do_hermite_correction(void) // corrector step
 #endif
     for (int _apl = 0; _apl < (int)ActiveParticleList.size(); _apl++) {
         int i = ActiveParticleList[_apl];
+#ifdef ML_NEURAL_POTENTIAL
+        if(ml_whole_state_skip_hermite_particle(i)) {continue;}
+#endif
 	if(eligible_for_hermite(i, P)){
                 if(P[i].Mass > 0) {
                     if(P[i].Type == 0) {gas_corrected++;}

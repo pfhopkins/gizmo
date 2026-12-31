@@ -206,6 +206,7 @@ struct WsWindowSlot {
     integertime t0     = -1;
     integertime t1     = -1;
     integertime dti_top = 0;
+    integertime ti_pm_nat = 0;
     uint64_t    req_strata_t0 = 0ULL;
     int         top_bin = 0;
     int         pm_expected_at_t1 = 0;
@@ -1204,9 +1205,12 @@ static void ws_restore_rollback_ckpt(void)
     g_wss.wall_restore_s += (MPI_Wtime() - t0);
 }
 
-/* Side-effect-free macro opening kick + drift base using GIZMO's exact kick/drift bodies. */
+/* Side-effect-free macro opening kick + drift base using GIZMO's exact kick/drift bodies.
+ * Under PMGRID with native PM cadence (ti_pm_nat > 0), drift sees the midpoint-averaged PM kick
+ * matching K native PM steps, and post-drift v_base carries the cumulative opening+intermediate
+ * PM kicks through t_1 - ti_pm_nat/2 so ws_eval_macro_close matches the exact native closing half-kick. */
 static void ws_eval_macro_base(const particle_data &p0, const gas_cell_data &c0, bool has_cell,
-                               integertime t0, integertime t1, bool apply_pm_open,
+                               integertime t0, integertime t1, integertime ti_pm_nat,
                                particle_data &p_base, gas_cell_data &c_base)
 {
     p_base = p0;
@@ -1221,21 +1225,30 @@ static void ws_eval_macro_base(const particle_data &p0, const gas_cell_data &c0,
     int all_active[TIMEBINS];
     for(int b = 0; b < TIMEBINS; ++b) {all_active[b] = 1;}
 #ifdef PMGRID
-    if(apply_pm_open) {
+    if(ti_pm_nat > 0) {
         const double dtk_pm = get_gravkick_factor(t0, tmid, -1, 0);
         for(int d = 0; d < 3; ++d) {p_base.Vel[d] += p_base.GravPM[d] * dtk_pm;}
     }
 #else
-    (void)apply_pm_open;
+    (void)ti_pm_nat;
 #endif
     do_the_kick_impl(0, t0, tmid, t0, 0, &p_base, has_cell ? &c_base : nullptr,
                      all_active, &tables, &eos_tables, false, nullptr, false, false);
     drift_particle_impl(0, t1, &p_base, has_cell ? &c_base : nullptr, &tables, &eos_tables, -1);
+#ifdef PMGRID
+    if(ti_pm_nat > 0 && ti_pm_nat < dti) {
+        const integertime t_close_pm = t1 - ti_pm_nat / 2;
+        if(t_close_pm > tmid) {
+            const double dtk_pm_rem = get_gravkick_factor(tmid, t_close_pm, -1, 0);
+            for(int d = 0; d < 3; ++d) {p_base.Vel[d] += p0.GravPM[d] * dtk_pm_rem;}
+        }
+    }
+#endif
 }
 
 static bool ws_eval_macro_close(const particle_data &p_pre, const gas_cell_data &c_pre, bool has_cell,
                                 const particle_data &p_end_rates, const gas_cell_data &c_end_rates,
-                                integertime t0, integertime t1, bool apply_pm_close,
+                                integertime t0, integertime t1, integertime ti_pm_close,
                                 particle_data &p_out, gas_cell_data &c_out)
 {
     p_out = p_pre;
@@ -1261,12 +1274,13 @@ static bool ws_eval_macro_close(const particle_data &p_pre, const gas_cell_data 
     int all_active[TIMEBINS];
     for(int b = 0; b < TIMEBINS; ++b) {all_active[b] = 1;}
 #ifdef PMGRID
-    if(apply_pm_close) {
-        const double dtk_pm = get_gravkick_factor(tmid, t1, -1, 0);
+    if(ti_pm_close > 0) {
+        const integertime t_pm_start = (ti_pm_close < dti) ? (t1 - ti_pm_close / 2) : tmid;
+        const double dtk_pm = get_gravkick_factor(t_pm_start, t1, -1, 0);
         for(int d = 0; d < 3; ++d) {p_out.Vel[d] += p_out.GravPM[d] * dtk_pm;}
     }
 #else
-    (void)apply_pm_close;
+    (void)ti_pm_close;
 #endif
     do_the_kick_impl(0, tmid, t1, t1, 1, &p_out, has_cell ? &c_out : nullptr,
                      all_active, &tables, &eos_tables, true, nullptr, false, false);
@@ -1279,7 +1293,7 @@ static bool ws_eval_macro_close(const particle_data &p_pre, const gas_cell_data 
 
 /* Exact componentwise forward-replay preimage solver (returns false -> counted as stratum discard). */
 static bool ws_solve_forward_preimage(const WsCapturedT0 &t0_row, const WsEndpointRow &end_row,
-                                      integertime t0, integertime t1, bool pm_at_t1,
+                                      integertime t0, integertime t1, integertime ti_pm_close,
                                       double y_tgt[WS_OUT_DIM])
 {
     const bool has_cell = (t0_row.has_cell != 0 && end_row.has_cell != 0);
@@ -1296,7 +1310,7 @@ static bool ws_solve_forward_preimage(const WsCapturedT0 &t0_row, const WsEndpoi
 
     p_s = end_row.p_end;
     c_s = end_row.c_end;
-    if(!ws_eval_macro_close(p_s, c_s, has_cell, end_row.p_end, end_row.c_end, t0, t1, pm_at_t1, p_rep, c_rep)) {
+    if(!ws_eval_macro_close(p_s, c_s, has_cell, end_row.p_end, end_row.c_end, t0, t1, ti_pm_close, p_rep, c_rep)) {
         return false;
     }
     for(int d = 0; d < 3; ++d) {p_s.Vel[d] = end_row.p_end.Vel[d] - (p_rep.Vel[d] - end_row.p_end.Vel[d]);}
@@ -1315,7 +1329,7 @@ static bool ws_solve_forward_preimage(const WsCapturedT0 &t0_row, const WsEndpoi
     const double b_sc = DMAX(t0_row.basis.b_scale, 1.0e-30);
 #endif
     for(int iter = 0; iter < 8; ++iter) {
-        if(!ws_eval_macro_close(p_s, c_s, has_cell, end_row.p_end, end_row.c_end, t0, t1, pm_at_t1, p_rep, c_rep)) {
+        if(!ws_eval_macro_close(p_s, c_s, has_cell, end_row.p_end, end_row.c_end, t0, t1, ti_pm_close, p_rep, c_rep)) {
             return false;
         }
         double max_rel = 0.0;
@@ -1959,8 +1973,9 @@ static void ws_open_capture_slots(double dt_disp)
             }
             particle_data p_base{};
             gas_cell_data c_base{};
+            const integertime pm_step_open = pm_open ? ti_pm_nat : 0;
             ws_eval_macro_base(P[i], rec.has_cell ? CellP[i] : c_zero, (rec.has_cell != 0),
-                               t0, t1, pm_open, p_base, c_base);
+                               t0, t1, pm_step_open, p_base, c_base);
             for(int d = 0; d < 3; ++d) {
                 rec.x_base[d] = (double)p_base.Pos[d];
                 rec.v_base[d] = (double)p_base.Vel[d];
@@ -1990,6 +2005,7 @@ static void ws_open_capture_slots(double dt_disp)
         slot.t0                = t0;
         slot.t1                = t1;
         slot.dti_top           = dti_top;
+        slot.ti_pm_nat         = ti_pm_nat;
         slot.req_strata_t0     = req_strata_glob;
         slot.top_bin           = g_wss.ro_top_bin;
         slot.pm_expected_at_t1 = pm_open ? 1 : 0;
@@ -2146,6 +2162,13 @@ static void ws_harvest_due_capture_slots(void)
         std::vector<uint8_t> row_ok(n_recv, 0);
         std::vector<double>  row_y(n_recv * WS_OUT_DIM, 0.0);
         std::vector<int>     row_st(n_recv, 0);
+        integertime ti_pm_close = 0;
+#ifdef PMGRID
+        if(slot.pm_expected_at_t1 != 0) {
+            ti_pm_close = (All.PM_Ti_endstep == slot.t1 && All.PM_Ti_endstep > All.PM_Ti_begstep)
+                        ? (All.PM_Ti_endstep - All.PM_Ti_begstep) : slot.ti_pm_nat;
+        }
+#endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -2155,7 +2178,7 @@ static void ws_harvest_due_capture_slots(void)
             const WsCapturedT0 &t0r = slot.rows[(size_t)er.origin_slot];
             const int st = std::max(0, std::min(WS_N_STRATA - 1, (int)t0r.stratum));
             row_st[idx] = st;
-            if(ws_solve_forward_preimage(t0r, er, slot.t0, slot.t1, (slot.pm_expected_at_t1 != 0),
+            if(ws_solve_forward_preimage(t0r, er, slot.t0, slot.t1, ti_pm_close,
                                          &row_y[idx * WS_OUT_DIM])) {
                 row_ok[idx] = 1;
             }
@@ -2436,6 +2459,11 @@ bool ml_whole_state_particle_is_promoted(int i)
 {
     return (i >= 0 && (size_t)i < g_wss.promoted_mask.size() && g_wss.promoted_mask[(size_t)i] != 0u);
 }
+bool ml_whole_state_skip_hermite_particle(int i)
+{
+    return g_wss.macro_active && ml_whole_state_particle_is_promoted(i) &&
+           (P[i].TimeBin == g_wss.macro_bin) && (P[i].Ti_begstep == g_wss.macro_t0);
+}
 int  ml_whole_state_active_bin(void)        {return g_wss.macro_bin;}
 integertime ml_whole_state_active_dt_step(void) {return g_wss.macro_active ? g_wss.macro_dt_step : 0;}
 
@@ -2631,7 +2659,10 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
     g_wss.macro_dt_step        = dti_macro;
     g_wss.macro_t0             = t0;
     g_wss.macro_t1             = t0 + dti_macro;
-    g_wss.macro_override_pm    = (K >= 2);
+    /* Mode 2 preserves native PM cadence so uncertified particles never have their PM clock
+     * extended and capture/deploy share one identical PM operator; Mode 3 (classical all-promoted)
+     * keeps K>=2 PM override. */
+    g_wss.macro_override_pm    = classical_mode && (K >= 2);
     g_wss.macro_cert_mask[0]   = chosen_cm[0];
     g_wss.macro_cert_mask[1]   = chosen_cm[1];
     g_wss.macro_event_epoch_t0 = g_wss.discrete_event_epoch;
