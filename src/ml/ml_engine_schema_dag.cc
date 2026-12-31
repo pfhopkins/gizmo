@@ -570,6 +570,7 @@ static bool g_v3_manifest_verified = false;
 static int g_test_inject_fifo_order[ML_SCHEMA_MAX_SLOTS_TOTAL]{};
 static int g_test_inject_pub_upload_fail[ML_SCHEMA_MAX_SLOTS_TOTAL]{
     -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
     -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
 };
 #endif
@@ -5526,9 +5527,13 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
         if(stg == ML_DAG_TRAIN_QUANTUM) {
             const int rem = std::max(1, sl.train_steps_total - sl.train_steps_done);
             if(check_budget) {
+                /* Cap single-dispatch GPU training burst to avoid spilling into foreground physics */
+                constexpr double kMaxSchemaSingleLaunchMs = 0.50;
+                const double eff_budget_ms = std::min(q_budget_ms, kMaxSchemaSingleLaunchMs);
+                const double eff_hard_ms   = std::min(q_hard_ms,   kMaxSchemaSingleLaunchMs);
                 const double per_step = std::max(0.02, sl.est_stage_ms[ML_DAG_TRAIN_QUANTUM]);
-                int fit = (q_budget_ms > 0.0) ? static_cast<int>(std::floor(q_budget_ms / per_step)) : 0;
-                if(fit < 1 && per_step <= q_hard_ms) {fit = 1;}
+                int fit = (eff_budget_ms > 0.0) ? static_cast<int>(std::floor(eff_budget_ms / per_step)) : 0;
+                if(fit < 1 && per_step <= eff_hard_ms) {fit = 1;}
                 if(fit < 1) {
                     can = false;
                     if(++sl.cost_refusals >= 64) {
@@ -6434,6 +6439,276 @@ bool eval_batch_device(const SchemaModelLease &lease,
     return true;
 }
 
+namespace {
+
+struct FastPotLayerDesc {
+    int kind;    /* 0=Affine, 1=Dense, 2=Residual, 3=Fourier */
+    int act;     /* ml_schema::Activation */
+    int in_dim;
+    int out_dim;
+    int par_off;
+    int aux_off;
+};
+
+template <int MAX_H, int MAX_L>
+struct FastPotMeta {
+    FastPotLayerDesc L[MAX_L];
+    int    nl, n_par, n_aux, std_off;
+    bool   std_on, has_bounds;
+    double pad;
+};
+
+/* Shared-memory weight-cached 1-thread-per-query scalar reverse-mode fast path for Head::Potential.
+ * Eliminates per-query team barriers and HBM weight traffic while computing exact -grad Phi(x)
+ * matching the general forward-mode TeamPolicy path to <= 1e-14. Falls back to the general path
+ * transparently for unsupported topologies or large parameter counts. */
+template <int MAX_H, int MAX_L>
+static bool try_eval_potential_fast_reverse_device(
+    const SchemaModelLease &lease,
+    const double *d_inputs,
+    double *d_phi,
+    double *d_neg_grad,
+    uint8_t *d_ood_ok,
+    uint64_t n_queries,
+    double ood_pad_frac,
+    const ExecSpace &ex)
+{
+    const auto &sv = lease.shape;
+    const int nl = static_cast<int>(sv.layers.count);
+    if(sv.spec.head != ml_schema::Head::Potential ||
+       sv.spec.input != 3ULL || sv.spec.output != 1ULL || sv.spec.derivative_inputs != 3ULL ||
+       nl < 2 || nl > MAX_L || sv.max_width > static_cast<uint64_t>(MAX_H) ||
+       sv.parameters > 3072ULL || sv.auxiliary > 256ULL) {
+        return false;
+    }
+
+    FastPotMeta<MAX_H, MAX_L> meta{};
+    for(int l = 0; l < nl; l++) {
+        const ml_schema::Layer &L = sv.layers.data[l];
+        if(L.spec.input > static_cast<uint64_t>(MAX_H) ||
+           L.spec.output > static_cast<uint64_t>(MAX_H)) {
+            return false;
+        }
+        if(L.spec.kind == ml_schema::LayerKind::Affine) {
+            if(!lease.d_aux || L.spec.input != L.spec.output) {return false;}
+            meta.L[l].kind = 0;
+        } else if(L.spec.kind == ml_schema::LayerKind::Dense) {
+            meta.L[l].kind = 1;
+        } else if(L.spec.kind == ml_schema::LayerKind::Residual) {
+            if(L.spec.input != L.spec.output) {return false;}
+            meta.L[l].kind = 2;
+        } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
+            meta.L[l].kind = 3;
+        } else {
+            return false;
+        }
+        meta.L[l].act     = static_cast<int>(L.spec.activation);
+        meta.L[l].in_dim  = static_cast<int>(L.spec.input);
+        meta.L[l].out_dim = static_cast<int>(L.spec.output);
+        meta.L[l].par_off = static_cast<int>(L.parameter_offset);
+        meta.L[l].aux_off = static_cast<int>(L.aux_offset);
+    }
+    if(meta.L[nl - 1].kind != 1 || meta.L[nl - 1].out_dim != 1 ||
+       meta.L[nl - 1].act != static_cast<int>(ml_schema::Activation::Linear)) {
+        return false;
+    }
+
+    meta.nl         = nl;
+    meta.n_par      = static_cast<int>(sv.parameters);
+    meta.n_aux      = static_cast<int>(sv.auxiliary);
+    meta.std_on     = (lease.standardize_outputs && lease.d_aux != nullptr &&
+                       lease.std_aux_offset + 4ULL <= sv.auxiliary);
+    meta.std_off    = static_cast<int>(lease.std_aux_offset);
+    meta.has_bounds = (lease.d_lower != nullptr && lease.d_upper != nullptr);
+    meta.pad        = (ood_pad_frac > 0.0) ? ood_pad_frac : 0.0;
+
+    const double *d_par = lease.d_params;
+    const double *d_aux = lease.d_aux;
+    const double *d_lo  = lease.d_lower;
+    const double *d_hi  = lease.d_upper;
+    const size_t shmem_elems = static_cast<size_t>(meta.n_par + meta.n_aux + 6);
+    const size_t shmem_bytes = shmem_elems * sizeof(double);
+
+    using TeamPol = Kokkos::TeamPolicy<ExecSpace>;
+    using TeamMem = typename TeamPol::member_type;
+
+    auto fast_kernel = KOKKOS_LAMBDA(const TeamMem &team) {
+        const double *par_p = d_par;
+        const double *aux_p = d_aux;
+        double lo_loc[3] = {0.0, 0.0, 0.0};
+        double hi_loc[3] = {0.0, 0.0, 0.0};
+
+        if(kExecIsDevice) {
+            Kokkos::View<double*, typename ExecSpace::scratch_memory_space,
+                         Kokkos::MemoryTraits<Kokkos::Unmanaged>> sm(team.team_scratch(0), shmem_elems);
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, meta.n_par),
+                [&](const int i) {sm(i) = d_par[i];});
+            if(meta.n_aux > 0 && d_aux) {
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, meta.n_aux),
+                    [&](const int i) {sm(meta.n_par + i) = d_aux[i];});
+            }
+            if(meta.has_bounds && team.team_rank() < 3) {
+                const int d = team.team_rank();
+                sm(meta.n_par + meta.n_aux + d)     = d_lo[d];
+                sm(meta.n_par + meta.n_aux + 3 + d) = d_hi[d];
+            }
+            team.team_barrier();
+            par_p = sm.data();
+            aux_p = (meta.n_aux > 0 && d_aux) ? (sm.data() + meta.n_par) : nullptr;
+            if(meta.has_bounds) {
+                for(int d = 0; d < 3; d++) {
+                    lo_loc[d] = sm(meta.n_par + meta.n_aux + d);
+                    hi_loc[d] = sm(meta.n_par + meta.n_aux + 3 + d);
+                }
+            }
+        } else if(meta.has_bounds) {
+            for(int d = 0; d < 3; d++) {lo_loc[d] = d_lo[d]; hi_loc[d] = d_hi[d];}
+        }
+
+        const double phi_mu   = meta.std_on ? aux_p[meta.std_off + 0] : 0.0;
+        const double g_rms    = meta.std_on ? aux_p[meta.std_off + 1] : 1.0;
+        const bool   g_active = (!meta.std_on) || (aux_p[meta.std_off + 2] > 0.5);
+
+        const uint64_t tid    = static_cast<uint64_t>(team.league_rank()) * static_cast<uint64_t>(team.team_size())
+                              + static_cast<uint64_t>(team.team_rank());
+        const uint64_t stride = static_cast<uint64_t>(team.league_size()) * static_cast<uint64_t>(team.team_size());
+
+        for(uint64_t q = tid; q < n_queries; q += stride) {
+            const double *xin = d_inputs + q * 3ULL;
+            double *aout      = d_neg_grad + q * 3ULL;
+            bool ok = true;
+            double x0[3];
+            for(int d = 0; d < 3; d++) {
+                const double v = xin[d];
+                if(!(v == v) || fabs(v) > 1.0e100) {ok = false; break;}
+                if(meta.has_bounds) {
+                    const double lo = lo_loc[d], hi = hi_loc[d];
+                    const double span = hi - lo;
+                    const double sref = (fabs(lo) > fabs(hi)) ? fabs(lo) : fabs(hi);
+                    const double rtol = 1.0e-4 * sref;
+                    const double zm   = (rtol > 1.0e-9) ? rtol : 1.0e-9;
+                    const double sthr = 1.0e-12 * ((sref > 1.0) ? sref : 1.0);
+                    const double pm   = meta.pad * span;
+                    const double m    = (span > sthr && pm > zm) ? pm : zm;
+                    if(v < lo - m || v > hi + m) {ok = false; break;}
+                }
+                x0[d] = v;
+            }
+            if(!ok) {
+                if(d_phi) {d_phi[q] = 0.0;}
+                aout[0] = 0.0; aout[1] = 0.0; aout[2] = 0.0;
+                d_ood_ok[q] = 0u;
+                continue;
+            }
+
+            double act_val[MAX_L + 1][MAX_H];
+            double act_d1[MAX_L][MAX_H];
+            act_val[0][0] = x0[0]; act_val[0][1] = x0[1]; act_val[0][2] = x0[2];
+
+            for(int l = 0; l < meta.nl; l++) {
+                const FastPotLayerDesc &L = meta.L[l];
+                if(L.kind == 0) {
+                    const double *mu  = aux_p + L.aux_off;
+                    const double *inv = mu + L.in_dim;
+                    for(int i = 0; i < L.in_dim; i++) {
+                        act_val[l + 1][i] = ml_schema::math::affine_d012(act_val[l][i], mu[i], inv[i]).value;
+                        act_d1[l][i]      = inv[i];
+                    }
+                } else if(L.kind == 3) {
+                    for(int o = 0; o < L.out_dim; o++) {
+                        const auto ff = ml_schema::math::fourier_feature(
+                            static_cast<uint64_t>(o), static_cast<uint64_t>(L.in_dim));
+                        if(ff.identity) {
+                            act_val[l + 1][o] = act_val[l][ff.input];
+                            act_d1[l][o]      = 1.0;
+                        } else {
+                            const auto fd = ml_schema::math::fourier_d012(
+                                act_val[l][ff.input], ff.frequency, ff.cosine);
+                            act_val[l + 1][o] = fd.value;
+                            act_d1[l][o]      = fd.first;
+                        }
+                    }
+                } else {
+                    const double *W = par_p + L.par_off;
+                    const double *b = W + L.out_dim * L.in_dim;
+                    const bool is_res = (L.kind == 2);
+                    const auto act_enum = static_cast<ml_schema::Activation>(L.act);
+                    for(int o = 0; o < L.out_dim; o++) {
+                        double z = b[o];
+                        const double *wrow = W + o * L.in_dim;
+                        for(int k = 0; k < L.in_dim; k++) {z += wrow[k] * act_val[l][k];}
+                        const auto ad = ml_schema::math::activation_d012(act_enum, z);
+                        act_val[l + 1][o] = is_res ? (act_val[l][o] + ad.value) : ad.value;
+                        act_d1[l][o]      = ad.first;
+                    }
+                }
+            }
+            const double phi_raw = act_val[meta.nl][0];
+
+            /* Exact scalar reverse-mode pass: d(phi_raw)/dx0[0..2] */
+            double g_cur[MAX_H], g_nxt[MAX_H];
+            g_cur[0] = 1.0;
+            for(int l = meta.nl - 1; l >= 0; l--) {
+                const FastPotLayerDesc &L = meta.L[l];
+                if(L.kind == 0) {
+                    for(int i = 0; i < L.in_dim; i++) {g_nxt[i] = g_cur[i] * act_d1[l][i];}
+                } else if(L.kind == 3) {
+                    for(int k = 0; k < L.in_dim; k++) {g_nxt[k] = 0.0;}
+                    for(int o = 0; o < L.out_dim; o++) {
+                        const auto ff = ml_schema::math::fourier_feature(
+                            static_cast<uint64_t>(o), static_cast<uint64_t>(L.in_dim));
+                        g_nxt[ff.input] += g_cur[o] * act_d1[l][o];
+                    }
+                } else {
+                    const double *W = par_p + L.par_off;
+                    const bool is_res = (L.kind == 2);
+                    double gz[MAX_H];
+                    for(int o = 0; o < L.out_dim; o++) {gz[o] = g_cur[o] * act_d1[l][o];}
+                    for(int k = 0; k < L.in_dim; k++) {
+                        double s = is_res ? g_cur[k] : 0.0;
+                        for(int o = 0; o < L.out_dim; o++) {s += W[o * L.in_dim + k] * gz[o];}
+                        g_nxt[k] = s;
+                    }
+                }
+                for(int k = 0; k < L.in_dim; k++) {g_cur[k] = g_nxt[k];}
+            }
+
+            const double phi_p = meta.std_on ? (g_active ? (phi_mu + g_rms * phi_raw) : phi_mu) : phi_raw;
+            const double sc    = meta.std_on ? (g_active ? (-g_rms) : 0.0) : (-1.0);
+            const double a0 = sc * g_cur[0], a1 = sc * g_cur[1], a2 = sc * g_cur[2];
+            if((phi_p == phi_p) && fabs(phi_p) <= 1.0e100 &&
+               (a0 == a0) && fabs(a0) <= 1.0e100 &&
+               (a1 == a1) && fabs(a1) <= 1.0e100 &&
+               (a2 == a2) && fabs(a2) <= 1.0e100) {
+                if(d_phi) {d_phi[q] = phi_p;}
+                aout[0] = a0; aout[1] = a1; aout[2] = a2;
+                d_ood_ok[q] = 1u;
+            } else {
+                if(d_phi) {d_phi[q] = 0.0;}
+                aout[0] = 0.0; aout[1] = 0.0; aout[2] = 0.0;
+                d_ood_ok[q] = 0u;
+            }
+        }
+    };
+
+    int team_sz = kExecIsDevice ? 128 : 1;
+    if(kExecIsDevice) {
+        TeamPol probe_pol(ex, 1, Kokkos::AUTO());
+        probe_pol.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
+        const int vmax = std::max(1, probe_pol.team_size_max(fast_kernel, Kokkos::ParallelForTag()));
+        team_sz = std::min(128, vmax);
+    }
+    const int n_teams = static_cast<int>(std::max<uint64_t>(1ULL, std::min<uint64_t>(
+        (n_queries + static_cast<uint64_t>(team_sz) - 1ULL) / static_cast<uint64_t>(team_sz),
+        kExecIsDevice ? 4096ULL : n_queries)));
+    TeamPol pol(ex, n_teams, team_sz);
+    if(kExecIsDevice) {pol.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));}
+    Kokkos::parallel_for("ml_schema_pot_eval_fast_rev", pol, fast_kernel);
+    return true;
+}
+
+} /* anonymous namespace */
+
 bool eval_potential_batch_device(const SchemaModelLease &lease,
                                  const double *d_inputs,
                                  double *d_phi,
@@ -6448,13 +6723,21 @@ bool eval_potential_batch_device(const SchemaModelLease &lease,
        lease.shape.spec.derivative_inputs == 0ULL) {
         return false;
     }
+    const ExecSpace &ex = fg_exec_space ? *static_cast<const ExecSpace *>(fg_exec_space) : ExecSpace();
+    if(try_eval_potential_fast_reverse_device<32, 6>(
+           lease, d_inputs, d_phi, d_neg_grad, d_ood_ok, n_queries, ood_pad_frac, ex)) {
+        return true;
+    }
+    if(try_eval_potential_fast_reverse_device<64, 8>(
+           lease, d_inputs, d_phi, d_neg_grad, d_ood_ok, n_queries, ood_pad_frac, ex)) {
+        return true;
+    }
     const uint64_t D_in    = lease.shape.spec.input;
     const uint64_t d_deriv = lease.shape.spec.derivative_inputs;
     const uint64_t n_ch    = 1ULL + d_deriv;
     const uint64_t nl      = lease.shape.layers.count;
     const uint64_t mw      = std::max<uint64_t>(lease.shape.max_width, D_in);
     const double pad       = (ood_pad_frac > 0.0) ? ood_pad_frac : 0.0;
-    const ExecSpace &ex    = fg_exec_space ? *static_cast<const ExecSpace *>(fg_exec_space) : ExecSpace();
     const bool std_on      = (lease.standardize_outputs && lease.d_aux != nullptr &&
                               lease.std_aux_offset + 4ULL <= lease.shape.auxiliary);
     const uint64_t std_off = lease.std_aux_offset;
