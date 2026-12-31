@@ -330,9 +330,6 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
 #endif
                 if(All.ComovingIntegrationOn) {CellP[i].DtInternalEnergy -= 3*(CellP[i].gamma_eos_value()-1) * CellP[i].InternalEnergyPred * All.cf_hubble_a;}
                 dEnt = CellP[i].InternalEnergy + CellP[i].DtInternalEnergy * dt_hydrokick; /* gravity term not included here, as it makes this unstable */
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-                CellP[i].dMass = CellP[i].DtMass = 0;
-#endif
             }
 #endif // closes ENERGY_ENTROPY_SWITCH_IS_ACTIVE
             
