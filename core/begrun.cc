@@ -315,10 +315,11 @@ void begrun(void)
 #ifdef TURB_DIFFUSION
         All.TurbDiffusion_Coefficient = all.TurbDiffusion_Coefficient;
 #endif
-#ifdef TURB_DRIVING_TARGET_VRMS_REGION
+#ifdef TURB_DRIVING_TARGET_VRMS
         All.TurbDriving_PID_Kp = all.TurbDriving_PID_Kp;
         All.TurbDriving_PID_Ti = all.TurbDriving_PID_Ti;
         All.TurbDriving_PID_Td = all.TurbDriving_PID_Td;
+        All.TurbDriving_TargetVrmsRadius = all.TurbDriving_TargetVrmsRadius;
 #endif
 #ifdef SPHAV_ARTIFICIAL_CONDUCTIVITY
         All.ArtCondConstant = all.ArtCondConstant;
@@ -2146,7 +2147,7 @@ void read_parameter_file(char *fname)
         addr[nt] = &All.TurbDriving_Global_DrivingRandomNumberKey;
         id[nt++] = INT;
 
-#ifdef TURB_DRIVING_TARGET_VRMS_REGION
+#ifdef TURB_DRIVING_TARGET_VRMS
         strcpy(tag[nt], "TurbDrive_PID_Kp"); // proportional gain of the v_rms control loop, on ln(v_target/v_rms)
         strcpy(alternate_tag[nt], "TurbDrive_PID_Kp");
         addr[nt] = &All.TurbDriving_PID_Kp;
@@ -2160,6 +2161,11 @@ void read_parameter_file(char *fname)
         strcpy(tag[nt], "TurbDrive_PID_Td"); // derivative time, same units; 0 disables
         strcpy(alternate_tag[nt], "TurbDrive_PID_Td");
         addr[nt] = &All.TurbDriving_PID_Td;
+        id[nt++] = REAL;
+
+        strcpy(tag[nt], "TurbDrive_TargetVrmsRadius"); // v_rms is measured within this radius of the box centre (code units); 0 = all gas. No default
+        strcpy(alternate_tag[nt], "TurbDrive_TargetVrmsRadius");
+        addr[nt] = &All.TurbDriving_TargetVrmsRadius;
         id[nt++] = REAL;
 #endif
 
@@ -2690,7 +2696,7 @@ void read_parameter_file(char *fname)
                 if(strcmp("ST_decay",tag[i])==0) {*((double *)addr[i])=-1; printf("Tag %s (%s) not set in parameter file: defaulting to assume driving-scale mode coherence time is given by expected rms eddy turnover time ~ L_drive / rms v_turb (=%g) \n",tag[i],alternate_tag[i],All.TurbDriving_Global_DecayTime); continue;}
                 if(strcmp("ST_SpectForm",tag[i])==0) {*((int *)addr[i])=2; printf("Tag %s (%s) not set in parameter file: defaulting to assume driving follows a Kolmogorov spectrum (=%d) \n",tag[i],alternate_tag[i],All.TurbDriving_Global_DrivingSpectrumKey); continue;}
                 if(strcmp("ST_Seed",tag[i])==0) {*((int *)addr[i])=42; printf("Tag %s (%s) not set in parameter file: defaulting to the answer to everything (=%d) \n",tag[i],alternate_tag[i],All.TurbDriving_Global_DrivingRandomNumberKey); continue;}
-#if defined(TURB_DRIVING_TARGET_VRMS_REGION)
+#if defined(TURB_DRIVING_TARGET_VRMS)
                 if(strcmp("TurbDrive_PID_Kp",tag[i])==0) {*((double *)addr[i])=2.0; printf("Tag %s (%s) not set in parameter file: defaulting to proportional gain (=%g) \n",tag[i],alternate_tag[i],All.TurbDriving_PID_Kp); continue;}
                 if(strcmp("TurbDrive_PID_Ti",tag[i])==0) {*((double *)addr[i])=0.25; printf("Tag %s (%s) not set in parameter file: defaulting to integral time in units of TurbDrive_MaxWavelength/TurbDrive_ApproxRMSVturb (=%g) \n",tag[i],alternate_tag[i],All.TurbDriving_PID_Ti); continue;}
                 if(strcmp("TurbDrive_PID_Td",tag[i])==0) {*((double *)addr[i])=0.0; printf("Tag %s (%s) not set in parameter file: defaulting to no derivative term (=%g) \n",tag[i],alternate_tag[i],All.TurbDriving_PID_Td); continue;}

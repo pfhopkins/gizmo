@@ -1,6 +1,6 @@
 """Shared procedure for the driven-turbulence tests (turbulent_box, turbsphere): IC writing, run,
 Mach-number measurement from snapshots, plot, and the pass/fail checks on the
-TURB_DRIVING_TARGET_VRMS_REGION control loop.
+TURB_DRIVING_TARGET_VRMS control loop.
 
 Units are pc - km/s - Msun throughout. Gas is isothermal via EOS_ENFORCE_ADIABAT = CS^2, i.e.
 P = CS^2 rho^GAMMA. Magnetic fields are written in gauss (UnitMagneticField_in_gauss = 1); GIZMO's
@@ -115,7 +115,7 @@ def history(output_dir, r_region=None):
 
 def controller_log(stdout_file):
     """(t, v_rms, gain) at every driving update, from the loop's stdout line."""
-    pat = re.compile(r"TURB_DRIVING_TARGET_VRMS_REGION: t=(\S+) v_rms=(\S+) v_target=\S+ gain=(\S+)")
+    pat = re.compile(r"TURB_DRIVING_TARGET_VRMS: t=(\S+) v_rms=(\S+) v_target=\S+ gain=(\S+)")
     rows = [m.groups() for m in map(pat.match, open(stdout_file)) if m] if path.isfile(stdout_file) else []
     return np.array(rows, dtype=float).T if rows else np.zeros((3, 0))
 

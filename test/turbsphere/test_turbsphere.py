@@ -1,5 +1,5 @@
 """Turbsphere: a uniform cloud in a 10 R periodic box, held by the STARFORGE_GMC_TURBINIT potential and
-stirred to Mach 10 inside 2R by the TURB_DRIVING_TARGET_VRMS_REGION control loop, which
+stirred to Mach 10 inside 2R by the TURB_DRIVING_TARGET_VRMS control loop, which
 measures only the gas within 2R of the box centre. Hydro and MHD (uniform B_z, plasma beta 1 in the
 cloud), with the lazy driving force only (TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE in Config.sh), since
 that is how turbsphere stirring runs are made. Same checks as turbulent_box, with the Mach number
@@ -19,7 +19,7 @@ import turb_driving_common as common  # noqa: E402
 TEST_NAME = "turbsphere"
 TEST_DIR = f"test/{TEST_NAME}"
 RADIUS = 5.0  # nominal cloud radius of the ICs
-R_REGION = 2 * RADIUS  # TURB_DRIVING_TARGET_VRMS_REGION=2 in Config.sh, in nominal cloud radii
+R_REGION = 2 * RADIUS  # TurbDrive_TargetVrmsRadius in turbsphere.params
 
 
 def _ensure_ic():

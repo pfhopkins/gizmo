@@ -66,3 +66,4 @@ TurbDrive_SolenoidalFraction        1.0
 TurbDrive_CoherenceTime             2.5             % L / (2 v_rms): turnover time at the peak wavelength
 TurbDrive_TimeBetweenTurbUpdates    0.025
 TurbDrive_RandomNumberSeed          42
+TurbDrive_TargetVrmsRadius          0               % v_rms is measured over all the gas
