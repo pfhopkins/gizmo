@@ -433,6 +433,7 @@ struct SchemaSlotState {
     int            age_dispatches      = 0;
     int            cost_refusals       = 0;
     bool           train_lat_measured  = false;
+    bool           freeze_lat_measured = false;
     double         est_stage_ms[4]     = {0.05, 0.25, 0.12, 0.05}; /* FREEZE, TRAIN(per-step), VALIDATE, PUBLISH */
     int            active_ab           = -1; /* -1 = none, 0 or 1 = current retained A/B buffer */
     uint64_t       active_ab_rows      = 0;
@@ -5699,7 +5700,7 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
         } else if(stg == ML_DAG_FREEZE && sl.freeze_sub == FreezeSubstate::EnqueuePass) {
             const int host_cap = std::max(1, sl.freeze_batch_size);
             if(check_budget) {
-                const double kMaxFreezeLaunchMs = (q_budget_ms >= 25.00) ? 4.00 : 2.00;
+                const double kMaxFreezeLaunchMs = (sl.freeze_lat_measured && q_budget_ms >= 25.00) ? 4.00 : 2.00;
                 const double eff_budget_ms = std::min(q_budget_ms, kMaxFreezeLaunchMs);
                 const double eff_hard_ms   = std::min(q_hard_ms,   kMaxFreezeLaunchMs);
                 const double per_pass = std::max(0.01, sl.est_stage_ms[ML_DAG_FREEZE]);
@@ -5713,7 +5714,8 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                         sl.cost_refusals = 0;
                     }
                 } else {
-                    q_steps = std::min(host_cap, fit);
+                    const int max_q = sl.freeze_lat_measured ? host_cap : 1;
+                    q_steps = std::min(fit, max_q);
                     est     = per_pass * static_cast<double>(q_steps);
                 }
             } else {
@@ -5747,7 +5749,7 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
 void age_ready_slots(void)
 {
     for(auto &sl : g_slots) {
-        if(sl.dag_active && !sl.quarantined) {
+        if(sl.dag_active && !sl.quarantined && !g_ops[static_cast<size_t>(sl.op_id)].deferred) {
             sl.age_dispatches++;
         }
     }
@@ -5769,6 +5771,9 @@ void report_quantum_latency_ms(int gslot, int stage, int steps_done, double gpu_
     if(stage == ML_DAG_TRAIN_QUANTUM && !sl.train_lat_measured) {
         sl.est_stage_ms[stage] = std::max(0.01, unit_ms);
         sl.train_lat_measured  = true;
+    } else if(stage == ML_DAG_FREEZE && !sl.freeze_lat_measured) {
+        sl.est_stage_ms[stage] = std::max(0.01, unit_ms);
+        sl.freeze_lat_measured = true;
     } else {
         sl.est_stage_ms[stage] = 0.70 * sl.est_stage_ms[stage] + 0.30 * std::max(0.01, unit_ms);
     }
@@ -5814,7 +5819,8 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
 
     /* Age skipped runnable slots and reset chosen slot age */
     for(size_t gs = 0; gs < g_slots.size(); gs++) {
-        if(static_cast<int>(gs) != best_gs && g_slots[gs].dag_active && !g_slots[gs].quarantined) {
+        if(static_cast<int>(gs) != best_gs && g_slots[gs].dag_active && !g_slots[gs].quarantined &&
+           !g_ops[static_cast<size_t>(g_slots[gs].op_id)].deferred) {
             g_slots[gs].age_dispatches++;
         }
     }

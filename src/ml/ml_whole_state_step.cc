@@ -5168,8 +5168,26 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
     const int n_act = (int)active_idx.size();
     if(g_wss.l1_pot_accum_rows > 0 && g_wss.l1_pot_accum_ti0 >= 0 &&
        ref_dti_ceil > 0 && (All.Ti_Current - g_wss.l1_pot_accum_ti0) > ref_dti_ceil) {
-        g_wss.l1_pot_accum_rows = 0;
-        g_wss.l1_pot_accum_ti0  = -1;
+        if(g_wss.l1_pot_accum_rows >= 16) {
+            long long dc_exp = 0, rr_exp = 0;
+            ghost_exchange_topology_stamp(&dc_exp, &rr_exp);
+            const uint64_t topo_exp = ml_engine_pack_topology_epoch(dc_exp, rr_exp);
+            int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 1536, topo_exp, false, 0ULL) ? 1 : 0;
+            int trig_glob = 0;
+            MPI_Allreduce(&trig_loc, &trig_glob, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+            g_wss.l1_pot_accum_rows = 0;
+            g_wss.l1_pot_accum_ti0  = -1;
+            if(trig_glob) {
+                g_wss.l1_pot_last_freeze_rows   = g_wss.l1_pot_rows_submitted;
+                g_wss.l1_pot_retrain_needed     = false;
+                g_wss.l1_pot_retrain_min_n      = 0;
+                g_wss.l1_pot_retrain_wait_skips = 0;
+                return;
+            }
+        } else {
+            g_wss.l1_pot_accum_rows = 0;
+            g_wss.l1_pot_accum_ti0  = -1;
+        }
     }
     const bool reuse_pending_frame = (g_wss.l1_pot_accum_rows > 0 &&
                                       g_wss.l1_pot_frame_pending.valid &&
