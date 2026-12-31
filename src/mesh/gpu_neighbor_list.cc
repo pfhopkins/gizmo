@@ -2811,12 +2811,13 @@ bool gx_sender_admit_discrete_hbm_sym(int n_queries, unsigned int supply_mask, d
      * GPU warm refresh costs ~40 us vs ~2.8 ms CPU sender walk + barrier. */
     if(NTopleaves <= GX_SENDER_COMPACT_TOPLEAVES_MAX) {return true;}
     /* Larger discrete-HBM top-trees (e.g. 16N CAAR NTopleaves~128k):
-     * Admit warm-static mirrors (full static_same key) for n_queries >= 16 (preserving
-     * OTH-09 tiny-N discipline on q=1..15) and cold mirrors for n_queries >= 256 so
-     * the first medium step uploads the static topology once per treebuild. */
+     * When host AoS is stale on a GPU-canonical tree, admit warm-static mirrors down to
+     * q=1 to avoid host-AoS acquires and 1-thread CPU sender-walk skew at env_prep;
+     * cold mirrors still require n_queries >= 256 so topology uploads once per treebuild. */
     if(NTopleaves <= GX_SENDER_LARGE_TOPLEAVES_MAX) {
         if(n_queries >= GX_SENDER_LARGE_COLD_MIN_Q) {return true;}
-        if(n_queries >= GX_SENDER_LARGE_WARM_MIN_Q) {
+        const int large_warm_min_q = gpu_gravity_tree_host_aos_stale() ? 1 : GX_SENDER_LARGE_WARM_MIN_Q;
+        if(n_queries >= large_warm_min_q) {
             SourceReachDeviceSnapshot s{};
             if(source_reach_map_get_device_raw_snapshot(&s, supply_mask, j_reach_scale, nullptr)) {
                 if(gx_sender_mirror_static_same(g_gx_sender_ws.mirror, s, force_treebuild_generation())) {
@@ -16539,6 +16540,8 @@ static struct gx_recv_leaf_t gx_recv_symmetric_leaf(int j, const struct particle
 
 struct GxRecvLazySoa {
     bool enabled = false;
+    const GxRecvNodeBounds *cached_nodes = nullptr;
+    const struct gx_recv_leaf_t *cached_leaves = nullptr;
     GxRecvSoaNodeProvider np_soa{};
     const struct particle_data *pp = nullptr;
     const struct gas_cell_data *cell = nullptr;
@@ -16549,9 +16552,19 @@ struct GxRecvLazySoa {
     double min_kr = 0.0;
 
     KOKKOS_INLINE_FUNCTION
-    struct gx_recv_leaf_t get_leaf(int j, unsigned int supply_mask) const {
+    GxRecvNodeBounds get_node(int kn, integertime &last_node_ti, double &last_dt_widen) const {
+        return cached_nodes ? cached_nodes[kn] : np_soa.get_cached(kn, last_node_ti, last_dt_widen);
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    struct gx_recv_leaf_t get_leaf_fresh(int j, unsigned int supply_mask) const {
         return gx_recv_symmetric_leaf(j, pp, cell, supply_mask, np_soa.ti_now, np_soa.tables, radius_policy,
                                       j_radius_scale, safety_factor, growth, min_kr);
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    struct gx_recv_leaf_t get_leaf(int j, unsigned int supply_mask) const {
+        return cached_leaves ? cached_leaves[j] : get_leaf_fresh(j, supply_mask);
     }
 };
 
@@ -16744,7 +16757,7 @@ struct GxRecvDevicePool {
 
     static constexpr size_t kFastStatusWords = 4u;
     static constexpr size_t kSendSlotsPoolMaxElems = 4ULL * 1024ULL * 1024ULL; /* 16 MiB per ping-pong slot */
-    static constexpr size_t kEmitHashSize = 32768u; /* 256 KiB open-address L2 dedup table (power of 2) */
+    static constexpr size_t kEmitHashSize = 131072u; /* 1 MiB open-address L2 dedup table (power of 2) */
     static constexpr size_t kRetainBytes = 512ULL * 1024ULL * 1024ULL;
 
     size_t device_bytes() const {
@@ -18220,7 +18233,7 @@ static void gx_recv_accept_one_behind_pair(uint64_t packed,
     const struct gx_export_envelope_t &e = env_v[b];
     const int peer = gx_recv_envelope_peer(env_displs_v, n_tasks, b);
     if(peer >= 0 && peer != me) {
-        const struct gx_recv_leaf_t lf = lazy_prov.get_leaf(j, supply_mask);
+        const struct gx_recv_leaf_t lf = lazy_prov.get_leaf_fresh(j, supply_mask);
         if(lf.type >= 0 && (supply_mask & (1u << lf.type))
            && gx_pair_accept_wrap_and_test(e.pos[0] - lf.pos[0], e.pos[1] - lf.pos[1], e.pos[2] - lf.pos[2],
                                            e.h, lf.h, smode)) {
@@ -18453,7 +18466,7 @@ static GxRecvNodeAction gx_recv_eval_internal_node(int no, const struct gx_expor
     if(supply_mask && tree.type_mask_trusted && !(NODE_TYPE_PRESENCE(bits) & supply_mask)) {
         return GxRecvNodeAction::Skip;
     }
-    const GxRecvNodeBounds bounds = lazy.np_soa.get_cached(kn, last_node_ti, last_dt_widen);
+    const GxRecvNodeBounds bounds = lazy.get_node(kn, last_node_ti, last_dt_widen);
     if(bounds.hmax < 0) {return GxRecvNodeAction::Malformed;}
     const double node_h = (double)bounds.hmax * j_reach_scale;
     const double reach = (node_h > e.h) ? node_h : e.h;
@@ -18574,10 +18587,15 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         && nlr_radius_policy_for_mask(radius_policy, supply_mask) == MODE_B_RADIUS_GAS_KERNEL
         && soa && soa->len && soa->node_ti && soa->vmax && soa->hmax && soa->divVmax
         && gpu_gravity_tree_capacity() >= n_local_nodes;
-    const bool lazy_soa_candidate = hbm_discrete && resident && can_soa_gas_sym && n_env < GX_RECV_HBM_SOA_MIN_ENVELOPES;
+    static constexpr long GX_RECV_DIRECT_MAX_ENV = 262144L;
+    const bool resident_soa_gas_sym = hbm_discrete && resident && can_soa_gas_sym;
+    const bool lazy_soa_candidate = resident_soa_gas_sym && n_env < GX_RECV_HBM_SOA_MIN_ENVELOPES;
+    const bool precomp_direct_candidate = resident_soa_gas_sym
+        && n_env >= GX_RECV_HBM_SOA_MIN_ENVELOPES && n_env <= GX_RECV_DIRECT_MAX_ENV;
     if(hbm_discrete) {
-        /* Retained pool + cached j_to_pool_d handles large SoA gas walks; resident small/medium
-         * discrete-HBM walks use on-the-fly lazy SoA evaluation (strictly O(n_env), zero O(N_local) prepass). */
+        /* Small resident discrete-HBM gas walks (<12288) use strictly O(n_env) on-the-fly
+         * lazy SoA evaluation (zero O(N_local) prepass); large resident walks (12288..262144)
+         * stream-order an unfenced O(N_local+Numnodestree) precompute into the direct walk. */
         if(can_soa_gas_sym) {
             if(!lazy_soa_candidate && n_env < GX_RECV_HBM_SOA_MIN_ENVELOPES) {
                 g_gx_receiver_last_diag = GX_RECEIVER_DIAG_SMALL;
@@ -18622,6 +18640,8 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         }
     }
     const bool lazy_soa = lazy_soa_candidate && use_soa_node_bounds;
+    const bool precomp_direct = precomp_direct_candidate && use_soa_node_bounds;
+    const bool use_fast_direct_mode = lazy_soa || precomp_direct;
     if(lazy_soa_candidate && !lazy_soa) {return GX_RECEIVER_DECLINED;}
     if(hbm_discrete && !use_soa_node_bounds
        && (n_env < (nstage + 47) / 48 || n_env < 32768)) {
@@ -18633,9 +18653,10 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     if(symmetric && !use_soa_node_bounds && !gpu_gravity_tree_ensure_host_aos("gx_device_receiver_walk")) {return GX_RECEIVER_DECLINED;}
 
     /* Exact GPU accept + Kokkos::sort dedup requires j_to_pool covering [0..num_local),
-     * except under lazy_soa+resident which outputs owned slots j directly with P[j].Mass > 0. */
-    const bool use_j2p = (!lazy_soa) && (j_to_pool != nullptr && npart_bound >= num_local && num_pool > 0);
-    const bool can_exact_gpu_accept = lazy_soa || use_j2p;
+     * except under resident fast-direct (lazy_soa or precomp_direct) which outputs owned
+     * slots j directly with P[j].Mass > 0 (matching existing <12288 lazy behavior). */
+    const bool use_j2p = (!use_fast_direct_mode) && (j_to_pool != nullptr && npart_bound >= num_local && num_pool > 0);
+    const bool can_exact_gpu_accept = use_fast_direct_mode || use_j2p;
     if(resident && !can_exact_gpu_accept) {return GX_RECEIVER_DECLINED;}
     const long need_batch = (n_env < GX_RECV_BATCH) ? n_env : GX_RECV_BATCH;
     const long pair_target = (need_batch * 64L < 4194304L) ? (need_batch * 64L) : 4194304L;
@@ -18714,7 +18735,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     using UmDevU64  = Kokkos::View<uint64_t*, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 
     const Kokkos::DefaultExecutionSpace recv_exec;
-    const bool defer_flags_clear = (lazy_soa && resident && n_env <= GX_RECV_BATCH);
+    const bool defer_flags_clear = (use_fast_direct_mode && resident && n_env <= GX_RECV_DIRECT_MAX_ENV);
     if(!defer_flags_clear) {
         /* clear anomaly, has_undrifted, unmapped, outside_extent, and behind_uniq_cnt asynchronously on recv_exec */
         g_gx_recv_pool.fast_state_dirty = true;
@@ -18743,8 +18764,10 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     const struct DriftKickTableView tables = g_walk_drift_tables;
     const bool pad_fp32 = (sizeof(MyGravFloat) < sizeof(MyFloat));
     GxRecvLazySoa lazy_prov{};
-    if(lazy_soa) {
+    if(use_fast_direct_mode) {
         lazy_prov.enabled = true;
+        lazy_prov.cached_nodes = precomp_direct ? node_bounds_d : nullptr;
+        lazy_prov.cached_leaves = precomp_direct ? leaf_d : nullptr;
         lazy_prov.np_soa = GxRecvSoaNodeProvider{soa->len, soa->node_ti, soa->vmax, soa->hmax, soa->divVmax, ti_now, tables, max_kr, pad_fp32};
         lazy_prov.pp = P;
         lazy_prov.cell = CellP;
@@ -18763,7 +18786,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         const struct gas_cell_data *cell = CellP;
         if(use_soa_node_bounds) {
             const GxRecvSoaNodeProvider np_soa{soa->len, soa->node_ti, soa->vmax, soa->hmax, soa->divVmax, ti_now, tables, max_kr, pad_fp32};
-            Kokkos::parallel_for("gx_recv_node_bounds_soa", n_local_nodes, KOKKOS_LAMBDA(int k) {
+            Kokkos::parallel_for("gx_recv_node_bounds_soa", Kokkos::RangePolicy<>(recv_exec, 0, n_local_nodes), KOKKOS_LAMBDA(int k) {
                 node_bounds_d[k] = np_soa.get(k);
             });
         } else if(stage_nodes_on_host) {
@@ -18775,14 +18798,14 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             }
             gizmo_gpu_copy_to_device(node_bounds_d, node_bounds_h.get(), (size_t)n_local_nodes * sizeof(GxRecvNodeBounds));
         } else {
-            Kokkos::parallel_for("gx_recv_node_bounds", n_local_nodes, KOKKOS_LAMBDA(int k) {
+            Kokkos::parallel_for("gx_recv_node_bounds", Kokkos::RangePolicy<>(recv_exec, 0, n_local_nodes), KOKKOS_LAMBDA(int k) {
                 node_bounds_d[k] = gx_recv_predict_node(nodes[k], ext[k], supply_mask, ti_now, tables, max_kr);
             });
         }
         const int *j2p_v = j_to_pool_d;
         const int npool = num_pool;
         int *unmap_v = unmapped_d;
-        Kokkos::parallel_for("gx_recv_leaf_bounds", num_local, KOKKOS_LAMBDA(int j) {
+        Kokkos::parallel_for("gx_recv_leaf_bounds", Kokkos::RangePolicy<>(recv_exec, 0, num_local), KOKKOS_LAMBDA(int j) {
             if(pp[j].Mass > 0 && j2p_v) {
                 const int ps = j2p_v[j];
                 if(ps < 0 || ps >= npool) {Kokkos::atomic_inc(unmap_v);}
@@ -18790,19 +18813,23 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             leaf_d[j] = gx_recv_symmetric_leaf(j, pp, cell, supply_mask, ti_now, tables, radius_policy,
                                                j_radius_scale, safety_factor, growth, min_kr);
         });
-        Kokkos::fence();
-        gizmo_gpu_check_last_error("gx_recv_symmetric_bounds", num_local);
-        if(can_exact_gpu_accept) {
-            int n_unmapped = 0;
-            Kokkos::deep_copy(Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&n_unmapped),
-                              Kokkos::View<const int, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(unmapped_d));
-            if(n_unmapped > 0) {
-                printf("gx_device_receiver_walk: task %d has %d particles of positive mass with no supply-pool slot\n",
-                       ThisTask, n_unmapped);
-                fflush(stdout);
-                gizmo_request_controlled_stop(7738, "gx_device_receiver_walk: supply map missing particles of positive mass",
-                                              __FILE__, __LINE__, __FUNCTION__);
-                status_staging_failed = 1;
+        /* On precomp_direct, node_bounds_d and leaf_d stay stream-ordered on recv_exec
+         * into the single-pass direct walk below with zero fence and no j2p/unmapped D2H. */
+        if(!precomp_direct) {
+            recv_exec.fence("gx_recv_symmetric_bounds");
+            gizmo_gpu_check_last_error("gx_recv_symmetric_bounds", num_local);
+            if(can_exact_gpu_accept) {
+                int n_unmapped = 0;
+                Kokkos::deep_copy(Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&n_unmapped),
+                                  Kokkos::View<const int, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(unmapped_d));
+                if(n_unmapped > 0) {
+                    printf("gx_device_receiver_walk: task %d has %d particles of positive mass with no supply-pool slot\n",
+                           ThisTask, n_unmapped);
+                    fflush(stdout);
+                    gizmo_request_controlled_stop(7738, "gx_device_receiver_walk: supply map missing particles of positive mass",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    status_staging_failed = 1;
+                }
             }
         }
     } else if(!symmetric) {
@@ -18842,8 +18869,10 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     }
 
     /* Exact resident output can write directly into this bounded pooled device run.
-     * Sort once at finalization, compacting earlier only under capacity pressure. */
-    constexpr int resident_key_cap = (8 << 20) / sizeof(uint64_t);
+     * Sort once at finalization, compacting earlier only under capacity pressure.
+     * Starts at 8 MiB on tiny-N runs and grows/retains 16 MiB once a large precomp_direct
+     * call arrives (ensure_resident is monotonic up to GX_RECV_POOL_RETAIN_BYTES). */
+    const int resident_key_cap = (precomp_direct ? (16 << 20) : (8 << 20)) / (int)sizeof(uint64_t);
     const int n_tasks = NTask;
     int resident_used = 0;
     int64_t accepted_total = 0;
@@ -18856,6 +18885,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     bool displs_uploaded = false;
     if(resident) {
         if(!g_gx_recv_pool.ensure_resident((size_t)resident_key_cap, (size_t)n_tasks)) {
+            if(precomp_direct) {recv_exec.fence("gx_recv_precomp_decline");}
             return GX_RECEIVER_DECLINED;
         }
         resident_keys = UmDevU64(g_gx_recv_pool.resident_keys_d, (size_t)resident_key_cap);
@@ -18946,7 +18976,8 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             env_peer_h[(size_t)b] = t;
         }
         if(status != GX_RECEIVER_COMPLETED) {break;}
-        const bool try_fast_direct = lazy_soa && resident && base == 0 && n_env <= GX_RECV_BATCH
+        const bool try_fast_direct = use_fast_direct_mode && resident && base == 0
+            && n_env <= GX_RECV_DIRECT_MAX_ENV
             && g_gx_recv_pool.ensure_fast_status();
         if(defer_flags_clear && base == 0 && !try_fast_direct) {
             g_gx_recv_pool.fast_state_dirty = true;
@@ -18998,7 +19029,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         }
         const gx_export_envelope_t *const batch_env = resident ? envelopes + base : env_d;
 
-        /* OTH-06 fast path for resident lazy-SoA symmetric walks (single batch, n_env <= GX_RECV_BATCH):
+        /* OTH-06 fast path for resident SoA symmetric walks (n_env <= GX_RECV_DIRECT_MAX_ENV):
          * Single-launch per-(env,start) direct DFS fused with single-pass exact acceptance into
          * resident_keys, inline peer binary search (eliminating gx_recv_envelope_peer), and a
          * single-fence speculative chain (DFS -> indirect device behind-drift -> indirect behind-accept
@@ -19008,6 +19039,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
          * Kokkos::sort epilogue without re-walking; any rare buffer overflow replays cleanly through
          * the exact 2-pass pipeline after lazy peer materialization. */
         if(try_fast_direct) {
+            const int direct_nb = (int)n_env;
             uint64_t *const fs = g_gx_recv_pool.fast_status_d;
             uint64_t *const rkeys = resident_keys.data();
             const uint64_t emit_cap = (uint64_t)resident_key_cap;
@@ -19019,7 +19051,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                 ? g_gx_recv_pool.env_displs_ro_pin : envelope_displs.data();
             const int smode = search_mode;
             GxRecvFastDedup dedup{};
-            uint64_t *const hash_d = (g_gx_recv_pool.emit_hash_d && nb >= 16 && NTask <= 65536)
+            uint64_t *const hash_d = (g_gx_recv_pool.emit_hash_d && direct_nb >= 16 && NTask <= 65536)
                 ? g_gx_recv_pool.emit_hash_d : nullptr;
             bool need_clear_hash = false;
             uint32_t next_emit_gen = g_gx_recv_pool.emit_hash_gen;
@@ -19062,7 +19094,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             }
 
             bool dfs_fanout_launched = false;
-            if(!gizmo_gpu_default_space_is_host() && nb <= 16384) {
+            if(!gizmo_gpu_default_space_is_host() && direct_nb <= 16384) {
                 using ExecSpace = Kokkos::DefaultExecutionSpace;
 #if defined(KOKKOS_ENABLE_HIP)
                 using RecvFanoutPolicy = Kokkos::TeamPolicy<ExecSpace, Kokkos::LaunchBounds<64, 2>>;
@@ -19226,18 +19258,18 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
 #if defined(KOKKOS_ENABLE_HIP)
                 const int want_team = 64;
 #else
-                const int want_team = (nb <= 64) ? 64 : 32;
+                const int want_team = (direct_nb <= 64) ? 64 : 32;
 #endif
                 const int use_team = (fanout_max >= want_team) ? want_team : (fanout_max >= 32 ? 32 : 0);
                 if(use_team >= 32) {
-                    RecvFanoutPolicy fpol(recv_exec, nb * NODELISTLENGTH, use_team, 1);
+                    RecvFanoutPolicy fpol(recv_exec, direct_nb * NODELISTLENGTH, use_team, 1);
                     fpol.set_scratch_size(0, Kokkos::PerTeam(fanout_sh));
                     Kokkos::parallel_for("gx_recv_direct_dfs_team", fpol, dfs_team_fn);
                     dfs_fanout_launched = true;
                 }
             }
             if(!dfs_fanout_launched) {
-            Kokkos::parallel_for("gx_recv_direct_dfs", Kokkos::RangePolicy<>(recv_exec, 0, nb * NODELISTLENGTH),
+            Kokkos::parallel_for("gx_recv_direct_dfs", Kokkos::RangePolicy<>(recv_exec, 0, direct_nb * NODELISTLENGTH),
                 KOKKOS_LAMBDA(int idx) {
                     const int b = idx / NODELISTLENGTH;
                     const int k = idx % NODELISTLENGTH;
@@ -19341,7 +19373,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                         return false;
                     }
                 };
-                if(nb <= 256) {
+                if(direct_nb <= 256) {
                     int f_cap = lds_sort_max;
                     int f_team = epilogue_team_size;
                     bool f_ok = false;
@@ -19427,9 +19459,9 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                     slot_lease.ptr = g_gx_recv_pool.acquire_send_slots((size_t)chain_lds_cap);
                     if(slot_lease.ptr) {
                         const int chain_hint = (int)std::max<int64_t>(256,
-                            std::min<int64_t>(16384, (int64_t)nb * 16));
+                            std::min<int64_t>(65536, (int64_t)direct_nb * 16));
                         const int drift_hint = (int)std::max<int64_t>(256,
-                            std::min<int64_t>(16384, (int64_t)nb * 2));
+                            std::min<int64_t>(65536, (int64_t)direct_nb * 2));
                         bool chain_refused = false;
                         try {
                             drift_guard.armed = true;
@@ -19484,8 +19516,8 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                                 }
                                 recv_exec.fence("gx_recv_direct_chain_done");
 
-                                const int err_ngb = gizmo_gpu_check_last_error("gx_recv_direct_chain", nb);
-                                const int err_drf = gpu_drift_check_device_error("gx_recv_direct_chain_drift", nb);
+                                const int err_ngb = gizmo_gpu_check_last_error("gx_recv_direct_chain", direct_nb);
+                                const int err_drf = gpu_drift_check_device_error("gx_recv_direct_chain_drift", direct_nb);
                                 if(err_ngb != 0 || err_drf != 0) {
                                     drift_guard.invalidate_conservative();
                                     drift_guard.armed = false;
@@ -19583,7 +19615,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                     UmDevI(flags_d + 4, 1));
             }
             recv_exec.fence("gx_recv_fast_status_ready");
-            if(gizmo_gpu_check_last_error("gx_recv_fast_direct", nb) != 0) {
+            if(gizmo_gpu_check_last_error("gx_recv_fast_direct", direct_nb) != 0) {
                 status = GX_RECEIVER_FAILED;
                 break;
             }
@@ -19735,7 +19767,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             const struct gx_export_envelope_t &e = env_v[b];
                             const int peer = gx_recv_envelope_peer(env_displs_v, n_tasks, b);
                             if(peer >= 0 && peer != me) {
-                                const struct gx_recv_leaf_t lf = lazy_prov.get_leaf(j, supply_mask);
+                                const struct gx_recv_leaf_t lf = lazy_prov.get_leaf_fresh(j, supply_mask);
                                 if(lf.type >= 0 && (supply_mask & (1u << lf.type))
                                    && gx_pair_accept_wrap_and_test(e.pos[0] - lf.pos[0], e.pos[1] - lf.pos[1], e.pos[2] - lf.pos[2],
                                                                    e.h, lf.h, smode)) {
