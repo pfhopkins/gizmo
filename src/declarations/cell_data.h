@@ -783,7 +783,7 @@ extern struct gas_cell_data
     GIZMO_GPU_FUNCTION inline double n_e() const {return n_e_cell;} /*!< electron number density [physical cgs]; populated by the cooling pass. */
 #endif
 
-    GIZMO_GPU_FUNCTION inline double gamma_eos_value() const { /*!< effective adiabatic index */
+    GIZMO_GPU_FUNCTION double gamma_eos_value() const { /*!< effective adiabatic index */
 #if defined(EOS_CHEMISTRY_PROVIDES_GAMMA)
         return Gamma; /* as the chemistry stored it for the state it solved */
 #elif defined(COOL_MOLECFRAC_NONEQM)
@@ -848,7 +848,7 @@ extern struct gas_cell_data
         return sqrt(dv2);
     }
 
-    GIZMO_GPU_FUNCTION inline double Alfven_speed() const { /*!< Alfven speed */
+    GIZMO_GPU_FUNCTION double Alfven_speed() const { /*!< Alfven speed */
 #if defined(MAGNETIC)
         double bmag = (Bfield() * All.cf_a2inv).norm_sq();
         if(bmag > 0) {return sqrt(bmag / (MIN_REAL_NUMBER + Density*All.cf_a3inv));}

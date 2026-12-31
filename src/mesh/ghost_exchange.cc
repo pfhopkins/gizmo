@@ -1978,8 +1978,8 @@ void gx_release_send_slots_device()
    is called, so each rank already knows what it will receive in each round and no
    further count exchange is needed. Slices land at their final offsets, so the
    delivered pool is identical to what a single round produced. */
-/* OTH-02+06 (1C): When a 1-round compact GPU-direct corridor defers its stop poll
- * to ghost_corridor_plan_build(), defer unpack_done_event sync + 4-byte owner-error
+/* When a 1-round compact GPU-direct corridor defers its stop poll to
+ * ghost_corridor_plan_build(), defer unpack_done_event sync + 4-byte owner-error
  * check past stream-ordered ngb_build & corridor_plan_prepare_async so the GPU
  * pipeline never stalls between unpack and ngb_build. */
 static GxMpiBuffers *g_deferred_unpack_owner = nullptr;
@@ -1987,10 +1987,9 @@ static bool g_deferred_unpack_check_home_bad = false;
 
 static void gx_drain_deferred_unpack_event(void)
 {
-    if(!g_deferred_unpack_owner) {return;}
-    GxMpiBuffers *owner = g_deferred_unpack_owner;
+    GxMpiBuffers *owner = __atomic_exchange_n(&g_deferred_unpack_owner, nullptr, __ATOMIC_ACQ_REL);
+    if(!owner) {return;}
     const bool check_bad = g_deferred_unpack_check_home_bad;
-    g_deferred_unpack_owner = nullptr;
     g_deferred_unpack_check_home_bad = false;
     if(g_ghost_mpi_buffers_in_use > 0) {--g_ghost_mpi_buffers_in_use;}
     if(!owner->unpack_done_event || gizmo_gpu_stream_event_sync(owner->unpack_done_event) != 0) {
@@ -3524,6 +3523,9 @@ static void gx_walk_export_discover(
     int walk_alloc_ok = tree_ok_local ? 1 : 0;
     const ModeBTopleafMap *map_ptr = nullptr;
     const SourceReachSplitPrep *split_prep_ptr = nullptr;
+    if(walk_alloc_ok && n_local_queries > 0 && search_mode != NGB_SEARCH_ONEWAY) {
+        source_reach_map_prepare();
+    }
     const int nthr = n_local_queries == 0 ? 0 :
 #ifdef _OPENMP
         (gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, n_local_queries) ? std::max(1, omp_get_max_threads()) : 1);
@@ -12297,8 +12299,8 @@ int *ghost_get_home_rank(void)
 int *ghost_get_home_index(void)
 {
     if(int *map = __atomic_load_n(&ghost_home_index_map, __ATOMIC_ACQUIRE)) {return map;}
-    gx_drain_deferred_unpack_event();
     std::lock_guard<std::mutex> lock(g_home_materialize_mutex);
+    gx_drain_deferred_unpack_event();
     if(!ghost_home_index_map && ghost_wb_recv_count) {
         int *map = (int *)malloc((size_t)std::max(1, NumGhostParticles) * sizeof(int));
         if(!map) {

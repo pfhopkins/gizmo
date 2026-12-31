@@ -3253,12 +3253,13 @@ void ghost_writeback_end_bundle_ex(const struct ghost_writeback_bundle *bundle, 
 
     free(recv_buf); free(recv_bytes); free(recv_byte_disp); free(recv_count);
 
-    /* Per-callback cleanup, then exactly-once arena_invalidate. */
+    /* Invalidate arena before per-callback cleanup so device-side cleanup hooks
+     * (e.g., S2 velocity-bound refresh) never observe stale pre-writeback Vel. */
+    gpu_particles_arena_invalidate();
     for (int c = 0; c < N; c++) {
         const ghost_writeback_callback *cb = bundle->callbacks[c];
         cb->cleanup(cb->ctx);
     }
-    gpu_particles_arena_invalidate();
 
     /* Rank-0 traffic print, on status steps only (the reduction exists only to feed it, and the
      * gate is the same on every task). Bundles without a loop_name stay silent. The record count

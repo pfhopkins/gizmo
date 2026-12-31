@@ -501,7 +501,7 @@ void star_formation_parent_routine(void)
 {
     /* Agree on the pending stop in the existing count vote; when logging SFR on the same
      * step (!GALSF_RESOLVEDISM_SAMPLE_IMF), fuse the 3 log doubles into the same Allreduce
-     * so we avoid a second global collective on every logged step (OTH-02/08 2D). */
+     * so we avoid a second global collective on every logged step. */
 #ifndef GALSF_RESOLVEDISM_SAMPLE_IMF
 #ifndef OUTPUT_ADDITIONAL_RUNINFO
     const bool fuse_sfr_log = (All.HighestActiveTimeBin == All.HighestOccupiedTimeBin);

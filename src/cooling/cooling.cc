@@ -482,8 +482,15 @@ struct CoolingFinalState {
     double nHeII = 0.;
     double nHeIII = 0.;
     double lgm = -1.;
+    double uold_pre = 0.;
+    int has_uold_pre = 0;
     int valid = 0;
 };
+#if defined(COOL_MOLECFRAC_NONEQM) && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+#define COOLING_SPLIT_MOLEC_SUPPORTED 1
+#else
+#define COOLING_SPLIT_MOLEC_SUPPORTED 0
+#endif
 #if defined(CHIMES) && !defined(COOLING_OPERATOR_SPLIT) && defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
 static double chimes_heating_rate_conversion(double density_cgs)
 {
@@ -836,7 +843,7 @@ static bool cooling_prepare_cr_buckets(const Kokkos::DefaultExecutionSpace &ex, 
 }
 #endif
 
-#if defined(COOL_MOLECFRAC_NONEQM) && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+#if COOLING_SPLIT_MOLEC_SUPPORTED
 static struct CoolingFinalState *g_cool_final_states = nullptr;
 static int g_cool_final_states_cap = 0;
 
@@ -865,7 +872,7 @@ static void cooling_trim_oversized_idx_buffers(void)
         gizmo_gpu_free_device_unfenced(g_cool_bkt_map);
         g_cool_bkt_map = nullptr; g_cool_bkt_cap = 0;
     }
-#if defined(COOL_MOLECFRAC_NONEQM) && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+#if COOLING_SPLIT_MOLEC_SUPPORTED
     if(g_cool_final_states_cap > COOL_IDX_RETAIN_CAP) {
         gizmo_gpu_free_device_unfenced(g_cool_final_states);
         g_cool_final_states = nullptr; g_cool_final_states_cap = 0;
@@ -1584,19 +1591,20 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
                                     CoolingCRAbandonQueue cr_abandon = CoolingCRAbandonQueue())
 {
     (void)kdt; (void)cr_maps; (void)cr_counts; (void)cr_abandon;
-#if defined(COOL_MOLECFRAC_NONEQM) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    /* Abandonment requires an eligibility mask so post_cooling_molec and post_cooling_tail skip queued cells. */
+    if(abandon.records != nullptr && eligible == nullptr) {abandon = CoolingAbandonQueue();}
+#if COOLING_SPLIT_MOLEC_SUPPORTED
     constexpr bool kSplitMolec = true;
-#else
-    constexpr bool kSplitMolec = false;
-#endif
-#if defined(COOL_MOLECFRAC_NONEQM) && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
-    struct CoolingFinalState *final_states = cooling_reserve_final_states(count);
-#else
-    struct CoolingFinalState *final_states = nullptr;
-#endif
-#if defined(COOL_MOLECFRAC_NONEQM) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    struct CoolingFinalState *final_states = (count > 0) ? cooling_reserve_final_states(count) : nullptr;
+    if(count > 0 && !final_states) {
+        if(failed_tag_out) {*failed_tag_out = "pre_cooling_molec";}
+        snprintf(err_buf, err_cap, "cooling: final_states device buffer allocation failed");
+        return 0;
+    }
     try {
         Kokkos::parallel_for("pre_cooling_molec", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, count), KOKKOS_LAMBDA(int j) {
+            final_states[j].valid = 0;
+            final_states[j].has_uold_pre = 0;
             if((packed_count && j >= *packed_count) || gizmo_gpu_device_has_error()) {return;}
             const int i = kmap ? kmap[j] : j;
 #ifdef HYDRO_MULTIFLUID_DM
@@ -1607,6 +1615,8 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
             dtime *= All.Transport_Subcycle_dt_fraction;
 #endif
             if((dtime > 0) && (kc[i].Mass > 0) && (kp[i].Type == 0)) {
+                final_states[j].uold_pre = DMAX(All.MinEgySpec, kc[i].InternalEnergy);
+                final_states[j].has_uold_pre = 1;
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING) && !(GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
                 if(kc[i].DelayTimeHII < 0) {
                     kc[i].DelayTimeHII = 0;
@@ -1631,6 +1641,9 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
         return 0;
     }
     if(!peek_gpu_launch_error("pre_cooling_molec", err_buf, err_cap, failed_tag_out)) { return 0; }
+#else
+    constexpr bool kSplitMolec = false;
+    struct CoolingFinalState *final_states = nullptr;
 #endif
 #if defined(KOKKOS_ENABLE_HIP)
     using CoolingMainPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>;
@@ -1651,7 +1664,7 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
         return 0;
     }
     if(!peek_gpu_launch_error("cooling_loop", err_buf, err_cap, failed_tag_out)) { return 0; }
-#if defined(COOL_MOLECFRAC_NONEQM) && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+#if COOLING_SPLIT_MOLEC_SUPPORTED
     try {
         Kokkos::parallel_for("post_cooling_molec", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
             if((packed_count && jslot >= *packed_count) || (eligible && !eligible[jslot]) || gizmo_gpu_device_has_error()) {return;}
@@ -2335,7 +2348,7 @@ static void cooling_gpu_buffers_release(void)
 #endif
     if(g_cool_map_buf)   {gizmo_gpu_free_device_unfenced(g_cool_map_buf); g_cool_map_buf = NULL; g_cool_map_cap = 0;}
     if(g_cool_bkt_map)   {gizmo_gpu_free_device_unfenced(g_cool_bkt_map); g_cool_bkt_map = nullptr; g_cool_bkt_cap = 0;}
-#if defined(COOL_MOLECFRAC_NONEQM) && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+#if COOLING_SPLIT_MOLEC_SUPPORTED
     if(g_cool_final_states) {gizmo_gpu_free_device_unfenced(g_cool_final_states); g_cool_final_states = nullptr; g_cool_final_states_cap = 0;}
 #endif
     if(g_cool_bkt_hist)  {gizmo_gpu_free_device_unfenced(g_cool_bkt_hist); g_cool_bkt_hist = nullptr;}
@@ -3516,11 +3529,18 @@ void cooling_parent_routine(void)
                     return 0;
                 }
                 if(!peek_gpu_launch_error("cool_compact_unpack", err_buf, err_cap, failed_tag_out)) {return 0;}
-#if defined(COOL_MOLECFRAC_NONEQM) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+#if COOLING_SPLIT_MOLEC_SUPPORTED
                 constexpr bool kCompactSplitMolec = true;
-                struct CoolingFinalState *compact_final_states = cooling_reserve_final_states(count);
+                struct CoolingFinalState *compact_final_states = (count > 0) ? cooling_reserve_final_states(count) : nullptr;
+                if(count > 0 && !compact_final_states) {
+                    if(failed_tag_out) {*failed_tag_out = "pre_cooling_molec";}
+                    snprintf(err_buf, err_cap, "cooling: final_states device buffer allocation failed");
+                    return 0;
+                }
                 try {
                     Kokkos::parallel_for("pre_cooling_molec", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, count), KOKKOS_LAMBDA(int j) {
+                        compact_final_states[j].valid = 0;
+                        compact_final_states[j].has_uold_pre = 0;
                         if(gizmo_gpu_device_has_error()) {return;}
 #ifdef HYDRO_MULTIFLUID_DM
                         if(kp[j].FluidType == FLUID_DM) {return;}
@@ -3530,6 +3550,8 @@ void cooling_parent_routine(void)
                         dtime *= All.Transport_Subcycle_dt_fraction;
 #endif
                         if((dtime > 0) && (kc[j].Mass > 0) && (kp[j].Type == 0)) {
+                            compact_final_states[j].uold_pre = DMAX(All.MinEgySpec, kc[j].InternalEnergy);
+                            compact_final_states[j].has_uold_pre = 1;
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING) && !(GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
                             if(kc[j].DelayTimeHII < 0) {
                                 kc[j].DelayTimeHII = 0;
@@ -3576,7 +3598,7 @@ void cooling_parent_routine(void)
                     return 0;
                 }
                 if(!peek_gpu_launch_error("cooling_loop", err_buf, err_cap, failed_tag_out)) {return 0;}
-#if defined(COOL_MOLECFRAC_NONEQM) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+#if COOLING_SPLIT_MOLEC_SUPPORTED
                 try {
                     Kokkos::parallel_for("post_cooling_molec", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, count), KOKKOS_LAMBDA(int j) {
                         if(gizmo_gpu_device_has_error()) {return;}
@@ -4088,7 +4110,13 @@ int do_the_cooling_for_particle_inline(int i, struct particle_data *pp, struct g
     {
         CoolingShockDebit &shock_debit = entry.shock_debit;
         double &uold = entry.uold;
-        uold = DMAX(All.MinEgySpec, cell[i].InternalEnergy);
+        if constexpr (SplitMolec) {
+            uold = (split_final_state_out && split_final_state_out->has_uold_pre)
+                ? split_final_state_out->uold_pre
+                : DMAX(All.MinEgySpec, cell[i].InternalEnergy);
+        } else {
+            uold = DMAX(All.MinEgySpec, cell[i].InternalEnergy);
+        }
 #ifdef OUTPUT_ENERGY_STEP_TRACE
         entry.estep_u_in = cell[i].InternalEnergy;
         entry.estep_du_hydro = 0;

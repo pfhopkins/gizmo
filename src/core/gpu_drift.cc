@@ -5823,7 +5823,9 @@ void gpu_s2_cert_advance_time(integertime ti_now)
 int gpu_s2_cert_note_kicked_device(const int *ids_dev, int count)
 {
     auto &c = g_s2_cert;
-    if(!c.active || !ids_dev || count <= 0 || !c.d_pos0 || !c.d_h0 || !c.d_bins || !c.d_flags) {return c.active ? 1 : 0;}
+    if(!c.active) {return 0;}
+    if(!ids_dev || count <= 0) {return 1;}
+    if(!c.d_pos0 || !c.d_h0 || !c.d_bins || !c.d_flags) {c.active = false; return 0;}
     const Kokkos::DefaultExecutionSpace exec;
     s2_advance_bins_to_time(exec, All.Ti_Current);
     if(!c.active) {return 0;}
