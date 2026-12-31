@@ -3756,8 +3756,8 @@ struct DdDispReducer {
 int gpu_domain_displacement_stats(int n, double v[6], double mim[6], double mnm[6], long long count[6])
 {
     if(n <= 0 || !v || !mim || !mnm || !count || !P || !gpu_domain_takes(n) || gizmo_gpu_default_space_is_host()) {return 0;}
-    const auto phase = particle_arena::device_begin(particle_arena::fields(particle_arena::FG_GEOM), 0,
-                                                    "gpu_domain_displacement_stats");
+    auto phase = particle_arena::device_begin(particle_arena::fields(particle_arena::FG_GEOM), 0,
+                                              "gpu_domain_displacement_stats");
     if(!phase.p) {particle_arena::device_end(phase); return 0;}
     const struct particle_data *pp = phase.p;
     DdDispAcc acc;
