@@ -269,15 +269,15 @@ int does_particle_need_to_be_split(int i)
     if(P[i].Type==4) {return 0;}
 #endif
     if(P[i].Mass >= (All.MaxMassForParticleSplit*target_mass_renormalization_factor_for_mergesplit(i,1))) {return 1;}
-#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
-    if(mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 2.)) {return 1;}
-#endif
 #ifdef PARTICLE_MERGE_SPLIT_TRUELOVE_REFINEMENT
     if(P[i].Type == 0)
     {
         double lambda_J = CellP[i].fast_MHD_wavespeed() * sqrt(M_PI / (All.G * CellP[i].Density * All.cf_a3inv));
         if((lambda_J < PARTICLE_MERGE_SPLIT_TRUELOVE_REFINEMENT * P[i].Get_Particle_Size()*All.cf_atime) && (P[i].Mass > 2*All.MinMassForParticleMerger)) {return 1;} // refine
     }
+#endif
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+    if(mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 2.)) {return 2;} // 2: split only because the cell is larger than the limit (the coarse-first rule below applies to these alone)
 #endif
     return 0;
 #endif
@@ -661,7 +661,7 @@ void merge_and_split_particles(void)
     set_max_resolution_region();
 #endif
     struct flags_merg_split {
-        int flag; // 0 for nothing, -1 for clipping, 1 for merging, 2 for splitting, and 3 marked as merged
+        int flag; // 0 for nothing, -1 for clipping, 1 for merging, 2 for splitting, 3 marked as merged, and 4 waiting for a heavier neighbour (max-res coarse first)
         int target_index;
         double target_share; // GR merge: the fraction of the volume of the merged cell inherited by its target (-1 if not computed)
     } *Ptmp;
@@ -696,7 +696,7 @@ void merge_and_split_particles(void)
          * same periodicity; re-deriving it meant an element had to clear a freshly
          * drawn wait twice over, which skewed exactly the spread of first
          * activations that the randomisation exists to produce. One evaluation per
-         * candidate per step is the intended behaviour. 1 = merge, 2 = split. */
+         * candidate per step is the intended behaviour. 1 = merge, 2 = split, 3 = split for the max-res size limit alone. */
         std::vector<unsigned char> ms_src_kind;
         ms_src_idx.reserve(64);
         ms_src_radii.reserve(64);
@@ -794,7 +794,7 @@ void merge_and_split_particles(void)
             if(P[ip].Type == 4 && want_merge && star_merger_search_radius < search_radius) {search_radius = star_merger_search_radius;}
 #endif
             ms_rad_priv.push_back(search_radius);
-            ms_kind_priv.push_back(want_merge ? 1 : 2);
+            ms_kind_priv.push_back(want_merge ? 1 : (want_split == 2 ? 3 : 2)); /* 3: a split for the max-res size limit alone */
         }
         /* Published once each, after the loop, rather than grown in place: the per-thread
          * headers sit next to one another and every growth would write to them. */
@@ -863,6 +863,9 @@ void merge_and_split_particles(void)
         };
         std::unordered_set<std::array<double,3>, MergePosHash> merged_positions_this_pass;
         if (num_src > 16) {merged_positions_this_pass.reserve((size_t)num_src / 4 + 16);}
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+        std::vector<int> ms_pull; /* heavier neighbours that size-only candidates wait for: split after every candidate has been decided */
+#endif
         for (int aa = 0; aa < num_src; aa++) {
             i = ms_src_idx[aa];
             /* A particle already claimed as somebody's merge target must not also
@@ -1148,7 +1151,7 @@ void merge_and_split_particles(void)
 #endif
                 }
             }
-            else if (ms_src_kind[aa] == 2) {
+            else if (ms_src_kind[aa] >= 2) {
                 /* a cell without a valid density has no volume to divide: it is not split on this step */
                 if ((P[i].Type == 0) && !((CellP[i].Density > 0) && isfinite(CellP[i].Density))) {continue;}
                 /* a cell with no neighbour of its own type in its list has no local geometry to split along: it is not split on this step */
@@ -1158,12 +1161,37 @@ void merge_and_split_particles(void)
                     if ((j < 0) || (j >= local_count) || (j == i) || (P[j].Type != P[i].Type) || !(P[j].Mass > 0)) continue;
                     has_neighbor = 1;
                 }
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+                /* coarse first: a cell split only for its size waits while a heavier kernel neighbour is itself larger than the limit. A lone
+                   light cell cannot reduce its own volume by splitting while heavier neighbours set its kernel, so without this its daughters keep
+                   exceeding the limit and split without end. The heavier blocker is split in this same pass instead (the neighbourhood is
+                   refined from its coarse side, as a group), if it is active, the waiting cell lies in its kernel (so it has a neighbour to split along), and its own cooldown has passed. */
+                if (has_neighbor && ms_src_kind[aa] == 3) {
+                    const double h2_i = P[i].KernelRadius * P[i].KernelRadius;
+                    for (int64_t nn = nl_start; nn < nl_end; nn++) {
+                        j = gnl_neighbors[nn];
+                        if ((j < 0) || (j >= local_count) || (j == i) || (P[j].Type != 0) || !(P[j].Mass > 1.0001 * P[i].Mass)) continue;
+#ifdef HYDRO_MULTIFLUID
+                        if (!same_lagrangian_fluid_id(P[i].FluidType, P[j].FluidType)) continue;
+#endif
+                        Vec3<double> dp_j = P[i].Pos - P[j].Pos; nearest_xyz(dp_j);
+                        if ((dp_j.norm_sq() >= h2_i) || !mass_exceeds_spatial_resolution_limit(j, P[j].Mass, 1.)) continue;
+                        has_neighbor = 0;
+                        if ((Ptmp[j].flag == 0) && TimeBinActive[P[j].TimeBin] && (dp_j.norm_sq() < P[j].KernelRadius * P[j].KernelRadius) && (CellP[j].recent_refinement_flag == 0)
+                            && check_if_sufficient_mergesplit_time_has_passed(j)) {ms_pull.push_back(j);}
+                    }
+                    if (!has_neighbor) {Ptmp[i].flag = 4;} /* waiting: a later lighter candidate cannot pull it over its own heavier blocker */
+                }
+#endif
                 if (has_neighbor) {
                     Ptmp[i].flag = 2;
                     ms_flagged.push_back(i);
                 }
             }
         }
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+        for (int j_pull : ms_pull) {if (Ptmp[j_pull].flag == 0) {Ptmp[j_pull].flag = 2; ms_flagged.push_back(j_pull);}}
+#endif
 
         if (num_src > 0) {
             gpu_ngb_list_free(&gnl);
