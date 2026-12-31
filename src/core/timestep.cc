@@ -1651,6 +1651,101 @@ void gizmo_timestep_readonly_bins_indexed_host(const int *active_idx, int n_acti
     if(out_max_bin) {*out_max_bin = max_b;}
 }
 
+/* Collective read-only mirror of find_timesteps()'s FORCE_EQUAL_TIMESTEPS and
+ * SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM global ti_min_glob/ti_max_glob clamps. Zero-cost no-op
+ * when neither compile flag is active; guarantees byte-exact read-only parity on nuclear zoom
+ * runs (e.g. forgedinfire) without any compile-time physics refusal. */
+void gizmo_timestep_readonly_apply_global_clamps(const int *active_idx, int n_active,
+                                                 double dt_displacement, double dt_turb_driving,
+                                                 int *bins_out, integertime *ti_out,
+                                                 bool indexed_mode, int *out_max_bin)
+{
+#if defined(FORCE_EQUAL_TIMESTEPS) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+    integertime ti_max = 0;
+    integertime ti_min = TIMEBASE;
+#if !defined(FORCE_EQUAL_TIMESTEPS) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+    {
+        const long n_zoom = (long)ActiveParticleList.size();
+        const int *act_zoom = ActiveParticleList.data();
+        if(!(n_zoom > 0 && n_zoom <= (long)INT_MAX && gpu_timestep_zoom_minmax((int)n_zoom, &ti_min, &ti_max))) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(min:ti_min) reduction(max:ti_max) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_zoom))
+#endif
+            for(long kz = 0; kz < n_zoom; kz++) {
+                const int iz = act_zoom[kz];
+                const integertime ts = (is_particle_a_special_zoom_target(iz) == 0) ? P[iz].dt_step : TIMEBASE;
+                if(ts < ti_min) {ti_min = ts;}
+                if(ts > ti_max) {ti_max = ts;}
+            }
+        }
+    }
+#else
+    for(int a = 0; a < n_active; ++a) {
+        const int p = indexed_mode ? active_idx[a] : a;
+        if(p < 0 || p >= NumPart) {continue;}
+        const integertime ts = timestep_raw_step_readonly(
+            p, dt_displacement, dt_turb_driving, P, CellP, All.MaxSizeTimestep, true, nullptr);
+        if(ts < ti_min) {ti_min = ts;}
+        if(ts > ti_max) {ti_max = ts;}
+    }
+#endif
+    if(ti_min > (dt_displacement / All.Timebase_interval)) {
+        ti_min = (integertime)(dt_displacement / All.Timebase_interval);
+    }
+    integertime ti_step = TIMEBASE;
+    while(ti_step > ti_min) {ti_step >>= 1;}
+    integertime ti_stepmax = TIMEBASE;
+    while(ti_stepmax > ti_max) {ti_stepmax >>= 1;}
+    integertime ti_min_glob = 0, ti_max_glob = 0;
+    MPI_Allreduce(&ti_step,    &ti_min_glob, 1, MPI_TYPE_TIME, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&ti_stepmax, &ti_max_glob, 1, MPI_TYPE_TIME, MPI_MAX, MPI_COMM_WORLD);
+#if !defined(FORCE_EQUAL_TIMESTEPS) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+#if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
+    ti_min_glob <<= 2;
+#else
+    ti_min_glob <<= 4;
+#endif
+    if(ti_min_glob > ti_max_glob) {ti_min_glob = ti_max_glob;}
+#endif
+
+    int max_b = 0;
+    if(bins_out != nullptr && ti_out != nullptr && n_active > 0) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max:max_b) if(n_active >= 1024)
+#endif
+        for(int a = 0; a < n_active; ++a) {
+            const int p = indexed_mode ? active_idx[a] : a;
+            if(p < 0 || p >= NumPart) {continue;}
+            const int dst = indexed_mode ? a : p;
+#ifdef FORCE_EQUAL_TIMESTEPS
+            const TimestepBinEntry e = timestep_resolve_bin(ti_min_glob, (int)P[p].TimeBin, All.Ti_Current, TimeBinActive);
+            bins_out[dst] = e.bin;
+            ti_out[dst]   = e.ti;
+#else
+            const bool is_special = (is_particle_a_special_zoom_target(p) != 0);
+            if(is_special || bins_out[dst] <= 0) {
+                integertime raw = timestep_raw_step_readonly(
+                    p, dt_displacement, dt_turb_driving, P, CellP, All.MaxSizeTimestep, true, nullptr);
+                if(raw < 0) {raw = ti_min_glob;}
+                if(is_special) {
+                    if(raw > ti_min_glob) {raw = ti_min_glob;}
+                    if(raw > ti_max_glob) {raw = ti_max_glob;}
+                }
+                const TimestepBinEntry e = timestep_resolve_bin(raw, (int)P[p].TimeBin, All.Ti_Current, TimeBinActive);
+                bins_out[dst] = e.bin;
+                ti_out[dst]   = e.ti;
+            }
+#endif
+            if(bins_out[dst] > max_b) {max_b = bins_out[dst];}
+        }
+    }
+    if(out_max_bin) {*out_max_bin = max_b;}
+#else
+    (void)active_idx; (void)n_active; (void)dt_displacement; (void)dt_turb_driving;
+    (void)bins_out; (void)ti_out; (void)indexed_mode; (void)out_max_bin;
+#endif
+}
+
 bool gizmo_timestep_policy_selfcheck_host(int *out_byte_exact, int *out_mono_ok, int *out_inf_ctrl, int *out_cap_ctrl)
 {
     int byte_exact = 1;

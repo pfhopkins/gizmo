@@ -1230,6 +1230,10 @@ TimestepBinEntry gizmo_timestep_readonly_bin_host(int p, double dt_displacement,
 void gizmo_timestep_readonly_bins_indexed_host(const int *active_idx, int n_active,
                                                double dt_displacement, double dt_turb_driving,
                                                int *bins_out, integertime *ti_out, int *out_max_bin);
+void gizmo_timestep_readonly_apply_global_clamps(const int *active_idx, int n_active,
+                                                 double dt_displacement, double dt_turb_driving,
+                                                 int *bins_out, integertime *ti_out,
+                                                 bool indexed_mode, int *out_max_bin);
 bool gpu_timestep_readonly_bins(int count, double dt_displacement, double dt_turb_driving,
                                 int *d_bins_out, integertime *d_ti_out,
                                 int *out_max_bin, std::vector<int> &host_fallback_idx);

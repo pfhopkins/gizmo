@@ -35,6 +35,7 @@ void        ml_whole_state_before_restart_write(void);
 bool        ml_whole_state_is_assigning_t0(void);
 bool        ml_whole_state_is_macro_endpoint(void);
 bool        ml_whole_state_is_l1_endpoint(void);
+bool        ml_whole_state_needs_tree_rebuild(void);
 bool        ml_whole_state_has_abort_pending(void);
 bool        ml_whole_state_requires_native_all_ops(void);
 bool        ml_whole_state_all_promoted(void);

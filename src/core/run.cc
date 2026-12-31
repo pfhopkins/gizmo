@@ -621,10 +621,13 @@ void run(void)
             if(!ml_whole_state_after_drift_apply_item1()) {
                 continue; /* Item-1 rollback to t_0; re-enter native find_timesteps() cleanly */
             }
-            /* Rebuild the gravity tree cleanly; domain_cadence_reached already triggers
-             * lightweight repartitioning (and DomainExtentOutgrownLocal upgrades to full decomp). */
-            TreeReconstructFlag = 1;
-            TreeReconstructFlag_local = 1;
+            /* Rebuild the gravity tree cleanly on full-box L0 endpoints (or when an L1 sub-step
+             * shifted a particle > 0.05*h_i / gas); small collisionless L1 sub-step edits use
+             * O(N_sub) box-containment + motion-bound + leaf-mirror + dp dynamic tree update! */
+            if(ml_whole_state_needs_tree_rebuild()) {
+                TreeReconstructFlag = 1;
+                TreeReconstructFlag_local = 1;
+            }
         }
 #endif
 #ifdef HYDRO_PSEUDOSPECTRAL
