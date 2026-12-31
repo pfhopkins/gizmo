@@ -460,7 +460,8 @@ void gizmo_hydro_corridor_begin(void)
     const bool defer_fwd_stop = (NTask > 1 && !gizmo_gpu_is_host_backend() && !need_host_neighbors);
     gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps,
                                  &gizmo_sym_neighbor_list_device, need_host_neighbors, &g_corridor_unscaled_radii,
-                                 g_mg_step ? nullptr : &g_corridor_deferred_rows, defer_fwd_stop);
+                                 g_mg_step ? nullptr : &g_corridor_deferred_rows, defer_fwd_stop,
+                                 gpu_ngb_prepared_sym_builder());
 
     /* Publish the corridor view locally before the collective plan build so
      * hydro_gradient_corridor_preflight() can inspect the exact CSR and fold its

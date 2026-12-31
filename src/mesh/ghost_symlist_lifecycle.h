@@ -274,7 +274,8 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
                                                 gpu_neighbor_list_t *keep_device,   /* the list's device copy, for device consumers; or NULL */
                                                 int copy_host_neighbors = 1, std::vector<double> *raw_radii = nullptr,
                                                 int **deferred_rows = nullptr,
-                                                bool defer_forward_stop_poll = false)
+                                                bool defer_forward_stop_poll = false,
+                                                gpu_ngb_prepared_build_t prepared_builder = nullptr)
 {
     defer_forward_stop_poll = defer_forward_stop_poll && (NTask > 1) && (keep_device != nullptr)
         && !copy_host_neighbors && !gizmo_gpu_is_host_backend();
@@ -426,9 +427,15 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
         ghost_corridor_plan_prepare_async();
     }
     if(raw_radii) {raw_radii->resize(defer_host_rows ? 0 : (size_t)gizmo_sym_num_active);}
+    const bool prepared_build_handled = prepared_builder && prepared_builder(P, NumPart,
+        gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
+        keep_for_substeps, keep_device, copy_host_neighbors,
+        raw_radii && !defer_host_rows ? raw_radii->data() : nullptr, gas_device.ids);
+    if(!prepared_build_handled) {
     gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
                                       keep_for_substeps, keep_device, copy_host_neighbors,
                                       raw_radii && !defer_host_rows ? raw_radii->data() : nullptr, gas_device.ids);
+    }
     /* Ghost capacity growth can replace device-preferred particle storage
      * with host-preferred storage. Check the actual publication contract. */
     if(defer_host_rows && !gizmo_sym_has_native_query_rows(keep_device, gizmo_sym_num_active, search_fac)) {
@@ -468,7 +475,8 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
    size-1 backstop symlist from prep stays valid for the (no-op) kernels. */
 static inline void gizmo_gradients_refresh_symlist(double safety, double search_fac, bool is_mode_b, int keep_for_substeps,
                                                    gpu_neighbor_list_t *keep_device,   /* as for gizmo_gradients_prep_symlist */
-                                                   int copy_host_neighbors = 1, double *raw_radii = nullptr)
+                                                   int copy_host_neighbors = 1, double *raw_radii = nullptr,
+                                                   gpu_ngb_prepared_build_t prepared_builder = nullptr)
 {
     if(!gizmo_sym_any_active_global) return;
     if(is_mode_b) {
@@ -482,8 +490,13 @@ static inline void gizmo_gradients_refresh_symlist(double safety, double search_
         const double t_gi_symm = my_second(); const double child0_gi_symm = CPU_ChildCharged;
         gizmo_hydro_corridor_import_gas_ghosts(safety, /*allow_compact=*/0); /* fail-closed full P+CellP re-import */
         cpu_charge_child(CPU_GHOSTIMPORT_SYMM, cpu_minus_children(timediff(t_gi_symm, my_second()), child0_gi_symm));
+        const bool prepared_build_handled = prepared_builder && prepared_builder(P, NumPart,
+            gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
+            keep_for_substeps, keep_device, copy_host_neighbors, raw_radii, nullptr);
+        if(!prepared_build_handled) {
         gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
                                           keep_for_substeps, keep_device, copy_host_neighbors, raw_radii);
+        }
         if(ThisTask == 0) {PRINT_STATUS("Ghost refresh + CSR rebuild after gradients: %lld pairs (%.4f s)",
                                         (long long)gizmo_sym_neighbor_list.total_pairs, timediff(t_refresh, my_second()));}
     }

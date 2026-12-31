@@ -300,6 +300,13 @@ extern "C" int gpu_ngb_build_scratch_trim_if_idle(void);
    moved there (whatever keep_device held is freed first), so device consumers can read it without another
    upload; with keep_device null it is freed. On GPU, copy_host_neighbors == 0 with a non-null
    keep_device returns only the CSR counts in out. The offsets are directly readable in SharedSpace. */
+/* Optional post-import producer override. False declines before building or retaining work;
+ * true means the callback owns the one build, whether it completed or queued it.
+ * The default policy is absent; stock callers keep their synchronous behavior. */
+using gpu_ngb_prepared_build_t = bool (*)(struct particle_data *, int, int *, int,
+    neighbor_list_t *, double, int, gpu_neighbor_list_t *, int, double *, const int *);
+inline gpu_ngb_prepared_build_t gpu_ngb_prepared_sym_builder() {return nullptr;}
+
 void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_total, int *active_indices, int num_active,
                                        neighbor_list_t *out, double search_radius_factor, int try_heap,
                                        gpu_neighbor_list_t *keep_device, int copy_host_neighbors = 1,
