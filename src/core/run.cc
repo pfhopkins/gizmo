@@ -497,9 +497,12 @@ void run(void)
          * Mass+CoM remain conserved so the bound is conservative; tighten
          * if a workload exposes drift in moment-sensitive diagnostics. */
         long long add_elem_calls_global = 0;
-#if defined(ML_NEURAL_POTENTIAL) && !defined(HERMITE_INTEGRATION)
+#if defined(ML_NEURAL_POTENTIAL)
         /* Piggyback 1 model-readiness bit + per-slot snapshot-subtract attrition counters onto existing
-         * step-boundary MPI_Allreduce (0 extra collectives). */
+         * step-boundary MPI_Allreduce (0 extra collectives). Run unconditionally on BOTH Hermite and
+         * non-Hermite builds so HERMITE_INTEGRATION configs with SELFGRAVITY off (e.g. hii_rt_2M_liveT)
+         * or skipped Hermite gravity passes (e.g. STARFORGE whole-state windows) never strand staged
+         * published models. */
         constexpr int kMlSyncN = 2 + ml_schema_dag::ML_SCHEMA_ATTR_WORDS;
         long long ml_attr_snap[ml_schema_dag::ML_SCHEMA_ATTR_WORDS]{};
         ml_engine_schema_attrition_snapshot_non_hermite(ml_attr_snap);
@@ -549,12 +552,8 @@ void run(void)
          * enters collective publish ONLY when the piggybacked readiness bit reports >=1 staged candidate
          * (zero extra MPI collectives when idle or when only local_only=1 models train). */
         {
-#ifdef HERMITE_INTEGRATION
-            const int ml_pub_ready_now = ml_engine_consume_hermite_publish_ready();
-#else
             const int ml_pub_ready_now = ml_pub_ready_global;
             ml_engine_schema_attrition_commit_non_hermite(ml_attr_glob);
-#endif
             ml_engine_schema_note_step_timebin(All.HighestOccupiedTimeBin, (uint64_t)All.Ti_Current, All.Time);
             if(ml_pub_ready_now && !ml_whole_state_is_macro_active() && !ml_whole_state_is_l1_active()) {
                 long long ml_decomps = 0, ml_rearranges = 0;

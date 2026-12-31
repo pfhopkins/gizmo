@@ -866,11 +866,12 @@ gravity_walk_attempt:
         long long shortfall_local = gravity_incomplete_import_count();
         long long unshippable_local = gravity_unshippable_import_count();
 #if defined(ML_NEURAL_POTENTIAL) && defined(HERMITE_INTEGRATION)
-        /* Same reduction; on the HermiteOnlyFlag==1 pass it also carries the model-readiness bit
-         * (replaced on every repair retry, so the final attempt governs the step-boundary publish). */
+        /* Step-boundary publish readiness and schema attrition are carried unconditionally by the
+         * ForceAddElementToTree_CallsSinceBuild reduction in run.cc (so HERMITE_INTEGRATION configs
+         * without active Hermite gravity passes never strand staged publishes); pass carry_readiness=0. */
         long long tally[3] = {shortfall_local, (shortfall_local > 0) ? 1 : 0, unshippable_local};
         long long total[3] = {0, 0, 0};
-        ml_engine_hermite_reduce_import_tally(tally, total, (HermiteOnlyFlag == 1) ? 1 : 0, MPI_COMM_WORLD);
+        ml_engine_hermite_reduce_import_tally(tally, total, 0, MPI_COMM_WORLD);
 #else
         long long tally[3] = {shortfall_local, (shortfall_local > 0) ? 1 : 0, unshippable_local};
         long long total[3] = {0, 0, 0};
