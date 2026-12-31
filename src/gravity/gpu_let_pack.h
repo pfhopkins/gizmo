@@ -311,6 +311,7 @@ int  gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, const int *fi
                                              int *leaf_dirty_out);
 int  gpu_let_refresh_direct_apply_remap(const int *orig_keys, const int *final_vals, int n_map,
                                         const int *split_parents, const int *split_daughters, int n_split_parents,
+                                        const int *split_parent_nodes, int n_split_parent_nodes,
                                         const int *elim_head_keys, const int *elim_head_vals, int n_elim_heads,
                                         int new_npart);
 int  gpu_let_refresh_direct(integertime ti_build, double lifetime_drift, integertime lifetime_dti,

@@ -512,6 +512,7 @@ void let_fold_deferred_patch_kicks(integertime ti_now);
  *  - let_note_moments_refreshed(): invalidate shortfall patching after force_refresh_node_moments()
  *    updates local aggregate masses without re-exporting LET. */
 void let_note_particle_slots_rearranged(void);
+void let_note_particle_slots_rearranged_zc(void);
 void let_note_particle_slot_rearranged(int slot, int parent_node);
 void let_note_particle_slot_dirty_from_father(int slot);
 void let_note_particle_chain_dirty_from_father(int slot);

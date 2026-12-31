@@ -2106,13 +2106,14 @@ struct TreeRearrangeBatch {
     int part_scan_end;
     bool failed;
     bool zc_overflow;
+    bool mfv_dead_removed;
     ZcRearrangeSummary *zc_track;
     std::unordered_map<int, int> cur_to_orig;
     std::unordered_set<int> removed_orig;
     std::vector<SlotEntry> slots;
 
     explicit TreeRearrangeBatch(int numpart_bound, ZcRearrangeSummary *zc_out = nullptr)
-        : failed(false), zc_overflow(false), zc_track(zc_out)
+        : failed(false), zc_overflow(false), mfv_dead_removed(false), zc_track(zc_out)
     {
         int cap = All.TreeParticleSlots;
         if(numpart_bound < 0) {numpart_bound = 0;}
@@ -2301,8 +2302,9 @@ struct TreeRearrangeBatch {
             }
         }
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-        /* MFV continuously exchanges mass across all gas cells via dMass; stay fail-closed globally. */
-        let_note_particle_slots_rearranged();
+        /* Defer MFV death notification until ZcRearrangeSummary finality is known:
+         * if zc_out succeeds, mark shortfall-patch dirty without wiping direct LET refresh. */
+        mfv_dead_removed = true;
 #else
         /* Scope removal invalidation to this slot & parent; all discrete mass-transfer recipients
          * (merges, sink swallowing/accretion, wind spawning) also mark their own slot & parent dirty. */
@@ -3140,9 +3142,6 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     /* All P[]/CellP[]/Father[]/Nextnode[] moves ran on GPU; host updates above only
                      * touched metadata/WakeupDirty/source_reach_map (zero host P[]/CellP[] writes). */
                     elim_on_device = true;
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-                    if(n_dead_tot > 0) {let_note_particle_slots_rearranged();}
-#endif
                     const int tbase = All.TreeNodeIndexBase;
                     if(!Father) {
                         let_note_particle_slots_rearranged();
@@ -3240,6 +3239,12 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                         }
                         zc_out->ok = zc_ok ? 1 : 0;
                     }
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+                    if(n_dead_tot > 0) {
+                        if(zc_out && zc_out->ok) {let_note_particle_slots_rearranged_zc();}
+                        else {let_note_particle_slots_rearranged();}
+                    }
+#endif
                 } else {
                     if(Father && !sparse_n2o_idx.empty()) {
                         try {
@@ -3706,6 +3711,12 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         if(post_launch_gpu_err || tree_batch.failed) {tree_batch.zc_overflow = true;}
         tree_batch.export_zc_summary();
     }
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    if(tree_batch.mfv_dead_removed) {
+        if(zc_out && zc_out->ok) {let_note_particle_slots_rearranged_zc();}
+        else {let_note_particle_slots_rearranged();}
+    }
+#endif
     NumPart = numpart_local; N_gas = ngas_local; /* publish compacted counts once */
 
     {

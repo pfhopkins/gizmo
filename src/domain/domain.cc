@@ -3590,6 +3590,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                                 zc_summary.split_parents.empty() ? NULL : zc_summary.split_parents.data(),
                                 zc_summary.split_daughters.empty() ? NULL : zc_summary.split_daughters.data(),
                                 (int) zc_summary.split_parents.size(),
+                                zc_summary.split_parent_nodes.empty() ? NULL : zc_summary.split_parent_nodes.data(),
+                                (int) zc_summary.split_parent_nodes.size(),
                                 zc_summary.elim_head_keys.empty() ? NULL : zc_summary.elim_head_keys.data(),
                                 zc_summary.elim_head_vals.empty() ? NULL : zc_summary.elim_head_vals.data(),
                                 (int) zc_summary.elim_head_keys.size(),

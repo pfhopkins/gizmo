@@ -5314,6 +5314,7 @@ static std::unordered_set<int> g_let_mass_dirty_slots;
 static std::unordered_set<int> g_let_mass_dirty_ancestors;
 static std::vector<struct GpuLetPatchDeferredKick> g_let_patch_deferred_kicks;
 static bool g_let_rearrange_overflow = false;
+static bool g_let_patch_slots_rearranged = false;
 static bool g_let_moments_refreshed_since_export = false;
 static bool g_let_moments_refreshed_untracked = false;
 static bool g_let_stale_was_tracked = false;
@@ -5322,8 +5323,18 @@ static uint64_t g_let_unverified_rearrange_epoch = 0;
 extern "C" void let_note_particle_slots_rearranged(void)
 {
     g_let_rearrange_overflow = true;
+    g_let_patch_slots_rearranged = true;
     ++g_let_unverified_rearrange_epoch;
     let_invalidate_direct_refresh();
+}
+
+/* Mark shortfall-patch provenance dirty for MFV removals covered by a complete
+ * zero-churn ZcRearrangeSummary without preemptively wiping direct LET refresh
+ * before domain_Decomposition_light runs gpu_let_refresh_direct_verify_rearrange. */
+extern "C" void let_note_particle_slots_rearranged_zc(void)
+{
+    g_let_patch_slots_rearranged = true;
+    ++g_let_unverified_rearrange_epoch;
 }
 
 extern "C" void let_note_moments_refreshed_ex(int local_stale_flag)
@@ -9562,6 +9573,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
     }
     g_let_patch_deferred_kicks.clear();
     g_let_rearrange_overflow = false;
+    g_let_patch_slots_rearranged = false;
     g_let_moments_refreshed_since_export = false;
     g_let_moments_refreshed_untracked = false;
     g_let_stale_was_tracked = false;
@@ -10807,8 +10819,9 @@ static int let_patch_emit_internal_child_from_record(int c, const struct NODE &n
                                                      unsigned int *decline_mask_out = nullptr)
 {
     if(c < All.TreeNodeIndexBase || c >= All.TreeNodeIndexBase + MaxNodes) {return 0;}
+    const bool patch_rearr_overflow = g_let_rearrange_overflow || g_let_patch_slots_rearranged;
     if(g_let_moments_refreshed_since_export
-       && (g_let_moments_refreshed_untracked || g_let_rearrange_overflow
+       && (g_let_moments_refreshed_untracked || patch_rearr_overflow
            || g_let_rearranged_parents.count(c) != 0 || g_let_mass_dirty_ancestors.count(c) != 0))
     {
         if(decline_mask_out) {*decline_mask_out |= (1u << 5);}
@@ -10816,7 +10829,7 @@ static int let_patch_emit_internal_child_from_record(int c, const struct NODE &n
     }
     if(!(nd.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)))
     {
-        if(g_let_rearrange_overflow || g_let_moments_refreshed_untracked
+        if(patch_rearr_overflow || g_let_moments_refreshed_untracked
            || g_let_rearranged_parents.count(c) != 0
            || (g_let_moments_refreshed_since_export && g_let_mass_dirty_ancestors.count(c) != 0))
         {
@@ -11173,11 +11186,12 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
             std::vector<int> parent_nos;
             std::unordered_set<int> parent_seen;
             parent_nos.reserve((size_t) req_rtot);
+            const bool patch_rearr_overflow = g_let_rearrange_overflow || g_let_patch_slots_rearranged;
             for(int q = 0; q < req_rtot && sender_ok; q++)
             {
                 const struct LETPatchRequest &req = req_rbuf[(size_t) q];
                 if(g_let_moments_refreshed_untracked
-                   || (g_let_moments_refreshed_since_export && g_let_rearrange_overflow))
+                   || (g_let_moments_refreshed_since_export && patch_rearr_overflow))
                 {
                     sender_ok = 0; decline_mask |= (1u << 5); break;
                 }
@@ -11186,7 +11200,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                 {
 #if TREE_LEAF_BUCKET_SIZE > 1
                     const int head = -1 - req.remote_id;
-                    if(g_let_rearrange_overflow || g_let_rearranged_slots.count(head) != 0)
+                    if(patch_rearr_overflow || g_let_rearranged_slots.count(head) != 0)
                     {
                         sender_ok = 0; decline_mask |= (1u << 5); break;
                     }
@@ -11259,12 +11273,13 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
             }
         }
 
+        const bool patch_rearr_overflow = g_let_rearrange_overflow || g_let_patch_slots_rearranged;
         for(int r = 0; r < NTask && sender_ok; r++)
         {
             for(int q = 0; q < req_rcnt[(size_t) r] && sender_ok; q++)
             {
                 if(g_let_moments_refreshed_untracked
-                   || (g_let_moments_refreshed_since_export && g_let_rearrange_overflow))
+                   || (g_let_moments_refreshed_since_export && patch_rearr_overflow))
                 {
                     sender_ok = 0; decline_mask |= (1u << 5); break;
                 }
@@ -11280,7 +11295,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                      * node was touched by a slot rearrangement (MAINTAIN_TREE_IN_REARRANGE) after
                      * this LET was exported (or if the dirty set overflowed). */
                     const int head = -1 - req.remote_id;
-                    if(g_let_rearrange_overflow || g_let_rearranged_slots.count(head) != 0)
+                    if(patch_rearr_overflow || g_let_rearranged_slots.count(head) != 0)
                     {
                         sender_ok = 0; decline_mask |= (1u << 5); break;
                     }
@@ -11348,7 +11363,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                     {
                         if(child < All.TreeParticleSlots)
                         {
-                            if(g_let_rearrange_overflow || g_let_rearranged_parents.count(no) != 0)
+                            if(patch_rearr_overflow || g_let_rearranged_parents.count(no) != 0)
                             {
                                 sender_ok = 0; decline_mask |= (1u << 5); break;
                             }
