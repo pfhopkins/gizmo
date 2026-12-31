@@ -6068,7 +6068,7 @@ bool ml_op_rtchem_apply_scratch_device(int n_cells, struct particle_data *d_P_su
                                        struct gas_cell_data *d_C_sub, const double *d_dt_phys,
                                        int **d_ood_idx_out, int *n_ood_out)
 {
-    if(!ml_op_cooling_standalone_enabled() || n_cells <= 0 ||
+    if(!ml_op_cooling_standalone_enabled() || g_cool_native_only_override || n_cells <= 0 ||
        !d_P_sub || !d_C_sub || !d_dt_phys || !d_ood_idx_out || !n_ood_out) {return false;}
     *d_ood_idx_out = nullptr;
     *n_ood_out     = n_cells;
