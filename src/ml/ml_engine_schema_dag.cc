@@ -431,7 +431,7 @@ struct SchemaSlotState {
     int            age_dispatches      = 0;
     int            cost_refusals       = 0;
     bool           train_lat_measured  = false;
-    double         est_stage_ms[4]     = {0.05, 0.08, 0.12, 0.05}; /* FREEZE, TRAIN(per-step), VALIDATE, PUBLISH */
+    double         est_stage_ms[4]     = {0.05, 0.25, 0.12, 0.05}; /* FREEZE, TRAIN(per-step), VALIDATE, PUBLISH */
     int            active_ab           = -1; /* -1 = none, 0 or 1 = current retained A/B buffer */
     uint64_t       active_ab_rows      = 0;
     ml_freeze::FrozenRule active_ab_rule{};
@@ -5527,8 +5527,10 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
         if(stg == ML_DAG_TRAIN_QUANTUM) {
             const int rem = std::max(1, sl.train_steps_total - sl.train_steps_done);
             if(check_budget) {
-                /* Cap single-dispatch GPU training burst to avoid spilling into foreground physics */
-                constexpr double kMaxSchemaSingleLaunchMs = 0.50;
+                /* Cap single-dispatch GPU training burst while trusting ml_engine's closed-loop
+                 * p10-bounded q_budget_ms/q_hard_ms so larger models train cleanly inside roomy
+                 * idle phases (TREEBUILD/DOMAIN/GHOST) without starving or spilling into tiny phases. */
+                constexpr double kMaxSchemaSingleLaunchMs = 4.00;
                 const double eff_budget_ms = std::min(q_budget_ms, kMaxSchemaSingleLaunchMs);
                 const double eff_hard_ms   = std::min(q_hard_ms,   kMaxSchemaSingleLaunchMs);
                 const double per_step = std::max(0.02, sl.est_stage_ms[ML_DAG_TRAIN_QUANTUM]);
@@ -5536,9 +5538,9 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                 if(fit < 1 && per_step <= eff_hard_ms) {fit = 1;}
                 if(fit < 1) {
                     can = false;
-                    if(++sl.cost_refusals >= 64) {
-                        sl.est_stage_ms[ML_DAG_TRAIN_QUANTUM] = 0.05;
-                        sl.train_lat_measured = false;
+                    if(eff_hard_ms >= 2.00 && per_step > eff_hard_ms && ++sl.cost_refusals >= 64) {
+                        sl.est_stage_ms[ML_DAG_TRAIN_QUANTUM] =
+                            std::max(0.50, 0.5 * sl.est_stage_ms[ML_DAG_TRAIN_QUANTUM]);
                         sl.cost_refusals = 0;
                     }
                 } else {
@@ -5553,9 +5555,8 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
             }
         } else if(check_budget && est > q_hard_ms) {
             can = false;
-            if(++sl.cost_refusals >= 64) {
-                sl.est_stage_ms[stg] *= 0.5;
-                if(sl.est_stage_ms[stg] < 0.02) {sl.est_stage_ms[stg] = 0.02;}
+            if(q_hard_ms >= 1.00 && ++sl.cost_refusals >= 64) {
+                sl.est_stage_ms[stg] = std::max(0.25, 0.5 * sl.est_stage_ms[stg]);
                 sl.cost_refusals = 0;
             }
         }

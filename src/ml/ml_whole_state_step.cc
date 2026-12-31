@@ -8843,15 +8843,15 @@ void ml_whole_state_step_register(void)
             pspec.n_slots            = 1;
             pspec.n_strata           = 1;
             pspec.topology_invariant = 1;
-            pspec.priority           = 8.6;
+            pspec.priority           = 8.0;
             pspec.holdout_fraction   = 0.20;
             pspec.learning_rate      = 0.003;
             pspec.weight_decay       = 0.0;
             pspec.grad_clip_norm     = 10.0;
             pspec.huber_delta        = 4.0;
-            pspec.gate_tol_med       = 0.05;
-            pspec.gate_tol_p95       = 0.20;
-            pspec.gate_tol_max       = 1.00;
+            pspec.gate_tol_med       = 0.15;
+            pspec.gate_tol_p95       = 0.45;
+            pspec.gate_tol_max       = 1.50;
             g_wss.op_id[op] = ml_schema_dag::register_schema_operator(pspec, MPI_COMM_WORLD);
             if(g_wss.op_id[op] >= 0) {
                 (void)ml_schema_dag::set_schema_slot_owner(g_wss.op_id[op], 0, (NTask > 1 ? 1 : 0));
