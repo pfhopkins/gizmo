@@ -582,6 +582,8 @@ struct WsStepState {
     double    wall_item1_s    = 0.0;
     double    wall_restore_s  = 0.0;
     double    wall_capture_s  = 0.0;
+    double    wall_l1_capture_s = 0.0;
+    long long n_l1_cap_harvests_done = 0;
 };
 
 static WsStepState g_wss;
@@ -3408,18 +3410,19 @@ static void ws_l1_open_capture_slots(double dt_disp)
     }
     MPI_Allreduce(pending_loc, pending_glob, WS_N_CLASSES * WS_NL1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
 
-    /* Shared collective <= 0.4% ex-IO wallclock capture throttle. */
+    /* L1 capture has its own O(N_sub) walltime budget (~0.005s/window, separate from L0's full-box
+     * capture cost) while still adding to wall_capture_s for full honest overhead accounting. */
     double snap_delta = (ThisTask == 0) ? (All.CPU_Sum[CPU_SNAPSHOT] - g_wss.cpu_snap_at_register) : 0.0;
     MPI_Bcast(&snap_delta, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     const double ml_tot_loc = g_wss.wall_ro_bins_s + g_wss.wall_prop_s + g_wss.wall_ckpt_s +
                               g_wss.wall_item1_s + g_wss.wall_restore_s + g_wss.wall_capture_s +
                               g_wss.wall_pm_track_s;
     const double exio_non_ml_loc = DMAX(0.0, (MPI_Wtime() - g_wss.t_register_wtime) - snap_delta - ml_tot_loc);
-    double cap_t_loc[2] = {g_wss.wall_capture_s, exio_non_ml_loc};
+    double cap_t_loc[2] = {g_wss.wall_l1_capture_s, exio_non_ml_loc};
     double cap_t_glob[2]{};
     MPI_Allreduce(cap_t_loc, cap_t_glob, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    const double est_slot_cap_s = (g_wss.n_cap_harvests_done > 0)
-                                ? (cap_t_glob[0] / (double)g_wss.n_cap_harvests_done) : 0.05;
+    const double est_slot_cap_s = (g_wss.n_l1_cap_harvests_done > 0)
+                                ? (cap_t_glob[0] / (double)g_wss.n_l1_cap_harvests_done) : 0.01;
 
     /* Check active classes present in ActiveParticleList. */
     int cls_present_loc[WS_N_CLASSES]{}, cls_present_glob[WS_N_CLASSES]{};
@@ -3479,7 +3482,9 @@ static void ws_l1_open_capture_slots(double dt_disp)
             if(pgen == 0 || pcm == 0ULL || ret) {need_any_cls = true;}
         }
         if(!need_any_cls) {continue;}
-        const bool init_exempt = (g_wss.l1_cap_open_attempts[s] == 0);
+        const long long l1_rows_tot = g_wss.l1_captured_rows_submitted[0][s] + g_wss.l1_captured_rows_submitted[1][s];
+        const bool init_exempt = (g_wss.l1_cap_open_attempts[s] == 0) ||
+                                 (l1_rows_tot < 2048LL && g_wss.l1_cap_open_attempts[s] < 4);
         if(!init_exempt && !ret_exempt) {
             if(g_wss.l1_substeps_seen < g_wss.l1_next_cap_substep[s]) {continue;}
             if(cap_t_glob[0] + (double)(n_new + 1) * est_slot_cap_s > 0.004 * cap_t_glob[1]) {continue;}
@@ -3496,23 +3501,42 @@ static void ws_l1_open_capture_slots(double dt_disp)
         n_new++;
     }
     if(!any_open) {
-        g_wss.wall_capture_s += (MPI_Wtime() - t_start);
+        const double dt_c = MPI_Wtime() - t_start;
+        g_wss.wall_capture_s    += dt_c;
+        g_wss.wall_l1_capture_s += dt_c;
         return;
+    }
+
+    integertime dti_l1_max = 0;
+    for(int s = 0; s < WS_NL1; ++s) {
+        if(want_open[s]) {
+            const integertime dl1 = (integertime)WS_L1_S_LIST[s] * open_dti_dom[s];
+            if(dl1 > dti_l1_max) {dti_l1_max = dl1;}
+        }
     }
 
     ws_ensure_global_kinematics();
     const size_t loc_quota = std::max<size_t>(64u, (size_t)(4096ULL / (uint64_t)std::max(1, NTask)));
-    std::vector<int> cand_a;
-    if(n_act > 0) {
-        const int stride = std::max(1, n_act / (int)loc_quota);
-        cand_a.reserve(std::min((size_t)n_act, loc_quota));
-        for(int a = 0; a < n_act && cand_a.size() < loc_quota; a += stride) {
-            const int i = g_wss.l1_ro_idx[(size_t)a];
-            if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+    /* Filter strictly promoted candidates (dti_i < dti_l1_max) BEFORE striding so 100% of sampled
+     * rows belong to >=2x jump strata instead of discarding ~85% unpromoted particles post-stride! */
+    std::vector<int> elig_a;
+    elig_a.reserve((size_t)n_act);
+    for(int a = 0; a < n_act; ++a) {
+        const int i = g_wss.l1_ro_idx[(size_t)a];
+        if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
 #ifdef KETJU_REGULARIZATION
-            if(P[i].KetjuIntegrated != 0) {continue;}
+        if(P[i].KetjuIntegrated != 0) {continue;}
 #endif
-            cand_a.push_back(a);
+        const integertime dti_i = g_wss.l1_ro_ti[(size_t)a];
+        if(dti_i > 0 && dti_i < dti_l1_max) {elig_a.push_back(a);}
+    }
+    std::vector<int> cand_a;
+    if(!elig_a.empty()) {
+        const size_t n_elig = elig_a.size();
+        const size_t stride = std::max<size_t>(1u, n_elig / loc_quota);
+        cand_a.reserve(std::min(n_elig, loc_quota));
+        for(size_t k = 0; k < n_elig && cand_a.size() < loc_quota; k += stride) {
+            cand_a.push_back(elig_a[k]);
         }
     }
 
@@ -3530,7 +3554,9 @@ static void ws_l1_open_capture_slots(double dt_disp)
     int tot_b = 0;
     for(int r = 0; r < NTask; ++r) {rdisp[r] = tot_b; tot_b += rcnt[r];}
     if(tot_b <= 0) {
-        g_wss.wall_capture_s += (MPI_Wtime() - t_start);
+        const double dt_c = MPI_Wtime() - t_start;
+        g_wss.wall_capture_s    += dt_c;
+        g_wss.wall_l1_capture_s += dt_c;
         return;
     }
     std::vector<WsCaptureKey> all_cand_keys((size_t)tot_b / sizeof(WsCaptureKey));
@@ -3636,7 +3662,9 @@ static void ws_l1_open_capture_slots(double dt_disp)
         slot.open_deploy_epoch = g_wss.deploy_audit_epoch;
     }
     ws_sync_coexistence_overrides();
-    g_wss.wall_capture_s += (MPI_Wtime() - t_start);
+    const double dt_c = MPI_Wtime() - t_start;
+    g_wss.wall_capture_s    += dt_c;
+    g_wss.wall_l1_capture_s += dt_c;
 }
 
 static void ws_l1_harvest_due_capture_slots(void)
@@ -3648,6 +3676,7 @@ static void ws_l1_harvest_due_capture_slots(void)
         if(!slot.active) {continue;}
         if(now < slot.t1) {continue;}
         g_wss.n_cap_harvests_done++;
+        g_wss.n_l1_cap_harvests_done++;
 
         /* Strict exact-time & purity validation: discard immediately if now > slot.t1 or contaminated. */
         bool valid_win = (now == slot.t1 && slot.open_deploy_epoch == g_wss.deploy_audit_epoch);
@@ -3658,7 +3687,7 @@ static void ws_l1_harvest_due_capture_slots(void)
         int valid_glob = 0;
         MPI_Allreduce(&valid_loc, &valid_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
         if(!valid_glob) {
-            g_wss.l1_cap_backoff_gap[s] = std::min(64, std::max(1, g_wss.l1_cap_backoff_gap[s] * 2));
+            g_wss.l1_cap_backoff_gap[s] = std::min(32, std::max(1, g_wss.l1_cap_backoff_gap[s] * 2));
             g_wss.l1_next_cap_substep[s] = g_wss.l1_substeps_seen + (long long)g_wss.l1_cap_backoff_gap[s];
             slot.active = false;
             slot.rows.clear();
@@ -3831,7 +3860,9 @@ static void ws_l1_harvest_due_capture_slots(void)
         slot.global_keys.clear();
     }
     ws_sync_coexistence_overrides();
-    g_wss.wall_capture_s += (MPI_Wtime() - t_start);
+    const double dt_h = MPI_Wtime() - t_start;
+    g_wss.wall_capture_s    += dt_h;
+    g_wss.wall_l1_capture_s += dt_h;
 }
 
 static bool ws_l1_eval_residuals_pre_move(int s_idx, integertime dti_l1, integertime dti_dom,
@@ -4666,7 +4697,9 @@ static void ws_l1_before_find_timesteps(double dt_disp)
             }
             if(!g_wss.macro_active && !g_wss.l1_pending_audit.active && n_act_glob >= 64 &&
                !g_wss.l1_cap_slots[s].active && (!have || pgen == 0 || pcm == 0ULL || ret)) {
+                const long long l1_rows_tot = g_wss.l1_captured_rows_submitted[0][s] + g_wss.l1_captured_rows_submitted[1][s];
                 if(g_wss.l1_cap_open_attempts[s] == 0 ||
+                   (l1_rows_tot < 2048LL && g_wss.l1_cap_open_attempts[s] < 4) ||
                    g_wss.l1_substeps_seen >= g_wss.l1_next_cap_substep[s] ||
                    (ret && g_wss.l1_audit_retired_gen[cls][s] > g_wss.l1_cap_retire_retry_gen[cls][s])) {
                     any_cap_cand = true;
