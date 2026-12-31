@@ -3765,7 +3765,10 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     && !defined(RT_SOLVER_EXPLICIT) && !(defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)) \
     && !defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_M1_SECONDORDER) \
     && !defined(CBE_INTEGRATOR_RADIATION) && (N_CR_PARTICLE_BINS >= 4) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
-            if((transport_sub == 0 || later_ok) && !g_transport_substep_flush_failed && !g_substep_run_on_host
+            /* On sub>0, TsubGradRowSplitCache pays a classify+scan+fence overhead that exceeds
+             * tiny-N interior CR work (~5 us on M13); require medium/large active rows (>= 2048)
+             * so sub>0 AsyncGradOverlap only engages where interior GPU work hides the refresh. */
+            if((transport_sub == 0 || (later_ok && n_rows_now >= 2048)) && !g_transport_substep_flush_failed && !g_substep_run_on_host
                && !g_substep_ghosts_compact_only && !gizmo_gpu_is_host_backend()
                && !hydro_substep_default_space_is_host()
                && gizmo_particle_storage_device_reads_in_place()
