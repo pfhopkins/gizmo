@@ -70,7 +70,7 @@ static constexpr int WS_OUT_DIM = 13; /* 4 (dx) + 4 (dv) + 1 (dxi) + 4 (dB) */
 static constexpr int WS_OUT_DIM = 9;  /* 4 (dx) + 4 (dv) + 1 (dxi) */
 #endif
 static constexpr int WS_H_DIM = 64;
-static constexpr int WS_N_STRATA = 2; /* 0 = collisionless (Type!=0), 1 = gas (Type==0) */
+static constexpr int WS_N_STRATA = 4; /* (collisionless vs gas) x (top-bin dti_i>=dti_top vs sub-bin dti_i<dti_top) */
 static constexpr uint64_t WS_GLOB_CAP = 16384ULL;
 static constexpr int WS_TILE_N = 65536;
 static constexpr double WS_EPS_R = 1.0e-6;
@@ -156,6 +156,7 @@ struct WsWindowSlot {
     integertime t0     = -1;
     integertime t1     = -1;
     integertime dti_top = 0;
+    uint64_t    req_strata_t0 = 0ULL;
     int         top_bin = 0;
     int         pm_expected_at_t1 = 0;
     uint64_t    event_epoch_t0 = 0;
@@ -1520,12 +1521,19 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, bool cl
     return (all_ok_glob != 0);
 }
 
-static inline int ws_particle_stratum(int i)
+/* Single-source-of-truth 4-stratum regime mapping shared by capture, discard gate, and deployment:
+ * bit 1 = gas (Type==0), bit 0 = sub-bin (dti_i < dti_top). Separates coarse-bin from sub-bin
+ * regimes so well-predicted coarse particles cannot dilute sub-bin certification or discard checks. */
+static inline int ws_particle_stratum(int i, integertime dti_top)
 {
-    return (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
+    const int is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
+    const integertime dti_i = ((size_t)i < g_wss.h_ro_ti.size() && g_wss.h_ro_ti[(size_t)i] > 0)
+                            ? g_wss.h_ro_ti[(size_t)i] : dti_top;
+    const int is_sub = (dti_top > 0 && dti_i < dti_top) ? 1 : 0;
+    return (is_gas << 1) | is_sub;
 }
 
-static uint64_t ws_compute_required_strata_mask(void)
+static uint64_t ws_compute_required_strata_mask(integertime dti_top)
 {
     uint64_t req_loc = 0ULL;
     const uint64_t full_mask = (1ULL << WS_N_STRATA) - 1ULL;
@@ -1534,7 +1542,7 @@ static uint64_t ws_compute_required_strata_mask(void)
 #ifdef KETJU_REGULARIZATION
         if(P[i].KetjuIntegrated != 0) {continue;}
 #endif
-        req_loc |= (1ULL << ws_particle_stratum(i));
+        req_loc |= (1ULL << ws_particle_stratum(i, dti_top));
         if(req_loc == full_mask) {break;}
     }
     uint64_t req_glob = 0ULL;
@@ -1562,7 +1570,7 @@ static void ws_open_capture_slots(double dt_disp)
     }
     MPI_Allreduce(pending_loc, pending_glob, WS_NK_ALL, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
 
-    const uint64_t req_strata_glob = ws_compute_required_strata_mask();
+    const uint64_t req_strata_glob = ws_compute_required_strata_mask(dti_top);
 
     /* Check which K slots want to open at t_0 so all share ONE candidate identity-uniqueness scan!
      * Only open slots that (a) still need training (gen==0, partial cert_mask, or audit_retired),
@@ -1615,7 +1623,7 @@ static void ws_open_capture_slots(double dt_disp)
 #ifdef KETJU_REGULARIZATION
             if(P[i].KetjuIntegrated != 0) {continue;}
 #endif
-            cnt_st[ws_particle_stratum(i)]++;
+            cnt_st[ws_particle_stratum(i, dti_top)]++;
         }
         int n_pop = 0;
         for(int st = 0; st < WS_N_STRATA; ++st) {if(cnt_st[st] > 0) {n_pop++;}}
@@ -1648,7 +1656,7 @@ static void ws_open_capture_slots(double dt_disp)
 #ifdef KETJU_REGULARIZATION
                 if(P[i].KetjuIntegrated != 0) {continue;}
 #endif
-                const int st = ws_particle_stratum(i);
+                const int st = ws_particle_stratum(i, dti_top);
                 const int sidx = seen_st[st]++;
                 if(taken_st[st] < q_st[st] && (sidx % stride_st[st]) == 0) {
                     cand_idx.push_back(i);
@@ -1717,8 +1725,8 @@ static void ws_open_capture_slots(double dt_disp)
             rec.key = {(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
                        (uint64_t)P[i].ID_generation, (int32_t)P[i].Type,
                        (int32_t)ThisTask, (int32_t)slot.rows.size(), 0};
-            rec.stratum  = ws_particle_stratum(i);
-            rec.has_cell = (rec.stratum == 1) ? 1 : 0;
+            rec.stratum  = ws_particle_stratum(i, dti_top);
+            rec.has_cell = ((rec.stratum & 2) != 0) ? 1 : 0;
             const integertime dti_i = (g_wss.h_ro_ti[(size_t)i] > 0) ? g_wss.h_ro_ti[(size_t)i] : dti_top;
             if(!ws_extract_features(i, P, CellP, dti_macro, dti_i,
                                     g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
@@ -1758,6 +1766,7 @@ static void ws_open_capture_slots(double dt_disp)
         slot.t0                = t0;
         slot.t1                = t1;
         slot.dti_top           = dti_top;
+        slot.req_strata_t0     = req_strata_glob;
         slot.top_bin           = g_wss.ro_top_bin;
         slot.pm_expected_at_t1 = pm_open ? 1 : 0;
         slot.event_epoch_t0    = g_wss.discrete_event_epoch;
@@ -1936,7 +1945,7 @@ static void ws_harvest_due_capture_slots(void)
             }
             g_wss.captured_windows[k]++;
             g_wss.captured_rows_submitted[k] += n_sub_glob;
-            const uint64_t req_strata_harv = ws_compute_required_strata_mask();
+            const uint64_t req_strata_harv = slot.req_strata_t0;
             uint64_t pgen = 0, pcm = 0, ptok = 0;
             (void)ml_schema_dag::get_slot_published_info(g_wss.op_id, k, pgen, pcm, ptok);
             const bool need_train = (pgen == 0) ||
@@ -2165,7 +2174,7 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
     const bool classical_mode = (g_ml_whole_state_mode_param == 3);
     /* Exact collective bitmask of strata present in this step's inference particles so Mode 2
      * NEVER deploys a partially certified model onto an uncertified stratum. */
-    const uint64_t req_strata_glob = classical_mode ? 0ULL : ws_compute_required_strata_mask();
+    const uint64_t req_strata_glob = classical_mode ? 0ULL : ws_compute_required_strata_mask(dti_top);
     for(int k = WS_NK_ALL - 1; k >= 0; --k) {
         const int K = WS_K_LIST[k];
         if(classical_mode && K > 4) {continue;}
