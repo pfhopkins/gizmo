@@ -177,7 +177,7 @@ struct WsBuf {
                 if(np) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(np); }
             }
             /* Latch host placement on decline so subsequent windows never re-trigger
-             * gizmo_device_has_room() idle-pool trimming (Claude R3 P2-3). */
+             * gizmo_device_has_room() idle-pool trimming. */
             dev_declined = true;
         }
         if(dev_ptr) {
@@ -1194,7 +1194,7 @@ GIZMO_GPU_FUNCTION static inline void ws_reg_vec(const double in[3], double out[
     out[2] = in[2] * inv;
 }
 
-/* Exact per-event-family discrete-event admission predicate (Claude R2 P0-3):
+/* Exact per-event-family discrete-event admission predicate:
  * keep Ketju-regularized bodies, active star-forming gas cells (CellP.Sfr > 0), and
  * sink particles (Type==5 under SINK_PARTICLES) strictly native so discrete-event timing
  * granularity is preserved identically to native GIZMO. */
@@ -1812,7 +1812,7 @@ static void ws_compute_global_invariants(double &m_tot, double p_can[3], double 
     e_abs    = fabs(glob_vec[5]) + fabs(glob_vec[6]) + fabs(glob_vec[7]) + fabs(glob_vec[8]);
 }
 
-/* Append-only event-log file-position save/truncate on rollback (Claude R2 P1-2):
+/* Append-only event-log file-position save/truncate on rollback:
  * prevents duplicate sink/SF/feedback/CBE log lines when a window rolls back after a mid-window native event. */
 static void ws_collect_event_fds(FILE *fds[11])
 {
@@ -6778,7 +6778,7 @@ void ml_whole_state_note_global_discrete_events(long long event_count)
 }
 
 /* ============================================================================
- * O(n_moved) Rearrange & Split/Merge Sidecar Remapping Hooks (Wave U1):
+ * O(n_moved) Rearrange & Split/Merge Sidecar Remapping Hooks:
  * Keeps promoted_mask, y_res_host, and L1 active/reverse maps aligned across
  * routine unpromoted spawns/compactions (e.g. FIRE-big Sink-Spawn) while
  * forcing collective rollback whenever any promoted (WS_OWN_ACTIVE) particle
@@ -8147,7 +8147,7 @@ bool ml_whole_state_after_drift_apply_item1(void)
         return false;
     }
 
-    /* O(1) spatial dirty mark + symmetric step cache + walk shadow invalidation (slots unchanged; Claude R3 P1-5). */
+    /* O(1) spatial dirty mark + symmetric step cache + walk shadow invalidation (slots unchanged). */
     if(NumPart > 0) {
         gizmo_mark_kernel_radius_dirty_range(0, NumPart);
         nlr_mode_b_sym_step_cache_invalidate();
