@@ -720,16 +720,38 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
 
     int pseudo_ok = 1;
     if(NTask > 1 && NTopnodes > 1) {
-        if(!mirror_pub && gpu_scatter_pseudo_to_soa() != 0) {endrun(90000074); pseudo_ok = 0;}
-        long long in_tree = 0;
-        if(pseudo_ok && gpu_topnode_moment_resum(&in_tree, /*finalize=*/false) != 0) {endrun(90000076); pseudo_ok = 0;}
-        if(pseudo_ok && in_tree != All.TotNumPart) {
-            if(ThisTask == 0) {
-                printf("STOP: tree refit integrity check failed: root node holds %lld particles, expected %lld.\n",
-                       in_tree, (long long) All.TotNumPart);
-                fflush(stdout);
+        long root_count = -1;
+        if(gpu_scatter_pseudo_to_soa() != 0) {endrun(90000074); pseudo_ok = 0;}
+        if(pseudo_ok) {
+#ifdef TREE_IMPORTS_FOREIGN_SUBTREES
+            if(!mirror_pub) {let_finalize_unredirected_foreign_topleaves();}
+            if(gizmo_controlled_stop_local_reason() != NULL) {pseudo_ok = 0;}
+#endif
+            bool finalize_on_device = false;
+#ifdef TREE_IMPORTS_FOREIGN_SUBTREES
+            finalize_on_device = mirror_pub && MaxForeignNodes > 0;
+#endif
+            if(pseudo_ok) {
+                const int status = gpu_topnode_moment_resum(&root_count, finalize_on_device);
+                if(status != 0) {endrun(status == 2 ? 90000064 : 90000076); pseudo_ok = 0;}
             }
-            endrun(90000102);
+        }
+        if(!pseudo_ok && mirror_pub && gpu_pseudo_publication_drain()) {endrun(90000073);}
+        if(pseudo_ok) {
+            const bool root_in_mirror = gpu_gravity_tree_host_aos_stale();
+            const bool root_readable = !root_in_mirror || root_count >= 0 ||
+                gpu_gravity_tree_read_root_count(&root_count) == 0;
+            if(!root_readable) {endrun(90000102);}
+            const long long in_tree = !root_readable ? (long long)All.TotNumPart :
+                root_in_mirror ? (long long)root_count : (long long)Nodes[All.TreeNodeIndexBase].N_part;
+            if(in_tree != (long long) All.TotNumPart) {
+                if(ThisTask == 0) {
+                    printf("STOP: tree refit integrity check failed: root node holds %lld particles, expected %lld.\n",
+                           in_tree, (long long) All.TotNumPart);
+                    fflush(stdout);
+                }
+                endrun(90000102);
+            }
         }
     }
     if(pseudo_ok && !gizmo_controlled_stop_local_reason()) {
