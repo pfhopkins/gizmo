@@ -21,8 +21,8 @@
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
 #include <limits>
 #include "../gravity/gpu_gravity_tree.h"
-#include "../gravity/gpu_topology_build.h"
 #endif
+#include "../gravity/gpu_topology_build.h"
 #include "domain_cost_functions.h"
 #include "gpu_domain_sort.h"
 #include "gpu_domain.h"
