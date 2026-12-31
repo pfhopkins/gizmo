@@ -108,6 +108,17 @@ static inline int gizmo_gpu_check_launch_error(const char *tag, int N)
     return 0;
 }
 
+/* Consume ONLY a pending recoverable out-of-memory runtime error after a caught
+ * std::bad_alloc, leaving any other async runtime error intact for gizmo_gpu_check_last_error(). */
+static inline void gizmo_gpu_clear_oom_error(void)
+{
+#if defined(__CUDACC__)
+    if(cudaPeekAtLastError() == cudaErrorMemoryAllocation) {(void) cudaGetLastError();}
+#elif defined(__HIPCC__)
+    if(hipPeekAtLastError() == hipErrorOutOfMemory) {(void) hipGetLastError();}
+#endif
+}
+
 #else  /* !GIZMO_GPU_COMPILER */
 
 static inline int gizmo_gpu_check_last_error(const char *tag, int N, int batch_start = -1, bool stop_on_error = true)
@@ -121,6 +132,8 @@ static inline int gizmo_gpu_check_launch_error(const char *tag, int N)
     (void)tag; (void)N;
     return 0;
 }
+
+static inline void gizmo_gpu_clear_oom_error(void) {}
 
 #endif /* GIZMO_GPU_COMPILER */
 
