@@ -499,10 +499,9 @@ void run(void)
         long long add_elem_calls_global = 0;
 #if defined(ML_NEURAL_POTENTIAL)
         /* Piggyback 1 model-readiness bit + per-slot snapshot-subtract attrition counters onto existing
-         * step-boundary MPI_Allreduce (0 extra collectives). Run unconditionally on BOTH Hermite and
-         * non-Hermite builds so HERMITE_INTEGRATION configs with SELFGRAVITY off (e.g. hii_rt_2M_liveT)
-         * or skipped Hermite gravity passes (e.g. STARFORGE whole-state windows) never strand staged
-         * published models. */
+         * step-boundary MPI_Allreduce (0 extra collectives). Runs unconditionally on every build so
+         * publish readiness never depends on a Hermite gravity pass (absent without self-gravity or
+         * skipped while a whole-state window is active). */
         constexpr int kMlSyncN = 2 + ml_schema_dag::ML_SCHEMA_ATTR_WORDS;
         long long ml_attr_snap[ml_schema_dag::ML_SCHEMA_ATTR_WORDS]{};
         ml_engine_schema_attrition_snapshot_non_hermite(ml_attr_snap);

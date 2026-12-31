@@ -1071,11 +1071,15 @@ static inline bool ws_extract_features(int i, const particle_data *pp, const gas
         grho_mag = sqrt(gx*gx + gy*gy + gz*gz) * a3inv / a * h_i / rho_i;
     }
     x_in[c++] = is_gas ? bnd(log(grho_mag + 1.0e-6)) : bnd(-13.8155);
-    x_in[c++] = bnd(log(a));
+    /* Time-translation invariance: physical inputs (h_i, rho_i, a_grav, v/a, dt_phys) and
+     * ws_eval_macro_base_with_tables() already absorb the scale factor a; never put monotonic
+     * simulation clock log(a) inside the OOD bounding box (multi-window captures span da~1e-6
+     * and would immediately OOD-reject 100% of particles on the next step). */
+    x_in[c++] = 0.0;
     const double dloga_dimless = All.ComovingIntegrationOn ? ((double)dti_macro * All.Timebase_interval) : 0.0;
-    /* Smooth log-offset floor (1e-3) avoids spurious OOD demotions when L1 sub-step dloga varies
-     * across 1e-7..1e-5 (negligible cosmic expansion) while resolving macroscopic comoving steps. */
-    x_in[c++] = All.ComovingIntegrationOn ? bnd(log(dloga_dimless + 1.0e-3)) : 0.0;
+    /* Only encode macroscopic expansion (dloga >= 1e-3); sub-steps with dloga << 1e-3 share
+     * exact zero so tiny sub-bin dloga spans (~1e-7) never trigger spurious cross-bin OOD. */
+    x_in[c++] = (All.ComovingIntegrationOn && dloga_dimless >= 1.0e-3) ? bnd(log(dloga_dimless)) : 0.0;
     /* Particle-type-agnostic (Law 1): all collisionless types obey identical gravitational
      * equations of motion, so never encode integer P[i].Type labels into the feature vector. */
     x_in[c++] = 0.0;
@@ -3135,7 +3139,7 @@ static void ws_harvest_due_capture_slots(void)
                  * For K=1, op_sub IS the primary operator and triggers immediately. */
                 const bool allow_freeze = is_top || (WS_K_LIST[k] == 1) || top_cert_cls[cls];
                 const long long min_rows = is_top ? 2048LL : 512LL;
-                const int n_steps_train  = is_top ? 192 : 256;
+                const int n_steps_train  = is_top ? 320 : 256;
                 if(allow_freeze && need_train &&
                    (g_wss.captured_rows_submitted[op][k] - g_wss.last_freeze_rows[op][k]) >= min_rows &&
                    !ml_schema_dag::slot_has_pending_work(g_wss.op_id[op], sl)) {
@@ -5604,7 +5608,7 @@ void ml_whole_state_step_register(void)
         spec.shape_spec.input         = (uint64_t)WS_IN_DIM;
         spec.shape_spec.output        = (uint64_t)d_out;
         spec.shape_spec.value_targets = (uint64_t)d_out;
-        spec.shape_spec.schema        = (210ULL + (uint64_t)op) +
+        spec.shape_spec.schema        = (220ULL + (uint64_t)op) +
                                         ((uint64_t)WS_IN_DIM << 8) + ((uint64_t)d_out << 16);
         spec.shape_spec.units         = 1ULL;
         spec.shape_spec.context       = 1ULL;
@@ -5621,10 +5625,10 @@ void ml_whole_state_step_register(void)
                                             : (is_l1 ? ((cls == 0) ? 8.5 : 8.3)
                                                      : ((cls == 0) ? 4.5 : 4.3));
         spec.holdout_fraction      = 0.20;
-        spec.learning_rate         = 0.008;
-        spec.weight_decay          = 0.0;
+        spec.learning_rate         = 0.004;
+        spec.weight_decay          = 1.0e-4;
         spec.grad_clip_norm        = 10.0;
-        spec.huber_delta           = 1.0;
+        spec.huber_delta           = 0.5;
         /* Enable per-stratum componentwise certification (tol_med > 0 && tol_p95 <= 0) with exact
          * physical asinh_s decoding so every output independently enforces RMS/bias/max. */
         spec.gate_tol_med          = 0.04;
