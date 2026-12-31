@@ -28,6 +28,9 @@
 #include <cstdint>
 #include <cstddef>
 
+#ifndef GIZMO_ML_STANDALONE_TEST
+#include "../GIZMO_config.h"
+#endif
 #include "ml_engine_schema_dag.h"
 
 /* Single-Source-of-Truth gravity admission predicate. */
