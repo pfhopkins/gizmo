@@ -514,7 +514,6 @@ double cosmic_ray_transport_dt(int p, int k_CRegy, double L_particle)
 void find_dt_displacement_constraint(double hfac /*!<  should be  a^2*H(a)  */ )
 {
     int i, type;
-    int count[6];
     long long count_sum[6];
     double v[6], v_sum[6], mim[6], mnm[6], min_mass[6], mean_mass[6];
     double dt, dmean, asmth = 0;
@@ -526,7 +525,6 @@ void find_dt_displacement_constraint(double hfac /*!<  should be  a^2*H(a)  */ )
         long long count_ll[6];
         for(type = 0; type < 6; type++)
         {
-            count[type] = 0;
             count_ll[type] = 0;
             v[type] = 0;
             mim[type] = 1.0e30;
@@ -549,7 +547,6 @@ void find_dt_displacement_constraint(double hfac /*!<  should be  a^2*H(a)  */ )
                 }
             }
         }
-        (void) count;
         /* Fuse v[6], mnm[6], count[6] SUM collectives into 1 MPI_Allreduce (counts <= 2^53 exact in IEEE-754 double). */
         double sum_loc[18], sum_glob[18];
         for(type = 0; type < 6; type++)

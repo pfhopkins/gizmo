@@ -4286,7 +4286,6 @@ static double cooling_gas_phase_Z(int k, int target, const struct particle_data 
     return pp[target].Metallicity[k];
 #endif
 }
-#ifdef COOL_METAL_LINES_BY_SPECIES
 struct MetalLineCellCache {
     int valid;
     long ix0_off;
@@ -4329,7 +4328,6 @@ static KOKKOS_INLINE_FUNCTION void metal_line_cell_cache_init(struct MetalLineCe
     mc.valid = 1;
 }
 static KOKKOS_FUNCTION double GetCoolingRateWSpeciesCached(double nHcgs, double logT, int target, const struct MetalLineCellCache &mc);
-#endif
 static KOKKOS_FUNCTION double GetCoolingRateWSpeciesCell(double nHcgs, double logT, int target, const struct particle_data *pp, const struct gas_cell_data *cell);
 #endif
 struct CoolingCRHeatCache {

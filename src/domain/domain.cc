@@ -1081,6 +1081,7 @@ static void domain_init_subcycle_work_total(const double *pre_glob_pack = NULL)
     }
     NumSubcycleBands = NumSubcycleTotalBands + NumSubcycleHiBands;
 #else
+    (void) pre_glob_pack;
     NumSubcycleBands = 1;
     double local_sub = 0.0;
     if(g_domain_gpu_light_cost_active)

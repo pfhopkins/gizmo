@@ -3531,7 +3531,7 @@ int gpu_domain_peano_reorder(const peanokey *keys_host, int lo, int n, int with_
          * peano.cc's positions_are_coincident() threshold (COINCIDENT_DETECT_FRACTION = 1e-2);
          * fall back to host only if a run exceeds 64 members or any pair is potentially coincident. */
         const struct particle_data *pp_chk = P;
-        double type_soft[6];
+        Kokkos::Array<double, 6> type_soft;
         for(int t = 0; t < 6; ++t) {type_soft[t] = (double) All.ForceSoftening[t];}
         const double tol_mult = 2.0e-2 * (double) EPSILON_FOR_TREERND_SUBNODE_SPLITTING;
         int coinc_or_long = 0;
@@ -3543,7 +3543,7 @@ int gpu_domain_peano_reorder(const peanokey *keys_host, int lo, int n, int with_
             int run_end = j + 2;
             while(run_end < n && srt[run_end].hi == srt[j].hi && srt[run_end].lo == srt[j].lo) {
                 ++run_end;
-                if(run_end - j > 64) {flag = 1; return;}
+                if(run_end - j > 64) {flag |= 1; return;}
             }
             for(int u = j; u < run_end; ++u) {
                 const int iu = (int) srt[u].slot;
@@ -3559,19 +3559,19 @@ int gpu_domain_peano_reorder(const peanokey *keys_host, int lo, int n, int with_
                     const double dy = uy - (double) pp_chk[iv].Pos[1];
                     const double dz = uz - (double) pp_chk[iv].Pos[2];
                     const double r2 = dx * dx + dy * dy + dz * dz;
-                    if(r2 == 0.0) {flag = 1; return;}
+                    if(r2 == 0.0) {flag |= 1; return;}
                     const double hv = (double) pp_chk[iv].ForceSoftening;
                     const int tv = pp_chk[iv].Type;
                     const double sv = (tv >= 0 && tv < 6) ? type_soft[tv] : 0.0;
                     double s_hi = (hu > hv) ? hu : hv;
                     if(su > s_hi) {s_hi = su;}
                     if(sv > s_hi) {s_hi = sv;}
-                    if(!(s_hi > 0.0)) {flag = 1; return;}
+                    if(!(s_hi > 0.0)) {flag |= 1; return;}
                     const double tol = tol_mult * s_hi;
-                    if(r2 < tol * tol) {flag = 1; return;}
+                    if(!(r2 >= tol * tol)) {flag |= 1; return;}
                 }
             }
-        }, Kokkos::Max<int>(coinc_or_long))) {return decline(0);}
+        }, Kokkos::BOr<int>(coinc_or_long))) {return decline(0);}
         if(coinc_or_long) {return decline(0);}
     }
     if(moved == 0) {return decline(1);}
@@ -3725,9 +3725,9 @@ struct DdDispReducer {
     using reducer          = DdDispReducer;
     using value_type       = DdDispAcc;
     using result_view_type = Kokkos::View<value_type, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-    value_type &val;
+    value_type *val;
 
-    KOKKOS_INLINE_FUNCTION explicit DdDispReducer(value_type &v_) : val(v_) {}
+    KOKKOS_INLINE_FUNCTION explicit DdDispReducer(value_type &v_) : val(&v_) {}
     KOKKOS_INLINE_FUNCTION void init(value_type &dst) const
     {
         for(int t = 0; t < 6; ++t) {
@@ -3746,8 +3746,8 @@ struct DdDispReducer {
             dst.count[t] += src.count[t];
         }
     }
-    KOKKOS_INLINE_FUNCTION value_type &reference() const {return val;}
-    KOKKOS_INLINE_FUNCTION result_view_type view() const {return result_view_type(&val);}
+    KOKKOS_INLINE_FUNCTION value_type &reference() const {return *val;}
+    KOKKOS_INLINE_FUNCTION result_view_type view() const {return result_view_type(val);}
     KOKKOS_INLINE_FUNCTION bool references_scalar() const {return true;}
 };
 
@@ -3756,10 +3756,13 @@ struct DdDispReducer {
 int gpu_domain_displacement_stats(int n, double v[6], double mim[6], double mnm[6], long long count[6])
 {
     if(n <= 0 || !v || !mim || !mnm || !count || !P || !gpu_domain_takes(n) || gizmo_gpu_default_space_is_host()) {return 0;}
-    const struct particle_data *pp = P;
+    const auto phase = particle_arena::device_begin(particle_arena::fields(particle_arena::FG_GEOM), 0,
+                                                    "gpu_domain_displacement_stats");
+    if(!phase.p) {particle_arena::device_end(phase); return 0;}
+    const struct particle_data *pp = phase.p;
     DdDispAcc acc;
     for(int t = 0; t < 6; ++t) {acc.v[t] = 0.0; acc.mim[t] = 1.0e30; acc.mnm[t] = 0.0; acc.count[t] = 0;}
-    if(!dd_reduce("gpu_domain_displacement_stats", n, KOKKOS_LAMBDA(const int i, DdDispAcc &a) {
+    const bool ok = dd_reduce("gpu_domain_displacement_stats", n, KOKKOS_LAMBDA(const int i, DdDispAcc &a) {
         const double m = (double) pp[i].Mass;
         if(m > 0.0) {
             const double v2 = pp[i].Vel.norm_sq();
@@ -3773,7 +3776,9 @@ int gpu_domain_displacement_stats(int n, double v[6], double mim[6], double mnm[
                 }
             }
         }
-    }, DdDispReducer(acc))) {return 0;}
+    }, DdDispReducer(acc));
+    particle_arena::device_end(phase);
+    if(!ok) {return 0;}
     for(int t = 0; t < 6; ++t) {
         v[t] = acc.v[t];
         mim[t] = acc.mim[t];
