@@ -982,6 +982,8 @@ struct WsStepState {
     long long    l1_pot_rows_submitted  = 0;
     long long    l1_pot_last_freeze_rows = 0;
     long long    l1_pot_accum_rows      = 0;
+    long long    l1_pot_retrain_min_n   = 0;
+    int          l1_pot_retrain_wait_skips = 0;
     uint64_t     l1_pot_last_pub_gen    = 0ULL;
     bool         l1_pot_retrain_needed  = false;
     uint64_t     l1_pot_frame_pending_tok = 0ULL;
@@ -4999,6 +5001,7 @@ static void ws_sync_neural_pot_published_frame(void)
     uint64_t min_gen = 0ULL;
     MPI_Allreduce(&loc_gen, &min_gen, 1, MPI_UNSIGNED_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
     if(min_gen > 0ULL) {
+        const uint64_t prev_pub_gen = g_wss.l1_pot_last_pub_gen;
         g_wss.l1_pot_last_pub_gen = min_gen;
         /* Bind pending frame strictly when published context hash matches pending frame hash. */
         int ctx_ok_loc = (have && pgen == min_gen && pctx != 0ULL &&
@@ -5014,9 +5017,11 @@ static void ws_sync_neural_pot_published_frame(void)
             g_wss.l1_pot_accum_rows     = 0;
         } else if(!ctx_ok_all &&
                   (!g_wss.l1_pot_frame_active.valid || min_gen > g_wss.l1_pot_frame_active.generation)) {
-            /* Published generation moved past active frame with mismatched context hash: schedule retrain. */
+            /* Published generation moved past active frame with mismatched context hash: schedule retrain.
+             * Reset accumulation counter only once when a newly observed mismatched generation arrives
+             * so small-cohort replacement accumulation is never wiped on subsequent syncs. */
             g_wss.l1_pot_retrain_needed = true;
-            g_wss.l1_pot_accum_rows     = 0;
+            if(min_gen > prev_pub_gen) {g_wss.l1_pot_accum_rows = 0;}
         }
     }
 #endif
@@ -5113,6 +5118,15 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
     const bool reuse_pending_frame = (g_wss.l1_pot_accum_rows > 0 &&
                                       g_wss.l1_pot_frame_pending.valid &&
                                       g_wss.l1_pot_frame_pending_tok != 0ULL);
+    if(!reuse_pending_frame && g_wss.l1_pot_retrain_min_n > 0) {
+        long long n_cand_loc = (long long)n_act, n_cand_glob = 0;
+        MPI_Allreduce(&n_cand_loc, &n_cand_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        if(n_cand_glob < g_wss.l1_pot_retrain_min_n) {
+            if(++g_wss.l1_pot_retrain_wait_skips < 16) {return;}
+            g_wss.l1_pot_retrain_min_n = 0;
+            g_wss.l1_pot_retrain_wait_skips = 0;
+        }
+    }
     double x0[3] = {0.0, 0.0, 0.0};
     double rmax_glob = 0.0;
     double r0 = 0.0;
@@ -5246,15 +5260,19 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
     const double inv_r0 = 1.0 / r0;
     const double inv_a0 = 1.0 / a0;
 
-    /* Pass 3: 4-bin empirical log-radius stratified sample selection (collective-safe for 0-row ranks!). */
-    constexpr int kNBins = 4;
+    /* Pass 3: 8-bin empirical log-radius stratified sample selection spanning [exp(-8), 1]*rmax
+     * plus guaranteed inclusion of the 6 local bounding-box extrema particles so [lower, upper]
+     * covers the full promoted cohort without subsampling-induced OOD rejections. */
+    constexpr int kNBins = 8;
     int bin_cnt[kNBins]{};
     auto rad_bin = [&](double r) -> int {
-        const double lr = log(DMAX(1.0e-3, r / rmax_glob));
-        int b = (int)floor((lr + 6.0) / 1.5);
+        const double lr = log(DMAX(3.3546e-4, r / rmax_glob));
+        int b = (int)floor(lr + 8.0);
         if(b < 0) {b = 0;} else if(b >= kNBins) {b = kNBins - 1;}
         return b;
     };
+    int ext_a[7] = {-1, -1, -1, -1, -1, -1, -1};
+    double ext_v[7] = { 1.0e300, -1.0e300,  1.0e300, -1.0e300,  1.0e300, -1.0e300, -1.0};
     for(int a = 0; a < n_act; ++a) {
         const int i = active_idx[(size_t)a];
         if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
@@ -5262,7 +5280,15 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
         double dy = (double)P[i].Pos[1] - x0[1];
         double dz = (double)P[i].Pos[2] - x0[2];
         NEAREST_XYZ(dx, dy, dz, -1);
-        bin_cnt[rad_bin(sqrt(dx * dx + dy * dy + dz * dz))]++;
+        const double r = sqrt(dx * dx + dy * dy + dz * dz);
+        bin_cnt[rad_bin(r)]++;
+        if(dx < ext_v[0]) {ext_v[0] = dx; ext_a[0] = a;}
+        if(dx > ext_v[1]) {ext_v[1] = dx; ext_a[1] = a;}
+        if(dy < ext_v[2]) {ext_v[2] = dy; ext_a[2] = a;}
+        if(dy > ext_v[3]) {ext_v[3] = dy; ext_a[3] = a;}
+        if(dz < ext_v[4]) {ext_v[4] = dz; ext_a[4] = a;}
+        if(dz > ext_v[5]) {ext_v[5] = dz; ext_a[5] = a;}
+        if(std::isfinite(r) && r > ext_v[6]) {ext_v[6] = r; ext_a[6] = a;}
     }
     const int loc_target = std::max(64, 4096 / std::max(1, NTask));
     int n_pop = 0;
@@ -5287,8 +5313,8 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
             str_b[b] = (q_b[b] > 0 && bin_cnt[b] > q_b[b]) ? (bin_cnt[b] / q_b[b]) : 1;
         }
 
-        pot_vals.reserve((size_t)loc_target * 7u);
-        pot_metas.reserve((size_t)loc_target);
+        pot_vals.reserve((size_t)(loc_target + 7) * 7u);
+        pot_metas.reserve((size_t)(loc_target + 7));
         for(int a = 0; a < n_act; ++a) {
             const int i = active_idx[(size_t)a];
             if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
@@ -5298,7 +5324,9 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
             NEAREST_XYZ(dx, dy, dz, -1);
             const int b = rad_bin(sqrt(dx * dx + dy * dy + dz * dz));
             const int sidx = seen_b[b]++;
-            if(taken_b[b] >= q_b[b] || (sidx % str_b[b]) != 0) {continue;}
+            bool is_ext = false;
+            for(int e = 0; e < 7; ++e) {if(ext_a[e] == a) {is_ext = true; break;}}
+            if(!is_ext && (taken_b[b] >= q_b[b] || (sidx % str_b[b]) != 0)) {continue;}
             double ag[3];
             const gas_cell_data *ci = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? &CellP[i] : nullptr;
             if(!ws_extract_grav_sr_part(P[i], ci, ag)) {continue;}
@@ -5306,9 +5334,9 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
             const double gx = ag[0] * inv_a0, gy = ag[1] * inv_a0, gz = ag[2] * inv_a0;
             if(!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz) ||
                !std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(gz)) {continue;}
-            /* Relative-accuracy row weighting w = 1 / (|g| + 0.1)^1.5 balances inner BH cusps and outer halo. */
+            /* Relative-accuracy row weighting w = 1 / (|g| + 0.1)^1.25 balances inner BH cusps and outer cohort. */
             const double gnorm = sqrt(gx * gx + gy * gy + gz * gz);
-            const double w_row = 1.0 / pow(gnorm + 0.1, 1.5);
+            const double w_row = 1.0 / pow(gnorm + 0.1, 1.25);
             /* 7 doubles/row: [x, y, z, gx, gy, gz, weight] matching value_targets=0, gradient_targets=3 */
             pot_vals.push_back(tx); pot_vals.push_back(ty); pot_vals.push_back(tz);
             pot_vals.push_back(gx); pot_vals.push_back(gy); pot_vals.push_back(gz);
@@ -5322,7 +5350,7 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
             pm.weight      = w_row;
             pm.flags       = ml_freeze::Eligible;
             pot_metas.push_back(pm);
-            taken_b[b]++;
+            if(!is_ext) {taken_b[b]++;}
         }
     }
 
@@ -5361,13 +5389,15 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
     if(g_wss.l1_pot_accum_rows >= 64) {
         /* Use Engine 1's clean monotonic request token (custom_req_tok = 0ULL); frame identity is bound
          * via pool_context_hash = fhash, and trigger status is MPI_LOR-synced across all ranks. */
-        int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 1024, topo, false, 0ULL) ? 1 : 0;
+        int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 1536, topo, false, 0ULL) ? 1 : 0;
         int trig_glob = 0;
         MPI_Allreduce(&trig_loc, &trig_glob, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
         if(trig_glob) {
             g_wss.l1_pot_last_freeze_rows = g_wss.l1_pot_rows_submitted;
             g_wss.l1_pot_retrain_needed   = false;
             g_wss.l1_pot_accum_rows       = 0;
+            g_wss.l1_pot_retrain_min_n    = 0;
+            g_wss.l1_pot_retrain_wait_skips = 0;
         }
     }
 #endif
@@ -5575,7 +5605,7 @@ static bool ws_run_neural_pot_rollout_collective(
 #if defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)
     cfg.single_star_binary = true;
 #endif
-    cfg.ood_pad_frac  = 0.10;
+    cfg.ood_pad_frac  = 0.25;
     cfg.max_da_t0_rms = 0.08;
     cfg.frame         = g_wss.l1_pot_frame_active;
     cfg.pot_lease     = &pot_lease;
@@ -5668,6 +5698,14 @@ static bool ws_run_neural_pot_rollout_collective(
     }
     if(!ok || res.diag.da_t0_rejected || res.diag.da_t0_rms > cfg.max_da_t0_rms) {
         g_wss.l1_pot_retrain_needed = true;
+        uint64_t ood_glob = 0ULL;
+        long long n_coh_loc = (long long)n_loc, n_coh_glob = 0;
+        MPI_Allreduce(&res.diag.ood_rejects, &ood_glob, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(&n_coh_loc, &n_coh_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        if(ood_glob > 0ULL && n_coh_glob > g_wss.l1_pot_retrain_min_n) {
+            g_wss.l1_pot_retrain_min_n = n_coh_glob;
+            g_wss.l1_pot_retrain_wait_skips = 0;
+        }
         return false;
     }
     res.used         = true;
@@ -5891,24 +5929,19 @@ static void ws_l1_open_capture_slots(double dt_disp)
         any_open = true;
         n_new++;
     }
-    /* Submit live (Pos, GravAccel) samples strictly from the exact dynamical union of deployable
-     * L1 cohorts (dti_i < pot_dti_ceil across eligible S in {2..32}): 100% scale/IC/type-agnostic,
-     * excludes static outer-halo particles, covers S=2..32 without OOD, and keeps drift retrain live
-     * even when no L1 residual capture slots need opening. */
+    /* Submit live (Pos, GravAccel) samples strictly from the full dynamical L1 hierarchy union
+     * (dti_i < WS_L1_S_LIST[WS_NL1-1] * dti_dom_base, NOT clipped by ti_next_coarse): 100% scale/
+     * IC/type-agnostic, excludes the static outer halo, and covers S=2..32 without OOD shrinkage. */
 #if ML_ANY_GRAVITY_ACTIVE
     {
-        integertime pot_dti_ceil = 0;
-        for(int s = 0; s < WS_NL1; ++s) {
-            const int S = WS_L1_S_LIST[s];
-            const int b_dom_s = ws_l1_pick_eligible_bdom(b_hi, glob_bin_cnt, t0, span_max, S);
-            if(b_dom_s <= 0) {continue;}
-            const integertime dti_dom_s = GET_INTEGERTIME_FROM_TIMEBIN(b_dom_s);
-            const integertime dl1 = (integertime)S * dti_dom_s;
-            const integertime t1_s = t0 + dl1;
-            const bool ok_out = (All.Ti_nextoutput < 0 || t1_s < All.Ti_nextoutput) && (t1_s <= TIMEBASE);
-            if(!ok_out || t1_s > ti_next_coarse || t1_s > ti_pm_ceil) {continue;}
-            if(!ws_check_physical_step_bounds(t0, t1_s, dt_disp)) {continue;}
-            if(dl1 > pot_dti_ceil) {pot_dti_ceil = dl1;}
+        const int b_pot_dom = (b_dom > 0) ? b_dom : b_hi;
+        integertime pot_dti_ceil = (b_pot_dom > 0)
+            ? ((integertime)WS_L1_S_LIST[WS_NL1 - 1] * GET_INTEGERTIME_FROM_TIMEBIN(b_pot_dom)) : 0;
+        /* On full sync steps (b_hi > b_dom), strictly exclude the top static outer-halo bin b_hi
+         * (dti_i < dti(b_hi)) so Freeze #1 captures the deep L1 hierarchy without outer-box dilution. */
+        if(b_hi > b_pot_dom && pot_dti_ceil > 0) {
+            const integertime dti_top_excl = GET_INTEGERTIME_FROM_TIMEBIN(b_hi);
+            if(pot_dti_ceil > dti_top_excl) {pot_dti_ceil = dti_top_excl;}
         }
         if(pot_dti_ceil > 0) {
             std::vector<int> pot_idx;
