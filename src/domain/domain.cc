@@ -281,8 +281,9 @@ static inline int dp_cooling_hinted(int i) {return (dp_type(i) == 0) ? domain_co
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
 /* Rank-local closed-loop subcycle work multiplier from measured kick/halo runtime
- * (cost-weighted global mean 1.0). Applied uniformly at every subcycle work site
- * after unscaled hifreq classification so stiff-RT ranks shed work cleanly. */
+ * (active-row-weighted pre-clamp mean 1.0 over eligible ranks, clamped to [0.5, 2.0]).
+ * Applied uniformly at every subcycle work site after unscaled hifreq classification
+ * so stiff-RT ranks shed work cleanly. */
 static double g_domain_subcycle_rank_scale = 1.0;
 static inline double dp_subcycle_raw_work(int i)
 {

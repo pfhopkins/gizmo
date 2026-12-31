@@ -655,7 +655,7 @@ int transport_subcycle_keep_topology(void)
 
 /* Collective: called on every rank uniformly right after a rank-uniform sequence
  * mutation (e.g. spawn_sink_wind_feedback -> rearrange_particle_sequence) that
- * structurally guarantees identity_epoch mismatch, skipping the guaranteed-fail
+ * almost always invalidates identity_epoch, skipping the near-guaranteed-fail
  * reuse_kept_topology() scan and 12-flag Allreduce. */
 void transport_subcycle_invalidate_kept_topology(void)
 {

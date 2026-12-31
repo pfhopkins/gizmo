@@ -93,6 +93,7 @@ struct GpuDomainHistState {
     double inv_hydro_total = 0.0;
     double stellar_prior_scale = 0.0;
     double subcycle_norm_factor = 0.0;
+    double subcycle_rank_scale = 1.0;
     int subcycle_ref_bin = -1;
     int add_subcycle_to_work = 0;
     double cooling_norm_factor = 0.0;
@@ -1485,6 +1486,7 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
     g_hist_state.inv_hydro_total = inv_hydro;
     g_hist_state.stellar_prior_scale = stellar_scale;
     g_hist_state.subcycle_norm_factor = sub_norm;
+    g_hist_state.subcycle_rank_scale = sub_rank_scale;
     g_hist_state.subcycle_ref_bin = sub_ref_bin;
     g_hist_state.add_subcycle_to_work = add_sub_to_work;
     g_hist_state.cooling_norm_factor = cool_norm;
@@ -1667,6 +1669,7 @@ int gpu_domain_sumcost_leaves_copy_d2h(const struct GpuDomainSumCostParams *para
 #else
     const int add_cool_req = 0;
 #endif
+    const double sub_rank_req = (params->subcycle_rank_scale > 0.0) ? params->subcycle_rank_scale : 1.0;
     if(g_hist_state.n != params->n || g_hist_state.ntl != ntl || g_hist_state.nsub != nsub ||
        g_hist_state.nsub_tot != nsub_tot || g_hist_state.ncool != ncool || g_hist_state.ntb != ntb ||
        g_hist_state.prepay != params->prepay || g_hist_state.grnr != params->grnr ||
@@ -1675,6 +1678,7 @@ int gpu_domain_sumcost_leaves_copy_d2h(const struct GpuDomainSumCostParams *para
        g_hist_state.inv_hydro_total != params->inv_hydro_total ||
        g_hist_state.stellar_prior_scale != params->stellar_prior_scale ||
        g_hist_state.subcycle_norm_factor != params->subcycle_norm_factor ||
+       g_hist_state.subcycle_rank_scale != sub_rank_req ||
        g_hist_state.subcycle_ref_bin != params->subcycle_ref_bin ||
        g_hist_state.add_subcycle_to_work != add_sub_req ||
        g_hist_state.cooling_norm_factor != params->cooling_norm_factor ||
