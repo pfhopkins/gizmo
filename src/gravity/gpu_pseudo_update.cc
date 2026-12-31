@@ -1892,7 +1892,8 @@ extern "C" void gpu_mirror_publish_imported_batch(struct gpu_gravity_tree_soa_t 
         if(d_recs) {gizmo_gpu_free_device(d_recs);}
         return;
     }
-    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_FOREIGN);
+    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_FOREIGN | GIZMO_TREE_S3_PF_NEXTNODE);
+    gpu_tree_note_nextnode_mutation();
     const long k0 = (long)(no_first - All.TreeNodeIndexBase);
     const int fs0 = no_first - (All.TreeNodeIndexBase + MaxNodes);
 
@@ -2295,7 +2296,8 @@ extern "C" void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *
         gpu_mirror_publish_imported_batch(m, no, rec, 1);
         return;
     }
-    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_FOREIGN);
+    gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_FOREIGN | GIZMO_TREE_S3_PF_NEXTNODE);
+    gpu_tree_note_nextnode_mutation();
     mirror_put_imported_node(m, no, rec, All.TreeNodeIndexBase, MaxNodes);
 }
 
@@ -2369,7 +2371,7 @@ extern "C" int gpu_tree_remap_walk_pointers(const int *keys, const int *vals, in
     if(n_foreign > 0 && npairs > 0) {gpu_tree_note_foreign_mutation();}
     if(npairs > 0 || nslots > 0) {
         gpu_tree_note_local_static_mutation();
-        gpu_tree_note_nextnode_mutation();
+        gpu_tree_note_nextnode_mutation_device();
     }
     try {
         if(npairs > 0) {
@@ -2467,7 +2469,7 @@ extern "C" int gpu_topology_reset_foreign_topleaves_for_fresh_let(void)
     NODE *const local_aos = gpu_gravity_tree_host_aos_stale() ? nullptr : Nodes_base;
 
     gpu_tree_note_local_static_mutation();
-    gpu_tree_note_nextnode_mutation();
+    gpu_tree_note_nextnode_mutation_device();
 
     using Exec = Kokkos::DefaultExecutionSpace;
     const Exec exec;
@@ -2600,7 +2602,7 @@ extern "C" int gpu_tree_check_and_insert_splits(const int *split_parents, const 
     }
 
     if(do_insert && n_splits > 0) {
-        gpu_tree_note_nextnode_mutation();
+        gpu_tree_note_nextnode_mutation_device();
         try {
             if(!need_seq_insert) {
                 Kokkos::parallel_for("tree_split_insert_par",
@@ -2788,7 +2790,7 @@ extern "C" int gpu_tree_remap_compaction(const int *sparse_o2n_idx, const int *s
     /* Invalidate cache generations BEFORE mutating device launches (fail-closed). */
     if(n_foreign > 0) {gpu_tree_note_foreign_mutation();}
     gpu_tree_note_local_static_mutation();
-    gpu_tree_note_nextnode_mutation();
+    gpu_tree_note_nextnode_mutation_device();
 
     auto resolve = [=] KOKKOS_FUNCTION (int v) -> int {
         int guard = 0;
@@ -4018,6 +4020,7 @@ extern "C" int gpu_let_patch_install_soa(const int *wire_abs_idx, const struct L
                 }
             }
             gpu_tree_note_foreign_mutation();
+            gpu_tree_note_nextnode_mutation_device();
         }
         Kokkos::DefaultExecutionSpace ex;
         if(n_wires > 0) {

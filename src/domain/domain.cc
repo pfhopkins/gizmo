@@ -11762,7 +11762,10 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
                             if(sb_hi_ >= 0 && sb_hi_ < NumSubcycleHiBands && hi_slot_ < nsub_alloc) {wsub[(size_t) hi_slot_ * (size_t)(stride) + (size_t)(no)] += (float) raw_shi_;} \
                         } \
                     } \
-                    if(add_to_wk) {wk[no] += (float)(SubcycleWorkNormFactor * raw_s_ * domain_subcycle_freq_scale(tb_, SubcycleWorkRefBin));} \
+                    if(add_to_wk) { \
+                        const double base_s_ = g_dprec ? raw_s_ : domain_subcycle_base_raw_work_core((n), P, CellP); \
+                        wk[no] += (float)(SubcycleWorkNormFactor * base_s_ * domain_subcycle_freq_scale(tb_, SubcycleWorkRefBin)); \
+                    } \
                 } \
             } \
         } else { \

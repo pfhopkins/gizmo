@@ -1432,7 +1432,7 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
                                 }
                             }
 #if (DOMAIN_TIMEBINS != 1)
-                            if(add_sub_to_work) {total += sub_norm * raw_s * domain_subcycle_freq_scale(tb, sub_ref_bin);}
+                            if(add_sub_to_work) {total += sub_norm * base_s * domain_subcycle_freq_scale(tb, sub_ref_bin);}
 #endif
                         }
                     } else {

@@ -404,6 +404,10 @@ extern "C" void gpu_tree_note_nextnode_mutation(void)
     g_tree_nextnode_mut_gen.fetch_add(1, std::memory_order_relaxed);
     gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_NEXTNODE);
 }
+extern "C" void gpu_tree_note_nextnode_mutation_device(void)
+{
+    g_tree_nextnode_mut_gen.fetch_add(1, std::memory_order_relaxed);
+}
 extern "C" void gpu_tree_note_topleaf_patch(int mirror_slot)
 {
     const long gen = force_treebuild_generation();

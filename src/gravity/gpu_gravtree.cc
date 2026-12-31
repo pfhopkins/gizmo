@@ -6466,6 +6466,7 @@ struct GravS3State {
     int            active_assigned;
     int            active_walk_mode;
     int            active_warm_predicted;
+    int            active_direct_ipc;
     unsigned int   active_prefetched_mask;
     int            active_forced_lp;
     int            active_forced_lp_npart;
@@ -7890,19 +7891,47 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
                                           off_walk, off_foreign, off_node_nextnode, off_nextnode);
             if(direct_ipc) {
                 /* Direct zero-copy IPC: walk/build/foreign/leaf_pack/src are always live in HBM.
-                 * Copy only the tiny (~5 MiB) SharedSpace node_nextnode + Nextnode slabs:
-                 * - When host-touched (M13), use SDMA Kokkos::deep_copy (~0.04 ms, zero XNACK faults).
-                 * - When already HBM-resident (CAAR), use GravS3CopySegBatch (~0.25 ms HBM->HBM,
-                 *   avoiding KFD managed-pointer query overhead in hipMemcpyDefault). */
+                 * Copy only the tiny (~5 MiB) SharedSpace node_nextnode + Nextnode slabs.
+                 * If host-touched, prefetch to HBM once (clearing PF_NEXTNODE only for verified
+                 * ok_idx ranges) and copy via fast HBM GravS3CopySegBatch; fall back to
+                 * Kokkos::deep_copy only if prefetch failed/declined. */
                 cm.local_warm = true;
                 cm.foreign_warm = cm.nextnode_warm;
                 if(!cm.nextnode_warm) {grav_s3_invalidate_tree_cache();}
-                const double t_copy0 = my_second();
-                copy_t0_recorded = t_copy0;
                 if(!cm.nextnode_warm) {
+                    bool use_hbm_kernel = true;
                     const bool nextnode_host_touched =
                         (gpu_gravity_tree_slabs_need_s3_prefetch() & GIZMO_TREE_S3_PF_NEXTNODE) != 0u;
                     if(nextnode_host_touched) {
+                        const double t_pf0 = my_second();
+                        void *pf_ptrs[2];
+                        size_t pf_lens[2];
+                        int npf = 0;
+                        if(desc.node_nextnode_slab && node_nextnode_bytes > 0) {
+                            pf_ptrs[npf] = const_cast<void *>((const void *) desc.node_nextnode_slab);
+                            pf_lens[npf++] = node_nextnode_bytes;
+                        }
+                        if(ctx.tree_soa.nextnode_aux && nextnode_bytes > 0) {
+                            pf_ptrs[npf] = const_cast<void *>((const void *) ctx.tree_soa.nextnode_aux);
+                            pf_lens[npf++] = nextnode_bytes;
+                        }
+                        if(npf > 0) {
+                            const unsigned int all_ok_mask = (1u << npf) - 1u;
+                            const unsigned int ok_idx = gizmo_gpu_prefetch_shared_to_device_mask(
+                                npf, pf_ptrs, pf_lens, "grav_s3_nextnode_ipc");
+                            if((ok_idx & all_ok_mask) == all_ok_mask) {
+                                gpu_gravity_tree_note_slabs_device_migrated(GIZMO_TREE_S3_PF_NEXTNODE);
+                                prefetched_mask |= GIZMO_TREE_S3_PF_NEXTNODE;
+                                use_hbm_kernel = true;
+                            } else {
+                                use_hbm_kernel = false;
+                            }
+                            prefetch_dt = timediff(t_pf0, my_second());
+                        }
+                    }
+                    const double t_copy0 = my_second();
+                    copy_t0_recorded = t_copy0;
+                    if(!use_hbm_kernel) {
                         using DevBytes = Kokkos::View<char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
                         using ShdBytes = Kokkos::View<const char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
                         copied_bytes = 0;
@@ -7925,6 +7954,8 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
                         copied_bytes = segs.total_bytes;
                         segs.flush(exec);
                     }
+                } else {
+                    copy_t0_recorded = my_second();
                 }
                 prep_ok = true;
             } else {
@@ -8108,7 +8139,7 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
             } else {
                 exec.fence("grav_s3_donor_prep_abort");
             }
-            copy_dt = timediff(copy_t0_recorded, my_second());
+            copy_dt = (direct_ipc && cm.nextnode_warm) ? 0.0 : timediff(copy_t0_recorded, my_second());
         }
     } catch(...) {
         try { Kokkos::fence("grav_s3_pack_recover"); }
@@ -8159,6 +8190,7 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
         };
     }
     g_s3.active_copied_bytes = copied_bytes;
+    g_s3.active_direct_ipc = direct_ipc ? 1 : 0;
     g_s3.active_prefetched_mask = prefetched_mask;
     g_s3.active_dev_sliced = dev_sliced_ok ? 1 : 0;
     g_s3.active_alloc_s = alloc_dt;
@@ -8413,13 +8445,15 @@ static void gpu_gravtree_s3_donor_collect(const gpu_grav_walk_ctx_t &ctx, const 
              * WALK prefetch ran at <5 GB/s for >15 ms, an untracked host access migrated
              * SharedSpace pages back to host DRAM. Re-arm bulk prefetch immediately and do not
              * poison EWMA estimators; prefetched copies always update EWMA honestly. */
+            const unsigned int spike_pf_bit = g_s3.active_direct_ipc ? GIZMO_TREE_S3_PF_NEXTNODE : GIZMO_TREE_S3_PF_WALK;
             const bool unprefetched_xnack_spike =
-                (copy_is_pure && (g_s3.active_prefetched_mask & GIZMO_TREE_S3_PF_WALK) == 0u
+                (copy_is_pure && (g_s3.active_prefetched_mask & spike_pf_bit) == 0u
                  && g_s3.active_copy_s > 0.015
                  && g_s3.active_copied_bytes > 0
                  && ((double) g_s3.active_copied_bytes / g_s3.active_copy_s) < 5.0e9);
             if(unprefetched_xnack_spike) {
-                gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_ALL);
+                gpu_gravity_tree_note_slabs_host_touched(
+                    g_s3.active_direct_ipc ? GIZMO_TREE_S3_PF_NEXTNODE : GIZMO_TREE_S3_PF_ALL);
             }
             /* Smooth isolated queue or allocator delays without adding a calibration pass.
              * Avoid updating g_s3.prep_work when forced_lp ran or on an unprefetched XNACK spike
@@ -8428,7 +8462,7 @@ static void gpu_gravtree_s3_donor_collect(const gpu_grav_walk_ctx_t &ctx, const 
                 g_s3.prep_work = (g_s3.prep_work > 0.0) ? (0.75 * g_s3.prep_work + 0.25 * prep_work) : prep_work;
             }
             g_s3.result_work = (g_s3.result_work > 0.0) ? (0.75 * g_s3.result_work + 0.25 * result_work) : result_work;
-            if((g_s3.active_prefetched_mask & (GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_FOREIGN)) != 0u
+            if((g_s3.active_prefetched_mask & GIZMO_TREE_S3_PF_ALL) != 0u
                && g_s3.active_prefetch_s > 0.0) {
                 const double pf_w = rate * g_s3.active_prefetch_s;
                 g_s3.prefetch_work = (g_s3.prefetch_work > 0.0)

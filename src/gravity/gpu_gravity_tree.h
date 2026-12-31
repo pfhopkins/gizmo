@@ -758,6 +758,7 @@ uint64_t gpu_tree_local_static_mutation_generation(void);
 void     gpu_tree_note_local_static_mutation(void);
 uint64_t gpu_tree_nextnode_mutation_generation(void);
 void     gpu_tree_note_nextnode_mutation(void);
+void     gpu_tree_note_nextnode_mutation_device(void);
 void     gpu_tree_note_topleaf_patch(int mirror_slot);
 int      gpu_tree_topleaf_patch_hi_for_gen(long treebuild_gen);
 int  gpu_gravity_tree_rebind_soa(int n, int suns_cap, int foreign_cap,
