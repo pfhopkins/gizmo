@@ -600,6 +600,7 @@ void ModeDWindowExchange::post_hybrid(const void *dev_send, const void *pin_send
     const auto &tx = replies ? incoming : outgoing;
     const int tag = replies ? TAG_MODE_D_REPLY_SEGMENT : TAG_MODE_D_QUERY_SEGMENT;
     requests.clear();
+    completed_ = false;
     for(const Slice &s : rx) {
         requests.emplace_back();
         const bool use_pin = s.same_node && pin_recv != nullptr;
@@ -616,6 +617,16 @@ void ModeDWindowExchange::post_hybrid(const void *dev_send, const void *pin_send
         MPI_Isend(src, payload_bytes_as_int(s.count, record_bytes, s.peer),
                   MPI_BYTE, s.peer, tag, MPI_COMM_WORLD, &requests.back());
     }
+    statuses.resize(requests.size());
+}
+
+bool ModeDWindowExchange::poll()
+{
+    if(requests.empty() || completed_) {return true;}
+    int done = 0;
+    MPI_Testall((int) requests.size(), requests.data(), &done, statuses.data());
+    if(done) {completed_ = true;}
+    return completed_;
 }
 
 void ModeDWindowExchange::wait(size_t record_bytes, bool replies, double *wait_s)
@@ -623,9 +634,12 @@ void ModeDWindowExchange::wait(size_t record_bytes, bool replies, double *wait_s
     const auto &rx = replies ? outgoing : incoming;
     if(requests.empty()) {return;}
     statuses.resize(requests.size());
-    const double t0 = wait_s ? MPI_Wtime() : 0.0;
-    MPI_Waitall((int) requests.size(), requests.data(), statuses.data());
-    if(wait_s) {*wait_s += MPI_Wtime() - t0;}
+    if(!completed_) {
+        const double t0 = wait_s ? MPI_Wtime() : 0.0;
+        MPI_Waitall((int) requests.size(), requests.data(), statuses.data());
+        if(wait_s) {*wait_s += MPI_Wtime() - t0;}
+        completed_ = true;
+    }
     for(size_t i = 0; i < rx.size(); ++i) {
         int got = 0;
         MPI_Get_count(&statuses[i], MPI_BYTE, &got);

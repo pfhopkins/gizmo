@@ -208,6 +208,7 @@ public:
     void post(const void *send, void *recv, size_t record_bytes, bool replies);
     void post_hybrid(const void *dev_send, const void *pin_send, void *dev_recv, void *pin_recv,
                      size_t record_bytes, bool replies);
+    bool poll();
     void wait(size_t record_bytes, bool replies, double *wait_s);
     void transfer(const void *send, void *recv, size_t record_bytes, bool replies, double *wait_s);
 
@@ -215,6 +216,7 @@ private:
     BoundedPeerExchangeCore core;
     void build_slices(const int *send, const int *recv, bool sliced);
     int capacity_ = 0;
+    bool completed_ = false;
     MPI_Comm cached_node_comm_ = MPI_COMM_NULL;
     std::vector<unsigned char> same_node_peer;
     std::vector<int> pending, offers, send_slice, recv_slice;
