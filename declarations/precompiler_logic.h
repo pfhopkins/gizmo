@@ -517,12 +517,8 @@
    None of them is bitwise: results change at the level of a rank-count change.
    - TREE_REFRESH_INCREMENTAL (opt out: TREE_REFRESH_INCREMENTAL_OFF): sink/feedback moment refreshes re-derive only the
      chains above changed particles. Changes results slightly (untouched nodes keep their drifted moments).
-   - DOMAIN_MULTIBIN (opt out: DOMAIN_MULTIBIN_OFF): the decomposition balances every active level up to its own, not one
-     composite cost. Changes the domain layout.
-   - DOMAIN_FREQ_WEIGHT=9 (opt out: DOMAIN_FREQ_WEIGHT_OFF): particle work x min(2^(top bin - bin), 2^9). Changes the layout.
-   - DOMAIN_FREQ_WEIGHT_SPLIT_ONLY (opt out: DOMAIN_FREQ_WEIGHT_SPLIT_ONLY_OFF): that weight enters the split and the
-     assignment only; the top tree is refined on the unweighted cost. Without it the weighted refinement doubles the top
-     tree on Bate-type runs (deep-bin disks around sinks) and the bundle regresses there (1.02-1.04x). Changes the layout.
+   - DOMAIN_MULTIBIN, DOMAIN_FREQ_WEIGHT=9, DOMAIN_FREQ_WEIGHT_SPLIT_ONLY: were part of this bundle and are now defaults for
+     every build (block after this one); the measurements below include them.
    - HYDRO_PAIR_ONCE (opt out: HYDRO_PAIR_ONCE_OFF), pure-MPI MFM builds only: see its definition below (after the hydro
      and threading flags are final).
    - REARRANGE_INCREMENTAL_TIMEBINS (opt out: REARRANGE_INCREMENTAL_TIMEBINS_OFF): mid-step rearranges (sink swallow and
@@ -544,6 +540,28 @@
 #if !defined(TREE_REFRESH_INCREMENTAL) && !defined(TREE_REFRESH_INCREMENTAL_OFF)
 #define TREE_REFRESH_INCREMENTAL
 #endif
+#if !defined(REARRANGE_INCREMENTAL_TIMEBINS) && !defined(REARRANGE_INCREMENTAL_TIMEBINS_OFF)
+#define REARRANGE_INCREMENTAL_TIMEBINS
+#endif
+#if defined(DOMAIN_KEEP_OWNERS) && !defined(DOMAIN_KEEP_BOUNDARIES) && !defined(DOMAIN_KEEP_BOUNDARIES_OFF) && !(defined(DOMAIN_TIMEBINS) && (DOMAIN_TIMEBINS == 1)) /* domain.cc drops KEEP_OWNERS there */
+#define DOMAIN_KEEP_BOUNDARIES 0.5
+#endif
+#endif // STARFORGE_OPTIMIZATIONS
+
+/* Activity-weighted domain decomposition, default for every build. Each component has its own opt-out; setting one
+   explicitly (e.g. DOMAIN_FREQ_WEIGHT=4) overrides the default value, and an explicit DOMAIN_TIMEBINS (the alternative
+   cost scheme) switches all three off. Not bitwise: results change at the level of a rank-count change.
+   - DOMAIN_MULTIBIN (opt out: DOMAIN_MULTIBIN_OFF): the decomposition balances every active level up to its own, not one
+     composite cost.
+   - DOMAIN_FREQ_WEIGHT=9 (opt out: DOMAIN_FREQ_WEIGHT_OFF): particle work x min(2^(top bin - bin), 2^9).
+   - DOMAIN_FREQ_WEIGHT_SPLIT_ONLY (opt out: DOMAIN_FREQ_WEIGHT_SPLIT_ONLY_OFF): that weight enters the split and the
+     assignment only; the top tree is refined on the unweighted cost. Without it the weighted refinement doubles the top
+     tree on Bate-type runs (deep-bin disks around sinks) and regresses there (1.02-1.04x).
+   Measured wall vs all three off, same binary otherwise, pairs repeated with the order swapped: STARFORGE in the
+   STARFORGE_OPTIMIZATIONS comment above; pure hydro without gravity, 2.1e6-cell 3D Sedov / Noh, 16 ranks of one node:
+   MFM 0.61 / 0.64, MFV 0.69 / 0.64, the gain being the ranks' imbalance waits. Test metrics unchanged within the
+   scatter of a rank-count change. */
+#if !defined(DOMAIN_TIMEBINS)
 #if !defined(DOMAIN_MULTIBIN) && !defined(DOMAIN_MULTIBIN_OFF)
 #define DOMAIN_MULTIBIN
 #endif
@@ -553,13 +571,7 @@
 #if defined(DOMAIN_FREQ_WEIGHT) && !defined(DOMAIN_FREQ_WEIGHT_SPLIT_ONLY) && !defined(DOMAIN_FREQ_WEIGHT_SPLIT_ONLY_OFF)
 #define DOMAIN_FREQ_WEIGHT_SPLIT_ONLY
 #endif
-#if !defined(REARRANGE_INCREMENTAL_TIMEBINS) && !defined(REARRANGE_INCREMENTAL_TIMEBINS_OFF)
-#define REARRANGE_INCREMENTAL_TIMEBINS
-#endif
-#if defined(DOMAIN_KEEP_OWNERS) && !defined(DOMAIN_KEEP_BOUNDARIES) && !defined(DOMAIN_KEEP_BOUNDARIES_OFF) && !(defined(DOMAIN_TIMEBINS) && (DOMAIN_TIMEBINS == 1)) /* domain.cc drops KEEP_OWNERS there */
-#define DOMAIN_KEEP_BOUNDARIES 0.5
-#endif
-#endif // STARFORGE_OPTIMIZATIONS
+#endif // !DOMAIN_TIMEBINS
 
 /* RT_ISRF_BACKGROUND=0 (or any value <= 0) in Config.sh switches the interstellar background off, including where an
    umbrella above would turn it on (those only define it if it is not defined yet). Defined without a value it stays on.
