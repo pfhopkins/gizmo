@@ -2651,6 +2651,7 @@ void ml_whole_state_on_interior_pm_kick(double dt_gravkick)
     if((int)g_wss.y_res_host.size() != NumPart || (int)g_wss.promoted_mask.size() != NumPart) {return;}
     gizmo_gpu_sync_all();
     struct DriftKickTableView tables = drift_kick_table_view_host();
+    struct EosTableView eos_tables   = eos_tables_view();
     const integertime t_now = All.Ti_Current;
     const integertime t1_step = g_wss.macro_t1;
 #ifdef _OPENMP
@@ -2661,21 +2662,38 @@ void ml_whole_state_on_interior_pm_kick(double dt_gravkick)
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
         if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) {continue;}
 #endif
-        WsResidual &r = g_wss.y_res_host[(size_t)i];
-        const double dt_drift_rem = get_drift_factor_impl(t_now, t1_step, timestep_dilation_factor(i, P), &tables);
-        bool gas_static_pos = false;
-#if defined(HYDRO_REGULAR_GRID) || defined(HYDRO_PSEUDOSPECTRAL)
-        if(P[i].Type == 0) {gas_static_pos = true;}
+        const bool is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas);
+        const Vec3<double> dvel = P[i].GravPM * dt_gravkick;
+        /* Canonical SSOT difference via drift_particle_impl before vs after this PM kick:
+         * automatically obeys FREEZE_HYDRO, fixed vs moving MFV mesh (HYDRO_FIX_MESH_MOTION),
+         * STELLAR_DILATION_LOCAL_FRAME, static grids, GR, shearing box, and NUMDIMS. */
+        particle_data p_after  = P[i];
+        particle_data p_before = p_after;
+        gas_cell_data c_after{}, c_before{};
+        if(is_gas) {c_after = CellP[i]; c_before = c_after;}
+        p_before.Vel -= dvel;
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+        if(is_gas) {c_before.ParticleVel -= dvel;}
 #endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        if(P[i].Type == 4) {p_before.vel_of_nearest_special -= dvel;}
+#endif
+        p_before.Ti_current = t_now;
+        p_after.Ti_current  = t_now;
+        drift_particle_impl(0, t1_step, &p_before, is_gas ? &c_before : nullptr, &tables, &eos_tables, -1);
+        drift_particle_impl(0, t1_step, &p_after,  is_gas ? &c_after  : nullptr, &tables, &eos_tables, -1);
+        double dx0 = (double)p_after.Pos[0] - (double)p_before.Pos[0];
+        double dx1 = (double)p_after.Pos[1] - (double)p_before.Pos[1];
+        double dx2 = (double)p_after.Pos[2] - (double)p_before.Pos[2];
+        NEAREST_XYZ(dx0, dx1, dx2, -1);
+        const double dx_pm[3] = {dx0, dx1, dx2};
+        WsResidual &r = g_wss.y_res_host[(size_t)i];
         for(int d = 0; d < 3; ++d) {
-            const double dv_pm = (double)P[i].GravPM[d] * dt_gravkick;
+            const double dv_pm = (double)dvel[d];
             r.v_exp[d]    += dv_pm;
             r.v_pm_abs[d] += fabs(dv_pm);
-            if(!gas_static_pos) {
-                const double dx_pm = dv_pm * dt_drift_rem;
-                r.x_und[d] += dx_pm;
-                r.x_abs[d] += fabs(dx_pm);
-            }
+            r.x_und[d]    += dx_pm[d];
+            r.x_abs[d]    += fabs(dx_pm[d]);
         }
     }
 #else
