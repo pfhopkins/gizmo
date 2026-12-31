@@ -2060,6 +2060,8 @@ int gpu_domain_dest_flag_and_count_togo(const int *owners, int nleaves, int n, i
         exec.fence("gpu_domain_dest_flag_count_togo");
     } catch(...) {
         dd_recover();
+        gizmo_request_controlled_stop(90032009, "gpu_domain_dest_flag_and_count_togo failed after flagging exports",
+                                      __FILE__, __LINE__, __FUNCTION__);
         return 0;
     }
     if(gizmo_gpu_check_last_error("gpu_domain_dest_flag_count_togo", n) != 0) {return 0;}
@@ -2070,8 +2072,16 @@ int gpu_domain_dest_flag_and_count_togo(const int *owners, int nleaves, int n, i
     if(pin_copied) {
         h_cnt = reinterpret_cast<const int *>(pin_cnt);
     } else {
-        try {h_fallback.resize(2 * (size_t) ntask);} catch(const std::bad_alloc &) {return 0;}
-        if(!gizmo_gpu_copy_from_device_staged(h_fallback.data(), cnt, cnt_bytes)) {return 0;}
+        try {h_fallback.resize(2 * (size_t) ntask);} catch(const std::bad_alloc &) {
+            gizmo_request_controlled_stop(90032009, "gpu_domain_dest_flag_and_count_togo host fallback OOM after flagging exports",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return 0;
+        }
+        if(!gizmo_gpu_copy_from_device_staged(h_fallback.data(), cnt, cnt_bytes)) {
+            gizmo_request_controlled_stop(90032009, "gpu_domain_dest_flag_and_count_togo D2H failed after flagging exports",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return 0;
+        }
         h_cnt = h_fallback.data();
     }
     uint64_t total_p = 0, total_g = 0;
@@ -2093,7 +2103,11 @@ int gpu_domain_dest_flag_and_count_togo(const int *owners, int nleaves, int n, i
         if(grnr >= 0 && pp[k].GrNr != grnr) {return;}
 #endif
         if(pp[k].Type & 16) {pp[k].Type &= ~16;}
-    }, n)) {return 0;}
+    }, n)) {
+        gizmo_request_controlled_stop(90032009, "gpu_domain_dest_flag_and_count_togo clear bit16 failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    }
     for(int t = 0; t < ntask; t++) {togo[t] = 0; togo_gas[t] = 0;}
     return 2;
 }

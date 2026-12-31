@@ -15,7 +15,7 @@ int domain_initial_particle_capacity(void);
 int domain_compare_key(const void *a, const void *b);
 int domain_compare_key(const void *a, const void *b);
 int domain_compare_toplist(const void *a, const void *b);
-int domain_countToGo(size_t nlimit, bool precounted_togo = false, int *post_capacity_checked_out = nullptr);
+int domain_countToGo(size_t nlimit, size_t precounted_limit = 0, int *post_capacity_checked_out = nullptr);
 void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_mergesplit_key, int allow_peano_order_cadence,
                           bool prefer_host_rearrange = false, bool preserve_work_history = false);
 void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_key, bool preserve_work_history = false);
