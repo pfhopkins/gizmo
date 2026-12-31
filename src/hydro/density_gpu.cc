@@ -370,7 +370,7 @@ static size_t hydro_substep_dev_csr_pool_bytes(void)
     return b;
 }
 
-#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE) && defined(TSUB_CR_BIN_CACHED_GPU)
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE)
 struct TsubGradRowSplitCache {
     uint64_t epoch = 0;
     int num_local = -1;
@@ -410,7 +410,7 @@ struct TsubGradRowSplitCache {
 };
 static TsubGradRowSplitCache g_tsub_grad_row_split;
 
-static bool tsub_grad_row_split_prepare(const Kokkos::DefaultExecutionSpace &exec,
+[[maybe_unused]] static bool tsub_grad_row_split_prepare(const Kokkos::DefaultExecutionSpace &exec,
                                         int num_active, int n_full_avail,
                                         const int64_t *offsets, const int64_t *pair_starts,
                                         const int *neighbors, int64_t kgeom_pairs,
@@ -528,7 +528,7 @@ static bool tsub_grad_row_split_prepare(const Kokkos::DefaultExecutionSpace &exe
 
 void hydro_substep_dev_cache_clear_uploaded_csr(void)
 {
-#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE) && defined(TSUB_CR_BIN_CACHED_GPU)
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE)
     g_tsub_grad_row_split.invalidate();
 #endif
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
@@ -547,7 +547,7 @@ void hydro_substep_dev_cache_clear_uploaded_csr(void)
 
 static void hydro_substep_dev_csr_free_unfenced(void)
 {
-#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE) && defined(TSUB_CR_BIN_CACHED_GPU)
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE)
     g_tsub_grad_row_split.free_unfenced();
 #endif
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
@@ -2322,7 +2322,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
                           && native.d_active && native.offsets
                           && native.num_active == n_rows_all && native.total_pairs == n_pairs_all;
     g_substep_dev_pair_starts = nullptr;
-#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE) && defined(TSUB_CR_BIN_CACHED_GPU)
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE)
     g_tsub_grad_row_split.invalidate();
 #endif
     int csr_rows = n_rows_later;
