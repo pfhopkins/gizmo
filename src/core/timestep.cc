@@ -1680,8 +1680,8 @@ void gizmo_timestep_readonly_apply_global_clamps(const int *active_idx, int n_ac
         }
     }
 #else
-    for(int a = 0; a < n_active; ++a) {
-        const int p = indexed_mode ? active_idx[a] : a;
+    /* Match native find_timesteps() line 204 identically: scan ActiveParticleList (not all NumPart). */
+    for(int p : ActiveParticleList) {
         if(p < 0 || p >= NumPart) {continue;}
         const integertime ts = timestep_raw_step_readonly(
             p, dt_displacement, dt_turb_driving, P, CellP, All.MaxSizeTimestep, true, nullptr);

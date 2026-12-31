@@ -720,9 +720,10 @@ void run(void)
         int domain_cadence_reached = (GlobNumForceUpdate > All.DomainBuild_ActiveFraction * All.TotNumPart);
 #ifdef ML_NEURAL_POTENTIAL
         if(domain_cadence_reached && !DomainReconstructFlag &&
-           ml_whole_state_is_macro_active() && !ml_whole_state_is_macro_endpoint()) {
+           ((ml_whole_state_is_macro_active() && !ml_whole_state_is_macro_endpoint()) ||
+            (ml_whole_state_is_l1_active() && !ml_whole_state_is_l1_endpoint()))) {
             /* Defer optional cadence-only domain rebalance during interior sub-steps of an
-             * active certified-stratum macro window (mandatory DomainReconstructFlag still runs). */
+             * active L0 or standalone L1 window (mandatory DomainReconstructFlag still runs). */
             domain_cadence_reached = 0;
             TreeReconstructFlag = 1;
         }
