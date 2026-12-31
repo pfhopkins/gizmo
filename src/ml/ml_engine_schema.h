@@ -17,7 +17,7 @@ namespace ml_schema {
 using Count = std::uint64_t;
 template<class T> struct Span { T *data = nullptr; Count count = 0; };
 enum class Status { Ready, Invalid, Overflow, NeedsPreparation, Corrupt, Incompatible };
-enum class LayerKind : std::uint32_t { Dense, Residual, Fourier, Affine };
+enum class LayerKind : std::uint32_t { Dense, Residual, Fourier, Affine, AsinhRadial };
 enum class Activation : std::uint32_t { Linear, Tanh, Silu, GeluTanh };
 enum class Head : std::uint32_t { Vector, Potential, SymmetricTensor };
 struct LayerSpec {
@@ -367,13 +367,14 @@ GIZMO_ML_SCHEMA_INLINE Derivatives affine_d012(double x, double mean, double inv
 {return {(x-mean)*inverse_scale,inverse_scale,0.0};}
 GIZMO_ML_SCHEMA_INLINE Derivatives fourier_d012(double x, Count frequency, bool cosine)
 {
-    constexpr double pi=3.14159265358979323846;
-    // Beyond binary64's representable exponent the result is nonfinite, to be
-    // reported by the existing numerical validity stage, not a schema refusal.
-    const double omega=frequency>Count(INT_MAX) ? HUGE_VAL : ::ldexp(pi,int(frequency));
+    constexpr double half_pi=1.57079632679489661923;
+    // 1/omega-damped low-base harmonic features (0.5*pi * 2^f): O(1) first derivative
+    // across all octaves prevents high-frequency gradient explosion in Head::Potential.
+    const double omega=frequency>Count(INT_MAX) ? HUGE_VAL : ::ldexp(half_pi,int(frequency));
+    const double inv_w=(omega>0.0 && omega<HUGE_VAL) ? (1.0/omega) : 0.0;
     const double arg=omega*x;
     const double s=::sin(arg),c=::cos(arg);
-    return cosine ? Derivatives{c,-omega*s,-omega*omega*c} : Derivatives{s,omega*c,-omega*omega*s};
+    return cosine ? Derivatives{c*inv_w,-s,-omega*c} : Derivatives{s*inv_w,c,-omega*s};
 }
 struct FourierFeature { Count input = 0, frequency = 0; bool identity = false, cosine = false; };
 GIZMO_ML_SCHEMA_INLINE FourierFeature fourier_feature(Count output, Count input_count)
@@ -381,6 +382,33 @@ GIZMO_ML_SCHEMA_INLINE FourierFeature fourier_feature(Count output, Count input_
     if(output<input_count) {return {output,0,true,false};}
     const Count index=output-input_count;
     return {(index%(2*input_count))/2,index/(2*input_count),false,bool(index%2)};
+}
+// C-infinity isotropic multi-scale radial-log coordinate embedding (3 -> 4):
+//   q[0..2] = (asinh(u)/u) * x[0..2],  q[3] = 0.5 * log(1 + u^2),  u = |x|.
+// Exact curl-free chain rule J[o][j] = dq[o]/dx[j] is nonsingular at u == 0.
+GIZMO_ML_SCHEMA_INLINE void asinh_radial_3to4(const double x[3], double q[4], double J[4][3])
+{
+    const double u2 = x[0]*x[0] + x[1]*x[1] + x[2]*x[2];
+    double f = 1.0, g = -(1.0 / 3.0);
+    if(u2 < 1.0e-8) {
+        f = 1.0 - u2 * (1.0 / 6.0) + u2 * u2 * (3.0 / 40.0);
+        g = -(1.0 / 3.0) + u2 * (3.0 / 10.0) - u2 * u2 * (15.0 / 56.0);
+    } else {
+        const double u = ::sqrt(u2);
+        f = ::asinh(u) / u;
+        g = (1.0 / ::sqrt(1.0 + u2) - f) / u2;
+    }
+    const double inv1pu2 = 1.0 / (1.0 + u2);
+    q[0] = f * x[0];
+    q[1] = f * x[1];
+    q[2] = f * x[2];
+    q[3] = 0.5 * ::log1p(u2);
+    for(int k = 0; k < 3; ++k) {
+        for(int j = 0; j < 3; ++j) {
+            J[k][j] = ((k == j) ? f : 0.0) + g * x[k] * x[j];
+        }
+        J[3][k] = x[k] * inv1pu2;
+    }
 }
 GIZMO_ML_SCHEMA_INLINE void unary_direction_tile(Derivatives a, const double *input_derivatives,
     double *output_derivatives, Tile derivatives)

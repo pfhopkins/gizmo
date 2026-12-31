@@ -685,18 +685,21 @@ static bool build_shape_at_level(const SchemaOpSpec &spec, ShapeLadderLevel lvl,
         /* Pass 1: clamp hidden Dense/Residual output widths while preserving fixed Affine/Fourier widths */
         for(size_t i = 0; i + 1 < layers.size(); i++) {
             if(layers[i].kind == ml_schema::LayerKind::Affine ||
-               layers[i].kind == ml_schema::LayerKind::Fourier) {
+               layers[i].kind == ml_schema::LayerKind::Fourier ||
+               layers[i].kind == ml_schema::LayerKind::AsinhRadial) {
                 continue;
             }
             if(layers[i + 1].kind == ml_schema::LayerKind::Affine ||
-               layers[i + 1].kind == ml_schema::LayerKind::Fourier) {
+               layers[i + 1].kind == ml_schema::LayerKind::Fourier ||
+               layers[i + 1].kind == ml_schema::LayerKind::AsinhRadial) {
                 continue;
             }
             if(layers[i].output > min_h) {layers[i].output = min_h;}
         }
         /* Pass 2: propagate adjacent layer input widths cleanly */
         for(size_t i = 0; i + 1 < layers.size(); i++) {
-            if(layers[i + 1].kind == ml_schema::LayerKind::Fourier) {
+            if(layers[i + 1].kind == ml_schema::LayerKind::Fourier ||
+               layers[i + 1].kind == ml_schema::LayerKind::AsinhRadial) {
                 continue;
             }
             layers[i + 1].input = layers[i].output;
@@ -2277,6 +2280,15 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                         tape_b[bi][off_out + i] = ml_schema::math::affine_d012(tape_b[bi][off_in + i], mu, iv).value;
                                     }
                                 });
+                        } else if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
+                            Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                                for(uint64_t bi = 0; bi < nb; bi++) {
+                                    const double xv[3] = {tape_b[bi][off_in + 0], tape_b[bi][off_in + 1], tape_b[bi][off_in + 2]};
+                                    double q[4], J[4][3];
+                                    ml_schema::math::asinh_radial_3to4(xv, q, J);
+                                    for(int o = 0; o < 4; o++) {tape_b[bi][off_out + (uint64_t)o] = q[o];}
+                                }
+                            });
                         } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
                             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                                 [&](const uint64_t o) {
@@ -2361,6 +2373,9 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                 team.team_barrier();
                                 double **tmp = adj_cur; adj_cur = adj_nxt; adj_nxt = tmp;
                             }
+                            continue;
+                        }
+                        if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
                             continue;
                         }
                         if(L.spec.kind == ml_schema::LayerKind::Fourier) {
@@ -2540,6 +2555,21 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                         tape[c_off + off_out + i] = iv * tape[c_off + off_in + i];
                                     }
                                 });
+                        } else if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
+                            Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                                const double xv[3] = {tape[off_in + 0], tape[off_in + 1], tape[off_in + 2]};
+                                double q[4], J[4][3];
+                                ml_schema::math::asinh_radial_3to4(xv, q, J);
+                                for(int o = 0; o < 4; o++) {
+                                    tape[off_out + (uint64_t)o] = q[o];
+                                    for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                        const uint64_t c_off = (1ULL + dr) * tape_scalar_el;
+                                        double dq = 0.0;
+                                        for(int j = 0; j < 3; j++) {dq += J[o][j] * tape[c_off + off_in + (uint64_t)j];}
+                                        tape[c_off + off_out + (uint64_t)o] = dq;
+                                    }
+                                }
+                            });
                         } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
                             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                                 [&](const uint64_t o) {
@@ -2643,6 +2673,9 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                 team.team_barrier();
                                 double *tmp = adj_cur; adj_cur = adj_nxt; adj_nxt = tmp;
                             }
+                            continue;
+                        }
+                        if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
                             continue;
                         }
                         if(L.spec.kind == ml_schema::LayerKind::Fourier) {
@@ -2995,6 +3028,22 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                                     }
                                 }
                             });
+                    } else if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
+                        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                            const double xv[3] = {cur[0], cur[1], cur[2]};
+                            double q[4], J[4][3];
+                            ml_schema::math::asinh_radial_3to4(xv, q, J);
+                            for(int o = 0; o < 4; o++) {
+                                nxt[o] = q[o];
+                                if(is_potential) {
+                                    for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                        double dq = 0.0;
+                                        for(int j = 0; j < 3; j++) {dq += J[o][j] * cur[(1ULL + dr) * mw + (uint64_t)j];}
+                                        nxt[(1ULL + dr) * mw + (uint64_t)o] = dq;
+                                    }
+                                }
+                            }
+                        });
                     } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                             [&](const uint64_t o) {
@@ -4209,9 +4258,10 @@ bool init_runtime_collective(MPI_Comm world_comm, int legacy_n_ops,
             char lstr[32]{};
             for(uint64_t l = 0; l < sv.layers.count && l + 1 < sizeof(lstr); l++) {
                 const auto lk = sv.layers.data[l].spec.kind;
-                lstr[l] = (lk == ml_schema::LayerKind::Affine)   ? 'A' :
-                          (lk == ml_schema::LayerKind::Fourier)  ? 'F' :
-                          (lk == ml_schema::LayerKind::Residual) ? 'R' : 'D';
+                lstr[l] = (lk == ml_schema::LayerKind::Affine)      ? 'A' :
+                          (lk == ml_schema::LayerKind::AsinhRadial) ? 'S' :
+                          (lk == ml_schema::LayerKind::Fourier)     ? 'F' :
+                          (lk == ml_schema::LayerKind::Residual)    ? 'R' : 'D';
             }
             const auto m_dev = compute_slot_peak_memory(sv, op.spec, op.agreed_n_global_target, true, false);
             printf("ML_ENGINE_SCHEMA op_init: op=%zu name=%s ladder=%d deferred=%d n_target=%llu "
@@ -6384,6 +6434,15 @@ bool eval_batch_device(const SchemaModelLease &lease,
                                     nxt[bi][i] = ml_schema::math::affine_d012(cur[bi][i], mu, iv).value;
                                 }
                             });
+                    } else if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
+                        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                            for(uint64_t bi = 0; bi < nb; bi++) {
+                                const double xv[3] = {cur[bi][0], cur[bi][1], cur[bi][2]};
+                                double q[4], J[4][3];
+                                ml_schema::math::asinh_radial_3to4(xv, q, J);
+                                for(int o = 0; o < 4; o++) {nxt[bi][o] = q[o];}
+                            }
+                        });
                     } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                             [&](const uint64_t o) {
@@ -6527,6 +6586,9 @@ static bool try_eval_potential_fast_reverse_device(
             meta.L[l].kind = 2;
         } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
             meta.L[l].kind = 3;
+        } else if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
+            if(l != 0 || L.spec.input != 3ULL || L.spec.output != 4ULL) {return false;}
+            meta.L[l].kind = 4;
         } else {
             return false;
         }
@@ -6642,6 +6704,11 @@ static bool try_eval_potential_fast_reverse_device(
                         act_val[l + 1][i] = ml_schema::math::affine_d012(act_val[l][i], mu[i], inv[i]).value;
                         act_d1[l][i]      = inv[i];
                     }
+                } else if(L.kind == 4) {
+                    const double xv[3] = {act_val[l][0], act_val[l][1], act_val[l][2]};
+                    double q[4], J[4][3];
+                    ml_schema::math::asinh_radial_3to4(xv, q, J);
+                    for(int o = 0; o < 4; o++) {act_val[l + 1][o] = q[o];}
                 } else if(L.kind == 3) {
                     for(int o = 0; o < L.out_dim; o++) {
                         const auto ff = ml_schema::math::fourier_feature(
@@ -6680,6 +6747,15 @@ static bool try_eval_potential_fast_reverse_device(
                 const FastPotLayerDesc &L = meta.L[l];
                 if(L.kind == 0) {
                     for(int i = 0; i < L.in_dim; i++) {g_nxt[i] = g_cur[i] * act_d1[l][i];}
+                } else if(L.kind == 4) {
+                    const double xv[3] = {act_val[l][0], act_val[l][1], act_val[l][2]};
+                    double q[4], J[4][3];
+                    ml_schema::math::asinh_radial_3to4(xv, q, J);
+                    for(int j = 0; j < 3; j++) {
+                        double s = 0.0;
+                        for(int o = 0; o < 4; o++) {s += g_cur[o] * J[o][j];}
+                        g_nxt[j] = s;
+                    }
                 } else if(L.kind == 3) {
                     for(int k = 0; k < L.in_dim; k++) {g_nxt[k] = 0.0;}
                     for(int o = 0; o < L.out_dim; o++) {
@@ -6863,6 +6939,20 @@ bool eval_potential_batch_device(const SchemaModelLease &lease,
                                     nxt[(1ULL + dr) * mw + i] = iv * cur[(1ULL + dr) * mw + i];
                                 }
                             });
+                    } else if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
+                        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                            const double xv[3] = {cur[0], cur[1], cur[2]};
+                            double q[4], J[4][3];
+                            ml_schema::math::asinh_radial_3to4(xv, q, J);
+                            for(int o = 0; o < 4; o++) {
+                                nxt[o] = q[o];
+                                for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                    double dq = 0.0;
+                                    for(int j = 0; j < 3; j++) {dq += J[o][j] * cur[(1ULL + dr) * mw + (uint64_t)j];}
+                                    nxt[(1ULL + dr) * mw + (uint64_t)o] = dq;
+                                }
+                            }
+                        });
                     } else if(L.spec.kind == ml_schema::LayerKind::Fourier) {
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                             [&](const uint64_t o) {

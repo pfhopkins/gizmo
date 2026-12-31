@@ -17,12 +17,9 @@ namespace ml_neural_pot {
 struct NeuralPotFrame {
     uint64_t generation = 0ULL;
     double   x0[3]      = {0.0, 0.0, 0.0}; /* cohort empirical origin */
-    double   r0         = 1.0;             /* non-aliasing spatial scale (max_r / 2.5) */
+    double   r0         = 1.0;             /* empirical spatial scale (e.g. r_25 quantile) */
     double   a0         = 1.0;             /* cohort empirical RMS acceleration scale */
-    double   v_com[3]   = {0.0, 0.0, 0.0}; /* optional Galilean drift velocity (0 when static frame) */
-    double   a_com[3]   = {0.0, 0.0, 0.0}; /* optional Galilean bulk acceleration (0 when static frame) */
-    bool     comoving_frame = false;       /* true only when cohort self-dominates and tracks COM */
-    bool     valid          = false;
+    bool     valid      = false;
 };
 
 struct RolloutHooks {
@@ -49,10 +46,11 @@ struct RolloutConfig {
     int64_t  ti_start   = 0;
     int64_t  ti_end     = 0;
     int64_t  dti_l1     = 0;
-    int      l1_bin     = 0;
     int      n_substeps = 1;
     double   BoxSize    = 0.0;
     bool     periodic   = false;
+    bool     pm_synced_at_t0    = false;
+    double   dtk_pm_open        = 0.0;
     bool     box_shearing       = false;
     int      shearing_phi_coord = 1;
     double   shearing_omega     = 0.0;
@@ -60,6 +58,7 @@ struct RolloutConfig {
     int      hermite_type_mask  = 0;
     bool     single_star_binary = false;
     double   ood_pad_frac       = 0.05;
+    double   max_da_t0_rms      = 0.08;
     NeuralPotFrame frame{};
     const ml_schema_dag::SchemaModelLease *pot_lease = nullptr;
     RolloutHooks hooks{};
@@ -69,10 +68,9 @@ struct RolloutInput {
     int n_loc = 0;
     const double *x0 = nullptr, *y0 = nullptr, *z0 = nullptr;
     const double *vx0 = nullptr, *vy0 = nullptr, *vz0 = nullptr;
-    const double *ax0 = nullptr, *ay0 = nullptr, *az0 = nullptr; /* short-range GravAccel at t0 */
+    const double *ax0 = nullptr, *ay0 = nullptr, *az0 = nullptr; /* pure short-range GravAccel at t0 */
     const double *ax_pm0 = nullptr, *ay_pm0 = nullptr, *az_pm0 = nullptr;
     const int    *ptype = nullptr;
-    const int    *timebin = nullptr;
     const uint8_t *has_gas = nullptr;
     const uint8_t *super_timestep_flag = nullptr;
     const double *comp_dx0 = nullptr, *comp_dy0 = nullptr, *comp_dz0 = nullptr;
@@ -94,11 +92,13 @@ struct RolloutDiag {
     uint64_t ood_rejects       = 0ULL;
     uint64_t nonfinite_rejects = 0ULL;
     uint64_t boris_det_rejects = 0ULL;
+    bool     da_t0_rejected    = false;
     double   da_t0_rms         = 0.0; /* RMS |a_theta(x0) - a_nat(x0)| / |a_nat(x0)| */
 };
 
-/* Pure on-the-fly ML symplectic KDK rollout calling ONLY Head::Potential (eval_potential_batch_device).
- * Returns true on globally valid rollout (0 OOD / 0 non-finite across all ranks), false to decline cleanly. */
+/* Pure on-the-fly ML symplectic KDK / Hermite rollout calling ONLY Head::Potential
+ * (eval_potential_batch_device). Returns true on globally valid rollout with 0 OOD,
+ * 0 non-finite, and live t0 force agreement within cfg.max_da_t0_rms; leaves out untouched on false. */
 bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                                            const RolloutInput &in,
                                            RolloutOutput &out,
