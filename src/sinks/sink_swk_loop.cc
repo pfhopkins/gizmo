@@ -476,6 +476,9 @@ static void apply_fn(void *vctx, const void *in_delta)
         P[idx].Vel[k] += d->dVel[k];
         P[idx].dp[k]  += d->ddp[k];
     }
+    if(P[idx].Type == 0 && (d->dVel[0] != 0 || d->dVel[1] != 0 || d->dVel[2] != 0)) {
+        ghost_s2_note_gas_vel_mutated_host(&idx, 1);
+    }
     host_walk_shadow_update_particle(idx);
     P[idx].Sink_Mass += d->dSink_Mass;
     if(P[idx].Sink_Mass < 0 || P[idx].Sink_Mass != P[idx].Sink_Mass) P[idx].Sink_Mass = 0;

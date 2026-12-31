@@ -5296,3 +5296,752 @@ int gpu_sink_check_mech_sne_spawn_ready(double cell_mass, double sn_cc_max_age_g
 #endif
 }
 #endif
+
+/* ============================================================================
+ * OTH-06 S2 Cross-Step Persistent Boundary Halo Device Certificate Engine
+ * ============================================================================ */
+#if GIZMO_S2_HALO_ELIGIBLE
+namespace {
+
+static_assert(TIMEBINS <= 64, "OTH-06 S2 halo certificate assumes TIMEBINS <= 64");
+
+struct GhostS2DeviceCert {
+    bool active = false;
+    integertime t_cert = -1;
+    int n_gas_snap = 0;
+    uint32_t halo_gen = 0;
+    double safety_base = 1.0;
+    double alpha = 0.0;
+    double skin_limit = 0.0;
+
+    /* Device-resident reference geometry at halo build T0 (O(N_gas) allocated once). */
+    double   *d_pos0 = nullptr;       /* [3 * cap_gas] */
+    double   *d_h0 = nullptr;         /* [cap_gas] */
+    uint32_t *d_halo_q_gen = nullptr; /* [cap_gas] */
+    int       cap_gas = 0;
+
+    /* Reusable device build query buffer (O(N_queries_halo)). */
+    gx_query_t *d_build_queries = nullptr;
+    int         cap_queries = 0;
+
+    /* Device-resident per-bin monotone bounds:
+     *   [0..63]   = D_b (max normalized displacement delta)
+     *   [64..127] = U_b (max normalized drift speed |v|/(safety_base * h0))
+     *   [128..191]= R_b (max radius ratio h/h0)
+     *   [192..255]= G_b (max positive Particle_DivVel) */
+    double *d_bins = nullptr;
+    /* [0]=violated, [1]=all_contained, [2]=outside_extent, [3]=build_q_count */
+    int    *d_flags = nullptr;
+
+    /* Deduplicated unique send-slot indices for zero-dedup canonical drift on S2 hits. */
+    int      *d_unique_send = nullptr;
+    int       cap_unique_send = 0;
+    int       n_unique_send = 0;
+    uint32_t *d_seen_gen = nullptr;
+    int       cap_seen_gen = 0;
+    uint32_t  seen_gen = 0;
+
+    /* Host-side U_b bump accumulator for rare host-only j-side kicks (merged on next advance/check). */
+    double h_U_bump[64] = {};
+    bool   has_U_bump = false;
+
+    void clear_host_bumps() {
+        for(int b = 0; b < 64; ++b) {h_U_bump[b] = 0.0;}
+        has_U_bump = false;
+    }
+
+    void free_all_device() {
+        if(d_pos0 || d_h0 || d_halo_q_gen || d_build_queries || d_bins || d_flags || d_unique_send || d_seen_gen) {
+            try { Kokkos::fence("s2_cert_release_all"); } catch(...) {}
+        }
+        if(d_pos0)          {gizmo_gpu_free_device_unfenced(d_pos0);          d_pos0 = nullptr;}
+        if(d_h0)            {gizmo_gpu_free_device_unfenced(d_h0);            d_h0 = nullptr;}
+        if(d_halo_q_gen)    {gizmo_gpu_free_device_unfenced(d_halo_q_gen);    d_halo_q_gen = nullptr;}
+        if(d_build_queries) {gizmo_gpu_free_device_unfenced(d_build_queries); d_build_queries = nullptr;}
+        if(d_bins)          {gizmo_gpu_free_device_unfenced(d_bins);          d_bins = nullptr;}
+        if(d_flags)         {gizmo_gpu_free_device_unfenced(d_flags);         d_flags = nullptr;}
+        if(d_unique_send)   {gizmo_gpu_free_device_unfenced(d_unique_send);   d_unique_send = nullptr;}
+        if(d_seen_gen)      {gizmo_gpu_free_device_unfenced(d_seen_gen);      d_seen_gen = nullptr;}
+        cap_gas = cap_queries = cap_unique_send = n_unique_send = cap_seen_gen = 0;
+        seen_gen = 0;
+        active = false;
+        t_cert = -1;
+        n_gas_snap = 0;
+        clear_host_bumps();
+    }
+};
+
+static GhostS2DeviceCert g_s2_cert;
+
+KOKKOS_INLINE_FUNCTION void s2_atomic_max_double(double *addr, double val)
+{
+    if(!(val == val)) {return;}
+    auto *uaddr = reinterpret_cast<unsigned long long *>(addr);
+    unsigned long long old_u = Kokkos::atomic_load(uaddr);
+    while(true) {
+        double old_d = 0.0;
+        memcpy(&old_d, &old_u, sizeof(double));
+        if(old_d >= val) {return;}
+        unsigned long long new_u = 0;
+        memcpy(&new_u, &val, sizeof(double));
+        const unsigned long long prev = Kokkos::atomic_compare_exchange(uaddr, old_u, new_u);
+        if(prev == old_u) {return;}
+        old_u = prev;
+    }
+}
+
+KOKKOS_INLINE_FUNCTION double s2_min_image_dist(double x, double y, double z,
+                                                double x0, double y0, double z0,
+                                                double bx, double by, double bz,
+                                                double hx, double hy, double hz)
+{
+    double dx = x - x0, dy = y - y0, dz = z - z0;
+#ifdef BOX_PERIODIC
+    if(bx > 0.0) { if(dx > hx) dx -= bx; else if(dx < -hx) dx += bx; }
+    if(by > 0.0) { if(dy > hy) dy -= by; else if(dy < -hy) dy += by; }
+    if(bz > 0.0) { if(dz > hz) dz -= bz; else if(dz < -hz) dz += bz; }
+#else
+    (void)bx; (void)by; (void)bz; (void)hx; (void)hy; (void)hz;
+#endif
+    return sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+static void s2_flush_host_u_bumps_and_advance(const Kokkos::DefaultExecutionSpace &exec, integertime ti_now)
+{
+    auto &c = g_s2_cert;
+    if(!c.active || !c.d_bins || !c.d_flags) {return;}
+    const bool need_adv = (ti_now > c.t_cert);
+    if(!need_adv && !c.has_U_bump) {return;}
+
+    double dt = 0.0;
+    if(need_adv) {
+        dt = get_drift_factor(c.t_cert, ti_now, -1, 0);
+        if(!isfinite(dt) || dt < 0.0) {
+            c.active = false;
+            return;
+        }
+    }
+    struct UBumpArg { double u[64]; };
+    UBumpArg bump{};
+    const bool apply_bump = c.has_U_bump;
+    if(apply_bump) {
+        for(int b = 0; b < 64; ++b) {bump.u[b] = c.h_U_bump[b];}
+        c.clear_host_bumps();
+    }
+    double *d_bins = c.d_bins;
+    int *d_flags = c.d_flags;
+    const double max_r_ceil = 1.0e30;
+    try {
+        Kokkos::parallel_for("s2_advance_bins",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, TIMEBINS),
+            KOKKOS_LAMBDA(const int b) {
+                if(apply_bump && bump.u[b] > d_bins[64 + b]) {d_bins[64 + b] = bump.u[b];}
+                if(need_adv && dt > 0.0) {
+                    const double d_new = d_bins[b] + d_bins[64 + b] * dt;
+                    if(!isfinite(d_new)) {Kokkos::atomic_store(&d_flags[0], 1);}
+                    else {d_bins[b] = d_new;}
+#if (HYDRO_FIX_MESH_MOTION > 0)
+                    int inv = 0;
+                    const double r_new = aggregate_radius_bound(d_bins[128 + b], d_bins[192 + b], dt, max_r_ceil, &inv);
+                    if(inv || !isfinite(r_new)) {Kokkos::atomic_store(&d_flags[0], 1);}
+                    else {d_bins[128 + b] = r_new;}
+#else
+                    (void)max_r_ceil;
+#endif
+                }
+            });
+        if(need_adv) {c.t_cert = ti_now;}
+    } catch(...) {
+        c.active = false;
+    }
+}
+
+} // namespace
+
+int gpu_s2_snapshot_and_build_queries(int n_gas, integertime t0, int b_halo, uint32_t halo_gen,
+                                      double safety_base, double safety_inflated, double alpha,
+                                      int max_q_cap, const struct gx_query_t **d_queries_out,
+                                      int *n_queries_out)
+{
+    if(d_queries_out) {*d_queries_out = nullptr;}
+    if(n_queries_out) {*n_queries_out = 0;}
+    auto &c = g_s2_cert;
+    c.active = false;
+    c.clear_host_bumps();
+
+    constexpr bool shared_accessible =
+        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible;
+    if(!shared_accessible || !gizmo_particle_storage_device_reads_in_place()
+       || gizmo_gpu_default_space_is_host() || n_gas < 0 || max_q_cap <= 0
+       || safety_base <= 0.0 || safety_inflated < safety_base || alpha <= 0.0) {
+        return 0;
+    }
+
+    struct DriftKickTableView tables;
+    if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables, /*stop_on_oom=*/false) != 0) {
+        return 0;
+    }
+
+    const Kokkos::DefaultExecutionSpace exec;
+    const int need_gas = (n_gas > 0) ? n_gas : 1;
+    if(c.cap_gas < need_gas) {
+        const int new_cap = need_gas + need_gas / 8 + 256;
+        const size_t bytes = (size_t)new_cap * (3u * sizeof(double) + sizeof(double) + sizeof(uint32_t));
+        if(!gizmo_device_has_room(bytes + (64ULL << 20), 0.1)) {return 0;}
+        if(c.cap_gas > 0) {
+            try { exec.fence("s2_cert_grow_gas"); } catch(...) { return 0; }
+            if(c.d_pos0)       {gizmo_gpu_free_device_unfenced(c.d_pos0);       c.d_pos0 = nullptr;}
+            if(c.d_h0)         {gizmo_gpu_free_device_unfenced(c.d_h0);         c.d_h0 = nullptr;}
+            if(c.d_halo_q_gen) {gizmo_gpu_free_device_unfenced(c.d_halo_q_gen); c.d_halo_q_gen = nullptr;}
+            c.cap_gas = 0;
+        }
+        c.d_pos0       = (double *)gizmo_gpu_alloc_device((size_t)new_cap * 3u * sizeof(double), "s2_pos0");
+        c.d_h0         = (double *)gizmo_gpu_alloc_device((size_t)new_cap * sizeof(double), "s2_h0");
+        c.d_halo_q_gen = (uint32_t *)gizmo_gpu_alloc_device((size_t)new_cap * sizeof(uint32_t), "s2_qgen");
+        if(!c.d_pos0 || !c.d_h0 || !c.d_halo_q_gen) {
+            if(c.d_pos0)       {gizmo_gpu_free_device_unfenced(c.d_pos0);       c.d_pos0 = nullptr;}
+            if(c.d_h0)         {gizmo_gpu_free_device_unfenced(c.d_h0);         c.d_h0 = nullptr;}
+            if(c.d_halo_q_gen) {gizmo_gpu_free_device_unfenced(c.d_halo_q_gen); c.d_halo_q_gen = nullptr;}
+            return 0;
+        }
+        c.cap_gas = new_cap;
+    }
+    if(c.cap_queries < max_q_cap) {
+        const int new_cap = max_q_cap;
+        const size_t bytes = (size_t)new_cap * sizeof(gx_query_t);
+        if(!gizmo_device_has_room(bytes + (32ULL << 20), 0.1)) {return 0;}
+        if(c.d_build_queries) {
+            try { exec.fence("s2_cert_grow_q"); } catch(...) { return 0; }
+            gizmo_gpu_free_device_unfenced(c.d_build_queries);
+            c.d_build_queries = nullptr;
+            c.cap_queries = 0;
+        }
+        c.d_build_queries = (gx_query_t *)gizmo_gpu_alloc_device(bytes, "s2_build_q");
+        if(!c.d_build_queries) {return 0;}
+        c.cap_queries = new_cap;
+    }
+    if(!c.d_bins) {
+        c.d_bins = (double *)gizmo_gpu_alloc_device(256u * sizeof(double), "s2_bins");
+        if(!c.d_bins) {return 0;}
+    }
+    if(!c.d_flags) {
+        c.d_flags = (int *)gizmo_gpu_alloc_device(4u * sizeof(int), "s2_flags");
+        if(!c.d_flags) {return 0;}
+    }
+
+    using namespace particle_arena;
+    DevicePhase phase{};
+    bool phase_open = false;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN) | fields(FG_HYDRO_PRIM), 0, "s2_snapshot");
+        phase_open = true;
+        const auto *kp = phase.p;
+        const auto *kc = phase.cell;
+        double *d_pos0 = c.d_pos0;
+        double *d_h0 = c.d_h0;
+        uint32_t *d_qgen = c.d_halo_q_gen;
+        gx_query_t *d_qout = c.d_build_queries;
+        double *d_bins = c.d_bins;
+        int *d_flags = c.d_flags;
+
+        Kokkos::parallel_for("s2_init_bins",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, 64),
+            KOKKOS_LAMBDA(const int b) {
+                d_bins[b] = 0.0;
+                d_bins[64 + b] = 0.0;
+                d_bins[128 + b] = 1.0;
+                d_bins[192 + b] = 0.0;
+                if(b < 4) {d_flags[b] = 0;}
+            });
+
+#ifdef BOX_PERIODIC
+        double min_box = boxSize_X;
+        if(boxSize_Y > 0.0 && (min_box <= 0.0 || boxSize_Y < min_box)) {min_box = boxSize_Y;}
+        if(boxSize_Z > 0.0 && (min_box <= 0.0 || boxSize_Z < min_box)) {min_box = boxSize_Z;}
+        const double half_box_lim = 0.5 * min_box;
+#else
+        const double half_box_lim = 0.0;
+#endif
+        const double h_min_lim = All.MinKernelRadius;
+        const double h_max_lim = All.MaxKernelRadius;
+
+        if(n_gas > 0) {
+            Kokkos::parallel_for("s2_snapshot_gas",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_gas),
+                KOKKOS_LAMBDA(const int k) {
+                    d_qgen[k] = 0u;
+                    if(kp[k].Type != 0 || kp[k].Mass <= 0.0) {return;}
+                    const double dt0 = (kp[k].Ti_current == t0)
+                        ? 0.0 : get_drift_factor_impl(kp[k].Ti_current, t0, 1.0, &tables);
+                    Vec3<double> pos0 = kp[k].Pos + drift_straight_displacement(k, kp, kc, dt0);
+                    drift_position_finish(k, kp, dt0, pos0);
+                    double h0 = (double)kp[k].KernelRadius;
+#if (HYDRO_FIX_MESH_MOTION > 0)
+                    if(dt0 != 0.0) {
+                        h0 *= kernel_radius_drift_factor(kp[k].Particle_DivVel * dt0);
+                        if(h0 < h_min_lim) {h0 = h_min_lim;}
+                        if(h0 > h_max_lim) {h0 = h_max_lim;}
+                    }
+#else
+                    (void)h_min_lim; (void)h_max_lim;
+#endif
+                    const Vec3<double> vd = particle_drift_velocity(k, kp, kc);
+                    const double vmag = sqrt(vd[0]*vd[0] + vd[1]*vd[1] + vd[2]*vd[2]);
+                    const double divv = (double)kp[k].Particle_DivVel;
+                    const int b = kp[k].TimeBin;
+                    if(!isfinite(pos0[0]) || !isfinite(pos0[1]) || !isfinite(pos0[2])
+                       || !isfinite(h0) || !(h0 > 0.0) || !isfinite(vmag) || !isfinite(divv)
+                       || b < 0 || b >= TIMEBINS) {
+                        Kokkos::atomic_store(&d_flags[0], 1);
+                        return;
+                    }
+#ifdef BOX_PERIODIC
+                    if(half_box_lim > 0.0 && h0 * safety_inflated >= half_box_lim) {
+                        Kokkos::atomic_store(&d_flags[0], 1);
+                        return;
+                    }
+#else
+                    (void)half_box_lim;
+#endif
+                    d_pos0[3 * k + 0] = pos0[0];
+                    d_pos0[3 * k + 1] = pos0[1];
+                    d_pos0[3 * k + 2] = pos0[2];
+                    d_h0[k] = h0;
+
+                    const double u_k = vmag / (safety_base * h0);
+                    s2_atomic_max_double(&d_bins[64 + b], u_k);
+#if (HYDRO_FIX_MESH_MOTION > 0)
+                    if(divv > 0.0) {s2_atomic_max_double(&d_bins[192 + b], divv);}
+#endif
+                    if(b <= b_halo) {
+                        d_qgen[k] = halo_gen;
+                        const int slot = Kokkos::atomic_fetch_add(&d_flags[3], 1);
+                        if(slot < max_q_cap) {
+                            gx_query_t q{};
+                            q.pos[0] = pos0[0]; q.pos[1] = pos0[1]; q.pos[2] = pos0[2];
+                            q.h = h0 * safety_inflated;
+                            q.type = 0;
+                            q._pad = 0;
+                            d_qout[slot] = q;
+                        } else {
+                            Kokkos::atomic_store(&d_flags[0], 1);
+                        }
+                    }
+                });
+        }
+
+        int h_flags[4] = {0, 0, 0, 0};
+        Kokkos::deep_copy(exec,
+            Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_flags, 4),
+            Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_flags, 4));
+        exec.fence("s2_snapshot_readback");
+        device_end(phase);
+        phase_open = false;
+
+        if(gizmo_gpu_check_last_error("s2_snapshot_gas", n_gas, 0) != 0 || h_flags[0] != 0 || h_flags[3] > max_q_cap) {
+            return 0;
+        }
+        c.active = true;
+        c.t_cert = t0;
+        c.n_gas_snap = n_gas;
+        c.halo_gen = halo_gen;
+        c.safety_base = safety_base;
+        c.alpha = alpha;
+        c.skin_limit = 0.5 * alpha - 1.0e-5;
+        if(d_queries_out) {*d_queries_out = c.d_build_queries;}
+        if(n_queries_out) {*n_queries_out = h_flags[3];}
+        return 1;
+    } catch(...) {
+        try { exec.fence("s2_snapshot_err"); } catch(...) {}
+        if(phase_open) {device_end(phase);}
+        return 0;
+    }
+}
+
+int gpu_s2_set_unique_send_slots(const int *d_send_home, int n_send, int n_local)
+{
+    auto &c = g_s2_cert;
+    c.n_unique_send = 0;
+    if(n_send <= 0) {return 1;}
+    if(!d_send_home || n_local <= 0 || !c.d_flags) {return 0;}
+    const Kokkos::DefaultExecutionSpace exec;
+
+    if(c.cap_unique_send < n_send) {
+        const int new_cap = n_send + 256;
+        if(!gizmo_device_has_room((size_t)new_cap * sizeof(int) + (16ULL << 20), 0.1)) {return 0;}
+        if(c.d_unique_send) {
+            try { exec.fence("s2_grow_usend"); } catch(...) { return 0; }
+            gizmo_gpu_free_device_unfenced(c.d_unique_send);
+            c.d_unique_send = nullptr;
+            c.cap_unique_send = 0;
+        }
+        c.d_unique_send = (int *)gizmo_gpu_alloc_device((size_t)new_cap * sizeof(int), "s2_usend");
+        if(!c.d_unique_send) {return 0;}
+        c.cap_unique_send = new_cap;
+    }
+    if(c.cap_seen_gen < n_local) {
+        const int new_cap = n_local + n_local / 8 + 256;
+        if(!gizmo_device_has_room((size_t)new_cap * sizeof(uint32_t) + (16ULL << 20), 0.1)) {return 0;}
+        if(c.d_seen_gen) {
+            try { exec.fence("s2_grow_seen"); } catch(...) { return 0; }
+            gizmo_gpu_free_device_unfenced(c.d_seen_gen);
+            c.d_seen_gen = nullptr;
+            c.cap_seen_gen = 0;
+        }
+        c.d_seen_gen = (uint32_t *)gizmo_gpu_alloc_device((size_t)new_cap * sizeof(uint32_t), "s2_seen_gen");
+        if(!c.d_seen_gen) {return 0;}
+        c.cap_seen_gen = new_cap;
+        c.seen_gen = 0;
+        try {
+            uint32_t *ds = c.d_seen_gen;
+            Kokkos::parallel_for("s2_zero_seen",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, new_cap),
+                KOKKOS_LAMBDA(const int i) { ds[i] = 0u; });
+        } catch(...) { return 0; }
+    }
+    if(++c.seen_gen == 0u) {
+        c.seen_gen = 1u;
+        try {
+            uint32_t *ds = c.d_seen_gen;
+            const int cap = c.cap_seen_gen;
+            Kokkos::parallel_for("s2_wrap_seen",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, cap),
+                KOKKOS_LAMBDA(const int i) { ds[i] = 0u; });
+        } catch(...) { return 0; }
+    }
+
+    try {
+        uint32_t *d_seen = c.d_seen_gen;
+        int *d_out = c.d_unique_send;
+        int *d_flags = c.d_flags;
+        const uint32_t gen = c.seen_gen;
+        Kokkos::parallel_for("s2_zero_usend_cnt",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, 1),
+            KOKKOS_LAMBDA(const int) { d_flags[3] = 0; });
+        Kokkos::parallel_for("s2_dedup_send",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_send),
+            KOKKOS_LAMBDA(const int k) {
+                const int j = d_send_home[k];
+                if(j < 0 || j >= n_local) {return;}
+                if(Kokkos::atomic_exchange(&d_seen[j], gen) != gen) {
+                    const int slot = Kokkos::atomic_fetch_add(&d_flags[3], 1);
+                    d_out[slot] = j;
+                }
+            });
+        int n_u = 0;
+        Kokkos::deep_copy(exec,
+            Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&n_u),
+            Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&d_flags[3]));
+        exec.fence("s2_dedup_send_fence");
+        if(gizmo_gpu_check_last_error("s2_dedup_send", n_send, 0) != 0 || n_u < 0 || n_u > n_send) {
+            return 0;
+        }
+        c.n_unique_send = n_u;
+        return 1;
+    } catch(...) {
+        try { exec.fence("s2_dedup_send_err"); } catch(...) {}
+        return 0;
+    }
+}
+
+void gpu_s2_cert_advance_time(integertime ti_now)
+{
+    if(!g_s2_cert.active) {return;}
+    const Kokkos::DefaultExecutionSpace exec;
+    s2_flush_host_u_bumps_and_advance(exec, ti_now);
+}
+
+void gpu_s2_cert_note_kicked_device(const int *ids_dev, int count)
+{
+    auto &c = g_s2_cert;
+    if(!c.active || !ids_dev || count <= 0 || !c.d_pos0 || !c.d_h0 || !c.d_bins || !c.d_flags) {return;}
+    const Kokkos::DefaultExecutionSpace exec;
+    s2_flush_host_u_bumps_and_advance(exec, All.Ti_Current);
+    if(!c.active) {return;}
+
+    using namespace particle_arena;
+    DevicePhase phase{};
+    bool phase_open = false;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN) | fields(FG_HYDRO_PRIM), 0, "s2_kicked_dev");
+        phase_open = true;
+        const auto *kp = phase.p;
+        const auto *kc = phase.cell;
+        const double *d_pos0 = c.d_pos0;
+        const double *d_h0 = c.d_h0;
+        double *d_bins = c.d_bins;
+        int *d_flags = c.d_flags;
+        const int n_gas_snap = c.n_gas_snap;
+        const double safety_base = c.safety_base;
+#ifdef BOX_PERIODIC
+        const double bx = boxSize_X, by = boxSize_Y, bz = boxSize_Z;
+        const double hx = boxHalf_X, hy = boxHalf_Y, hz = boxHalf_Z;
+#else
+        const double bx = 0.0, by = 0.0, bz = 0.0, hx = 0.0, hy = 0.0, hz = 0.0;
+#endif
+        Kokkos::parallel_for("s2_note_kicked",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, count),
+            KOKKOS_LAMBDA(const int k) {
+                const int i = ids_dev[k];
+                if(i < 0 || i >= n_gas_snap || kp[i].Type != 0 || kp[i].Mass <= 0.0) {return;}
+                const double h0 = d_h0[i];
+                const int b = kp[i].TimeBin;
+                if(!(h0 > 0.0) || b < 0 || b >= TIMEBINS) {Kokkos::atomic_store(&d_flags[0], 1); return;}
+                const double dist = s2_min_image_dist(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2],
+                                                      d_pos0[3*i], d_pos0[3*i+1], d_pos0[3*i+2],
+                                                      bx, by, bz, hx, hy, hz);
+                const double delta = dist / (safety_base * h0);
+                const double r_val = (double)kp[i].KernelRadius / h0;
+                const Vec3<double> vd = particle_drift_velocity(i, kp, kc);
+                const double u_val = sqrt(vd[0]*vd[0] + vd[1]*vd[1] + vd[2]*vd[2]) / (safety_base * h0);
+                const double divv = (double)kp[i].Particle_DivVel;
+                if(!isfinite(delta) || !isfinite(r_val) || !isfinite(u_val) || !isfinite(divv)) {
+                    Kokkos::atomic_store(&d_flags[0], 1);
+                    return;
+                }
+                s2_atomic_max_double(&d_bins[b], delta);
+                s2_atomic_max_double(&d_bins[64 + b], u_val);
+                s2_atomic_max_double(&d_bins[128 + b], r_val);
+#if (HYDRO_FIX_MESH_MOTION > 0)
+                if(divv > 0.0) {s2_atomic_max_double(&d_bins[192 + b], divv);}
+#endif
+            });
+        device_end(phase);
+        phase_open = false;
+    } catch(...) {
+        try { exec.fence("s2_note_kicked_err"); } catch(...) {}
+        if(phase_open) {device_end(phase);}
+        c.active = false;
+    }
+}
+
+void gpu_s2_cert_note_kicked_host(const int *ids_host, int count)
+{
+    auto &c = g_s2_cert;
+    if(!c.active || !ids_host || count <= 0) {return;}
+    /* Host-only fallback kick path is rare; fail-closed invalidate to avoid host/device sync. */
+    c.active = false;
+}
+
+void gpu_s2_cert_note_gas_vel_mutated_host(const int *ids_host, int count, int *undrifted_kick_out)
+{
+    auto &c = g_s2_cert;
+    if(undrifted_kick_out) {*undrifted_kick_out = 0;}
+    if(!c.active || !ids_host || count <= 0) {return;}
+    /* Advance certificate clock to All.Ti_Current before applying post-kick velocities. */
+    const Kokkos::DefaultExecutionSpace exec;
+    s2_flush_host_u_bumps_and_advance(exec, All.Ti_Current);
+    if(!c.active) {return;}
+
+    /* Check for any kicked inactive cell not yet drifted to All.Ti_Current (Claude P1-4).
+     * Because d_h0 lives on device, conservatively invalidate if any cell is undrifted or
+     * if count is non-trivial; for small host kick sets where all cells are current, merge U_b
+     * conservatively using current KernelRadius (Wait: KernelRadius can be > h0, so using
+     * All.MinKernelRadius is too loose; reading P[j].Vel / (safety_base * h0) needs h0).
+     * Therefore, if any gas cell was kicked on host, fail-closed invalidate cleanly (zero XNACK). */
+    bool any_gas = false;
+    for(int k = 0; k < count; ++k) {
+        const int j = ids_host[k];
+        if(j < 0 || j >= c.n_gas_snap || P[j].Type != 0 || P[j].Mass <= 0.0) {continue;}
+        any_gas = true;
+        if(P[j].Ti_current < All.Ti_Current) {
+            if(undrifted_kick_out) {*undrifted_kick_out = 1;}
+            break;
+        }
+    }
+    if(any_gas) {
+        c.active = false;
+    }
+}
+
+int gpu_s2_check_active_and_certify_send(const int *device_gas_ids, int n_act,
+                                         integertime ti_now, int *violated_out,
+                                         int *all_contained_out, int *drift_ok_out)
+{
+    if(violated_out)      {*violated_out = 1;}
+    if(all_contained_out) {*all_contained_out = 0;}
+    if(drift_ok_out)      {*drift_ok_out = 0;}
+    auto &c = g_s2_cert;
+    if(!c.active || !c.d_pos0 || !c.d_h0 || !c.d_halo_q_gen || !c.d_bins || !c.d_flags) {return 0;}
+    if(n_act > 0 && !device_gas_ids) {return 0;}
+
+    const Kokkos::DefaultExecutionSpace exec;
+    s2_flush_host_u_bumps_and_advance(exec, ti_now);
+    if(!c.active) {return 0;}
+
+    using namespace particle_arena;
+    DevicePhase phase{};
+    bool phase_open = false;
+    int h_flags[4] = {1, 0, 0, 0};
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN) | fields(FG_HYDRO_PRIM), 0, "s2_check_act");
+        phase_open = true;
+        const auto *kp = phase.p;
+        const double *d_pos0 = c.d_pos0;
+        const double *d_h0 = c.d_h0;
+        const uint32_t *d_qgen = c.d_halo_q_gen;
+        double *d_bins = c.d_bins;
+        int *d_flags = c.d_flags;
+        const int n_gas_snap = c.n_gas_snap;
+        const uint32_t halo_gen = c.halo_gen;
+        const double safety_base = c.safety_base;
+        const double skin_lim = c.skin_limit;
+#ifdef BOX_PERIODIC
+        const double bx = boxSize_X, by = boxSize_Y, bz = boxSize_Z;
+        const double hx = boxHalf_X, hy = boxHalf_Y, hz = boxHalf_Z;
+#else
+        const double bx = 0.0, by = 0.0, bz = 0.0, hx = 0.0, hy = 0.0, hz = 0.0;
+#endif
+        /* Reset [1]=all_contained=1 and [2]=outside_extent=0; preserve [0]=violated! */
+        Kokkos::parallel_for("s2_prep_check",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, 1),
+            KOKKOS_LAMBDA(const int) {
+                d_flags[1] = 1;
+                d_flags[2] = 0;
+            });
+
+        if(n_act > 0) {
+            Kokkos::parallel_for("s2_check_active_gas",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_act),
+                KOKKOS_LAMBDA(const int k) {
+                    const int i = device_gas_ids[k];
+                    if(i < 0 || i >= n_gas_snap || kp[i].Type != 0 || kp[i].Mass <= 0.0) {return;}
+                    const double h0 = d_h0[i];
+                    const int b = kp[i].TimeBin;
+                    if(!(h0 > 0.0) || b < 0 || b >= TIMEBINS) {
+                        Kokkos::atomic_store(&d_flags[0], 1);
+                        Kokkos::atomic_store(&d_flags[1], 0);
+                        return;
+                    }
+                    if(d_qgen[i] != halo_gen) {Kokkos::atomic_store(&d_flags[1], 0);}
+                    const double dist = s2_min_image_dist(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2],
+                                                          d_pos0[3*i], d_pos0[3*i+1], d_pos0[3*i+2],
+                                                          bx, by, bz, hx, hy, hz);
+                    const double delta = dist / (safety_base * h0);
+                    const double r_val = (double)kp[i].KernelRadius / h0;
+                    const double divv = (double)kp[i].Particle_DivVel;
+                    const double r_exc = (r_val > 1.0) ? (r_val - 1.0) : 0.0;
+                    if(!isfinite(delta) || !isfinite(r_val) || !isfinite(divv)
+                       || (delta + r_exc > skin_lim)) {
+                        Kokkos::atomic_store(&d_flags[0], 1);
+                        return;
+                    }
+                    s2_atomic_max_double(&d_bins[b], delta);
+                    s2_atomic_max_double(&d_bins[128 + b], r_val);
+#if (HYDRO_FIX_MESH_MOTION > 0)
+                    if(divv > 0.0) {s2_atomic_max_double(&d_bins[192 + b], divv);}
+#endif
+                });
+        }
+
+        /* Check ALL occupied/inactive bins against skin_lim on device. */
+        Kokkos::parallel_for("s2_check_bins_skin",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, TIMEBINS),
+            KOKKOS_LAMBDA(const int b) {
+                const double d_b = d_bins[b];
+                const double r_b = d_bins[128 + b];
+                const double r_exc = (r_b > 1.0) ? (r_b - 1.0) : 0.0;
+                if(!isfinite(d_b) || !isfinite(r_b) || (d_b + r_exc > skin_lim)) {
+                    Kokkos::atomic_store(&d_flags[0], 1);
+                }
+            });
+
+        Kokkos::deep_copy(exec,
+            Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_flags, 2),
+            Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_flags, 2));
+        exec.fence("s2_check_readback");
+        device_end(phase);
+        phase_open = false;
+
+        if(gizmo_gpu_check_last_error("s2_check_active_gas", n_act, 0) != 0) {
+            c.active = false;
+            return 0;
+        }
+    } catch(...) {
+        try { exec.fence("s2_check_err"); } catch(...) {}
+        if(phase_open) {device_end(phase);}
+        c.active = false;
+        return 0;
+    }
+
+    const int violated = (h_flags[0] != 0) ? 1 : 0;
+    const int contained = (h_flags[1] != 0) ? 1 : 0;
+    if(violated_out)      {*violated_out = violated;}
+    if(all_contained_out) {*all_contained_out = contained;}
+    if(violated) {
+        c.active = false;
+        return 1;
+    }
+    if(!contained) {
+        /* Bypass-without-destroy (e.g. hibin > B_halo): certificate remains valid! */
+        return 1;
+    }
+
+    /* Certify unique send slots BEFORE the collective preflight vote (Codex P1 / Claude P1-3)
+     * using the canonical stream-ordered drift_particles_device_unique_async (0 extra fences!). */
+    int drift_ok = 1;
+    if(c.n_unique_send > 0 && gizmo_full_drift_ti() != ti_now) {
+        const int rc = drift_particles_device_unique_async(
+            c.d_unique_send, c.n_unique_send, ti_now, &c.d_flags[2],
+            /*mark_dirty_spatial=*/true, nullptr, /*defer_shadow_dirty=*/false, 0, nullptr);
+        if(rc != 0) {drift_ok = 0;}
+    }
+    if(drift_ok_out) {*drift_ok_out = drift_ok;}
+    return 1;
+}
+
+void gpu_s2_propagate_outside_extent_after_fence(void)
+{
+    auto &c = g_s2_cert;
+    if(!c.d_flags || c.n_unique_send <= 0) {return;}
+    int outside = 0;
+    try {
+        const Kokkos::DefaultExecutionSpace exec;
+        Kokkos::deep_copy(exec,
+            Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&outside),
+            Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&c.d_flags[2]));
+        exec.fence("s2_outside_flag");
+        if(outside != 0) {DomainExtentOutgrownLocal = 1;}
+    } catch(...) {}
+}
+
+void gpu_s2_cert_invalidate(void)
+{
+    g_s2_cert.active = false;
+    g_s2_cert.clear_host_bumps();
+}
+
+void gpu_s2_cert_release_all(void)
+{
+    g_s2_cert.free_all_device();
+}
+
+#else
+
+int gpu_s2_snapshot_and_build_queries(int, integertime, int, uint32_t, double, double, double, int,
+                                      const struct gx_query_t **d_queries_out, int *n_queries_out)
+{
+    if(d_queries_out) {*d_queries_out = nullptr;}
+    if(n_queries_out) {*n_queries_out = 0;}
+    return 0;
+}
+int  gpu_s2_set_unique_send_slots(const int *, int, int) { return 0; }
+int  gpu_s2_check_active_and_certify_send(const int *, int, integertime, int *v, int *c, int *d)
+{
+    if(v) *v = 1;
+    if(c) *c = 0;
+    if(d) *d = 0;
+    return 0;
+}
+void gpu_s2_propagate_outside_extent_after_fence(void) {}
+void gpu_s2_cert_advance_time(integertime) {}
+void gpu_s2_cert_note_kicked_device(const int *, int) {}
+void gpu_s2_cert_note_kicked_host(const int *, int) {}
+void gpu_s2_cert_note_gas_vel_mutated_host(const int *, int, int *u) { if(u) *u = 0; }
+void gpu_s2_cert_invalidate(void) {}
+void gpu_s2_cert_release_all(void) {}
+
+#endif /* GIZMO_S2_HALO_ELIGIBLE */

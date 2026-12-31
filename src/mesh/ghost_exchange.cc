@@ -414,7 +414,7 @@ static long long g_supply_identity_epoch = 0;
 extern "C" void ghost_exchange_supply_identity_changed(const char *reason)
 {
     if(reason && strcmp(reason, "rearrange_particle_sequence") == 0) {particle_arena::layout_changed(reason);}
-    (void)reason;   /* named at the call site so the reason is greppable there */
+    ghost_s2_invalidate(reason);
     g_supply_identity_epoch++;
 }
 
@@ -5104,6 +5104,16 @@ void ghost_exchange_hydro_compact(double safety_factor, const struct ghost_compa
     ghost_exchange_impl(&sp, import_rec, false, nullptr, defer_forward_stop_poll);
 }
 
+/* Internal OTH-06 S2 cross-step persistent boundary halo helpers (defined after gx_plan_run_impl). */
+static int  ghost_s2_preflight_vote_state(double safety_factor, int local_eligible_gas,
+                                          const int *device_gas_ids, bool live_pool,
+                                          bool backing_ready, int *certified_send_out);
+static bool ghost_s2_materialize_hit(const ghost_compact_record *import_rec, bool defer_forward_stop_poll);
+static bool ghost_s2_try_build_and_import(double safety_factor, const ghost_compact_record *import_rec,
+                                          bool backing_ready, bool defer_forward_stop_poll);
+static void ghost_s2_note_bypass(void);
+static void ghost_s2_release_all_internal(int &dev_fenced);
+
 /* Only the globally selected ordinary Mode-A compact corridor calls here.
  * The readiness vote replaces its separate any-gas vote even if some rank
  * declined speculative device query preparation. */
@@ -5120,9 +5130,20 @@ bool ghost_exchange_hydro_compact_preflight(double safety_factor, const ghost_co
     const bool backing_ready = !live_pool && !gizmo_controlled_stop_local_reason()
         && gx_discrete_query_storage() && step_borrow_active_device(active)
         && active.is_discrete_device() && active.count >= 0;
+
+    /* OTH-06 S2 check (0 extra collectives): encodes 0=hit_ok, 1=valid_bypass, 2=invalid_need_build
+     * into readiness.max[2], certifying unique send slots BEFORE the collective vote on hit_ok. */
+    int s2_certified_send = 0;
+    const int s2_vote_state = ghost_s2_preflight_vote_state(
+        safety_factor, local_eligible_gas, device_gas_ids, live_pool, backing_ready, &s2_certified_send);
+
     bool local_ready = backing_ready;
     bool attempted_build = false;
-    if(local_ready && active.count > 0) {
+    if(s2_vote_state == 0) {
+        /* Skip speculative query construction when locally certified for S2 hit; if a peer vetoes
+         * S2, local_ready=false causes ghost_exchange_impl to build queries cleanly on miss. */
+        local_ready = false;
+    } else if(local_ready && active.count > 0) {
         /* A successful native filter retains a device lease even if it
          * selected no gas. That proves an empty query set on receive-only
          * ranks that still have active stars or dark matter. On discrete HBM,
@@ -5150,15 +5171,42 @@ bool ghost_exchange_hydro_compact_preflight(double safety_factor, const ghost_co
     readiness.sum = prepared.count;
     readiness.max[0] = local_eligible_gas > 0;
     readiness.max[1] = !local_ready;
+    readiness.max[2] = s2_vote_state;
     gizmo_reduce_step_control(readiness);
     any_global = readiness.max[0] != 0;
-    if(!any_global) {return true;}
+    if(!any_global) {
+        if(s2_certified_send) {gpu_s2_propagate_outside_extent_after_fence();}
+        return true;
+    }
 
     /* Cleanup is a no-op on ranks with a valid prepared batch. A peer's
      * decline retains the collective query-finite poll on every rank. */
     ghost_exchange_cleanup();
     import_t0 = my_second();
     import_child0 = CPU_ChildCharged;
+
+    /* S2 HIT (rank-uniform): materialize live ghosts from cloned halo topology + 1-round GPU-direct P2P. */
+    if(readiness.max[2] == 0 && readiness.stop == 0) {
+        if(ghost_s2_materialize_hit(import_rec, defer_forward_stop_poll)) {
+            return true;
+        }
+        /* Materialization failed locally (e.g., OOM -> controlled stop); fall through cleanly. */
+        ghost_exchange_cleanup();
+    }
+
+    /* If any rank had valid==0 (max[2]==2), synchronize invalidation across all ranks and try one-pass
+     * inflated S2 halo build (which ALSO serves as this step's live ghosts). */
+    if(readiness.max[2] == 2 && readiness.stop == 0) {
+        ghost_s2_invalidate("peer_sync");
+        if(ghost_s2_try_build_and_import(safety_factor, import_rec, backing_ready, defer_forward_stop_poll)) {
+            if(s2_certified_send) {gpu_s2_propagate_outside_extent_after_fence();}
+            return true;
+        }
+    } else if(readiness.max[2] == 1) {
+        /* Bypass-without-destroy (e.g. hibin > B_halo): keep g_s2_halo intact! */
+        ghost_s2_note_bypass();
+    }
+
     const bool accepted = readiness.max[1] == 0 && readiness.stop == 0;
     const bool retain_local = local_ready && readiness.stop == 0;
     if(accepted) {
@@ -5179,6 +5227,7 @@ bool ghost_exchange_hydro_compact_preflight(double safety_factor, const ghost_co
         }
     }
     ghost_exchange_impl(&sp, import_rec, false, retain_local ? &prepared : nullptr, defer_forward_stop_poll);
+    if(s2_certified_send) {gpu_s2_propagate_outside_extent_after_fence();}
     return true;
 }
 
@@ -7009,6 +7058,7 @@ void ghost_refresh_stride_plan_release_all(void)
     }
     gx_release_kick_send_dev_scratch(dev_fenced);
     gx_corridor_plan_discard_parked();
+    ghost_s2_release_all_internal(dev_fenced);
     gx_plan_release_single(g_stride_plan, dev_fenced);
     gx_plan_release_single(g_corridor_plan, dev_fenced);
 }
@@ -9009,6 +9059,501 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
     }
     ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
     return 1;
+}
+
+/* ============================================================================
+ * OTH-06 S2 Cross-Step Persistent Boundary Halo (Independent Metadata + 1-Round P2P)
+ * ============================================================================ */
+namespace {
+struct GhostS2Halo {
+    static constexpr double kAlpha = 0.35;
+    static constexpr int    kMaxRankRecvCap = 4096;
+    static constexpr int    kMaxRankSendCap = 4096;
+    static constexpr int    kMaxRankQueryCap = 4096;
+    static constexpr int    kS2TagBase = 27800;
+
+    int valid = 0;
+    int b_halo = -1;
+    int b_halo_cap = TIMEBINS - 1;
+    uint32_t halo_gen = 0;
+    long long id_epoch = -1;
+    uint64_t layout_gen = 0;
+    int num_local = 0;
+    int num_gas_live = 0;
+    int num_ghosts = 0;
+    int send_home_count = 0;
+    long long wb_max_rank_slots = -1;
+    double base_safety = 0.0;
+
+    std::vector<int> recv_count, recv_disp, send_count, send_disp;
+    std::vector<int> h_send_home;
+    int   *d_home_idx = nullptr;
+    size_t d_home_idx_cap = 0;
+    GhostStridePlan plan;
+
+    long long builds = 0, hits = 0, bypasses = 0, skin_viols = 0, cap_rejects = 0, undrifted_kicks = 0;
+    double hit_s = 0.0, build_s = 0.0;
+    int disabled_until_domain = 0;
+
+    void invalidate_local(const char *reason) {
+        valid = 0;
+        gpu_s2_cert_invalidate();
+        if(reason && (strcmp(reason, "domain_Decomposition") == 0
+                      || strcmp(reason, "domain_Decomposition_light") == 0)) {
+            disabled_until_domain = 0;
+            b_halo_cap = TIMEBINS - 1;
+        }
+    }
+
+    void release_all(int &dev_fenced) {
+        valid = 0;
+        gpu_s2_cert_release_all();
+        if(d_home_idx) {
+            gx_stride_fence_device_safe(dev_fenced);
+            gizmo_gpu_free_device_unfenced(d_home_idx);
+            d_home_idx = nullptr;
+            d_home_idx_cap = 0;
+        }
+        gx_plan_release_single(plan, dev_fenced);
+        std::vector<int>().swap(recv_count);
+        std::vector<int>().swap(recv_disp);
+        std::vector<int>().swap(send_count);
+        std::vector<int>().swap(send_disp);
+        std::vector<int>().swap(h_send_home);
+    }
+
+    bool capture_from_live_pool(size_t rec_bytes, int b_used, uint32_t gen, double safety_base) {
+        valid = 0;
+        if(NumPart_before_ghost < 0 || !ghost_wb_recv_count || !ghost_wb_send_count
+           || !ghost_wb_recv_disp || !ghost_wb_send_disp || !g_active_peers_valid) {
+            return false;
+        }
+        const int loc_recv = NumGhostParticles;
+        const int loc_send = ghost_send_home_count;
+        const int has_home = (loc_recv == 0 || (g_ghost_home_dev_epoch != 0
+                              && g_ghost_home_dev_epoch == g_ghost_provenance_epoch
+                              && g_ghost_home_dev != nullptr)) ? 1 : 0;
+        const int has_send = (loc_send == 0 || ghost_send_home_idx != nullptr || g_ghost_send_home_dev != nullptr) ? 1 : 0;
+        int loc_chk[4] = {loc_recv, loc_send, (has_home && has_send) ? 0 : 1,
+                          (gizmo_controlled_stop_local_reason() != nullptr) ? 1 : 0};
+        int glob_chk[4] = {0, 0, 0, 0};
+        MPI_Allreduce(loc_chk, glob_chk, 4, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(glob_chk[2] != 0 || glob_chk[3] != 0) {return false;}
+        if(glob_chk[0] > kMaxRankRecvCap || glob_chk[1] > kMaxRankSendCap) {
+            cap_rejects++;
+            if(b_used > 0) {b_halo_cap = b_used - 1;}
+            else {disabled_until_domain = 1;}
+            gpu_s2_cert_invalidate();
+            return false;
+        }
+
+        try {
+            recv_count.assign(ghost_wb_recv_count, ghost_wb_recv_count + NTask);
+            recv_disp.assign(ghost_wb_recv_disp, ghost_wb_recv_disp + NTask);
+            send_count.assign(ghost_wb_send_count, ghost_wb_send_count + NTask);
+            send_disp.assign(ghost_wb_send_disp, ghost_wb_send_disp + NTask);
+            h_send_home.resize((size_t)loc_send);
+            if(loc_send > 0) {
+                if(ghost_send_home_idx) {
+                    memcpy(h_send_home.data(), ghost_send_home_idx, (size_t)loc_send * sizeof(int));
+                } else {
+                    int *tmp = gx_copy_send_slots(g_ghost_send_home_dev, loc_send);
+                    if(!tmp) {return false;}
+                    memcpy(h_send_home.data(), tmp, (size_t)loc_send * sizeof(int));
+                    free(tmp);
+                }
+            }
+            if(loc_recv > 0) {
+                if(!gx_ensure_dev_slots(d_home_idx, d_home_idx_cap, (size_t)loc_recv * sizeof(int), "s2_home_idx")) {
+                    return false;
+                }
+                const GxPlanExec exec;
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_home_idx, loc_recv),
+                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_ghost_home_dev, loc_recv));
+                exec.fence("s2_clone_home_dev");
+            }
+
+            /* Build independent 1-class ALL_GHOSTS GhostStridePlan (flat_idx=0). */
+            plan.valid = 0;
+            plan.n_classes = 1;
+            plan.device_maps = true;
+            plan.max_rec_bytes = rec_bytes;
+            plan.peers.clear();
+            plan.peers.reserve(g_active_peers.size());
+            plan.send_flat[0].resize((size_t)loc_send);
+            plan.recv_flat[0].resize((size_t)loc_recv);
+            plan.send_peer_off[0].assign(g_active_peers.size() + 1, 0);
+            plan.recv_peer_off[0].assign(g_active_peers.size() + 1, 0);
+            int s_pos = 0, r_pos = 0;
+            for(size_t pi = 0; pi < g_active_peers.size(); ++pi) {
+                const int peer = g_active_peers[pi];
+                const int sc = send_count[(size_t)peer];
+                const int rc = recv_count[(size_t)peer];
+                GhostStridePeer pe{};
+                pe.peer = peer;
+                pe.send_base = s_pos;
+                pe.recv_base = r_pos;
+                pe.send_end[0] = sc;
+                pe.recv_end[0] = rc;
+                plan.peers.push_back(pe);
+                if(sc > 0) {
+                    memcpy(plan.send_flat[0].data() + s_pos, h_send_home.data() + send_disp[(size_t)peer], (size_t)sc * sizeof(int));
+                    s_pos += sc;
+                }
+                const int r_base = recv_disp[(size_t)peer];
+                for(int k = 0; k < rc; ++k) {
+                    plan.recv_flat[0][(size_t)(r_pos + k)] = NumPart_before_ghost + r_base + k;
+                }
+                r_pos += rc;
+                plan.send_peer_off[0][pi + 1] = s_pos;
+                plan.recv_peer_off[0][pi + 1] = r_pos;
+            }
+            plan.flat_built[0] = 1;
+            plan.dev_flat_built[0] = 0;
+            if(!gx_plan_ensure_dev_flat(plan, 0,
+                                        plan.send_flat[0].empty() ? nullptr : plan.send_flat[0].data(), s_pos,
+                                        plan.recv_flat[0].empty() ? nullptr : plan.recv_flat[0].data(), r_pos)) {
+                return false;
+            }
+            if(!gpu_s2_set_unique_send_slots(plan.d_send_flat[0], s_pos, NumPart_before_ghost)) {
+                return false;
+            }
+            plan.valid = 1;
+        } catch(...) {
+            plan.valid = 0;
+            return false;
+        }
+
+        b_halo = b_used;
+        halo_gen = gen;
+        id_epoch = g_supply_identity_epoch;
+        layout_gen = particle_arena::layout_stamp().generation;
+        num_local = NumPart_before_ghost;
+        num_gas_live = N_gas;
+        num_ghosts = loc_recv;
+        send_home_count = loc_send;
+        wb_max_rank_slots = g_ghost_wb_max_rank_slots;
+        base_safety = safety_base;
+        valid = 1;
+        builds++;
+        return true;
+    }
+
+    bool materialize_hit(const ghost_compact_record *import_rec, bool defer_forward_stop_poll) {
+        const double t0 = MPI_Wtime();
+        if(!valid || !plan.valid || !import_rec || NumPart_before_ghost >= 0
+           || NumPart != num_local || N_gas != num_gas_live) {
+            return false;
+        }
+        int *comm_runs = (int *)malloc((size_t)(4 * NTask) * sizeof(int));
+        int *s_idx = (send_home_count > 0) ? (int *)malloc((size_t)send_home_count * sizeof(int)) : nullptr;
+        if(!comm_runs || (send_home_count > 0 && !s_idx)) {
+            free(comm_runs); free(s_idx);
+            gizmo_request_controlled_stop(90009001, "ghost S2 hit: provenance allocation failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return false;
+        }
+        if(send_home_count > 0) {
+            memcpy(s_idx, h_send_home.data(), (size_t)send_home_count * sizeof(int));
+        }
+        if(num_ghosts > 0) {
+            if(!gx_ensure_dev_slots(g_ghost_home_dev, g_ghost_home_dev_cap, (size_t)num_ghosts * sizeof(int),
+                                    "gx_ghost_home_dev")) {
+                free(comm_runs); free(s_idx);
+                gizmo_request_controlled_stop(90009001, "ghost S2 hit: device home_idx alloc failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                return false;
+            }
+            try {
+                const GxPlanExec exec;
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_ghost_home_dev, num_ghosts),
+                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_home_idx, num_ghosts));
+            } catch(...) {
+                free(comm_runs); free(s_idx);
+                gizmo_request_controlled_stop(90009001, "ghost S2 hit: device home_idx copy failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                return false;
+            }
+        }
+
+        NumPart_before_ghost = num_local;
+        N_gas_before_ghost = num_gas_live;
+        NumGhostParticles = num_ghosts;
+        NumPart = num_local + num_ghosts;
+        g_ghost_wb_max_rank_slots = wb_max_rank_slots;
+
+        ghost_home_rank_map = NULL;
+        ghost_home_index_map = NULL;
+        ghost_wb_recv_count = comm_runs;
+        ghost_wb_recv_disp  = ghost_wb_recv_count + NTask;
+        ghost_wb_send_count = ghost_wb_recv_disp + NTask;
+        ghost_wb_send_disp  = ghost_wb_send_count + NTask;
+        memcpy(ghost_wb_recv_count, recv_count.data(), (size_t)NTask * sizeof(int));
+        memcpy(ghost_wb_recv_disp,  recv_disp.data(),  (size_t)NTask * sizeof(int));
+        memcpy(ghost_wb_send_count, send_count.data(), (size_t)NTask * sizeof(int));
+        memcpy(ghost_wb_send_disp,  send_disp.data(),  (size_t)NTask * sizeof(int));
+        ghost_active_peers_rebuild_from_counts();
+
+        if(ghost_send_home_idx) {free(ghost_send_home_idx);}
+        ghost_send_set_free(&ghost_send_home_set);
+        gx_release_send_slots_device();
+        ghost_send_home_idx = s_idx;
+        ghost_send_home_count = send_home_count;
+        g_ghost_provenance_epoch++;
+        g_ghost_home_dev_epoch = (num_ghosts > 0) ? g_ghost_provenance_epoch : 0;
+        g_ghost_pool_current_ti = All.Ti_Current;
+        ghost_corridor_plan_clear();
+
+        plan.epoch = g_ghost_provenance_epoch;
+        plan.layout = particle_arena::layout_stamp();
+        plan.built_ti = All.Ti_Current;
+        if(import_rec->bytes > plan.max_rec_bytes) {plan.max_rec_bytes = import_rec->bytes;}
+        try {
+            if(g_corridor_bufs.reqs.size() < 2 * plan.peers.size() + 1) {
+                g_corridor_bufs.reqs.resize(2 * plan.peers.size() + 1);
+                g_corridor_bufs.statuses.resize(g_corridor_bufs.reqs.size());
+            }
+        } catch(const std::bad_alloc &) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "ghost S2 hit: request vector allocation failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+
+        const int run_ok = gx_plan_run_impl(plan, g_corridor_bufs, import_rec, 0, 0, 0, kS2TagBase);
+        gpu_s2_propagate_outside_extent_after_fence();
+        if(!run_ok && gizmo_controlled_stop_local_reason() == NULL) {
+            gizmo_request_controlled_stop(90009001, "ghost S2 hit: compact payload refresh failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(defer_forward_stop_poll) {
+            g_ghost_forward_stop_poll_deferred = true;
+            if(gizmo_controlled_stop_local_reason() != NULL) {
+                ghost_exchange_cleanup();
+            }
+        } else {
+            gizmo_exit_bad_stop_if_requested("ghost_exchange:s2_hit");
+        }
+        hits++;
+        const double dt = MPI_Wtime() - t0;
+        hit_s += dt;
+        g_gx_corridor_diag.payload_mpi += dt;
+        g_gx_corridor_diag.forward_s += dt;
+        g_gx_corridor_diag.caller_calls[0]++;
+        g_gx_corridor_diag.caller_s[0] += dt;
+        g_gx_corridor_diag.caller_bytes[0] += (long long)num_ghosts * (long long)import_rec->bytes;
+        if(ThisTask == 0 && (hits == 1 || (hits % 250 == 0))) {
+            printf("..gi_corridor_s2 (rank0 cum): builds=%lld hits=%lld bypasses=%lld skin_viols=%lld cap_rej=%lld undrifted_kicks=%lld b_halo=%d n_gh=%d hit_s=%.3f build_s=%.3f\n",
+                   builds, hits, bypasses, skin_viols, cap_rejects, undrifted_kicks, b_halo, num_ghosts, hit_s, build_s);
+        }
+        return true;
+    }
+};
+static GhostS2Halo g_s2_halo;
+} // namespace
+
+static int ghost_s2_preflight_vote_state(double safety_factor, int local_eligible_gas,
+                                         const int *device_gas_ids, bool live_pool,
+                                         bool backing_ready, int *certified_send_out)
+{
+    if(certified_send_out) {*certified_send_out = 0;}
+#if !GIZMO_S2_HALO_ELIGIBLE
+    (void)safety_factor; (void)local_eligible_gas; (void)device_gas_ids; (void)live_pool; (void)backing_ready;
+    return 1; /* keep stock path cleanly */
+#else
+    auto &h = g_s2_halo;
+    if(!h.valid) {return 2;}
+    if(live_pool || !backing_ready || gizmo_controlled_stop_local_reason() != NULL
+       || h.id_epoch != g_supply_identity_epoch
+       || h.num_local != NumPart || h.num_gas_live != N_gas
+       || h.layout_gen != particle_arena::layout_stamp().generation
+       || h.base_safety != safety_factor
+       || !ghost_particle_slots_fit((long long)NumPart + h.num_ghosts)
+       || !gizmo_mpi_gpu_direct_enabled() || gizmo_gpu_is_host_backend()) {
+        h.invalidate_local("metadata_mismatch");
+        return 2;
+    }
+    int violated = 1, all_contained = 0, drift_ok = 0;
+    if(!gpu_s2_check_active_and_certify_send(device_gas_ids, local_eligible_gas, All.Ti_Current,
+                                             &violated, &all_contained, &drift_ok)) {
+        h.invalidate_local("check_failed");
+        return 2;
+    }
+    if(violated) {
+        h.skin_viols++;
+        h.invalidate_local("skin_violated");
+        return 2;
+    }
+    if(!all_contained) {
+        /* Valid bypass-without-destroy (e.g. hibin > B_halo). */
+        return 1;
+    }
+    if(drift_ok) {
+        if(certified_send_out) {*certified_send_out = 1;}
+        return 0;
+    }
+    h.invalidate_local("send_drift_refused");
+    return 2;
+#endif
+}
+
+static bool ghost_s2_materialize_hit(const ghost_compact_record *import_rec, bool defer_forward_stop_poll)
+{
+#if GIZMO_S2_HALO_ELIGIBLE
+    return g_s2_halo.materialize_hit(import_rec, defer_forward_stop_poll);
+#else
+    (void)import_rec; (void)defer_forward_stop_poll;
+    return false;
+#endif
+}
+
+static bool ghost_s2_try_build_and_import(double safety_factor, const ghost_compact_record *import_rec,
+                                          bool backing_ready, bool defer_forward_stop_poll)
+{
+#if !GIZMO_S2_HALO_ELIGIBLE
+    (void)safety_factor; (void)import_rec; (void)backing_ready; (void)defer_forward_stop_poll;
+    return false;
+#else
+    auto &h = g_s2_halo;
+    if(h.disabled_until_domain || !import_rec || !import_rec->native_hydro
+       || All.TotN_gas <= 0 || All.HighestActiveTimeBin >= All.HighestOccupiedTimeBin) {
+        return false;
+    }
+    /* Adaptive anti-churn guard: if S2 averaged <1.5 hits/build over >=8 builds, pause until domain decomp. */
+    if(h.builds >= 8 && (h.hits * 2 < h.builds * 3)) {
+        h.disabled_until_domain = 1;
+        return false;
+    }
+
+    /* Choose tight b_target from global gas timebin histogram (<= 1% global gas & <= kMaxRankQueryCap/rank). */
+    long long loc_hist[TIMEBINS], glob_hist[TIMEBINS];
+    for(int b = 0; b < TIMEBINS; ++b) {loc_hist[b] = TimeBinCountGas[b];}
+    MPI_Allreduce(loc_hist, glob_hist, TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    int b_target = -1;
+    long long cum_glob = 0;
+    const long long glob_lim = std::max(1024LL, (long long)All.TotN_gas / 100LL);
+    const int b_max_cand = std::min(h.b_halo_cap, All.HighestOccupiedTimeBin - 1);
+    for(int b = 0; b <= b_max_cand; ++b) {
+        cum_glob += glob_hist[b];
+        if(cum_glob <= glob_lim) {b_target = b;}
+        else {break;}
+    }
+    if(b_target < All.HighestActiveTimeBin) {return false;}
+
+    /* Verify local query count <= kMaxRankQueryCap across all ranks before snapshot. */
+    long long loc_q_est = 0;
+    for(int b = 0; b <= b_target; ++b) {loc_q_est += TimeBinCountGas[b];}
+    const int loc_ready_ok = (backing_ready && loc_q_est <= GhostS2Halo::kMaxRankQueryCap
+                              && gizmo_mpi_gpu_direct_enabled() && !gizmo_gpu_is_host_backend()
+                              && gizmo_controlled_stop_local_reason() == NULL) ? 1 : 0;
+    int all_ready = 0;
+    MPI_Allreduce(&loc_ready_ok, &all_ready, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!all_ready) {return false;}
+
+    const double build_t0 = MPI_Wtime();
+    if(++h.halo_gen == 0u) {h.halo_gen = 1u;}
+    const double safety_inflated = (1.0 + GhostS2Halo::kAlpha) * safety_factor;
+    const gx_query_t *d_build_q = nullptr;
+    int n_build_q = 0;
+    const int snap_ok = gpu_s2_snapshot_and_build_queries(
+        N_gas, All.Ti_Current, b_target, h.halo_gen,
+        safety_factor, safety_inflated, GhostS2Halo::kAlpha,
+        GhostS2Halo::kMaxRankQueryCap, &d_build_q, &n_build_q);
+    long long red_in[2] = {snap_ok ? 0LL : 1LL, snap_ok ? (long long)n_build_q : 0LL};
+    long long red_out[2] = {0, 0};
+    MPI_Allreduce(red_in, red_out, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(red_out[0] != 0 || red_out[1] <= 0) {
+        gpu_s2_cert_invalidate();
+        return false;
+    }
+
+    /* ONE inflated discovery serves BOTH as step T0's live ghosts AND builds g_s2_halo.
+     * Both query radius (d_build_q->h) and supplier radius (sp_inf.safety_factor) are
+     * inflated by (1 + alpha) * safety_factor exactly once. */
+    const auto sp_inf = gx_compact_hydro_spec(safety_inflated);
+    GxPreparedCompactQueries s2_prep;
+    s2_prep.device_queries = d_build_q;
+    s2_prep.count = n_build_q;
+    s2_prep.global_count = red_out[1];
+    s2_prep.build_seconds = MPI_Wtime() - build_t0;
+    ghost_exchange_impl(&sp_inf, import_rec, false, &s2_prep, defer_forward_stop_poll);
+
+    const bool captured = h.capture_from_live_pool(import_rec->bytes, b_target, h.halo_gen, safety_factor);
+    int cap_all = 0;
+    const int cap_loc = captured ? 1 : 0;
+    MPI_Allreduce(&cap_loc, &cap_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!cap_all) {
+        h.invalidate_local("capture_declined");
+    }
+    h.build_s += MPI_Wtime() - build_t0;
+    return true; /* live ghosts for step T0 are already installed regardless of capture! */
+#endif
+}
+
+static void ghost_s2_note_bypass(void)
+{
+#if GIZMO_S2_HALO_ELIGIBLE
+    g_s2_halo.bypasses++;
+#endif
+}
+
+static void ghost_s2_release_all_internal(int &dev_fenced)
+{
+#if GIZMO_S2_HALO_ELIGIBLE
+    g_s2_halo.release_all(dev_fenced);
+#else
+    (void)dev_fenced;
+#endif
+}
+
+void ghost_s2_invalidate(const char *reason)
+{
+#if GIZMO_S2_HALO_ELIGIBLE
+    g_s2_halo.invalidate_local(reason);
+#else
+    (void)reason;
+#endif
+}
+
+void ghost_s2_advance_time(integertime ti_now)
+{
+#if GIZMO_S2_HALO_ELIGIBLE
+    if(g_s2_halo.valid) {gpu_s2_cert_advance_time(ti_now);}
+#else
+    (void)ti_now;
+#endif
+}
+
+void ghost_s2_note_kicked_device(const int *ids_dev, int count)
+{
+#if GIZMO_S2_HALO_ELIGIBLE
+    if(g_s2_halo.valid) {gpu_s2_cert_note_kicked_device(ids_dev, count);}
+#else
+    (void)ids_dev; (void)count;
+#endif
+}
+
+void ghost_s2_note_kicked_host(const int *ids_host, int count)
+{
+#if GIZMO_S2_HALO_ELIGIBLE
+    if(g_s2_halo.valid) {gpu_s2_cert_note_kicked_host(ids_host, count);}
+#else
+    (void)ids_host; (void)count;
+#endif
+}
+
+void ghost_s2_note_gas_vel_mutated_host(const int *ids_host, int count)
+{
+#if GIZMO_S2_HALO_ELIGIBLE
+    if(!g_s2_halo.valid) {return;}
+    int undrifted = 0;
+    gpu_s2_cert_note_gas_vel_mutated_host(ids_host, count, &undrifted);
+    if(undrifted) {g_s2_halo.undrifted_kicks++;}
+    /* Sync local valid bit with cert state. */
+    g_s2_halo.valid = 0;
+#else
+    (void)ids_host; (void)count;
+#endif
 }
 
 int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int max_class)

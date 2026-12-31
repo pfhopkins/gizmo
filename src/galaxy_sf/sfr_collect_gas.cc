@@ -368,6 +368,7 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
         const int n_kept = (int) kept.size();
         gizmo_mark_position_dirty_indices(kept.data(), n_kept); gravity_note_set_positions(kept.data(), n_kept); /* the standing tree holds them at their new places */
         gizmo_motion_bound_raise(kept.data(), n_kept);
+        ghost_s2_invalidate("sfr_collect_gas");
     }
     gpu_particles_arena_invalidate();
     if(any_bad[0]) {return 0;} /* the stop is pending */

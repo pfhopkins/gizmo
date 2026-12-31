@@ -349,6 +349,7 @@ void do_hermite_correction(void) // corrector step
 #ifdef PMGRID
 void apply_long_range_kick(integertime tstart, integertime tend, int mode)
 {
+    ghost_s2_invalidate("pm_long_range_kick");
     int i;
     double dt_gravkick = get_gravkick_factor(tstart, tend, -1, 0);
     if(gpu_pm_kick_run(NumPart, dt_gravkick, mode)) {return;}

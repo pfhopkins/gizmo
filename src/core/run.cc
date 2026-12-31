@@ -686,6 +686,7 @@ void run(void)
         if(has_dev_active) {
             if(active.count) {
                 gpu_step_sidx_raise_motion_device(active.ids, active.count);
+                ghost_s2_note_kicked_device(active.ids, active.count);
                 bool drained = false;
                 const bool raised = gpu_step_raise_tree_bounds(active.ids, active.count, false, drained);
                 if(drained) {bounds_batch_drained = true;}
@@ -709,6 +710,7 @@ void run(void)
             const int active_count = int(ActiveParticleList.size());
             OTH_HOST_ACQ_SITE(ActiveBoundsHost, active_count > 0);
             gpu_step_sidx_raise_motion(ActiveParticleList.data(), active_count);
+            ghost_s2_note_kicked_host(ActiveParticleList.data(), active_count);
             gravity_note_radius_growth_rates(ActiveParticleList.data(), active_count);
             if(use_bounds_batch) {gpu_step_raise_tree_bounds_begin_batch();}
         }
@@ -717,6 +719,7 @@ void run(void)
             const int *device_woken = step_woken_device_ids(&count);
             if(device_woken) {
                 gpu_step_sidx_raise_motion_device(device_woken, count);
+                ghost_s2_note_kicked_device(device_woken, count);
                 bool woken_drained = false;
                 if(!gpu_step_raise_tree_bounds(device_woken, count, true, woken_drained)) {
                     bool flush_drained = false;
@@ -749,6 +752,7 @@ void run(void)
                     gpu_finish_first_halfstep_kick(bounds_batch_drained || flush_drained);
                     bounds_batch_drained = true;
                     gizmo_motion_bound_raise(woken, count);
+                    ghost_s2_note_kicked_host(woken, count);
                     gravity_note_radius_growth_rates(woken, count);
                 }
             }
@@ -772,6 +776,7 @@ void run(void)
                                              * If needed, this function will also write an output file
                                              * at the desired time.
                                              */
+        ghost_s2_advance_time(All.Ti_Current);
         gpu_top_bounds_drain_async();
         cpu_charge(CPU_DRIFT, measure_time());
         {   /* new sync point: the gas SIDX is kept across the drift (every walk

@@ -1674,6 +1674,49 @@ int  ghost_wb_peer_topology(const int **peers_out, int *n_peers_out,
                             const int **fwd_send_cnt_out, const int **fwd_recv_cnt_out);
 long long ghost_wb_max_rank_slots(void);
 int  hydro_evaluate_gpu_last_call_had_wakeup(void);
+
+/* OTH-06 S2 cross-step persistent boundary halo compile gate & lifecycle hooks.
+ * Strictly compile-gated off on CPU/exotic motion/dilation/grain-backrx configs. */
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME) \
+    && !defined(HYDRO_EXPLICIT_SWEPT_VOLUME) \
+    && !defined(BOX_SHEARING) && !defined(SHEARING_BOX) \
+    && !defined(GENERAL_RELATIVITY) \
+    && !defined(HERMITE_INTEGRATION) \
+    && !defined(KETJU_REGULARIZATION) \
+    && !defined(BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE) \
+    && !(defined(HYDRO_FIX_MESH_MOTION) && (HYDRO_FIX_MESH_MOTION == 2 || HYDRO_FIX_MESH_MOTION == 3)) \
+    && !defined(GRAIN_BACKREACTION) \
+    && !defined(CBE_DUST_PHASE_TRANSFER) \
+    && !defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) \
+    && !defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) \
+    && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+#define GIZMO_S2_HALO_ELIGIBLE 1
+#else
+#define GIZMO_S2_HALO_ELIGIBLE 0
+#endif
+
+void ghost_s2_invalidate(const char *reason);
+void ghost_s2_advance_time(integertime ti_now);
+void ghost_s2_note_kicked_device(const int *ids_dev, int count);
+void ghost_s2_note_kicked_host(const int *ids_host, int count);
+void ghost_s2_note_gas_vel_mutated_host(const int *ids_host, int count);
+
+/* Internal gpu_drift.cc <-> ghost_exchange.cc bridge for OTH-06 S2 certificate & send drift. */
+int  gpu_s2_snapshot_and_build_queries(int n_gas, integertime t0, int b_halo, uint32_t halo_gen,
+                                       double safety_base, double safety_inflated, double alpha,
+                                       int max_q_cap, const struct gx_query_t **d_queries_out,
+                                       int *n_queries_out);
+int  gpu_s2_set_unique_send_slots(const int *d_send_home, int n_send, int n_local);
+int  gpu_s2_check_active_and_certify_send(const int *device_gas_ids, int n_act,
+                                          integertime ti_now, int *violated_out,
+                                          int *all_contained_out, int *drift_ok_out);
+void gpu_s2_propagate_outside_extent_after_fence(void);
+void gpu_s2_cert_advance_time(integertime ti_now);
+void gpu_s2_cert_note_kicked_device(const int *ids_dev, int count);
+void gpu_s2_cert_note_kicked_host(const int *ids_host, int count);
+void gpu_s2_cert_note_gas_vel_mutated_host(const int *ids_host, int count, int *undrifted_kick_out);
+void gpu_s2_cert_invalidate(void);
+void gpu_s2_cert_release_all(void);
 /* Set the live ghost pool aside (NumPart back to local, provenance held privately), restore it
  * (same slot layout, new provenance epoch, values to be refreshed by the caller), or drop it.
  * Restore is local and returns 0 when the layout it needs is not there; callers decide

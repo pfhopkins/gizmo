@@ -282,7 +282,10 @@ void cbe_rad_packet_material_update_and_return(void)
 #if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
     host_walk_shadow_update_indices(touched + 1, touched[0]);
 #endif
-    if(touched[0]>0) gravity_note_motion_bound(touched+1,touched[0]);
+    if(touched[0]>0) {
+        gravity_note_motion_bound(touched+1,touched[0]);
+        ghost_s2_invalidate("cbe_rad_return");
+    }
 #endif
     gpu_particles_arena_invalidate();
     Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(touched);
