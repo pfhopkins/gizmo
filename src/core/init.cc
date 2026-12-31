@@ -279,6 +279,9 @@ void init(void)
         P[i].OldPos = P[i].Pos; P[i].OldVel = P[i].Vel;
         P[i].Hermite_OldAcc = {}; P[i].OldJerk = {};
         P[i].AccretedThisTimestep = 0;
+#ifdef ML_NEURAL_POTENTIAL
+        P[i].ml_ws_hermite_guard.guard_epoch = 0;
+#endif
 #endif        
         
 

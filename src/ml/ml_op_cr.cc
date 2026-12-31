@@ -36,6 +36,7 @@
 
 #include "ml_engine.h"
 #include "ml_op_cr.h"
+#include "ml_whole_state_step.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1186,7 +1187,7 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
 {
     CrImplicitWarmStartHooks hooks{};
     const CrImplicitWarmStartHooks *hooks_ptr = nullptr;
-    if(use_neural) {
+    if(use_neural && !ml_whole_state_requires_native_all_ops()) {
         if(g_ml_cr_ctx.op_id < 0) { (void)ml_op_cr_init(); }
         hooks.ctx                = &g_ml_cr_ctx;
         hooks.prepare_window     = ml_cr_hook_prepare_window;

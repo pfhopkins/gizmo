@@ -701,6 +701,9 @@ void sink_final_operations(void)
         {
 #ifdef HERMITE_INTEGRATION
             P[n].AccretedThisTimestep = 1;
+#ifdef ML_NEURAL_POTENTIAL
+            P[n].ml_ws_hermite_guard.guard_epoch = 0;
+#endif
             const Vec3<double> pos_before_accretion = P[n].Pos, vel_before_accretion = P[n].Vel;
 #endif
             double m_new; m_new = P[n].Mass + SinkTempInfo[i].accreted_Mass;

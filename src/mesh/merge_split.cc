@@ -1809,6 +1809,9 @@ int merge_particles_ij(int i, int j, double target_share)
         /* finally zero out the particle mass so it will be deleted */
         P[i].Mass = 0;
         P[j].Mass = mtot;
+#if defined(HERMITE_INTEGRATION) && defined(ML_NEURAL_POTENTIAL)
+        P[j].ml_ws_hermite_guard.guard_epoch = 0;
+#endif
         /* (no CellP writes here: this branch is explicitly non-gas; CellP[] is sized All.MaxPartGas and indexing it for non-gas slots is OOB) */
         /* momentum shift for passing to tree (so we know how to move it) */
         P[i].dp += P[i].Vel * P[i].Mass - p_old_i;
@@ -2370,6 +2373,9 @@ int merge_particles_ij(int i, int j, double target_share)
 #endif
     P[i].Mass = 0; CellP[i].Mass = P[i].Mass;
     P[j].Mass = mtot; CellP[j].Mass = P[j].Mass;
+#if defined(HERMITE_INTEGRATION) && defined(ML_NEURAL_POTENTIAL)
+    P[j].ml_ws_hermite_guard.guard_epoch = 0;
+#endif
     /* momentum shift for passing to tree (so we know how to move it) */
     P[i].dp += P[i].Vel * P[i].Mass - p_old_i;
     P[j].dp += P[j].Vel * P[j].Mass - p_old_j;

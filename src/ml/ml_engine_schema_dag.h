@@ -44,7 +44,7 @@ namespace ml_schema_dag {
 
 constexpr int ML_SCHEMA_MAX_OPS               = 8;
 constexpr int ML_SCHEMA_MAX_SLOTS_PER_OP      = 4;
-constexpr int ML_SCHEMA_MAX_SLOTS_TOTAL       = 16; /* matches ML_ENGINE_MAX_SLOTS for tag packing */
+constexpr int ML_SCHEMA_MAX_SLOTS_TOTAL       = 32; /* shared schema registry capacity (whole-state + cooling + future ops) */
 constexpr int ML_SCHEMA_ATTR_WORDS            = 2 * ML_SCHEMA_MAX_SLOTS_TOTAL; /* per-slot [mixed_excl, offered_pop] */
 constexpr int ML_SCHEMA_MAX_RETIRED_BACKINGS  = 2;  /* hard cap on retired SchemaArenaBackings */
 constexpr int ML_SCHEMA_MAX_RETIRED_EPOCHS    = 2;  /* hard cap on retired transport epochs */

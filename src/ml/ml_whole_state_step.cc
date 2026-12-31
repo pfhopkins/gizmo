@@ -60,14 +60,18 @@ namespace {
 static_assert(std::is_trivially_copyable_v<struct global_data_all_processes>,
               "global_data_all_processes must be trivially copyable for rollback checkpointing");
 
-static constexpr int WS_NK_ALL = 5; /* unified window slots: K in {1, 2, 4, 8, 16} */
+static constexpr int WS_NK_ALL = 5; /* unified L0 window slots: K in {1, 2, 4, 8, 16} */
 static constexpr int WS_NK_TOP = 4; /* top-bin operators: K in {2, 4, 8, 16} (k=1..4 -> slot 0..3) */
-static constexpr int WS_NK_SUB = 3; /* sub-bin operators: K in {1, 2, 4}     (k=0..2 -> slot 0..2; total = 4+4+3+3 = 14 <= 16) */
+static constexpr int WS_NK_SUB = 3; /* sub-bin operators: K in {1, 2, 4}     (k=0..2 -> slot 0..2) */
 static constexpr int WS_K_LIST[WS_NK_ALL] = {1, 2, 4, 8, 16};
+static constexpr int WS_NL1 = 3;    /* Level-1 hierarchical sub-window horizons: S in {2, 4, 8} */
+static constexpr int WS_L1_S_LIST[WS_NL1] = {2, 4, 8};
 static constexpr int WS_NVEC = 4;
 static constexpr int WS_IN_DIM = 32;
-static constexpr int WS_N_CLASSES = 2; /* 0 = collisionless (Type!=0), 1 = gas (Type==0) */
-static constexpr int WS_N_OPS = 4;     /* 0=top_cl, 1=top_gas (jb==0 isolated), 2=sub_cl, 3=sub_gas (jb>=1) */
+static constexpr int WS_N_CLASSES = 2;  /* 0 = collisionless (Type!=0), 1 = gas (Type==0) */
+static constexpr int WS_N_OPS_L0 = 4;   /* 0=top_cl, 1=top_gas, 2=sub_cl, 3=sub_gas */
+static constexpr int WS_N_OPS_L1 = 2;   /* 4=l1_cl, 5=l1_gas */
+static constexpr int WS_N_OPS = WS_N_OPS_L0 + WS_N_OPS_L1; /* 6 total ops; 4+4+3+3+3+3 = 20 (+2 cool = 22 <= 32) */
 static constexpr int WS_OUT_DIM_CL = 8; /* 4 (dx) + 4 (dv) */
 #ifdef MAGNETIC
 static constexpr int WS_OUT_DIM_GAS = 13; /* 4 (dx) + 4 (dv) + 1 (dxi) + 4 (dB) */
@@ -77,7 +81,13 @@ static constexpr int WS_OUT_DIM_GAS = 9;  /* 4 (dx) + 4 (dv) + 1 (dxi) */
 static constexpr int WS_OUT_DIM = WS_OUT_DIM_GAS; /* max output dim across classes */
 static constexpr int WS_H_DIM = 64;
 static constexpr int WS_N_STRATA_CLASS = 8; /* 8 fixed log2(dti_top/dti_i) depth buckets [0..7] */
+static constexpr int WS_N_STRATA_L1    = 7; /* 7 fixed log2(dti_l1/dti_i) sub-window depth buckets [0..6] */
 static constexpr int WS_N_STRATA = WS_N_CLASSES * WS_N_STRATA_CLASS; /* 16 total strata */
+static constexpr int WS_L1_MAX_PROV_GROUPS = 32;
+static constexpr int WS_L1_PROV_PER_GROUP  = 32;
+static constexpr uint8_t WS_OWN_NONE    = 0u;
+static constexpr uint8_t WS_OWN_ACTIVE  = 1u;
+static constexpr uint8_t WS_OWN_RETIRED = 2u;
 static constexpr uint64_t WS_GLOB_CAP = 16384ULL;
 static constexpr int WS_TILE_N = 65536;
 static constexpr double WS_EPS_R = 1.0e-6;
@@ -225,8 +235,56 @@ struct WsWindowSlot {
     int         pm_expected_at_t1 = 0;
     long long   tot_numpart_t0 = 0;
     long long   tot_ngas_t0    = 0;
+    uint64_t    open_deploy_epoch = 0ULL;
     std::vector<WsCapturedT0> rows;
     std::vector<WsCaptureKey> global_keys;
+};
+
+struct WsL1Participant {
+    int32_t  cls     = 0; /* 0=cl (op 4), 1=gas (op 5) */
+    int32_t  s_idx   = 0; /* 0..WS_NL1-1 */
+    uint64_t pub_gen = 0ULL;
+};
+
+struct WsL1ProvGroup {
+    int32_t  cls     = 0;
+    int32_t  s_idx   = 0;
+    int32_t  stratum = 0; /* 0..WS_N_STRATA_L1-1 */
+    uint64_t pub_gen = 0ULL;
+    std::vector<WsIdentKey> keys; /* deduplicated local reservoir, <= WS_L1_PROV_PER_GROUP */
+};
+
+/* Live audit comparison state: compares rolled-back ML endpoint against exact pure-native replay at t_1,
+ * checking both global invariants (energy, canonical momentum) and a local matched-ID particle sample. */
+struct WsAuditSample {
+    WsIdentKey key{};
+    int32_t    has_cell = 0;
+    double     pos[3] = {0.0, 0.0, 0.0};
+    double     vel[3] = {0.0, 0.0, 0.0};
+    double     u_int  = 0.0;
+    double     h_scale = 1.0;
+    double     v_scale = 1.0;
+};
+
+struct WsL1AuditGroupSnap {
+    int32_t  cls     = 0;
+    int32_t  s_idx   = 0;
+    int32_t  stratum = 0;
+    int32_t  orig_reservoir_n = 0; /* exact globally deduplicated provenance reservoir size BEFORE snapshot */
+    uint64_t pub_gen = 0ULL;
+    std::vector<WsAuditSample> samples; /* ML endpoint states for keys in this group */
+};
+
+struct WsL1NestedProv {
+    std::vector<WsL1ProvGroup>   groups;   /* <= WS_L1_MAX_PROV_GROUPS */
+    std::vector<WsL1Participant> participants;
+    std::vector<WsL1Participant> overflow_participants;
+    void clear(void)
+    {
+        groups.clear();
+        participants.clear();
+        overflow_participants.clear();
+    }
 };
 
 /* Cached registry offsets for SSOT conserved -> predicted_partner updates in Item 1. */
@@ -242,28 +300,20 @@ struct WsPartnerLayout {
     bool   has_phi_pred = false;
 };
 
-/* Live audit comparison state: compares rolled-back ML endpoint against exact pure-native replay at t_1,
- * checking both global invariants (energy, canonical momentum) and a local matched-ID particle sample. */
-struct WsAuditSample {
-    WsIdentKey key{};
-    int32_t    has_cell = 0;
-    double     pos[3] = {0.0, 0.0, 0.0};
-    double     vel[3] = {0.0, 0.0, 0.0};
-    double     u_int  = 0.0;
-    double     h_scale = 1.0;
-    double     v_scale = 1.0;
-};
-
 struct WsPendingAudit {
     bool        active   = false;
+    bool        is_l1_standalone = false;
     int         k_idx    = -1;
-    uint64_t    audited_gen[WS_N_OPS]{};
+    uint64_t    audited_gen[WS_N_OPS_L0]{};
     integertime t1       = -1;
     double      e_tot_ml = 0.0;
     double      e_abs_ml = 0.0;
     double      p_can_ml[3] = {0.0, 0.0, 0.0};
     double      p_abs_ml    = 0.0;
-    std::vector<WsAuditSample> samples;
+    std::vector<WsAuditSample>     samples;
+    std::vector<WsL1AuditGroupSnap> l1_groups;
+    std::vector<WsL1Participant>   l1_participants;
+    std::vector<WsL1Participant>   l1_overflow;
 };
 
 struct WsRollbackCkpt {
@@ -304,13 +354,21 @@ struct WsRollbackCkpt {
 struct WsStepState {
     bool registered = false;
     bool finalized  = false;
-    int  op_id[WS_N_OPS] = {-1, -1, -1, -1};
+    int  op_id[WS_N_OPS] = {-1, -1, -1, -1, -1, -1};
     MPI_Comm node_comm = MPI_COMM_NULL;
     int  node_rank = 0;
     int  node_size = 1;
 
     WsPartnerLayout partners;
     uint64_t discrete_event_epoch = 0;
+    uint64_t deploy_audit_epoch   = 0; /* monotonic counter bumped on every L0/L1 deploy or audit open */
+    uint64_t next_hermite_epoch   = 1ULL;
+    uint64_t l0_hermite_epoch     = 0ULL;
+    uint64_t l1_hermite_epoch     = 0ULL;
+    bool     macro_abort_pending  = false;
+    bool     l1_abort_pending     = false;
+    bool     l0_audit_forced_this_window   = false;
+    bool     l1_reserved_audit_this_window = false;
 
     /* Persistent GPU read-only native bin & inference tile buffers */
     int         *d_ro_bins  = nullptr;
@@ -387,22 +445,117 @@ struct WsStepState {
     long long    preimage_discard_stratum[WS_NK_ALL][WS_N_STRATA]{};
     long long    captured_windows[WS_NK_ALL]{};
     long long    cap_open_attempts[WS_NK_ALL]{};
-    uint64_t     cap_retire_retry_gen[WS_N_OPS][WS_NK_ALL]{};
-    long long    captured_rows_submitted[WS_N_OPS][WS_NK_ALL]{};
-    long long    last_freeze_rows[WS_N_OPS][WS_NK_ALL]{};
-    uint64_t     last_pub_gen[WS_N_OPS][WS_NK_ALL]{};
-    uint64_t     last_cert_mask[WS_N_OPS][WS_NK_ALL]{};
+    long long    captured_rows_submitted[WS_N_OPS_L0][WS_NK_ALL]{};
+    long long    last_freeze_rows[WS_N_OPS_L0][WS_NK_ALL]{};
+    uint64_t     last_pub_gen[WS_N_OPS_L0][WS_NK_ALL]{};
+    uint64_t     last_cert_mask[WS_N_OPS_L0][WS_NK_ALL]{};
+    uint64_t     cap_retire_retry_gen[WS_N_OPS_L0][WS_NK_ALL]{};
     uint64_t     last_req_strata = 0ULL;
     double       last_sub_work[WS_N_STRATA]{};
     bool         req_strata_valid_this_step = false;
     long long    next_audit_commit[WS_NK_ALL] = {4, 4, 4, 4, 4};
-    uint64_t     audit_retired_gen[WS_N_OPS][WS_NK_ALL]{}; /* rank-uniform: retired while pub_gen <= audit_retired_gen */
+    uint64_t     audit_retired_gen[WS_N_OPS_L0][WS_NK_ALL]{}; /* rank-uniform: retired while pub_gen <= audit_retired_gen */
     long long    audit_pass_cnt[WS_NK_ALL]{};
     long long    audit_fail_cnt[WS_NK_ALL]{};
     long long    audit_drop_cnt[WS_NK_ALL]{};
     int          cap_backoff_gap[WS_NK_ALL]{};
     long long    next_cap_full_step[WS_NK_ALL]{};
     bool         tgt_diag_printed[WS_NK_ALL]{};
+
+    /* Level-1 (Sub-Hierarchy) Macro-Window State (S in {2, 4, 8}) */
+    bool        l1_active             = false;
+    bool        l1_is_standalone      = false; /* true = Mode B (per-rank >= 25%), false = Mode A (nested in L0) */
+    bool        l1_all_promoted       = false;
+    int         l1_s_idx              = -1;
+    int         l1_S                  = 1;
+    int         l1_bin                = 0;
+    int         l1_dom_bin            = 0;
+    integertime l1_dt_step            = 0;
+    integertime l1_dti_dom            = 0;
+    integertime l1_t0                 = -1;
+    integertime l1_t1                 = -1;
+    integertime l1_blocked_t0         = -1;
+    bool        l1_pm_synced_at_t0    = false;
+    integertime l1_ti_pm_nat_at_t0    = 0;
+    bool        l1_pm_expected_at_t1  = false;
+    bool        l1_exp_state_ready    = false;
+    uint64_t    l1_cert_mask[WS_N_CLASSES]{};
+    uint64_t    l1_active_gen[WS_N_CLASSES]{};
+    long long   l1_topo_decomps_t0    = 0;
+    long long   l1_topo_rearranges_t0 = 0;
+    double      l1_m_tot_t0           = 0.0;
+    double      l1_p_can_t0[3]        = {0.0, 0.0, 0.0};
+    double      l1_p_abs_t0           = 0.0;
+    double      l1_e_tot_t0           = 0.0;
+    double      l1_e_abs_t0           = 0.0;
+    /* Compact O(N_sub) buffers for L1 read-only bins, ownership, and residuals */
+    std::vector<int>         l1_ro_idx;
+    std::vector<int>         l1_ro_bins;
+    std::vector<integertime> l1_ro_ti;
+    bool                     l1_ro_valid_this_step = false;
+    int                      l1_ro_dom_bin = 0;
+    integertime              l1_ro_dti_dom = 0;
+    integertime              l1_ro_ti_next_coarse = TIMEBASE;
+    std::vector<int>         l1_active_idx;       /* sorted/direct particle indices promoted or active in L1 */
+    std::vector<uint8_t>     l1_own_state;        /* WS_OWN_NONE / WS_OWN_ACTIVE / WS_OWN_RETIRED aligned to l1_active_idx */
+    std::vector<int8_t>      l1_stratum_of;       /* local stratum 0..WS_N_STRATA_L1-1 aligned to l1_active_idx */
+    std::vector<WsResidual>  l1_y_res;            /* aligned to l1_active_idx */
+    /* Fast O(1) lookup table for particle_is_promoted(i) during L1 t_0 assignment (stamped by l1_assign_stamp) */
+    std::vector<uint32_t>    l1_assign_mark;
+    uint32_t                 l1_assign_stamp = 0u;
+    /* Persistent bounded provenance across enclosing L0 window + pre-migration L1 endpoint staging */
+    WsL1NestedProv           l0_nested_prov;
+    WsL1NestedProv           l1_endpoint_prov;
+    WsPendingAudit           l1_pending_audit;
+    /* L1 capture slots (1 per S in {2, 4, 8}) */
+    WsWindowSlot l1_cap_slots[WS_NL1];
+    long long    l1_substeps_seen = 0;
+    long long    l1_parity_checked = 0;
+    long long    l1_captured_windows[WS_NL1]{};
+    long long    l1_cap_open_attempts[WS_NL1]{};
+    long long    l1_captured_rows_submitted[WS_N_CLASSES][WS_NL1]{};
+    long long    l1_last_freeze_rows[WS_N_CLASSES][WS_NL1]{};
+    long long    l1_preimage_ok[WS_NL1][WS_N_CLASSES * WS_N_STRATA_L1]{};
+    long long    l1_preimage_dis[WS_NL1][WS_N_CLASSES * WS_N_STRATA_L1]{};
+    uint64_t     l1_last_pub_gen[WS_N_CLASSES][WS_NL1]{};
+    uint64_t     l1_last_cert_mask[WS_N_CLASSES][WS_NL1]{};
+    uint64_t     l1_audit_retired_gen[WS_N_CLASSES][WS_NL1]{};
+    uint64_t     l1_cap_retire_retry_gen[WS_N_CLASSES][WS_NL1]{};
+    /* Generation-bound 16/32 audit counters & 3-miss retirement */
+    uint64_t     l1_audit_gen[WS_N_CLASSES][WS_NL1]{};
+    long long    l1_commits_since_audit[WS_N_CLASSES][WS_NL1]{};
+    int          l1_missed_audit_cnt[WS_N_CLASSES][WS_NL1]{};
+    bool         l1_audit_due[WS_N_CLASSES][WS_NL1]{};
+    bool         l1_audit_suspended[WS_N_CLASSES][WS_NL1]{};
+    int          l1_cap_backoff_gap[WS_NL1]{};
+    long long    l1_next_cap_substep[WS_NL1]{};
+    int          l1_consec_rejects[WS_NL1]{};
+    long long    l1_backoff_until_substep[WS_NL1]{};
+    long long    l1_backoff_skips[WS_NL1]{};
+    long long    l1_attempts[WS_NL1]{};
+    long long    l1_commits_nested[WS_NL1]{};
+    long long    l1_commits_standalone[WS_NL1]{};
+    long long    l1_rej_pre[WS_NL1]{};
+    long long    l1_rej_item1[WS_NL1]{};
+    long long    l1_rej_post[WS_NL1]{};
+    long long    l1_audits[WS_NL1]{};
+    long long    l1_audit_pass[WS_NL1]{};
+    long long    l1_audit_fail[WS_NL1]{};
+    long long    l1_audit_drop[WS_NL1]{};
+    bool         l1_tgt_diag_printed[WS_NL1]{};
+    /* Mode B & Mode A full-cost profitability EMAs (all rank-uniform via MPI_MAX) */
+    double       ema_ckpt_s = 0.25;
+    double       ema_inv_s  = 0.05;
+    double       ema_audit_amort_s  = 0.0;
+    double       ema_reject_amort_s = 0.0;
+    double       ema_substep_s_per_pstep = 0.0;
+    double       last_substep_wtime = 0.0;
+    double       last_substep_psteps = 0.0;
+    bool         have_substep_rate = false;
+    double       macro_t0_wtime = 0.0;
+    double       l1_modea_reject_cost_ema[WS_NL1]{};
+    double       l1_modeb_min_rank_frac_seen = 1.0;
+    long long    l1_modeb_frac_vetos = 0;
 
     /* Per-K exponential rejection back-off (prevents repeated full-step rollback thrashing) */
     int          consec_rejects[WS_NK_ALL]{};
@@ -437,17 +590,98 @@ static WsStepState g_wss;
 
 static inline int ws_op_num_slots(int op)
 {
-    return (op < WS_N_CLASSES) ? WS_NK_TOP : WS_NK_SUB;
+    if(op < WS_N_CLASSES) {return WS_NK_TOP;}
+    if(op < WS_N_OPS_L0)  {return WS_NK_SUB;}
+    return WS_NL1;
 }
 
 /* Map (op, window_idx k in 0..WS_NK_ALL-1) -> Engine 1 schema slot index, or -1 if unused.
- * op=0,1 (top_cl/gas) cover K in {2, 4, 8, 16} (k=1..4 -> slot 0..3); at K=1 (k=0), jb==0
- * particles already evolve natively at dti_top and are never trained or modified.
- * op=2,3 (sub_cl/gas) cover K in {1, 2, 4} (k=0..2 -> slot 0..2). */
+ * op=0,1 (top_cl/gas) cover K in {2, 4, 8, 16} (k=1..4 -> slot 0..3);
+ * op=2,3 (sub_cl/gas) cover K in {1, 2, 4}     (k=0..2 -> slot 0..2);
+ * op=4,5 (l1_cl/gas)  cover S in {2, 4, 8}     (s=0..2 -> slot 0..2). */
 static inline int ws_op_slot_for_k(int op, int k)
 {
     if(op < WS_N_CLASSES) {return (k >= 1 && k < WS_NK_ALL) ? (k - 1) : -1;}
-    return (k >= 0 && k < WS_NK_SUB) ? k : -1;
+    if(op < WS_N_OPS_L0)  {return (k >= 0 && k < WS_NK_SUB) ? k : -1;}
+    return (k >= 0 && k < WS_NL1) ? k : -1;
+}
+
+#ifdef HERMITE_INTEGRATION
+static inline uint64_t ws_alloc_hermite_epoch(void)
+{
+    for(int tries = 0; tries < 8; ++tries) {
+        uint64_t e = g_wss.next_hermite_epoch;
+        g_wss.next_hermite_epoch = (e == std::numeric_limits<uint64_t>::max()) ? 1ULL : (e + 1ULL);
+        if(e != 0ULL && e != g_wss.l0_hermite_epoch && e != g_wss.l1_hermite_epoch) {
+            return e;
+        }
+    }
+    return 1ULL;
+}
+#endif
+
+static inline bool ws_l1_slot_is_retired(int cls, int s, uint64_t pgen)
+{
+    return (g_wss.l1_audit_retired_gen[cls][s] != 0ULL && pgen <= g_wss.l1_audit_retired_gen[cls][s]);
+}
+
+static inline void ws_l1_sync_gen_counters(int cls, int s, uint64_t pgen)
+{
+    if(pgen > 0ULL && pgen != g_wss.l1_audit_gen[cls][s]) {
+        g_wss.l1_audit_gen[cls][s]           = pgen;
+        g_wss.l1_commits_since_audit[cls][s] = 0;
+        g_wss.l1_missed_audit_cnt[cls][s]    = 0;
+        g_wss.l1_audit_due[cls][s]           = false;
+        g_wss.l1_audit_suspended[cls][s]     = false;
+    }
+}
+
+static inline bool ws_any_capture_or_audit_active(void)
+{
+    if(g_wss.pending_audit.active || g_wss.l1_pending_audit.active) {return true;}
+    for(int k = 0; k < WS_NK_ALL; ++k) {if(g_wss.cap_slots[k].active) {return true;}}
+    for(int s = 0; s < WS_NL1; ++s)    {if(g_wss.l1_cap_slots[s].active) {return true;}}
+    return false;
+}
+
+static inline void ws_note_l1_slot_reject(int s)
+{
+    if(s < 0 || s >= WS_NL1) {return;}
+    g_wss.l1_consec_rejects[s]++;
+    const int sh = std::min(g_wss.l1_consec_rejects[s] - 1, 10);
+    g_wss.l1_backoff_until_substep[s] = g_wss.l1_substeps_seen + (1LL << sh);
+}
+
+static inline void ws_invalidate_all_open_captures(void)
+{
+    for(int j = 0; j < WS_NK_ALL; ++j) {
+        if(g_wss.cap_slots[j].active) {
+            g_wss.cap_slots[j].active = false;
+            g_wss.cap_slots[j].rows.clear();
+            g_wss.cap_slots[j].global_keys.clear();
+        }
+    }
+    for(int s = 0; s < WS_NL1; ++s) {
+        if(g_wss.l1_cap_slots[s].active) {
+            g_wss.l1_cap_slots[s].active = false;
+            g_wss.l1_cap_slots[s].rows.clear();
+            g_wss.l1_cap_slots[s].global_keys.clear();
+        }
+    }
+}
+
+static inline bool ws_any_l1_suspended_gen(void)
+{
+    for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+        for(int s = 0; s < WS_NL1; ++s) {
+            if(g_wss.l1_audit_suspended[cls][s] &&
+               g_wss.l1_audit_gen[cls][s] > 0ULL &&
+               !ws_l1_slot_is_retired(cls, s, g_wss.l1_audit_gen[cls][s])) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 /* Shared SSOT PM step convention for capture opening, preimage close, and deploy base/close:
@@ -490,12 +724,7 @@ static inline bool ws_slot_is_retired(int op, int k, uint64_t pgen)
  * deployed macro windows and normal steps (resolving Law 1 blanket-mode veto). */
 static void ws_sync_coexistence_overrides(void)
 {
-    bool need_native = g_wss.pending_audit.active;
-    if(!g_wss.macro_active) {
-        for(int k = 0; k < WS_NK_ALL && !need_native; ++k) {
-            if(g_wss.cap_slots[k].active) {need_native = true;}
-        }
-    }
+    const bool need_native = ws_any_capture_or_audit_active();
     ml_pm_set_native_only_override(need_native);
     ml_op_cooling_set_native_only_override(need_native);
 }
@@ -1298,10 +1527,31 @@ static void ws_restore_rollback_ckpt(void)
     ml_pm_reset_anchors_after_init();
 #endif
 
+    const bool was_modea_reject = g_wss.macro_active && g_wss.l1_active && !g_wss.l1_is_standalone;
+    const int  was_l1_s         = g_wss.l1_s_idx;
+    const double lost_l0_loc    = was_modea_reject ? (MPI_Wtime() - g_wss.macro_t0_wtime) : 0.0;
+
     g_wss.blocked_t0          = c.saved_all.Ti_Current;
+    g_wss.l1_blocked_t0       = c.saved_all.Ti_Current;
     g_wss.macro_active        = false;
     g_wss.macro_all_promoted  = false;
     g_wss.exp_state_ready     = false;
+    g_wss.l1_active           = false;
+    g_wss.l1_is_standalone    = false;
+    g_wss.l1_all_promoted     = false;
+    g_wss.l1_exp_state_ready  = false;
+    g_wss.l1_active_idx.clear();
+    g_wss.l1_own_state.clear();
+    g_wss.l1_stratum_of.clear();
+    g_wss.l1_y_res.clear();
+    g_wss.l0_nested_prov.clear();
+    g_wss.l1_endpoint_prov.clear();
+    g_wss.l0_audit_forced_this_window   = false;
+    g_wss.l1_reserved_audit_this_window = false;
+    g_wss.l0_hermite_epoch    = 0ULL;
+    g_wss.l1_hermite_epoch    = 0ULL;
+    g_wss.macro_abort_pending = false;
+    g_wss.l1_abort_pending    = false;
     g_wss.kin_valid_this_step = false;
     g_wss.kin_last_full_step  = -1000;
     g_wss.promoted_mask.clear();
@@ -1309,7 +1559,16 @@ static void ws_restore_rollback_ckpt(void)
     ws_clear_k1_hermite_ids();
     c.valid = false;
     ws_sync_coexistence_overrides();
-    g_wss.wall_restore_s += (MPI_Wtime() - t0);
+    const double dt_rest_loc = MPI_Wtime() - t0;
+    g_wss.wall_restore_s += dt_rest_loc;
+    double cost_loc[2] = {dt_rest_loc, lost_l0_loc + dt_rest_loc};
+    double cost_max[2]{};
+    MPI_Allreduce(cost_loc, cost_max, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    g_wss.ema_reject_amort_s = 0.85 * g_wss.ema_reject_amort_s + 0.15 * cost_max[0];
+    if(was_modea_reject && was_l1_s >= 0 && was_l1_s < WS_NL1) {
+        g_wss.l1_modea_reject_cost_ema[was_l1_s] =
+            0.75 * g_wss.l1_modea_reject_cost_ema[was_l1_s] + 0.25 * cost_max[1];
+    }
 }
 
 /* Side-effect-free macro opening kick + drift base using GIZMO's exact kick/drift bodies.
@@ -1617,6 +1876,58 @@ static void ws_count_identities_global(const std::vector<WsIdentKey> &sorted_ids
     }
 }
 
+/* Strictly O(N_sub) active-set identity uniqueness counter for L1 capture & harvest.
+ * When exact_ti >= 0, counts ONLY synchronized active particles with P[i].Ti_current == exact_ti. */
+static void ws_count_identities_active_global(const std::vector<WsIdentKey> &sorted_ids,
+                                              std::vector<int> &glob_counts,
+                                              integertime exact_ti)
+{
+    gizmo_gpu_sync_all();
+    const size_t nq = sorted_ids.size();
+    std::vector<int> loc_counts(nq, 0);
+    const int n_act = (int)ActiveParticleList.size();
+    if(nq > 0 && n_act > 0) {
+        WsIdentBloom bloom{};
+        for(const auto &k : sorted_ids) {bloom.insert(k);}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_act >= 2048)
+#endif
+        for(int a = 0; a < n_act; ++a) {
+            const int i = ActiveParticleList[(size_t)a];
+            if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+            if(exact_ti >= 0 && P[i].Ti_current != exact_ti) {continue;}
+            const WsIdentKey q{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
+                               (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
+            if(!bloom.maybe_contains(q)) {continue;}
+            auto it = std::lower_bound(sorted_ids.begin(), sorted_ids.end(), q, ws_ident_less);
+            if(it != sorted_ids.end() && ws_ident_eq(*it, q)) {
+                const size_t pos = (size_t)(it - sorted_ids.begin());
+#ifdef _OPENMP
+#pragma omp atomic update
+#endif
+                loc_counts[pos]++;
+            }
+        }
+    }
+    glob_counts.assign(nq, 0);
+    if(nq > 0) {
+        MPI_Allreduce(loc_counts.data(), glob_counts.data(), (int)nq, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    }
+}
+
+static inline int ws_l1_local_stratum(integertime dti_l1, integertime dti_i)
+{
+    int jb = 0;
+    if(dti_l1 > dti_i && dti_i > 0) {
+        const unsigned long long ul1 = (unsigned long long)dti_l1;
+        const unsigned long long ui  = (unsigned long long)dti_i;
+        jb = __builtin_clzll(ui) - __builtin_clzll(ul1);
+        if(jb >= WS_N_STRATA_L1) {jb = WS_N_STRATA_L1 - 1;}
+        else if((ui << jb) > ul1 && jb > 0) {jb--;}
+    }
+    return jb;
+}
+
 /* Single-source-of-truth 16-stratum regime mapping shared by capture, discard gate, and deployment:
  * 2 particle classes (collisionless 0..7, gas 8..15) x 8 fixed log2(dti_top / dti_i) depth buckets
  * [0..7]. Uses 1-cycle clzll instead of 64-bit integer division; keeps every sub-bin depth strictly
@@ -1669,17 +1980,17 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
     ws_ensure_global_kinematics();
 
     const uint64_t cert_cls[WS_N_CLASSES] = {cert_cl, cert_gas};
-    std::vector<int> op_idx[WS_N_OPS];
+    std::vector<int> op_idx[WS_N_OPS_L0];
     const int k_val = WS_K_LIST[k_idx];
     int all_prom_loc = 1;
     long long n_prom_loc = 0;
 #ifdef _OPENMP
     const int n_thr = std::max(1, omp_get_max_threads());
-    std::vector<std::vector<int>> thr_idx((size_t)(n_thr * WS_N_OPS));
+    std::vector<std::vector<int>> thr_idx((size_t)(n_thr * WS_N_OPS_L0));
 #pragma omp parallel reduction(&:all_prom_loc) reduction(+:n_prom_loc)
     {
         const int tid = omp_get_thread_num();
-        std::vector<int> *my_ops = &thr_idx[(size_t)(tid * WS_N_OPS)];
+        std::vector<int> *my_ops = &thr_idx[(size_t)(tid * WS_N_OPS_L0)];
 #pragma omp for schedule(static)
         for(int i = 0; i < NumPart; ++i) {
             if(P[i].Mass <= 0.0) {continue;}
@@ -1692,7 +2003,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
             const int op  = ws_op_for_stratum(st);
             const int sl  = ws_op_slot_for_k(op, k_idx);
             if(sl >= 0 && (cert_cls[cls] & (1ULL << jb)) != 0ULL) {
-                g_wss.promoted_mask[(size_t)i] = 1u;
+                g_wss.promoted_mask[(size_t)i] = WS_OWN_ACTIVE;
                 my_ops[op].push_back(i);
                 n_prom_loc++;
             } else {
@@ -1700,12 +2011,12 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
             }
         }
     }
-    for(int op = 0; op < WS_N_OPS; ++op) {
+    for(int op = 0; op < WS_N_OPS_L0; ++op) {
         size_t tot_op = 0;
-        for(int tid = 0; tid < n_thr; ++tid) {tot_op += thr_idx[(size_t)(tid * WS_N_OPS + op)].size();}
+        for(int tid = 0; tid < n_thr; ++tid) {tot_op += thr_idx[(size_t)(tid * WS_N_OPS_L0 + op)].size();}
         op_idx[op].reserve(tot_op);
         for(int tid = 0; tid < n_thr; ++tid) {
-            const auto &v = thr_idx[(size_t)(tid * WS_N_OPS + op)];
+            const auto &v = thr_idx[(size_t)(tid * WS_N_OPS_L0 + op)];
             op_idx[op].insert(op_idx[op].end(), v.begin(), v.end());
         }
     }
@@ -1745,16 +2056,16 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
         return false;
     }
 
-    int need_op_loc[WS_N_OPS]{}, need_op_glob[WS_N_OPS]{};
-    for(int op = 0; op < WS_N_OPS; ++op) {need_op_loc[op] = op_idx[op].empty() ? 0 : 1;}
-    MPI_Allreduce(need_op_loc, need_op_glob, WS_N_OPS, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    int need_op_loc[WS_N_OPS_L0]{}, need_op_glob[WS_N_OPS_L0]{};
+    for(int op = 0; op < WS_N_OPS_L0; ++op) {need_op_loc[op] = op_idx[op].empty() ? 0 : 1;}
+    MPI_Allreduce(need_op_loc, need_op_glob, WS_N_OPS_L0, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
 
-    ml_schema_dag::SchemaModelLease leases[WS_N_OPS]{};
-    int has_lease_loc[WS_N_OPS]{};
+    ml_schema_dag::SchemaModelLease leases[WS_N_OPS_L0]{};
+    int has_lease_loc[WS_N_OPS_L0]{};
     int any_need = 0;
-    for(int op = 0; op < WS_N_OPS; ++op) {if(need_op_glob[op]) {any_need = 1;}}
+    for(int op = 0; op < WS_N_OPS_L0; ++op) {if(need_op_glob[op]) {any_need = 1;}}
     int all_req_ok_loc = any_need;
-    for(int op = 0; op < WS_N_OPS; ++op) {
+    for(int op = 0; op < WS_N_OPS_L0; ++op) {
         if(!need_op_glob[op]) {continue;}
         const int sl = ws_op_slot_for_k(op, k_idx);
         if(g_wss.op_id[op] >= 0 && sl >= 0 &&
@@ -1767,7 +2078,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
     int has_lease_all = 0;
     MPI_Allreduce(&all_req_ok_loc, &has_lease_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(!has_lease_all) {
-        for(int op = 0; op < WS_N_OPS; ++op) {
+        for(int op = 0; op < WS_N_OPS_L0; ++op) {
             if(has_lease_loc[op]) {(void)ml_schema_dag::release_lease(leases[op], nullptr);}
         }
         g_wss.y_res_valid_n = 0;
@@ -1816,7 +2127,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
 #endif
         const gas_cell_data c_zero{};
 
-        for(int op = 0; op < WS_N_OPS && all_ok_loc; ++op) {
+        for(int op = 0; op < WS_N_OPS_L0 && all_ok_loc; ++op) {
             const std::vector<int> &idx_vec = op_idx[op];
             if(idx_vec.empty()) {continue;}
             if(!has_lease_loc[op]) {all_ok_loc = 0; break;}
@@ -1932,7 +2243,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
         }
         g_wss.n_ood_demoted_tot += n_demoted_loc;
     }
-    for(int op = 0; op < WS_N_OPS; ++op) {
+    for(int op = 0; op < WS_N_OPS_L0; ++op) {
         if(has_lease_loc[op]) {(void)ml_schema_dag::release_lease(leases[op], nullptr);}
     }
 
@@ -2131,8 +2442,8 @@ static void ws_open_capture_slots(double dt_disp)
 
     /* Synchronize per-(op, k) pending DAG status across all ranks unconditionally (only owner_rank
      * tracks dag_active) so all ranks agree identically before skipping redundant capture windows. */
-    int pending_loc[WS_N_OPS * WS_NK_ALL]{}, pending_glob[WS_N_OPS * WS_NK_ALL]{};
-    for(int op = 0; op < WS_N_OPS; ++op) {
+    int pending_loc[WS_N_OPS_L0 * WS_NK_ALL]{}, pending_glob[WS_N_OPS_L0 * WS_NK_ALL]{};
+    for(int op = 0; op < WS_N_OPS_L0; ++op) {
         if(g_wss.op_id[op] < 0) {continue;}
         for(int k = 0; k < WS_NK_ALL; ++k) {
             const int sl = ws_op_slot_for_k(op, k);
@@ -2142,7 +2453,7 @@ static void ws_open_capture_slots(double dt_disp)
             }
         }
     }
-    MPI_Allreduce(pending_loc, pending_glob, WS_N_OPS * WS_NK_ALL, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(pending_loc, pending_glob, WS_N_OPS_L0 * WS_NK_ALL, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
 
     /* Collective heuristic wallclock capture throttle (consistent epoch from register; broadcast
      * rank-0 All.CPU_Sum[CPU_SNAPSHOT] delta unconditionally across all ranks). */
@@ -2238,7 +2549,7 @@ static void ws_open_capture_slots(double dt_disp)
         /* Consume single initial / per-(op,k)-retirement exemption monotonically upon admission so
          * zero-row, discarded, or oscillating-pending attempts never repeat exemptions. */
         g_wss.cap_open_attempts[k]++;
-        for(int op = 0; op < WS_N_OPS; ++op) {
+        for(int op = 0; op < WS_N_OPS_L0; ++op) {
             if((ret_ops_mask & (1u << op)) != 0u) {
                 g_wss.cap_retire_retry_gen[op][k] = g_wss.audit_retired_gen[op][k];
             }
@@ -2483,6 +2794,7 @@ static void ws_open_capture_slots(double dt_disp)
         slot.pm_expected_at_t1 = pm_open ? 1 : 0;
         slot.tot_numpart_t0    = All.TotNumPart;
         slot.tot_ngas_t0       = All.TotN_gas;
+        slot.open_deploy_epoch = g_wss.deploy_audit_epoch;
     }
     ws_sync_coexistence_overrides();
     g_wss.wall_capture_s += (MPI_Wtime() - t_start);
@@ -2500,7 +2812,8 @@ static void ws_harvest_due_capture_slots(void)
 
         /* Native SF / merge / split are filtered per-particle by global identity uniqueness below;
          * do NOT discard the entire capture window on unrelated discrete events elsewhere in the box. */
-        bool valid_win = (now == slot.t1 && Flag_FullStep == 1);
+        bool valid_win = (now == slot.t1 && Flag_FullStep == 1 &&
+                          slot.open_deploy_epoch == g_wss.deploy_audit_epoch);
 #ifdef PMGRID
         if(slot.pm_expected_at_t1 && All.PM_Ti_endstep != slot.t1) {valid_win = false;}
 #endif
@@ -2667,8 +2980,8 @@ static void ws_harvest_due_capture_slots(void)
          * split cleanly across dedicated top-bin (jb==0) and sub-bin (jb>=1) operators for each
          * physics class so extreme multi-orbit core residuals never poison top-bin y_std/gradients. */
         const int dout_cls[WS_N_CLASSES] = {WS_OUT_DIM_CL, WS_OUT_DIM_GAS};
-        std::vector<double> vals_op[WS_N_OPS];
-        std::vector<ml_schema_dag::SampleRowMeta> metas_op[WS_N_OPS];
+        std::vector<double> vals_op[WS_N_OPS_L0];
+        std::vector<ml_schema_dag::SampleRowMeta> metas_op[WS_N_OPS_L0];
         double diag_loc[WS_N_STRATA * 4]{}; /* per-stratum: [n_ok, sum_dx2, sum_dv2, sum_dxi2] */
         for(size_t idx = 0; idx < n_recv; ++idx) {
             const WsEndpointRow &er = recv_flat[idx];
@@ -2733,11 +3046,11 @@ static void ws_harvest_due_capture_slots(void)
             }
         }
 
-        long long n_sub_loc[WS_N_OPS]{}, n_sub_glob[WS_N_OPS]{};
-        for(int op = 0; op < WS_N_OPS; ++op) {n_sub_loc[op] = (long long)metas_op[op].size();}
-        MPI_Allreduce(n_sub_loc, n_sub_glob, WS_N_OPS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        long long n_sub_loc[WS_N_OPS_L0]{}, n_sub_glob[WS_N_OPS_L0]{};
+        for(int op = 0; op < WS_N_OPS_L0; ++op) {n_sub_loc[op] = (long long)metas_op[op].size();}
+        MPI_Allreduce(n_sub_loc, n_sub_glob, WS_N_OPS_L0, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         long long n_sub_tot = 0;
-        for(int op = 0; op < WS_N_OPS; ++op) {n_sub_tot += n_sub_glob[op];}
+        for(int op = 0; op < WS_N_OPS_L0; ++op) {n_sub_tot += n_sub_glob[op];}
         if(n_sub_tot > 0 && g_ml_whole_state_mode_param == 2) {
             long long dc = 0, rr = 0;
             ghost_exchange_topology_stamp(&dc, &rr);
@@ -2745,7 +3058,7 @@ static void ws_harvest_due_capture_slots(void)
             g_wss.captured_windows[k]++;
             bool any_still_needs = false;
             bool top_cert_cls[WS_N_CLASSES]{};
-            for(int op = 0; op < WS_N_OPS; ++op) {
+            for(int op = 0; op < WS_N_OPS_L0; ++op) {
                 const int sl = ws_op_slot_for_k(op, k);
                 if(g_wss.op_id[op] < 0 || sl < 0) {continue;}
                 if(n_sub_loc[op] > 0) {
@@ -2817,6 +3130,2002 @@ static bool ws_stratum_discard_gate_ok(int k_idx, uint64_t active_cl_mask, uint6
     return true;
 }
 
+/* ============================================================================
+ * Wave 2.2: Level-1 (Sub-Hierarchy) Macro-Window Engine (S in {2, 4, 8})
+ * ============================================================================ */
+
+static inline bool ws_check_topo_collective(long long dc_t0, long long rr_t0)
+{
+    long long dc = 0, rr = 0;
+    ghost_exchange_topology_stamp(&dc, &rr);
+    int ok_loc = (dc == dc_t0 && rr == rr_t0) ? 1 : 0;
+    int ok_all = 0;
+    MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    return (ok_all != 0);
+}
+
+/* Strict-interior wake-up retirement for L0 (NEVER called at macro_t1!). */
+static bool ws_retire_woken_l0_interior(void)
+{
+    if(!g_wss.macro_active || All.Ti_Current <= g_wss.macro_t0 || All.Ti_Current >= g_wss.macro_t1) {
+        return true;
+    }
+    if(!ws_check_topo_collective(g_wss.topo_decomps_t0, g_wss.topo_rearranges_t0)) {
+        g_wss.macro_abort_pending = true;
+        return false;
+    }
+    if((int)g_wss.promoted_mask.size() != NumPart) {
+        g_wss.macro_abort_pending = true;
+        return false;
+    }
+    const int n_act = (int)ActiveParticleList.size();
+    for(int a = 0; a < n_act; ++a) {
+        const int i = ActiveParticleList[(size_t)a];
+        if(i >= 0 && i < NumPart && g_wss.promoted_mask[(size_t)i] == WS_OWN_ACTIVE) {
+            g_wss.promoted_mask[(size_t)i] = WS_OWN_RETIRED;
+        }
+    }
+    return true;
+}
+
+/* Strict-interior wake-up retirement for L1 (NEVER called at l1_t1!). */
+static bool ws_retire_woken_l1_interior(void)
+{
+    if(!g_wss.l1_active || All.Ti_Current <= g_wss.l1_t0 || All.Ti_Current >= g_wss.l1_t1) {
+        return true;
+    }
+    if(!ws_check_topo_collective(g_wss.l1_topo_decomps_t0, g_wss.l1_topo_rearranges_t0)) {
+        g_wss.l1_abort_pending = true;
+        return false;
+    }
+    const size_t n_l1 = g_wss.l1_active_idx.size();
+    for(size_t a = 0; a < n_l1; ++a) {
+        if(g_wss.l1_own_state[a] != WS_OWN_ACTIVE) {continue;}
+        const int i = g_wss.l1_active_idx[a];
+        if(i < 0 || i >= NumPart || P[i].TimeBin != g_wss.l1_bin || P[i].Ti_begstep != g_wss.l1_t0) {
+            g_wss.l1_own_state[a] = WS_OWN_RETIRED;
+        }
+    }
+    return true;
+}
+
+static void ws_l1_release_context_only(void)
+{
+    g_wss.l1_active          = false;
+    g_wss.l1_is_standalone   = false;
+    g_wss.l1_all_promoted    = false;
+    g_wss.l1_exp_state_ready = false;
+    g_wss.l1_abort_pending   = false;
+    g_wss.l1_reserved_audit_this_window = false;
+    g_wss.l1_hermite_epoch   = 0ULL; /* preserves l0_hermite_epoch untouched! */
+    g_wss.l1_active_idx.clear();
+    g_wss.l1_own_state.clear();
+    g_wss.l1_stratum_of.clear();
+    g_wss.l1_y_res.clear();
+    g_wss.l1_endpoint_prov.clear();
+}
+
+static bool ws_l1_select_pivot_and_ceiling(double dt_disp,
+                                           int &out_b_hi,
+                                           int &out_b_dom,
+                                           integertime &out_ti_next_coarse,
+                                           bool &out_pm_synced,
+                                           integertime &out_ti_pm_nat,
+                                           integertime &out_ti_pm_ceil,
+                                           long long &out_n_act_glob)
+{
+    const integertime t0 = All.Ti_Current;
+    /* Fuse active bin counts AND global TimeBinCount into ONE single MPI_Allreduce (P2-1). */
+    long long loc_cnt[2 * TIMEBINS]{}, glob_cnt[2 * TIMEBINS]{};
+    const int n_act = (int)ActiveParticleList.size();
+    for(int a = 0; a < n_act; ++a) {
+        const int i = ActiveParticleList[(size_t)a];
+        if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+        if(g_wss.macro_active && (size_t)i < g_wss.promoted_mask.size() &&
+           g_wss.promoted_mask[(size_t)i] != WS_OWN_NONE) {continue;}
+        const int b = (int)P[i].TimeBin;
+        if(b > 0 && b < TIMEBINS) {loc_cnt[b]++;}
+    }
+    for(int n = 1; n < TIMEBINS; ++n) {loc_cnt[TIMEBINS + n] = (long long)TimeBinCount[n];}
+    MPI_Allreduce(loc_cnt, glob_cnt, 2 * TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+
+    int b_hi = 0;
+    long long tot_act = 0;
+    for(int b = 1; b < TIMEBINS; ++b) {
+        if(glob_cnt[b] > 0) {
+            b_hi = b;
+            tot_act += glob_cnt[b];
+        }
+    }
+    out_n_act_glob = tot_act;
+    if(b_hi <= 0 || tot_act <= 0) {return false;}
+
+    /* Work-dominant active bin maximizing N_active(b) * 2^(b_hi - b). */
+    int b_dom = b_hi;
+    double best_work = -1.0;
+    for(int b = 1; b <= b_hi; ++b) {
+        if(glob_cnt[b] <= 0) {continue;}
+        const int shift = std::min(b_hi - b, 30);
+        const double w = (double)glob_cnt[b] * (double)(1ULL << shift);
+        if(w > best_work) {
+            best_work = w;
+            b_dom = b;
+        }
+    }
+
+    /* Earliest wake-up time of any coarser occupied bin n > b_hi (exact from fused glob_cnt, zero 2nd collective). */
+    integertime ti_coarse_glob = TIMEBASE;
+    for(int n = b_hi + 1; n < TIMEBINS; ++n) {
+        if(glob_cnt[TIMEBINS + n] > 0) {
+            const integertime dti_n = GET_INTEGERTIME_FROM_TIMEBIN(n);
+            const integertime ti_n  = (t0 / dti_n) * dti_n + dti_n;
+            if(ti_n < ti_coarse_glob) {ti_coarse_glob = ti_n;}
+        }
+    }
+
+    bool pm_synced = true;
+    integertime ti_pm_nat = 0;
+    integertime ti_pm_ceil = TIMEBASE;
+#ifdef PMGRID
+    pm_synced = (All.PM_Ti_endstep == t0);
+    if(pm_synced) {
+        ti_pm_nat = compute_pm_ti_step(dt_disp, All.Timebase_interval,
+                                       All.PM_Ti_begstep, All.PM_Ti_endstep,
+                                       t0, TimeBinActive, false);
+        ti_pm_ceil = (ti_pm_nat > 0 && ti_pm_nat <= TIMEBASE - t0) ? (t0 + ti_pm_nat) : t0;
+    } else {
+        ti_pm_ceil = (All.PM_Ti_endstep > t0) ? All.PM_Ti_endstep : t0;
+    }
+#else
+    (void)dt_disp;
+#endif
+
+    out_b_hi = b_hi;
+    out_b_dom = b_dom;
+    out_ti_next_coarse = ti_coarse_glob;
+    out_pm_synced = pm_synced;
+    out_ti_pm_nat = ti_pm_nat;
+    out_ti_pm_ceil = ti_pm_ceil;
+    return true;
+}
+
+static bool ws_l1_run_readonly_bins(double dt_disp)
+{
+    const double t0 = MPI_Wtime();
+    g_wss.l1_ro_valid_this_step = false;
+    const int n_act = (int)ActiveParticleList.size();
+    g_wss.l1_ro_idx.resize((size_t)n_act);
+    g_wss.l1_ro_bins.resize((size_t)n_act);
+    g_wss.l1_ro_ti.resize((size_t)n_act);
+    if(n_act > 0) {
+        std::memcpy(g_wss.l1_ro_idx.data(), ActiveParticleList.data(), (size_t)n_act * sizeof(int));
+        const double dt_turb_drv =
+#if defined(TURB_DRIVING) && !defined(TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE)
+            1.9 * st_return_dt_between_updates();
+#else
+            0.0;
+#endif
+        int max_b_loc = 0;
+        gizmo_timestep_readonly_bins_indexed_host(g_wss.l1_ro_idx.data(), n_act,
+                                                  dt_disp, dt_turb_drv,
+                                                  g_wss.l1_ro_bins.data(), g_wss.l1_ro_ti.data(),
+                                                  &max_b_loc);
+    }
+    g_wss.l1_ro_valid_this_step = true;
+    g_wss.wall_ro_bins_s += (MPI_Wtime() - t0);
+    return true;
+}
+
+static bool ws_l1_stratum_discard_gate_ok(int s_idx, uint64_t active_cl_mask, uint64_t active_gas_mask)
+{
+    long long loc[WS_N_CLASSES * WS_N_STRATA_L1 * 2]{};
+    for(int st = 0; st < WS_N_CLASSES * WS_N_STRATA_L1; ++st) {
+        loc[2 * st + 0] = g_wss.l1_preimage_ok[s_idx][st];
+        loc[2 * st + 1] = g_wss.l1_preimage_dis[s_idx][st];
+    }
+    long long glob[WS_N_CLASSES * WS_N_STRATA_L1 * 2]{};
+    MPI_Allreduce(loc, glob, WS_N_CLASSES * WS_N_STRATA_L1 * 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    const uint64_t masks[WS_N_CLASSES] = {active_cl_mask, active_gas_mask};
+    for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+        for(int jb = 0; jb < WS_N_STRATA_L1; ++jb) {
+            if((masks[cls] & (1ULL << jb)) == 0ULL) {continue;}
+            const int st = cls * WS_N_STRATA_L1 + jb;
+            const long long ok = glob[2 * st + 0];
+            const long long dis = glob[2 * st + 1];
+            const long long tot = ok + dis;
+            if(tot <= 0 || (double)dis > 0.05 * (double)tot) {return false;}
+        }
+    }
+    return true;
+}
+
+static void ws_l1_open_capture_slots(double dt_disp)
+{
+    const double t_start = MPI_Wtime();
+    if(g_ml_whole_state_mode_param != 2 || g_wss.parity_failed) {return;}
+    /* Allow pure-native L1 capture on initial pure-native steps, K=8/16 unlock windows, AND during
+     * L0 native-replay audits (pending_audit.active, where all ops are strictly native) so Mode A
+     * never starves after L0 certifies (P1-5). Block only during active L0/L1 deploys or L1's own audit. */
+    if(g_wss.macro_active || g_wss.l1_active || g_wss.l1_pending_audit.active) {return;}
+    if(!g_wss.l1_ro_valid_this_step) {return;}
+
+    int b_hi = 0, b_dom = 0;
+    integertime ti_next_coarse = TIMEBASE, ti_pm_nat = 0, ti_pm_ceil = TIMEBASE;
+    bool pm_synced = true;
+    long long n_act_glob = 0;
+    if(!ws_l1_select_pivot_and_ceiling(dt_disp, b_hi, b_dom, ti_next_coarse,
+                                       pm_synced, ti_pm_nat, ti_pm_ceil, n_act_glob)) {return;}
+    if(n_act_glob < 64) {return;}
+
+    const integertime t0 = All.Ti_Current;
+    const integertime dti_dom = GET_INTEGERTIME_FROM_TIMEBIN(b_dom);
+    if(dti_dom <= 0) {return;}
+
+    /* Synchronize pending DAG work across all ranks for op 4, 5. */
+    int pending_loc[WS_N_CLASSES * WS_NL1]{}, pending_glob[WS_N_CLASSES * WS_NL1]{};
+    for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+        const int op = WS_N_OPS_L0 + cls;
+        if(g_wss.op_id[op] < 0) {continue;}
+        for(int s = 0; s < WS_NL1; ++s) {
+            pending_loc[cls * WS_NL1 + s] = ml_schema_dag::slot_has_pending_work(g_wss.op_id[op], s) ? 1 : 0;
+        }
+    }
+    MPI_Allreduce(pending_loc, pending_glob, WS_N_CLASSES * WS_NL1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+
+    /* Shared collective <= 0.4% ex-IO wallclock capture throttle. */
+    double snap_delta = (ThisTask == 0) ? (All.CPU_Sum[CPU_SNAPSHOT] - g_wss.cpu_snap_at_register) : 0.0;
+    MPI_Bcast(&snap_delta, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    const double ml_tot_loc = g_wss.wall_ro_bins_s + g_wss.wall_prop_s + g_wss.wall_ckpt_s +
+                              g_wss.wall_item1_s + g_wss.wall_restore_s + g_wss.wall_capture_s +
+                              g_wss.wall_pm_track_s;
+    const double exio_non_ml_loc = DMAX(0.0, (MPI_Wtime() - g_wss.t_register_wtime) - snap_delta - ml_tot_loc);
+    double cap_t_loc[2] = {g_wss.wall_capture_s, exio_non_ml_loc};
+    double cap_t_glob[2]{};
+    MPI_Allreduce(cap_t_loc, cap_t_glob, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    const double est_slot_cap_s = (g_wss.n_cap_harvests_done > 0)
+                                ? (cap_t_glob[0] / (double)g_wss.n_cap_harvests_done) : 0.05;
+
+    /* Check active classes present in ActiveParticleList. */
+    int cls_present_loc[WS_N_CLASSES]{}, cls_present_glob[WS_N_CLASSES]{};
+    const int n_act = (int)g_wss.l1_ro_idx.size();
+    for(int a = 0; a < n_act; ++a) {
+        const int i = g_wss.l1_ro_idx[(size_t)a];
+        if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+        const int cls = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
+        cls_present_loc[cls] = 1;
+    }
+    MPI_Allreduce(cls_present_loc, cls_present_glob, WS_N_CLASSES, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+
+    /* Staged L1 ladder: S=2,4 eligible immediately; S=8 after S=4 (or S=2) certifies. */
+    bool s4_cert = false, s2_cert = false;
+    for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+        if(!cls_present_glob[cls]) {continue;}
+        uint64_t g0 = 0, cm0 = 0, tk0 = 0;
+        if(g_wss.op_id[WS_N_OPS_L0 + cls] >= 0) {
+            if(ml_schema_dag::get_slot_published_info(g_wss.op_id[WS_N_OPS_L0 + cls], 0, g0, cm0, tk0) &&
+               g0 > 0 && cm0 != 0ULL && !ws_l1_slot_is_retired(cls, 0, g0)) {s2_cert = true;}
+            if(ml_schema_dag::get_slot_published_info(g_wss.op_id[WS_N_OPS_L0 + cls], 1, g0, cm0, tk0) &&
+               g0 > 0 && cm0 != 0ULL && !ws_l1_slot_is_retired(cls, 1, g0)) {s4_cert = true;}
+        }
+    }
+
+    bool want_open[WS_NL1]{};
+    bool any_open = false;
+    int n_new = 0;
+    for(int s = 0; s < WS_NL1; ++s) {
+        if(g_wss.l1_cap_slots[s].active) {continue;}
+        const int S = WS_L1_S_LIST[s];
+        if(S == 8 && !s4_cert && !s2_cert) {continue;}
+        if(dti_dom > TIMEBASE / (integertime)S) {continue;}
+        const integertime dti_l1 = (integertime)S * dti_dom;
+        if(dti_l1 > TIMEBASE - t0 || (t0 % dti_l1) != 0) {continue;}
+        const integertime t1 = t0 + dti_l1;
+        const bool ok_out = (All.Ti_nextoutput < 0 || t1 < All.Ti_nextoutput) && (t1 <= TIMEBASE);
+        if(!ok_out || t1 > ti_next_coarse || t1 > ti_pm_ceil) {continue;}
+        if(!ws_check_physical_step_bounds(t0, t1, dt_disp)) {continue;}
+
+        bool need_any_cls = false;
+        bool ret_exempt = false;
+        unsigned int ret_cls_mask = 0u;
+        for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+            if(!cls_present_glob[cls]) {continue;}
+            const int op = WS_N_OPS_L0 + cls;
+            if(g_wss.op_id[op] < 0 || pending_glob[cls * WS_NL1 + s] != 0) {continue;}
+            uint64_t pgen = 0, pcm = 0, ptok = 0;
+            (void)ml_schema_dag::get_slot_published_info(g_wss.op_id[op], s, pgen, pcm, ptok);
+            const bool ret = ws_l1_slot_is_retired(cls, s, pgen);
+            if(ret && g_wss.l1_audit_retired_gen[cls][s] > g_wss.l1_cap_retire_retry_gen[cls][s]) {
+                ret_exempt = true;
+                ret_cls_mask |= (1u << cls);
+            }
+            if(pgen == 0 || pcm == 0ULL || ret) {need_any_cls = true;}
+        }
+        if(!need_any_cls) {continue;}
+        const bool init_exempt = (g_wss.l1_cap_open_attempts[s] == 0);
+        if(!init_exempt && !ret_exempt) {
+            if(g_wss.l1_substeps_seen < g_wss.l1_next_cap_substep[s]) {continue;}
+            if(cap_t_glob[0] + (double)(n_new + 1) * est_slot_cap_s > 0.004 * cap_t_glob[1]) {continue;}
+        }
+        g_wss.l1_cap_open_attempts[s]++;
+        for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+            if((ret_cls_mask & (1u << cls)) != 0u) {
+                g_wss.l1_cap_retire_retry_gen[cls][s] = g_wss.l1_audit_retired_gen[cls][s];
+            }
+        }
+        want_open[s] = true;
+        any_open = true;
+        n_new++;
+    }
+    if(!any_open) {
+        g_wss.wall_capture_s += (MPI_Wtime() - t_start);
+        return;
+    }
+
+    ws_ensure_global_kinematics();
+    const size_t loc_quota = std::max<size_t>(64u, (size_t)(4096ULL / (uint64_t)std::max(1, NTask)));
+    std::vector<int> cand_a;
+    if(n_act > 0) {
+        const int stride = std::max(1, n_act / (int)loc_quota);
+        cand_a.reserve(std::min((size_t)n_act, loc_quota));
+        for(int a = 0; a < n_act && cand_a.size() < loc_quota; a += stride) {
+            const int i = g_wss.l1_ro_idx[(size_t)a];
+            if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+#ifdef KETJU_REGULARIZATION
+            if(P[i].KetjuIntegrated != 0) {continue;}
+#endif
+            cand_a.push_back(a);
+        }
+    }
+
+    std::vector<WsCaptureKey> loc_keys;
+    loc_keys.reserve(cand_a.size());
+    for(size_t ci = 0; ci < cand_a.size(); ++ci) {
+        const int i = g_wss.l1_ro_idx[(size_t)cand_a[ci]];
+        loc_keys.push_back({(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
+                            (uint64_t)P[i].ID_generation, (int32_t)P[i].Type,
+                            (int32_t)ThisTask, (int32_t)ci, 0});
+    }
+    const int nb_loc = (int)(loc_keys.size() * sizeof(WsCaptureKey));
+    std::vector<int> rcnt(NTask, 0), rdisp(NTask, 0);
+    MPI_Allgather(&nb_loc, 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    int tot_b = 0;
+    for(int r = 0; r < NTask; ++r) {rdisp[r] = tot_b; tot_b += rcnt[r];}
+    if(tot_b <= 0) {
+        g_wss.wall_capture_s += (MPI_Wtime() - t_start);
+        return;
+    }
+    std::vector<WsCaptureKey> all_cand_keys((size_t)tot_b / sizeof(WsCaptureKey));
+    MPI_Allgatherv(loc_keys.empty() ? nullptr : loc_keys.data(), nb_loc, MPI_BYTE,
+                   all_cand_keys.data(), rcnt.data(), rdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+    std::vector<WsIdentKey> sorted_ids;
+    sorted_ids.reserve(all_cand_keys.size());
+    for(const auto &wk : all_cand_keys) {sorted_ids.push_back({wk.id, wk.child, wk.gen, wk.type, 0});}
+    std::sort(sorted_ids.begin(), sorted_ids.end(), ws_ident_less);
+    sorted_ids.erase(std::unique(sorted_ids.begin(), sorted_ids.end(), ws_ident_eq), sorted_ids.end());
+    std::vector<int> gcnt_t0;
+    ws_count_identities_active_global(sorted_ids, gcnt_t0, -1);
+
+    std::vector<int> uniq_a;
+    uniq_a.reserve(cand_a.size());
+    for(size_t ci = 0; ci < cand_a.size(); ++ci) {
+        const WsCaptureKey &wk = loc_keys[ci];
+        const WsIdentKey q{wk.id, wk.child, wk.gen, wk.type, 0};
+        auto it = std::lower_bound(sorted_ids.begin(), sorted_ids.end(), q, ws_ident_less);
+        if(it != sorted_ids.end() && ws_ident_eq(*it, q) && gcnt_t0[(size_t)(it - sorted_ids.begin())] == 1) {
+            uniq_a.push_back(cand_a[ci]);
+        }
+    }
+
+    struct DriftKickTableView cap_tables = drift_kick_table_view_host();
+    struct EosTableView cap_eos          = eos_tables_view();
+    int cap_all_active[TIMEBINS];
+    for(int b = 0; b < TIMEBINS; ++b) {cap_all_active[b] = 1;}
+    const gas_cell_data c_zero{};
+
+    for(int s = 0; s < WS_NL1; ++s) {
+        if(!want_open[s]) {continue;}
+        WsWindowSlot &slot = g_wss.l1_cap_slots[s];
+        const int S = WS_L1_S_LIST[s];
+        const integertime dti_l1 = (integertime)S * dti_dom;
+        const integertime t1 = t0 + dti_l1;
+        const integertime pm_step_open = (pm_synced && ti_pm_nat == dti_l1) ? ti_pm_nat : 0;
+        double dtk_pm_open = 0.0, dtk_pm_rem = 0.0;
+#ifdef PMGRID
+        if(pm_step_open > 0) {
+            const integertime tmid = t0 + dti_l1 / 2;
+            dtk_pm_open = get_gravkick_factor(t0, tmid, -1, 0);
+        }
+#endif
+        slot.rows.clear();
+        slot.rows.reserve(uniq_a.size());
+        for(int a : uniq_a) {
+            const int i = g_wss.l1_ro_idx[(size_t)a];
+            const integertime dti_i = (g_wss.l1_ro_ti[(size_t)a] > 0) ? g_wss.l1_ro_ti[(size_t)a] : dti_dom;
+            if(dti_i > dti_l1) {continue;}
+            const int is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
+            const int jb = ws_l1_local_stratum(dti_l1, dti_i);
+            WsCapturedT0 rec{};
+            rec.key = {(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
+                       (uint64_t)P[i].ID_generation, (int32_t)P[i].Type,
+                       (int32_t)ThisTask, (int32_t)slot.rows.size(), 0};
+            rec.stratum  = is_gas * WS_N_STRATA_L1 + jb;
+            rec.has_cell = is_gas;
+            if(!ws_extract_features(i, P, CellP, dti_l1, dti_i,
+                                    g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
+                                    rec.x_in, rec.basis)) {continue;}
+            particle_data p_base{};
+            gas_cell_data c_base{};
+            ws_eval_macro_base_with_tables(P[i], is_gas ? CellP[i] : c_zero, (is_gas != 0),
+                                           t0, t1, pm_step_open, cap_tables, cap_eos, cap_all_active,
+                                           dtk_pm_open, dtk_pm_rem, p_base, c_base);
+            for(int d = 0; d < 3; ++d) {
+                rec.x_base[d] = (double)p_base.Pos[d];
+                rec.v_base[d] = (double)p_base.Vel[d];
+            }
+            rec.u_base = is_gas ? (double)c_base.InternalEnergy : 1.0;
+#ifdef MAGNETIC
+            for(int d = 0; d < 3; ++d) {rec.B_base[d] = is_gas ? (double)c_base.B[d] : 0.0;}
+#endif
+            slot.rows.push_back(rec);
+        }
+        std::vector<WsCaptureKey> final_loc_keys;
+        final_loc_keys.reserve(slot.rows.size());
+        for(const auto &r : slot.rows) {final_loc_keys.push_back(r.key);}
+        const int fn_b = (int)(final_loc_keys.size() * sizeof(WsCaptureKey));
+        MPI_Allgather(&fn_b, 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+        tot_b = 0;
+        for(int r = 0; r < NTask; ++r) {rdisp[r] = tot_b; tot_b += rcnt[r];}
+        if(tot_b <= 0) {
+            slot.rows.clear();
+            slot.global_keys.clear();
+            continue;
+        }
+        slot.global_keys.resize((size_t)tot_b / sizeof(WsCaptureKey));
+        MPI_Allgatherv(final_loc_keys.empty() ? nullptr : final_loc_keys.data(), fn_b, MPI_BYTE,
+                       slot.global_keys.data(), rcnt.data(), rdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+        slot.active            = true;
+        slot.k_idx             = s;
+        slot.K                 = S;
+        slot.t0                = t0;
+        slot.t1                = t1;
+        slot.dti_top           = dti_dom;
+        slot.ti_pm_nat         = ti_pm_nat;
+        slot.pm_step_t0        = pm_step_open;
+        slot.pm_expected_at_t1 = (pm_step_open > 0) ? 1 : 0;
+        slot.open_deploy_epoch = g_wss.deploy_audit_epoch;
+    }
+    ws_sync_coexistence_overrides();
+    g_wss.wall_capture_s += (MPI_Wtime() - t_start);
+}
+
+static void ws_l1_harvest_due_capture_slots(void)
+{
+    const double t_start = MPI_Wtime();
+    const integertime now = All.Ti_Current;
+    for(int s = 0; s < WS_NL1; ++s) {
+        WsWindowSlot &slot = g_wss.l1_cap_slots[s];
+        if(!slot.active) {continue;}
+        if(now < slot.t1) {continue;}
+        g_wss.n_cap_harvests_done++;
+
+        /* Strict exact-time & purity validation: discard immediately if now > slot.t1 or contaminated. */
+        bool valid_win = (now == slot.t1 && slot.open_deploy_epoch == g_wss.deploy_audit_epoch);
+#ifdef PMGRID
+        if(slot.pm_expected_at_t1 && All.PM_Ti_endstep != slot.t1) {valid_win = false;}
+#endif
+        int valid_loc = valid_win ? 1 : 0;
+        int valid_glob = 0;
+        MPI_Allreduce(&valid_loc, &valid_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!valid_glob) {
+            g_wss.l1_cap_backoff_gap[s] = std::min(64, std::max(1, g_wss.l1_cap_backoff_gap[s] * 2));
+            g_wss.l1_next_cap_substep[s] = g_wss.l1_substeps_seen + (long long)g_wss.l1_cap_backoff_gap[s];
+            slot.active = false;
+            slot.rows.clear();
+            slot.global_keys.clear();
+            continue;
+        }
+
+        std::vector<WsIdentKey> sorted_ids;
+        sorted_ids.reserve(slot.global_keys.size());
+        for(const auto &wk : slot.global_keys) {sorted_ids.push_back({wk.id, wk.child, wk.gen, wk.type, 0});}
+        std::sort(sorted_ids.begin(), sorted_ids.end(), ws_ident_less);
+        sorted_ids.erase(std::unique(sorted_ids.begin(), sorted_ids.end(), ws_ident_eq), sorted_ids.end());
+        /* Strictly O(N_sub): count ONLY synchronized active particles with P[i].Ti_current == slot.t1! */
+        std::vector<int> gcnt_t1;
+        ws_count_identities_active_global(sorted_ids, gcnt_t1, slot.t1);
+
+        std::vector<int> id_to_gk(sorted_ids.size(), -1);
+        for(size_t gk = 0; gk < slot.global_keys.size(); ++gk) {
+            const WsIdentKey q{slot.global_keys[gk].id, slot.global_keys[gk].child,
+                               slot.global_keys[gk].gen, slot.global_keys[gk].type, 0};
+            auto it = std::lower_bound(sorted_ids.begin(), sorted_ids.end(), q, ws_ident_less);
+            if(it != sorted_ids.end() && ws_ident_eq(*it, q)) {
+                id_to_gk[(size_t)(it - sorted_ids.begin())] = (int)gk;
+            }
+        }
+
+        std::vector<std::vector<WsEndpointRow>> send_buckets((size_t)NTask);
+        const int n_act = (int)ActiveParticleList.size();
+        if(!sorted_ids.empty() && n_act > 0) {
+            WsIdentBloom bloom{};
+            for(const auto &sk : sorted_ids) {bloom.insert(sk);}
+            for(int a = 0; a < n_act; ++a) {
+                const int i = ActiveParticleList[(size_t)a];
+                if(i < 0 || i >= NumPart || P[i].Mass <= 0.0 || P[i].Ti_current != slot.t1) {continue;}
+                const WsIdentKey q{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
+                                   (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
+                if(!bloom.maybe_contains(q)) {continue;}
+                auto it = std::lower_bound(sorted_ids.begin(), sorted_ids.end(), q, ws_ident_less);
+                if(it == sorted_ids.end() || !ws_ident_eq(*it, q)) {continue;}
+                const size_t sid = (size_t)(it - sorted_ids.begin());
+                if(gcnt_t1[sid] != 1) {continue;}
+                const int gki = id_to_gk[sid];
+                if(gki < 0) {continue;}
+                const WsCaptureKey &wk = slot.global_keys[(size_t)gki];
+                if(wk.origin_rank < 0 || wk.origin_rank >= NTask) {continue;}
+                WsEndpointRow er{};
+                er.origin_slot = wk.origin_slot;
+                er.has_cell    = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
+                er.p_end       = P[i];
+                if(er.has_cell) {er.c_end = CellP[i];}
+                send_buckets[(size_t)wk.origin_rank].push_back(er);
+            }
+        }
+
+        std::vector<int> scnt(NTask, 0), rcnt(NTask, 0), sdisp(NTask, 0), rdisp(NTask, 0);
+        int tot_s = 0;
+        for(int r = 0; r < NTask; ++r) {
+            scnt[r] = (int)(send_buckets[(size_t)r].size() * sizeof(WsEndpointRow));
+            sdisp[r] = tot_s;
+            tot_s += scnt[r];
+        }
+        MPI_Alltoall(scnt.data(), 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+        int tot_r = 0;
+        for(int r = 0; r < NTask; ++r) {rdisp[r] = tot_r; tot_r += rcnt[r];}
+
+        std::vector<WsEndpointRow> send_flat((size_t)tot_s / sizeof(WsEndpointRow));
+        size_t pos = 0;
+        for(int r = 0; r < NTask; ++r) {
+            for(const auto &er : send_buckets[(size_t)r]) {send_flat[pos++] = er;}
+        }
+        std::vector<std::vector<WsEndpointRow>>().swap(send_buckets);
+        std::vector<WsEndpointRow> recv_flat((size_t)tot_r / sizeof(WsEndpointRow));
+        MPI_Alltoallv(send_flat.empty() ? nullptr : send_flat.data(), scnt.data(), sdisp.data(), MPI_BYTE,
+                      recv_flat.empty() ? nullptr : recv_flat.data(), rcnt.data(), rdisp.data(), MPI_BYTE,
+                      MPI_COMM_WORLD);
+        std::vector<WsEndpointRow>().swap(send_flat);
+
+        /* Track explicit structural discards for captured rows not matched as synchronized active at t1. */
+        std::vector<uint8_t> matched_row(slot.rows.size(), 0u);
+        const size_t n_recv = recv_flat.size();
+        std::vector<uint8_t> row_ok(n_recv, 0u);
+        std::vector<double>  row_y(n_recv * WS_OUT_DIM, 0.0);
+        integertime ti_pm_close = 0;
+#ifdef PMGRID
+        if(slot.pm_step_t0 > 0 && All.PM_Ti_endstep == slot.t1 && All.PM_Ti_endstep > All.PM_Ti_begstep) {
+            ti_pm_close = All.PM_Ti_endstep - All.PM_Ti_begstep;
+        }
+#endif
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_recv >= 256)
+#endif
+        for(size_t idx = 0; idx < n_recv; ++idx) {
+            const WsEndpointRow &er = recv_flat[idx];
+            if(er.origin_slot < 0 || (size_t)er.origin_slot >= slot.rows.size()) {continue;}
+            const WsCapturedT0 &t0r = slot.rows[(size_t)er.origin_slot];
+            if(ws_solve_forward_preimage(t0r, er, slot.t0, slot.t1, ti_pm_close, &row_y[idx * WS_OUT_DIM])) {
+                row_ok[idx] = 1u;
+            }
+        }
+
+        const int dout_cls[WS_N_CLASSES] = {WS_OUT_DIM_CL, WS_OUT_DIM_GAS};
+        std::vector<double> vals_cls[WS_N_CLASSES];
+        std::vector<ml_schema_dag::SampleRowMeta> metas_cls[WS_N_CLASSES];
+        for(size_t idx = 0; idx < n_recv; ++idx) {
+            const WsEndpointRow &er = recv_flat[idx];
+            if(er.origin_slot < 0 || (size_t)er.origin_slot >= slot.rows.size()) {continue;}
+            matched_row[(size_t)er.origin_slot] = 1u;
+            const WsCapturedT0 &t0r = slot.rows[(size_t)er.origin_slot];
+            const int st = std::max(0, std::min(WS_N_CLASSES * WS_N_STRATA_L1 - 1, (int)t0r.stratum));
+            if(!row_ok[idx]) {
+                g_wss.l1_preimage_dis[s][st]++;
+                continue;
+            }
+            g_wss.l1_preimage_ok[s][st]++;
+            const int cls = st / WS_N_STRATA_L1;
+            const int jb  = st % WS_N_STRATA_L1;
+            const int d_out = dout_cls[cls];
+            const double *yp = &row_y[idx * WS_OUT_DIM];
+            for(int d = 0; d < WS_IN_DIM; ++d) {vals_cls[cls].push_back(t0r.x_in[d]);}
+            for(int c = 0; c < d_out; ++c)     {vals_cls[cls].push_back(ws_asinh_encode(yp[c]));}
+            vals_cls[cls].push_back(1.0);
+            ml_schema_dag::SampleRowMeta m{};
+            m.observation = {1ULL, (uint64_t)ThisTask, g_wss.obs_seq++};
+            m.group       = {1ULL, 1ULL, 0ULL, (uint64_t)t0r.key.id ^ ((uint64_t)t0r.key.child * 0x9e3779b97f4a7c15ULL)};
+            m.route       = (uint64_t)jb;
+            m.ti_begin    = (uint64_t)slot.t0;
+            m.dti         = std::max<uint64_t>(1ULL, (uint64_t)(slot.t1 - slot.t0));
+            m.weight      = 1.0;
+            m.flags       = ml_freeze::Eligible;
+            metas_cls[cls].push_back(m);
+        }
+        /* Count coarsened/inactive/unmatched captured rows as explicit structural discards! */
+        for(size_t ri = 0; ri < slot.rows.size(); ++ri) {
+            if(!matched_row[ri]) {
+                const int st = std::max(0, std::min(WS_N_CLASSES * WS_N_STRATA_L1 - 1, (int)slot.rows[ri].stratum));
+                g_wss.l1_preimage_dis[s][st]++;
+            }
+        }
+
+        long long n_sub_loc[WS_N_CLASSES]{}, n_sub_glob[WS_N_CLASSES]{};
+        for(int cls = 0; cls < WS_N_CLASSES; ++cls) {n_sub_loc[cls] = (long long)metas_cls[cls].size();}
+        MPI_Allreduce(n_sub_loc, n_sub_glob, WS_N_CLASSES, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        if((n_sub_glob[0] + n_sub_glob[1]) > 0 && g_ml_whole_state_mode_param == 2) {
+            long long dc = 0, rr = 0;
+            ghost_exchange_topology_stamp(&dc, &rr);
+            const uint64_t topo = ml_engine_pack_topology_epoch(dc, rr);
+            g_wss.l1_captured_windows[s]++;
+            for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+                const int op = WS_N_OPS_L0 + cls;
+                if(g_wss.op_id[op] < 0) {continue;}
+                if(n_sub_loc[cls] > 0) {
+                    (void)ml_schema_dag::submit_samples(g_wss.op_id[op], s, vals_cls[cls].data(), false,
+                                                        metas_cls[cls].data(), (uint64_t)n_sub_loc[cls],
+                                                        (uint64_t)std::max(1, (int)ActiveParticleList.size()),
+                                                        topo, nullptr);
+                }
+                g_wss.l1_captured_rows_submitted[cls][s] += n_sub_glob[cls];
+                if((g_wss.l1_captured_rows_submitted[cls][s] - g_wss.l1_last_freeze_rows[cls][s]) >= 512LL &&
+                   !ml_schema_dag::slot_has_pending_work(g_wss.op_id[op], s)) {
+                    if(ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[op], s, 256, topo, false, 0ULL)) {
+                        g_wss.l1_last_freeze_rows[cls][s] = g_wss.l1_captured_rows_submitted[cls][s];
+                    }
+                }
+            }
+            g_wss.l1_cap_backoff_gap[s] = std::min(64, std::max(2, g_wss.l1_cap_backoff_gap[s] * 2));
+            g_wss.l1_next_cap_substep[s] = g_wss.l1_substeps_seen + (long long)g_wss.l1_cap_backoff_gap[s];
+        }
+        slot.active = false;
+        slot.rows.clear();
+        slot.global_keys.clear();
+    }
+    ws_sync_coexistence_overrides();
+    g_wss.wall_capture_s += (MPI_Wtime() - t_start);
+}
+
+static bool ws_l1_eval_residuals_pre_move(int s_idx, integertime dti_l1, integertime dti_dom,
+                                          uint64_t cert_cl, uint64_t cert_gas,
+                                          bool pm_synced, integertime ti_pm_nat)
+{
+    const double t0 = MPI_Wtime();
+    const int n_act = (int)g_wss.l1_ro_idx.size();
+    g_wss.l1_active_idx.clear();
+    g_wss.l1_own_state.clear();
+    g_wss.l1_stratum_of.clear();
+    g_wss.l1_y_res.clear();
+
+    const uint64_t cert_cls[WS_N_CLASSES] = {cert_cl, cert_gas};
+    std::vector<int> cls_pos[WS_N_CLASSES];
+    int all_prom_loc = 1;
+    long long n_prom_loc = 0;
+
+    g_wss.l1_active_idx.reserve((size_t)n_act);
+    g_wss.l1_own_state.reserve((size_t)n_act);
+    g_wss.l1_stratum_of.reserve((size_t)n_act);
+
+    for(int a = 0; a < n_act; ++a) {
+        const int i = g_wss.l1_ro_idx[(size_t)a];
+        if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+        /* Exclude any L0-owned particle (active OR retired!) to guarantee strict disjointness. */
+        if(g_wss.macro_active && (size_t)i < g_wss.promoted_mask.size() &&
+           g_wss.promoted_mask[(size_t)i] != WS_OWN_NONE) {
+            all_prom_loc = 0;
+            continue;
+        }
+#ifdef KETJU_REGULARIZATION
+        if(P[i].KetjuIntegrated != 0) {all_prom_loc = 0; continue;}
+#endif
+        const integertime dti_i = (g_wss.l1_ro_ti[(size_t)a] > 0) ? g_wss.l1_ro_ti[(size_t)a] : dti_dom;
+        if(dti_i > dti_l1) {continue;}
+        const int cls = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
+        const int jb  = ws_l1_local_stratum(dti_l1, dti_i);
+        if((cert_cls[cls] & (1ULL << jb)) != 0ULL) {
+            const int pos = (int)g_wss.l1_active_idx.size();
+            g_wss.l1_active_idx.push_back(i);
+            g_wss.l1_own_state.push_back(WS_OWN_ACTIVE);
+            g_wss.l1_stratum_of.push_back((int8_t)jb);
+            cls_pos[cls].push_back(pos);
+            n_prom_loc++;
+        } else {
+            all_prom_loc = 0;
+        }
+    }
+
+    long long n_prom_glob = 0;
+    int all_prom_glob = 0;
+    MPI_Allreduce(&n_prom_loc,   &n_prom_glob,   1, MPI_LONG_LONG, MPI_SUM,  MPI_COMM_WORLD);
+    MPI_Allreduce(&all_prom_loc, &all_prom_glob, 1, MPI_INT,       MPI_LAND, MPI_COMM_WORLD);
+    if(n_prom_glob <= 0) {
+        ws_l1_release_context_only();
+        g_wss.wall_prop_s += (MPI_Wtime() - t0);
+        return false;
+    }
+
+    int need_cls_loc[WS_N_CLASSES]{}, need_cls_glob[WS_N_CLASSES]{};
+    for(int cls = 0; cls < WS_N_CLASSES; ++cls) {need_cls_loc[cls] = cls_pos[cls].empty() ? 0 : 1;}
+    MPI_Allreduce(need_cls_loc, need_cls_glob, WS_N_CLASSES, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+
+    ml_schema_dag::SchemaModelLease leases[WS_N_CLASSES]{};
+    int has_lease[WS_N_CLASSES]{};
+    int ok_lease_loc = (need_cls_glob[0] || need_cls_glob[1]) ? 1 : 0;
+    for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+        if(!need_cls_glob[cls]) {continue;}
+        const int op = WS_N_OPS_L0 + cls;
+        if(g_wss.op_id[op] >= 0 && ml_schema_dag::acquire_lease(g_wss.op_id[op], s_idx, leases[cls])) {
+            has_lease[cls] = 1;
+        } else {
+            ok_lease_loc = 0;
+        }
+    }
+    int ok_lease_all = 0;
+    MPI_Allreduce(&ok_lease_loc, &ok_lease_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!ok_lease_all) {
+        for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+            if(has_lease[cls]) {(void)ml_schema_dag::release_lease(leases[cls], nullptr);}
+        }
+        ws_l1_release_context_only();
+        g_wss.wall_prop_s += (MPI_Wtime() - t0);
+        return false;
+    }
+
+    g_wss.l1_y_res.resize(g_wss.l1_active_idx.size());
+    ws_ensure_global_kinematics();
+
+    int all_ok_loc = 1;
+    long long n_demoted_loc = 0;
+    if(!g_wss.d_eval_x)   {g_wss.d_eval_x   = (double *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * WS_IN_DIM * sizeof(double), "ml_ws_eval_x");}
+    if(!g_wss.d_eval_y)   {g_wss.d_eval_y   = (double *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * WS_OUT_DIM * sizeof(double), "ml_ws_eval_y");}
+    if(!g_wss.d_eval_ood) {g_wss.d_eval_ood = (uint8_t *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * sizeof(uint8_t), "ml_ws_eval_ood");}
+    if(!g_wss.d_eval_x || !g_wss.d_eval_y || !g_wss.d_eval_ood) {
+        all_ok_loc = 0;
+    } else {
+        std::vector<double>  h_x, h_y;
+        std::vector<uint8_t> h_o, h_feat_ok;
+        std::vector<WsBasis> h_b;
+        const integertime t0_step = All.Ti_Current;
+        const integertime t1_step = t0_step + dti_l1;
+        const integertime pm_step_base = (pm_synced && ti_pm_nat == dti_l1) ? ti_pm_nat : 0;
+        struct DriftKickTableView tables_hoist = drift_kick_table_view_host();
+        struct EosTableView eos_tables_hoist   = eos_tables_view();
+        int all_active_hoist[TIMEBINS];
+        for(int b = 0; b < TIMEBINS; ++b) {all_active_hoist[b] = 1;}
+        double dtk_pm_open = 0.0, dtk_pm_rem = 0.0;
+#ifdef PMGRID
+        if(pm_step_base > 0) {
+            dtk_pm_open = get_gravkick_factor(t0_step, t0_step + dti_l1 / 2, -1, 0);
+        }
+#endif
+        const gas_cell_data c_zero{};
+
+        /* Map active index -> dti_i via compact map over l1_ro_idx */
+        std::vector<integertime> pos_dti(g_wss.l1_active_idx.size(), dti_dom);
+        {
+            size_t p_cur = 0;
+            for(int a = 0; a < n_act && p_cur < g_wss.l1_active_idx.size(); ++a) {
+                if(g_wss.l1_ro_idx[(size_t)a] == g_wss.l1_active_idx[p_cur]) {
+                    pos_dti[p_cur] = (g_wss.l1_ro_ti[(size_t)a] > 0) ? g_wss.l1_ro_ti[(size_t)a] : dti_dom;
+                    p_cur++;
+                }
+            }
+        }
+
+        for(int cls = 0; cls < WS_N_CLASSES && all_ok_loc; ++cls) {
+            const std::vector<int> &pv = cls_pos[cls];
+            if(pv.empty()) {continue;}
+            const int d_out = (cls == 0) ? WS_OUT_DIM_CL : WS_OUT_DIM_GAS;
+            const int n_cls = (int)pv.size();
+            for(int base = 0; base < n_cls && all_ok_loc; base += WS_TILE_N) {
+                const int n_tile = std::min(WS_TILE_N, n_cls - base);
+                h_x.resize((size_t)n_tile * WS_IN_DIM);
+                h_y.resize((size_t)n_tile * (size_t)d_out);
+                h_o.resize((size_t)n_tile);
+                h_feat_ok.resize((size_t)n_tile);
+                h_b.resize((size_t)n_tile);
+                const double t_ext0 = MPI_Wtime();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:n_demoted_loc) if(n_tile >= 1024)
+#endif
+                for(int t = 0; t < n_tile; ++t) {
+                    const int pos = pv[(size_t)(base + t)];
+                    const int i   = g_wss.l1_active_idx[(size_t)pos];
+                    if(ws_extract_features(i, P, CellP, dti_l1, pos_dti[(size_t)pos],
+                                           g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
+                                           &h_x[(size_t)t * WS_IN_DIM], h_b[(size_t)t])) {
+                        h_feat_ok[(size_t)t] = 1u;
+                    } else {
+                        h_feat_ok[(size_t)t] = 0u;
+                        for(int d = 0; d < WS_IN_DIM; ++d) {h_x[(size_t)t * WS_IN_DIM + (size_t)d] = 0.0;}
+                        g_wss.l1_own_state[(size_t)pos] = WS_OWN_NONE;
+                        n_demoted_loc++;
+                    }
+                }
+                const double t_gpu0 = MPI_Wtime();
+                g_wss.wall_prop_ext_s += (t_gpu0 - t_ext0);
+                if(!gizmo_gpu_copy_to_device_staged(g_wss.d_eval_x, h_x.data(), (size_t)n_tile * WS_IN_DIM * sizeof(double)) ||
+                   !ml_schema_dag::eval_batch_device(leases[cls], g_wss.d_eval_x, g_wss.d_eval_y, g_wss.d_eval_ood, (uint64_t)n_tile, 0.35, nullptr) ||
+                   !gizmo_gpu_copy_from_device_staged(h_y.data(), g_wss.d_eval_y, (size_t)n_tile * (size_t)d_out * sizeof(double)) ||
+                   !gizmo_gpu_copy_from_device_staged(h_o.data(), g_wss.d_eval_ood, (size_t)n_tile * sizeof(uint8_t))) {
+                    all_ok_loc = 0;
+                    break;
+                }
+                const double t_base0 = MPI_Wtime();
+                g_wss.wall_prop_gpu_s += (t_base0 - t_gpu0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:n_demoted_loc) if(n_tile >= 1024)
+#endif
+                for(int t = 0; t < n_tile; ++t) {
+                    const int pos = pv[(size_t)(base + t)];
+                    const int i   = g_wss.l1_active_idx[(size_t)pos];
+                    if(!h_feat_ok[(size_t)t]) {continue;}
+                    if(!h_o[(size_t)t]) {
+                        g_wss.l1_own_state[(size_t)pos] = WS_OWN_NONE;
+                        n_demoted_loc++;
+                        continue;
+                    }
+                    const double *yo = &h_y[(size_t)t * (size_t)d_out];
+                    const WsBasis &b = h_b[(size_t)t];
+                    WsResidual &r = g_wss.l1_y_res[(size_t)pos];
+                    double dx[3] = {0.0, 0.0, 0.0}, dv[3] = {0.0, 0.0, 0.0};
+                    for(int m = 0; m < WS_NVEC; ++m) {
+                        const double cx = ws_asinh_decode(yo[m]);
+                        const double cv = ws_asinh_decode(yo[WS_NVEC + m]);
+                        for(int d = 0; d < 3; ++d) {
+                            dx[d] += cx * b.w[m][d];
+                            dv[d] += cv * b.w[m][d];
+                        }
+                    }
+                    particle_data p_base{};
+                    gas_cell_data c_base{};
+                    const bool is_gas_row = (cls == 1 && CellP != nullptr && i < N_gas);
+                    ws_eval_macro_base_with_tables(P[i], is_gas_row ? CellP[i] : c_zero, is_gas_row,
+                                                   t0_step, t1_step, pm_step_base,
+                                                   tables_hoist, eos_tables_hoist, all_active_hoist,
+                                                   dtk_pm_open, dtk_pm_rem, p_base, c_base);
+                    bool row_ok = true;
+                    for(int d = 0; d < 3; ++d) {
+                        const double xt = (double)p_base.Pos[d] + dx[d] * b.h_i;
+                        const double vt = (double)p_base.Vel[d] + dv[d] * b.v_sig;
+                        if(!std::isfinite(xt) || !std::isfinite(vt)) {row_ok = false; break;}
+                        r.x_tgt[d] = xt;
+                        r.v_tgt[d] = vt;
+                    }
+                    if(row_ok && is_gas_row) {
+                        const double dxi = ws_asinh_decode(yo[2 * WS_NVEC]);
+                        if(!std::isfinite(dxi) || fabs(dxi) > 1.5) {
+                            row_ok = false;
+                        } else {
+                            const double ut = (double)c_base.InternalEnergy * exp(dxi);
+                            if(!std::isfinite(ut) || ut <= All.MinEgySpec) {
+                                row_ok = false;
+                            } else {
+                                r.u_tgt = ut;
+#ifdef MAGNETIC
+                                double dB[3] = {0.0, 0.0, 0.0};
+                                for(int m = 0; m < WS_NVEC; ++m) {
+                                    const double cb = ws_asinh_decode(yo[2 * WS_NVEC + 1 + m]);
+                                    for(int d = 0; d < 3; ++d) {dB[d] += cb * b.w[m][d];}
+                                }
+                                for(int d = 0; d < 3; ++d) {
+                                    const double bt = (double)c_base.B[d] + dB[d] * b.b_scale;
+                                    if(!std::isfinite(bt)) {row_ok = false; break;}
+                                    r.B_tgt[d] = bt;
+                                }
+#endif
+                            }
+                        }
+                    } else if(row_ok) {
+                        r.u_tgt = 0.0;
+#ifdef MAGNETIC
+                        for(int d = 0; d < 3; ++d) {r.B_tgt[d] = 0.0;}
+#endif
+                    }
+                    if(!row_ok) {
+                        g_wss.l1_own_state[(size_t)pos] = WS_OWN_NONE;
+                        n_demoted_loc++;
+                    }
+                }
+                g_wss.wall_prop_base_s += (MPI_Wtime() - t_base0);
+            }
+        }
+        g_wss.n_ood_demoted_tot += n_demoted_loc;
+    }
+
+    for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+        if(has_lease[cls]) {(void)ml_schema_dag::release_lease(leases[cls], nullptr);}
+    }
+
+    int all_ok_glob = 0;
+    MPI_Allreduce(&all_ok_loc, &all_ok_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    long long final_prom_loc = 0;
+    int final_all_loc = all_prom_loc;
+    if(all_ok_glob) {
+        /* Stamp O(1) lookup table for particle_is_promoted(i) strictly on promoted L1 indices! */
+        if((int)g_wss.l1_assign_mark.size() < NumPart) {
+            g_wss.l1_assign_mark.assign((size_t)NumPart, 0u);
+            g_wss.l1_assign_stamp = 0u;
+        }
+        g_wss.l1_assign_stamp++;
+        if(g_wss.l1_assign_stamp == 0u) {
+            std::fill(g_wss.l1_assign_mark.begin(), g_wss.l1_assign_mark.end(), 0u);
+            g_wss.l1_assign_stamp = 1u;
+        }
+        for(size_t a = 0; a < g_wss.l1_active_idx.size(); ++a) {
+            if(g_wss.l1_own_state[a] == WS_OWN_ACTIVE) {
+                const int i = g_wss.l1_active_idx[a];
+                if(i >= 0 && i < NumPart) {
+                    g_wss.l1_assign_mark[(size_t)i] = g_wss.l1_assign_stamp;
+                    final_prom_loc++;
+                }
+            } else {
+                final_all_loc = 0;
+            }
+        }
+    }
+    long long final_prom_glob = 0;
+    int final_all_glob = 0;
+    MPI_Allreduce(&final_prom_loc, &final_prom_glob, 1, MPI_LONG_LONG, MPI_SUM,  MPI_COMM_WORLD);
+    MPI_Allreduce(&final_all_loc,  &final_all_glob,  1, MPI_INT,       MPI_LAND, MPI_COMM_WORLD);
+    if(!all_ok_glob || final_prom_glob <= 0) {
+        ws_l1_release_context_only();
+        g_wss.wall_prop_s += (MPI_Wtime() - t0);
+        return false;
+    }
+    g_wss.l1_all_promoted = (final_all_glob != 0);
+    g_wss.wall_prop_s += (MPI_Wtime() - t0);
+    return true;
+}
+
+/* Record deduplicated L1 audit provenance into target reservoir (l0_nested_prov or standalone temp). */
+static void ws_l1_record_provenance(WsL1NestedProv &prov)
+{
+    if(g_wss.l1_s_idx < 0 || g_wss.l1_s_idx >= WS_NL1) {return;}
+    for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+        if(g_wss.l1_cert_mask[cls] == 0ULL || g_wss.l1_active_gen[cls] == 0ULL) {continue;}
+        const WsL1Participant part{cls, g_wss.l1_s_idx, g_wss.l1_active_gen[cls]};
+        bool found_p = false;
+        for(const auto &ep : prov.participants) {
+            if(ep.cls == part.cls && ep.s_idx == part.s_idx && ep.pub_gen == part.pub_gen) {found_p = true; break;}
+        }
+        if(!found_p) {prov.participants.push_back(part);}
+
+        /* Collect up to WS_L1_PROV_PER_GROUP distinct keys per deployed stratum on this rank. */
+        for(int jb = 0; jb < WS_N_STRATA_L1; ++jb) {
+            if((g_wss.l1_cert_mask[cls] & (1ULL << jb)) == 0ULL) {continue;}
+            int gidx = -1;
+            for(size_t g = 0; g < prov.groups.size(); ++g) {
+                if(prov.groups[g].cls == cls && prov.groups[g].s_idx == g_wss.l1_s_idx &&
+                   prov.groups[g].stratum == jb && prov.groups[g].pub_gen == g_wss.l1_active_gen[cls]) {
+                    gidx = (int)g;
+                    break;
+                }
+            }
+            if(gidx < 0) {
+                if((int)prov.groups.size() >= WS_L1_MAX_PROV_GROUPS) {
+                    bool found_o = false;
+                    for(const auto &op : prov.overflow_participants) {
+                        if(op.cls == part.cls && op.s_idx == part.s_idx && op.pub_gen == part.pub_gen) {found_o = true; break;}
+                    }
+                    if(!found_o) {prov.overflow_participants.push_back(part);}
+                    continue;
+                }
+                WsL1ProvGroup ng{};
+                ng.cls = cls;
+                ng.s_idx = g_wss.l1_s_idx;
+                ng.stratum = jb;
+                ng.pub_gen = g_wss.l1_active_gen[cls];
+                prov.groups.push_back(ng);
+                gidx = (int)prov.groups.size() - 1;
+            }
+            WsL1ProvGroup &grp = prov.groups[(size_t)gidx];
+            if((int)grp.keys.size() >= WS_L1_PROV_PER_GROUP) {continue;}
+            for(size_t a = 0; a < g_wss.l1_active_idx.size() && (int)grp.keys.size() < WS_L1_PROV_PER_GROUP; ++a) {
+                if(g_wss.l1_own_state[a] != WS_OWN_ACTIVE) {continue;}
+                if((int)g_wss.l1_stratum_of[a] != jb) {continue;}
+                const int i = g_wss.l1_active_idx[a];
+                if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+                const int icls = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
+                if(icls != cls) {continue;}
+                const WsIdentKey k{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
+                                   (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
+                bool dup = false;
+                for(const auto &ek : grp.keys) {if(ws_ident_eq(ek, k)) {dup = true; break;}}
+                if(!dup) {grp.keys.push_back(k);}
+            }
+        }
+    }
+}
+
+/* Merge pre-migration staged provenance into persistent target reservoir (capped at WS_L1_MAX_PROV_GROUPS). */
+static void ws_l1_merge_provenance(WsL1NestedProv &dst, const WsL1NestedProv &src)
+{
+    for(const auto &part : src.participants) {
+        bool found_p = false;
+        for(const auto &ep : dst.participants) {
+            if(ep.cls == part.cls && ep.s_idx == part.s_idx && ep.pub_gen == part.pub_gen) {found_p = true; break;}
+        }
+        if(!found_p) {dst.participants.push_back(part);}
+    }
+    for(const auto &op : src.overflow_participants) {
+        bool found_o = false;
+        for(const auto &eo : dst.overflow_participants) {
+            if(eo.cls == op.cls && eo.s_idx == op.s_idx && eo.pub_gen == op.pub_gen) {found_o = true; break;}
+        }
+        if(!found_o) {dst.overflow_participants.push_back(op);}
+    }
+    for(const auto &sg : src.groups) {
+        int gidx = -1;
+        for(size_t g = 0; g < dst.groups.size(); ++g) {
+            if(dst.groups[g].cls == sg.cls && dst.groups[g].s_idx == sg.s_idx &&
+               dst.groups[g].stratum == sg.stratum && dst.groups[g].pub_gen == sg.pub_gen) {
+                gidx = (int)g;
+                break;
+            }
+        }
+        if(gidx < 0) {
+            if((int)dst.groups.size() >= WS_L1_MAX_PROV_GROUPS) {
+                const WsL1Participant part{sg.cls, sg.s_idx, sg.pub_gen};
+                bool found_o = false;
+                for(const auto &eo : dst.overflow_participants) {
+                    if(eo.cls == part.cls && eo.s_idx == part.s_idx && eo.pub_gen == part.pub_gen) {found_o = true; break;}
+                }
+                if(!found_o) {dst.overflow_participants.push_back(part);}
+                continue;
+            }
+            dst.groups.push_back(sg);
+        } else {
+            WsL1ProvGroup &dg = dst.groups[(size_t)gidx];
+            for(const auto &k : sg.keys) {
+                if((int)dg.keys.size() >= WS_L1_PROV_PER_GROUP) {break;}
+                bool dup = false;
+                for(const auto &ek : dg.keys) {if(ws_ident_eq(ek, k)) {dup = true; break;}}
+                if(!dup) {dg.keys.push_back(k);}
+            }
+        }
+    }
+}
+
+/* Snapshot live ML endpoint states for all provenance groups across ALL ranks before audit rollback to t_0:
+ * - Globally deduplicates original reservoir keys per (cls, s_idx, pub_gen, stratum) BEFORE snapshotting
+ *   so migrated particles are resolved on their current rank AND orig_reservoir_n NEVER shrinks on loss. */
+static void ws_l1_snapshot_audit_groups(const WsL1NestedProv &prov, WsPendingAudit &aud)
+{
+    aud.l1_groups.clear();
+    aud.l1_participants.clear();
+    aud.l1_overflow.clear();
+
+    /* Globally union participants and overflow_participants across ranks so every rank agrees. */
+    auto allgather_parts = [](const std::vector<WsL1Participant> &loc, std::vector<WsL1Participant> &out) {
+        const int nb = (int)(loc.size() * sizeof(WsL1Participant));
+        std::vector<int> rcnt(NTask, 0), rdisp(NTask, 0);
+        MPI_Allgather(&nb, 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+        int tot = 0;
+        for(int r = 0; r < NTask; ++r) {rdisp[r] = tot; tot += rcnt[r];}
+        if(tot <= 0) {return;}
+        out.resize((size_t)tot / sizeof(WsL1Participant));
+        MPI_Allgatherv(loc.empty() ? nullptr : loc.data(), nb, MPI_BYTE,
+                       out.data(), rcnt.data(), rdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+        auto pless = [](const WsL1Participant &a, const WsL1Participant &b) {
+            if(a.cls != b.cls)     {return a.cls < b.cls;}
+            if(a.s_idx != b.s_idx) {return a.s_idx < b.s_idx;}
+            return a.pub_gen < b.pub_gen;
+        };
+        auto peq = [](const WsL1Participant &a, const WsL1Participant &b) {
+            return a.cls == b.cls && a.s_idx == b.s_idx && a.pub_gen == b.pub_gen;
+        };
+        std::sort(out.begin(), out.end(), pless);
+        out.erase(std::unique(out.begin(), out.end(), peq), out.end());
+    };
+    allgather_parts(prov.participants, aud.l1_participants);
+    allgather_parts(prov.overflow_participants, aud.l1_overflow);
+
+    struct WsTaggedProvKey {
+        int32_t    cls;
+        int32_t    s_idx;
+        int32_t    stratum;
+        int32_t    pad;
+        uint64_t   pub_gen;
+        WsIdentKey key;
+    };
+    std::vector<WsTaggedProvKey> loc_pk;
+    for(const auto &g : prov.groups) {
+        for(const auto &k : g.keys) {
+            loc_pk.push_back({g.cls, g.s_idx, g.stratum, 0, g.pub_gen, k});
+        }
+    }
+    const int nb_pk = (int)(loc_pk.size() * sizeof(WsTaggedProvKey));
+    std::vector<int> rcnt_pk(NTask, 0), rdisp_pk(NTask, 0);
+    MPI_Allgather(&nb_pk, 1, MPI_INT, rcnt_pk.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    int tot_pk = 0;
+    for(int r = 0; r < NTask; ++r) {rdisp_pk[r] = tot_pk; tot_pk += rcnt_pk[r];}
+    if(tot_pk <= 0) {return;}
+
+    std::vector<WsTaggedProvKey> all_pk((size_t)tot_pk / sizeof(WsTaggedProvKey));
+    MPI_Allgatherv(loc_pk.empty() ? nullptr : loc_pk.data(), nb_pk, MPI_BYTE,
+                   all_pk.data(), rcnt_pk.data(), rdisp_pk.data(), MPI_BYTE, MPI_COMM_WORLD);
+    auto pk_less = [](const WsTaggedProvKey &a, const WsTaggedProvKey &b) {
+        if(a.cls != b.cls)         {return a.cls < b.cls;}
+        if(a.s_idx != b.s_idx)     {return a.s_idx < b.s_idx;}
+        if(a.pub_gen != b.pub_gen) {return a.pub_gen < b.pub_gen;}
+        if(a.stratum != b.stratum) {return a.stratum < b.stratum;}
+        return ws_ident_less(a.key, b.key);
+    };
+    auto pk_eq = [](const WsTaggedProvKey &a, const WsTaggedProvKey &b) {
+        return a.cls == b.cls && a.s_idx == b.s_idx && a.pub_gen == b.pub_gen &&
+               a.stratum == b.stratum && ws_ident_eq(a.key, b.key);
+    };
+    std::sort(all_pk.begin(), all_pk.end(), pk_less);
+    all_pk.erase(std::unique(all_pk.begin(), all_pk.end(), pk_eq), all_pk.end());
+
+    /* Resolve every surviving key on its CURRENT owning rank (invariant across migration!). */
+    std::vector<WsIdentKey> all_keys;
+    all_keys.reserve(all_pk.size());
+    for(const auto &pk : all_pk) {all_keys.push_back(pk.key);}
+    std::sort(all_keys.begin(), all_keys.end(), ws_ident_less);
+    all_keys.erase(std::unique(all_keys.begin(), all_keys.end(), ws_ident_eq), all_keys.end());
+    std::vector<int> key_gcnt;
+    ws_count_identities_global(all_keys, key_gcnt);
+
+    WsIdentBloom bloom{};
+    for(const auto &k : all_keys) {bloom.insert(k);}
+    std::vector<int> key_to_pidx(all_keys.size(), -1);
+    for(int i = 0; i < NumPart; ++i) {
+        if(P[i].Mass <= 0.0) {continue;}
+        const WsIdentKey q{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
+                           (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
+        if(!bloom.maybe_contains(q)) {continue;}
+        auto it = std::lower_bound(all_keys.begin(), all_keys.end(), q, ws_ident_less);
+        if(it != all_keys.end() && ws_ident_eq(*it, q)) {
+            const size_t pos = (size_t)(it - all_keys.begin());
+            if(key_gcnt[pos] == 1) {key_to_pidx[pos] = i;}
+        }
+    }
+
+    size_t gi = 0;
+    while(gi < all_pk.size()) {
+        size_t gj = gi + 1;
+        while(gj < all_pk.size() &&
+              all_pk[gj].cls == all_pk[gi].cls &&
+              all_pk[gj].s_idx == all_pk[gi].s_idx &&
+              all_pk[gj].pub_gen == all_pk[gi].pub_gen &&
+              all_pk[gj].stratum == all_pk[gi].stratum) {gj++;}
+        WsL1AuditGroupSnap snap{};
+        snap.cls              = all_pk[gi].cls;
+        snap.s_idx            = all_pk[gi].s_idx;
+        snap.stratum          = all_pk[gi].stratum;
+        snap.orig_reservoir_n = (int32_t)(gj - gi); /* preserved original globally deduplicated denominator */
+        snap.pub_gen          = all_pk[gi].pub_gen;
+        for(size_t m = gi; m < gj; ++m) {
+            const WsIdentKey &k = all_pk[m].key;
+            auto it = std::lower_bound(all_keys.begin(), all_keys.end(), k, ws_ident_less);
+            if(it == all_keys.end() || !ws_ident_eq(*it, k)) {continue;}
+            const int i = key_to_pidx[(size_t)(it - all_keys.begin())];
+            if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+            WsAuditSample s{};
+            s.key = k;
+            s.has_cell = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
+            for(int d = 0; d < 3; ++d) {
+                s.pos[d] = (double)P[i].Pos[d];
+                s.vel[d] = (double)P[i].Vel[d];
+            }
+            s.u_int = s.has_cell ? (double)CellP[i].InternalEnergy : 0.0;
+            const int tp = (P[i].Type >= 0 && P[i].Type < 6) ? P[i].Type : 0;
+            s.h_scale = DMAX((double)P[i].KernelRadius, DMAX(g_wss.h_med_type[tp], 1.0e-30));
+            s.v_scale = DMAX(g_wss.v_rms_type[tp], 1.0e-30);
+            snap.samples.push_back(s);
+        }
+        aud.l1_groups.push_back(std::move(snap));
+        gi = gj;
+    }
+}
+
+/* Verify L1 provenance groups at exact native replay endpoint t1:
+ * - Returns true iff ALL groups pass RMS checks (dx, dv, du <= 0.15).
+ * - Populates covered_parts with participating (cls, s_idx, pub_gen) whose EVERY deployed stratum
+ *   achieved n_matched_unique >= min(16, orig_reservoir_n) with >= 1 match and not overflowed. */
+static bool ws_l1_verify_audit_groups(const WsPendingAudit &aud,
+                                      std::vector<WsL1Participant> &covered_parts,
+                                      double &out_max_dx, double &out_max_dv, double &out_max_du)
+{
+    covered_parts.clear();
+    out_max_dx = out_max_dv = out_max_du = 0.0;
+    if(aud.l1_participants.empty()) {return true;}
+
+    struct WsGroupHdr {
+        int32_t  cls;
+        int32_t  s_idx;
+        int32_t  stratum;
+        int32_t  orig_reservoir_n;
+        uint64_t pub_gen;
+    };
+    std::vector<WsGroupHdr> loc_hdrs;
+    loc_hdrs.reserve(aud.l1_groups.size());
+    for(const auto &g : aud.l1_groups) {
+        loc_hdrs.push_back({g.cls, g.s_idx, g.stratum, g.orig_reservoir_n, g.pub_gen});
+    }
+    const int nb_h = (int)(loc_hdrs.size() * sizeof(WsGroupHdr));
+    std::vector<int> rcnt_h(NTask, 0), rdisp_h(NTask, 0);
+    MPI_Allgather(&nb_h, 1, MPI_INT, rcnt_h.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    int tot_h = 0;
+    for(int r = 0; r < NTask; ++r) {rdisp_h[r] = tot_h; tot_h += rcnt_h[r];}
+    std::vector<WsGroupHdr> exp_hdrs;
+    if(tot_h > 0) {
+        std::vector<WsGroupHdr> raw_hdrs((size_t)tot_h / sizeof(WsGroupHdr));
+        MPI_Allgatherv(loc_hdrs.empty() ? nullptr : loc_hdrs.data(), nb_h, MPI_BYTE,
+                       raw_hdrs.data(), rcnt_h.data(), rdisp_h.data(), MPI_BYTE, MPI_COMM_WORLD);
+        auto hdr_less = [](const WsGroupHdr &a, const WsGroupHdr &b) {
+            if(a.cls != b.cls)         {return a.cls < b.cls;}
+            if(a.s_idx != b.s_idx)     {return a.s_idx < b.s_idx;}
+            if(a.pub_gen != b.pub_gen) {return a.pub_gen < b.pub_gen;}
+            if(a.stratum != b.stratum) {return a.stratum < b.stratum;}
+            return a.orig_reservoir_n > b.orig_reservoir_n;
+        };
+        std::sort(raw_hdrs.begin(), raw_hdrs.end(), hdr_less);
+        for(const auto &h : raw_hdrs) {
+            if(!exp_hdrs.empty()) {
+                const auto &p = exp_hdrs.back();
+                if(p.cls == h.cls && p.s_idx == h.s_idx && p.pub_gen == h.pub_gen && p.stratum == h.stratum) {continue;}
+            }
+            exp_hdrs.push_back(h);
+        }
+    }
+
+    struct WsTaggedAuditSample {
+        int32_t cls;
+        int32_t s_idx;
+        int32_t stratum;
+        int32_t pad;
+        uint64_t pub_gen;
+        WsAuditSample samp;
+    };
+    std::vector<WsTaggedAuditSample> loc_ts;
+    for(const auto &g : aud.l1_groups) {
+        for(const auto &s : g.samples) {
+            loc_ts.push_back({g.cls, g.s_idx, g.stratum, 0, g.pub_gen, s});
+        }
+    }
+    const int nb = (int)(loc_ts.size() * sizeof(WsTaggedAuditSample));
+    std::vector<int> rcnt(NTask, 0), rdisp(NTask, 0);
+    MPI_Allgather(&nb, 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    int tot = 0;
+    for(int r = 0; r < NTask; ++r) {rdisp[r] = tot; tot += rcnt[r];}
+    if(tot <= 0) {return true;}
+
+    std::vector<WsTaggedAuditSample> all_ts((size_t)tot / sizeof(WsTaggedAuditSample));
+    MPI_Allgatherv(loc_ts.empty() ? nullptr : loc_ts.data(), nb, MPI_BYTE,
+                   all_ts.data(), rcnt.data(), rdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+
+    /* Group by (cls, s_idx, pub_gen, stratum) and deduplicate keys globally across ranks! */
+    auto grp_less = [](const WsTaggedAuditSample &a, const WsTaggedAuditSample &b) {
+        if(a.cls != b.cls)         {return a.cls < b.cls;}
+        if(a.s_idx != b.s_idx)     {return a.s_idx < b.s_idx;}
+        if(a.pub_gen != b.pub_gen) {return a.pub_gen < b.pub_gen;}
+        if(a.stratum != b.stratum) {return a.stratum < b.stratum;}
+        return ws_ident_less(a.samp.key, b.samp.key);
+    };
+    std::sort(all_ts.begin(), all_ts.end(), grp_less);
+
+    /* Deduplicate identical keys within the same group. */
+    std::vector<WsTaggedAuditSample> uniq_ts;
+    uniq_ts.reserve(all_ts.size());
+    for(const auto &t : all_ts) {
+        if(!uniq_ts.empty()) {
+            const auto &p = uniq_ts.back();
+            if(p.cls == t.cls && p.s_idx == t.s_idx && p.pub_gen == t.pub_gen &&
+               p.stratum == t.stratum && ws_ident_eq(p.samp.key, t.samp.key)) {continue;}
+        }
+        uniq_ts.push_back(t);
+    }
+
+    /* Count global identity multiplicity once for all unique keys across all groups. */
+    std::vector<WsIdentKey> all_ids;
+    all_ids.reserve(uniq_ts.size());
+    for(const auto &t : uniq_ts) {all_ids.push_back(t.samp.key);}
+    std::sort(all_ids.begin(), all_ids.end(), ws_ident_less);
+    all_ids.erase(std::unique(all_ids.begin(), all_ids.end(), ws_ident_eq), all_ids.end());
+    std::vector<int> id_gcnt;
+    ws_count_identities_global(all_ids, id_gcnt);
+
+    /* Map unique native particles at t1 on this rank. */
+    WsIdentBloom bloom{};
+    for(const auto &k : all_ids) {bloom.insert(k);}
+    std::vector<int> id_to_pidx(all_ids.size(), -1);
+    for(int i = 0; i < NumPart; ++i) {
+        if(P[i].Mass <= 0.0) {continue;}
+        const WsIdentKey q{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
+                           (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
+        if(!bloom.maybe_contains(q)) {continue;}
+        auto it = std::lower_bound(all_ids.begin(), all_ids.end(), q, ws_ident_less);
+        if(it != all_ids.end() && ws_ident_eq(*it, q)) {
+            const size_t pos = (size_t)(it - all_ids.begin());
+            if(id_gcnt[pos] == 1) {id_to_pidx[pos] = i;}
+        }
+    }
+
+    /* Evaluate each distinct (cls, s_idx, pub_gen, stratum) group. */
+    struct GrpResult {
+        int32_t cls, s_idx, stratum;
+        uint64_t pub_gen;
+        bool rms_ok;
+        bool cov_ok;
+    };
+    std::vector<GrpResult> gres;
+    bool all_rms_ok = true;
+    size_t gi = 0;
+    while(gi < uniq_ts.size()) {
+        size_t gj = gi + 1;
+        while(gj < uniq_ts.size() &&
+              uniq_ts[gj].cls == uniq_ts[gi].cls &&
+              uniq_ts[gj].s_idx == uniq_ts[gi].s_idx &&
+              uniq_ts[gj].pub_gen == uniq_ts[gi].pub_gen &&
+              uniq_ts[gj].stratum == uniq_ts[gi].stratum) {gj++;}
+
+        /* Preserve original globally deduplicated reservoir size as denominator (never shrink on snapshot loss!). */
+        int orig_n = (int)(gj - gi);
+        for(const auto &eh : exp_hdrs) {
+            if(eh.cls == uniq_ts[gi].cls && eh.s_idx == uniq_ts[gi].s_idx &&
+               eh.pub_gen == uniq_ts[gi].pub_gen && eh.stratum == uniq_ts[gi].stratum) {
+                orig_n = std::max(orig_n, (int)eh.orig_reservoir_n);
+                break;
+            }
+        }
+        const int distinct_sat16 = std::min(16, orig_n);
+        double loc_e[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+        for(size_t m = gi; m < gj; ++m) {
+            const WsAuditSample &s = uniq_ts[m].samp;
+            auto it = std::lower_bound(all_ids.begin(), all_ids.end(), s.key, ws_ident_less);
+            if(it == all_ids.end() || !ws_ident_eq(*it, s.key)) {continue;}
+            const int i = id_to_pidx[(size_t)(it - all_ids.begin())];
+            if(i < 0) {continue;}
+            double ddx = (double)P[i].Pos[0] - s.pos[0];
+            double ddy = (double)P[i].Pos[1] - s.pos[1];
+            double ddz = (double)P[i].Pos[2] - s.pos[2];
+            NEAREST_XYZ(ddx, ddy, ddz, -1);
+            const double inv_h = 1.0 / DMAX(s.h_scale, 1.0e-30);
+            const double inv_v = 1.0 / DMAX(s.v_scale, 1.0e-30);
+            loc_e[0] += (ddx*ddx + ddy*ddy + ddz*ddz) * inv_h * inv_h;
+            double dv2 = 0.0;
+            for(int d = 0; d < 3; ++d) {
+                const double dv = (double)P[i].Vel[d] - s.vel[d];
+                dv2 += dv * dv;
+            }
+            loc_e[1] += dv2 * inv_v * inv_v;
+            loc_e[2] += 1.0;
+            if(s.has_cell && P[i].Type == 0 && CellP != nullptr && i < N_gas && s.u_int > 0.0) {
+                const double du = ((double)CellP[i].InternalEnergy - s.u_int) / DMAX(s.u_int, 1.0e-30);
+                loc_e[3] += du * du;
+                loc_e[4] += 1.0;
+            }
+        }
+        double glob_e[5]{};
+        MPI_Allreduce(loc_e, glob_e, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        const double dx_rms = (glob_e[2] > 0.0) ? sqrt(glob_e[0] / glob_e[2]) : 0.0;
+        const double dv_rms = (glob_e[2] > 0.0) ? sqrt(glob_e[1] / glob_e[2]) : 0.0;
+        const double du_rms = (glob_e[4] > 0.0) ? sqrt(glob_e[3] / glob_e[4]) : 0.0;
+        out_max_dx = std::max(out_max_dx, dx_rms);
+        out_max_dv = std::max(out_max_dv, dv_rms);
+        out_max_du = std::max(out_max_du, du_rms);
+        const bool rms_ok = (dx_rms <= 0.15 && dv_rms <= 0.15 && du_rms <= 0.15);
+        const bool cov_ok = (glob_e[2] >= 1.0 && glob_e[2] >= (double)distinct_sat16);
+        if(!rms_ok) {all_rms_ok = false;}
+        gres.push_back({uniq_ts[gi].cls, uniq_ts[gi].s_idx, uniq_ts[gi].stratum, uniq_ts[gi].pub_gen, rms_ok, cov_ok});
+        gi = gj;
+    }
+
+    if(all_rms_ok) {
+        for(const auto &part : aud.l1_participants) {
+            bool is_ovf = false;
+            for(const auto &ov : aud.l1_overflow) {
+                if(ov.cls == part.cls && ov.s_idx == part.s_idx && ov.pub_gen == part.pub_gen) {is_ovf = true; break;}
+            }
+            if(is_ovf) {continue;}
+            int n_exp_grps = 0;
+            bool all_cov = true;
+            for(const auto &eh : exp_hdrs) {
+                if(eh.cls != part.cls || eh.s_idx != part.s_idx || eh.pub_gen != part.pub_gen) {continue;}
+                n_exp_grps++;
+                bool found_cov = false;
+                for(const auto &gr : gres) {
+                    if(gr.cls == eh.cls && gr.s_idx == eh.s_idx &&
+                       gr.pub_gen == eh.pub_gen && gr.stratum == eh.stratum) {
+                        found_cov = gr.cov_ok;
+                        break;
+                    }
+                }
+                if(!found_cov) {all_cov = false; break;}
+            }
+            if(n_exp_grps > 0 && all_cov) {covered_parts.push_back(part);}
+        }
+    }
+    return all_rms_ok;
+}
+
+static void ws_l1_retire_participants(const std::vector<WsL1Participant> &parts,
+                                      const std::vector<WsL1Participant> &ovf)
+{
+    auto retire_one = [](const WsL1Participant &p) {
+        if(p.cls >= 0 && p.cls < WS_N_CLASSES && p.s_idx >= 0 && p.s_idx < WS_NL1 && p.pub_gen > 0ULL) {
+            g_wss.l1_audit_retired_gen[p.cls][p.s_idx] =
+                std::max(g_wss.l1_audit_retired_gen[p.cls][p.s_idx], p.pub_gen);
+            g_wss.l1_audit_due[p.cls][p.s_idx]       = false;
+            g_wss.l1_audit_suspended[p.cls][p.s_idx] = false;
+            g_wss.l1_cap_backoff_gap[p.s_idx]        = 0;
+            g_wss.l1_next_cap_substep[p.s_idx]       = 0;
+        }
+    };
+    for(const auto &p : parts) {retire_one(p);}
+    for(const auto &p : ovf)   {retire_one(p);}
+}
+
+static void ws_l1_before_find_timesteps(double dt_disp)
+{
+    g_wss.l1_ro_valid_this_step = false;
+    if(g_ml_whole_state_mode_param != 2) {return;}
+    if(g_wss.l1_active || g_wss.parity_failed || !ws_mutually_exclusive_clear()) {return;}
+    if(g_wss.macro_active && !ws_retire_woken_l0_interior()) {return;}
+    if(All.Ti_Current == g_wss.l1_blocked_t0) {return;}
+
+    int b_hi = 0, b_dom = 0;
+    integertime ti_next_coarse = TIMEBASE, ti_pm_nat = 0, ti_pm_ceil = TIMEBASE;
+    bool pm_synced = true;
+    long long n_act_glob = 0;
+    if(!ws_l1_select_pivot_and_ceiling(dt_disp, b_hi, b_dom, ti_next_coarse,
+                                       pm_synced, ti_pm_nat, ti_pm_ceil, n_act_glob)) {return;}
+    if(n_act_glob < 32) {return;}
+
+    if(!ws_l1_run_readonly_bins(dt_disp)) {return;}
+    g_wss.l1_ro_dom_bin = b_dom;
+    g_wss.l1_ro_dti_dom = GET_INTEGERTIME_FROM_TIMEBIN(b_dom);
+    g_wss.l1_ro_ti_next_coarse = ti_next_coarse;
+
+    /* Pure-native isolation: never admit L1 deployment while any capture or audit replay is active. */
+    if(ws_any_capture_or_audit_active()) {return;}
+
+    const bool is_standalone = !g_wss.macro_active;
+    if(is_standalone) {
+        /* Mode B O(N_active) checkpoint-proportionality gate (P1-6): checkpoint walltime scales as
+         * max_r(NumPart_local) while step walltime scales as max_r(N_sub_local), so require BOTH
+         * max_r(N_sub_local) >= 0.25 * max_r(NumPart_local) AND global >= 25% active (plus telemetry). */
+        long long loc_sz[2] = {(long long)ActiveParticleList.size(), (long long)NumPart};
+        long long max_sz[2]{};
+        MPI_Allreduce(loc_sz, max_sz, 2, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+        const double loc_frac = (NumPart > 0) ? ((double)ActiveParticleList.size() / (double)NumPart) : 1.0;
+        double min_frac = 1.0;
+        MPI_Allreduce(&loc_frac, &min_frac, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        if(min_frac < g_wss.l1_modeb_min_rank_frac_seen) {g_wss.l1_modeb_min_rank_frac_seen = min_frac;}
+        const bool frac_ok = (max_sz[1] <= 0) ||
+                             (4LL * max_sz[0] >= max_sz[1] && 4LL * n_act_glob >= (long long)All.TotNumPart);
+        if(!frac_ok) {g_wss.l1_modeb_frac_vetos++; return;}
+        if(!ws_check_ram_gate_nbuf1()) {return;}
+    }
+
+    const integertime t0 = All.Ti_Current;
+    const integertime dti_dom = g_wss.l1_ro_dti_dom;
+    const int n_act = (int)g_wss.l1_ro_idx.size();
+
+    int chosen_s = -1;
+    uint64_t chosen_cm[WS_N_CLASSES]{};
+    uint64_t chosen_gen[WS_N_CLASSES]{};
+    bool chosen_reserved_audit = false;
+
+    for(int s = WS_NL1 - 1; s >= 0; --s) {
+        if(g_wss.l1_substeps_seen < g_wss.l1_backoff_until_substep[s]) {
+            g_wss.l1_backoff_skips[s]++;
+            continue;
+        }
+        const int S = WS_L1_S_LIST[s];
+        if(dti_dom > TIMEBASE / (integertime)S) {continue;}
+        const integertime dti_l1 = (integertime)S * dti_dom;
+        if(dti_l1 > TIMEBASE - t0 || (t0 % dti_l1) != 0) {continue;}
+        const integertime t1 = t0 + dti_l1;
+        const bool ok_out = (All.Ti_nextoutput < 0 || t1 < All.Ti_nextoutput) && (t1 <= TIMEBASE);
+        if(!ok_out || t1 > ti_next_coarse || t1 > ti_pm_ceil) {continue;}
+        if(g_wss.macro_active && (t0 <= g_wss.macro_t0 || t1 > g_wss.macro_t1)) {continue;}
+        if(!ws_check_physical_step_bounds(t0, t1, dt_disp)) {continue;}
+
+        /* Compute exact active sub-step particle-steps per (cls, jb_rel) inside [t0, t1) in O(N_sub). */
+        double w_loc[WS_N_CLASSES * WS_N_STRATA_L1]{}, w_glob[WS_N_CLASSES * WS_N_STRATA_L1]{};
+        uint64_t req_loc[WS_N_CLASSES]{}, req_glob[WS_N_CLASSES]{};
+#ifdef SUPER_TIMESTEP_DIFFUSION
+        int sts_ok_loc = 1;
+        long long sts_min_gti_loc = (long long)TIMEBASE;
+#endif
+        for(int a = 0; a < n_act; ++a) {
+            const int i = g_wss.l1_ro_idx[(size_t)a];
+            if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+            if(g_wss.macro_active && (size_t)i < g_wss.promoted_mask.size() &&
+               g_wss.promoted_mask[(size_t)i] != WS_OWN_NONE) {continue;}
+            const integertime dti_i = (g_wss.l1_ro_ti[(size_t)a] > 0) ? g_wss.l1_ro_ti[(size_t)a] : dti_dom;
+            if(dti_i > dti_l1) {continue;}
+            const int cls = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
+#ifdef SUPER_TIMESTEP_DIFFUSION
+            if(cls == 1) {
+                if(CellP[i].Super_Timestep_j != 0) {sts_ok_loc = 0;}
+                if((long long)dti_i < sts_min_gti_loc) {sts_min_gti_loc = (long long)dti_i;}
+            }
+#endif
+            const int jb = ws_l1_local_stratum(dti_l1, dti_i);
+            req_loc[cls] |= (1ULL << jb);
+            const double steps_saved = DMAX(0.0, (double)(dti_l1 / std::max<integertime>(1, dti_i)) - 1.0);
+            w_loc[cls * WS_N_STRATA_L1 + jb] += steps_saved;
+        }
+        MPI_Allreduce(w_loc, w_glob, WS_N_CLASSES * WS_N_STRATA_L1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(req_loc, req_glob, WS_N_CLASSES, MPI_UNSIGNED_LONG_LONG, MPI_BOR, MPI_COMM_WORLD);
+        bool sts_block_gas = false;
+#ifdef SUPER_TIMESTEP_DIFFUSION
+        int sts_ok_glob = 0;
+        long long sts_min_gti_glob = 0;
+        MPI_Allreduce(&sts_ok_loc, &sts_ok_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        MPI_Allreduce(&sts_min_gti_loc, &sts_min_gti_glob, 1, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+        if(!sts_ok_glob || (req_glob[1] != 0ULL && (long long)dti_l1 > sts_min_gti_glob)) {sts_block_gas = true;}
+#endif
+
+        uint64_t cls_cm[WS_N_CLASSES]{}, cls_gen[WS_N_CLASSES]{};
+        bool any_susp_admitted = false;
+        for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+            if(req_glob[cls] == 0ULL || (cls == 1 && sts_block_gas)) {continue;}
+            const int op = WS_N_OPS_L0 + cls;
+            if(g_wss.op_id[op] < 0) {continue;}
+            uint64_t gen = 0, cm = 0, tok = 0;
+            if(!ml_schema_dag::get_slot_published_info(g_wss.op_id[op], s, gen, cm, tok) ||
+               gen == 0ULL || ws_l1_slot_is_retired(cls, s, gen)) {continue;}
+            ws_l1_sync_gen_counters(cls, s, gen);
+            if(g_wss.l1_audit_suspended[cls][s]) {
+                /* Reserved audit-only admission ONLY in forced-audit L0 window (Mode A) or Mode B audit. */
+                if(g_wss.macro_active && !g_wss.l0_audit_forced_this_window) {continue;}
+                any_susp_admitted = true;
+            }
+            const uint64_t bits = (cm & ((1ULL << WS_N_STRATA_L1) - 1ULL)) & req_glob[cls];
+            if(bits != 0ULL) {
+                cls_cm[cls]  = bits;
+                cls_gen[cls] = gen;
+            }
+        }
+        if(cls_cm[0] == 0ULL && cls_cm[1] == 0ULL) {continue;}
+
+        /* Law 2 scale-free work gate: certified L1 strata must eliminate >= 50% of sub-step particle-steps. */
+        double w_tot = 0.0, w_cert = 0.0;
+        for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+            for(int jb = 0; jb < WS_N_STRATA_L1; ++jb) {
+                const double w = w_glob[cls * WS_N_STRATA_L1 + jb];
+                w_tot += w;
+                if((cls_cm[cls] & (1ULL << jb)) != 0ULL) {w_cert += w;}
+            }
+        }
+        if(!(w_tot > 0.0) || w_cert < 0.50 * w_tot) {continue;}
+
+        /* Mode B & Mode A full-cost profitability gates (waived for reserved audit-only windows). */
+        if(is_standalone && !any_susp_admitted) {
+            const double full_oh_s = g_wss.ema_ckpt_s + g_wss.ema_inv_s +
+                                     g_wss.ema_audit_amort_s + g_wss.ema_reject_amort_s;
+            const double w_skip_est = g_wss.have_substep_rate
+                                    ? (w_cert * g_wss.ema_substep_s_per_pstep)
+                                    : 0.0;
+            if(w_skip_est < 8.0 * DMAX(full_oh_s, 0.05)) {continue;}
+        } else if(!is_standalone && !any_susp_admitted) {
+            /* Mode A amortized-reject cost gate charging destroyed L0 progress + restore (P1-4). */
+            if(g_wss.l1_modea_reject_cost_ema[s] > 0.0 && g_wss.have_substep_rate) {
+                const double w_skip_est = w_cert * g_wss.ema_substep_s_per_pstep;
+                if(w_skip_est < 2.0 * g_wss.l1_modea_reject_cost_ema[s]) {continue;}
+            }
+        }
+
+        if(!ws_l1_stratum_discard_gate_ok(s, cls_cm[0], cls_cm[1])) {continue;}
+        chosen_s = s;
+        chosen_cm[0] = cls_cm[0];   chosen_cm[1] = cls_cm[1];
+        chosen_gen[0] = cls_gen[0]; chosen_gen[1] = cls_gen[1];
+        chosen_reserved_audit = any_susp_admitted;
+        break;
+    }
+    if(chosen_s < 0) {return;}
+
+    const int S = WS_L1_S_LIST[chosen_s];
+    const integertime dti_l1 = (integertime)S * dti_dom;
+    int l1_bin = b_dom;
+    for(int sh = S; sh > 1; sh >>= 1) {l1_bin++;}
+    if(l1_bin <= 0 || l1_bin >= TIMEBINS) {return;}
+
+    g_wss.l1_attempts[chosen_s]++;
+    if(!ws_l1_eval_residuals_pre_move(chosen_s, dti_l1, dti_dom, chosen_cm[0], chosen_cm[1],
+                                      pm_synced, ti_pm_nat)) {
+        g_wss.l1_rej_pre[chosen_s]++;
+        ws_note_l1_slot_reject(chosen_s);
+        return;
+    }
+
+    if(is_standalone) {
+        const double tc0 = MPI_Wtime();
+        if(!ws_save_rollback_ckpt()) {
+            ws_l1_release_context_only();
+            g_wss.l1_rej_pre[chosen_s]++;
+            ws_note_l1_slot_reject(chosen_s);
+            return;
+        }
+        const double dt_c_loc = MPI_Wtime() - tc0;
+        const double ti0 = MPI_Wtime();
+        ws_compute_global_invariants(g_wss.l1_m_tot_t0, g_wss.l1_p_can_t0, g_wss.l1_p_abs_t0,
+                                     g_wss.l1_e_tot_t0, g_wss.l1_e_abs_t0);
+        const double dt_i_loc = MPI_Wtime() - ti0;
+        double dt_ci_loc[2] = {dt_c_loc, dt_i_loc};
+        double dt_ci_max[2]{};
+        MPI_Allreduce(dt_ci_loc, dt_ci_max, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        g_wss.ema_ckpt_s = 0.8 * g_wss.ema_ckpt_s + 0.2 * dt_ci_max[0];
+        g_wss.ema_inv_s  = 0.8 * g_wss.ema_inv_s  + 0.2 * (2.0 * dt_ci_max[1]);
+    }
+    ghost_exchange_topology_stamp(&g_wss.l1_topo_decomps_t0, &g_wss.l1_topo_rearranges_t0);
+
+    g_wss.deploy_audit_epoch++;
+    ws_invalidate_all_open_captures();
+    g_wss.l1_active            = true;
+    g_wss.l1_is_standalone     = is_standalone;
+    g_wss.l1_s_idx             = chosen_s;
+    g_wss.l1_S                 = S;
+    g_wss.l1_bin               = l1_bin;
+    g_wss.l1_dom_bin           = b_dom;
+    g_wss.l1_dt_step           = dti_l1;
+    g_wss.l1_dti_dom           = dti_dom;
+    g_wss.l1_t0                = t0;
+    g_wss.l1_t1                = t0 + dti_l1;
+    g_wss.l1_pm_synced_at_t0   = pm_synced;
+    g_wss.l1_ti_pm_nat_at_t0   = ti_pm_nat;
+    g_wss.l1_pm_expected_at_t1 = (pm_synced && ti_pm_nat == dti_l1);
+    g_wss.l1_exp_state_ready   = false;
+    g_wss.l1_abort_pending     = false;
+    g_wss.l1_cert_mask[0]      = chosen_cm[0];
+    g_wss.l1_cert_mask[1]      = chosen_cm[1];
+    g_wss.l1_active_gen[0]     = chosen_gen[0];
+    g_wss.l1_active_gen[1]     = chosen_gen[1];
+    for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+        if(chosen_gen[cls] > 0ULL) {
+            g_wss.l1_last_pub_gen[cls][chosen_s]   = chosen_gen[cls];
+            g_wss.l1_last_cert_mask[cls][chosen_s] = chosen_cm[cls];
+        }
+    }
+    g_wss.l1_reserved_audit_this_window = chosen_reserved_audit;
+    ws_sync_coexistence_overrides();
+}
+
+static void ws_l1_after_find_timesteps_native(double dt_disp)
+{
+    if(g_ml_whole_state_mode_param != 2 || g_wss.l1_active || g_wss.macro_active) {return;}
+    if(!g_wss.l1_ro_valid_this_step) {return;}
+    if(g_wss.l1_pending_audit.active) {return;}
+
+    g_wss.l1_parity_checked++;
+    if(g_wss.l1_parity_checked <= 5 || (g_wss.l1_parity_checked % 32) == 0) {
+        long long mis_loc = 0;
+        const size_t n_act = g_wss.l1_ro_idx.size();
+        for(size_t a = 0; a < n_act; ++a) {
+            const int i = g_wss.l1_ro_idx[a];
+            if(i >= 0 && i < NumPart && (int)P[i].TimeBin != g_wss.l1_ro_bins[a]) {mis_loc++;}
+        }
+        long long mis_glob = 0;
+        MPI_Allreduce(&mis_loc, &mis_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        g_wss.parity_mismatch_tot += mis_glob;
+        if(mis_glob > 0) {
+            g_wss.parity_failed = true;
+            if(ThisTask == 0) {
+                printf("[ML_WS_STEP] L1_PARITY_FAIL: check=%lld mismatches=%lld -- disabling macro admission.\n",
+                       g_wss.l1_parity_checked, mis_glob);
+                fflush(stdout);
+            }
+            return;
+        }
+    }
+    ws_l1_open_capture_slots(dt_disp);
+}
+
+static void ws_l1_after_opening_kick(void)
+{
+    if(!g_wss.l1_active || All.Ti_Current != g_wss.l1_t0) {return;}
+    if(!ws_check_topo_collective(g_wss.l1_topo_decomps_t0, g_wss.l1_topo_rearranges_t0)) {
+        g_wss.l1_abort_pending = true;
+        return;
+    }
+    const double t_start = MPI_Wtime();
+    gizmo_gpu_sync_all();
+    struct DriftKickTableView tables = drift_kick_table_view_host();
+#ifdef GR_DRIFT_REINVERTS
+    struct EosTableView eos_tables   = eos_tables_view();
+#endif
+    const size_t n_l1 = g_wss.l1_active_idx.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_l1 >= 1024)
+#endif
+    for(size_t a = 0; a < n_l1; ++a) {
+        if(g_wss.l1_own_state[a] != WS_OWN_ACTIVE) {continue;}
+        const int i = g_wss.l1_active_idx[a];
+        if(i < 0 || i >= NumPart) {continue;}
+        WsResidual &r = g_wss.l1_y_res[a];
+        const bool is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas);
+        particle_data p_tmp = P[i];
+        p_tmp.Ti_current = g_wss.l1_t0;
+        double x1_arr[3]{};
+#ifdef GR_DRIFT_REINVERTS
+        gas_cell_data c_tmp{};
+        if(is_gas) {c_tmp = CellP[i];}
+        drift_particle_impl(0, g_wss.l1_t1, &p_tmp, is_gas ? &c_tmp : nullptr, &tables, &eos_tables, -1);
+        for(int d = 0; d < 3; ++d) {x1_arr[d] = (double)p_tmp.Pos[d];}
+#else
+        particle_motion_prediction motion(&p_tmp, is_gas ? &CellP[i] : nullptr, 0);
+        predict_particle_motion(motion, g_wss.l1_t1, &tables);
+        for(int d = 0; d < 3; ++d) {x1_arr[d] = (double)motion.pos()[d];}
+#endif
+        for(int d = 0; d < 3; ++d) {
+            const double x0 = (double)P[i].Pos[d];
+            r.x_und[d]    = x1_arr[d];
+            r.x_abs[d]    = fabs(x0) + fabs(x1_arr[d] - x0);
+            r.v_exp[d]    = (double)P[i].Vel[d];
+            r.v_pm_abs[d] = 0.0;
+        }
+        r.u_exp = is_gas ? (double)CellP[i].InternalEnergy : 0.0;
+#ifdef MAGNETIC
+        for(int d = 0; d < 3; ++d) {r.B_exp[d] = is_gas ? (double)CellP[i].B[d] : 0.0;}
+#endif
+    }
+    g_wss.l1_exp_state_ready = true;
+    g_wss.wall_pm_track_s += (MPI_Wtime() - t_start);
+}
+
+static void ws_l1_on_interior_pm_kick(double dt_gravkick)
+{
+#ifdef PMGRID
+    if(!g_wss.l1_active || !g_wss.l1_exp_state_ready) {return;}
+    if(All.Ti_Current <= g_wss.l1_t0 || All.Ti_Current >= g_wss.l1_t1) {return;}
+    if(!ws_check_topo_collective(g_wss.l1_topo_decomps_t0, g_wss.l1_topo_rearranges_t0)) {
+        g_wss.l1_abort_pending = true;
+        return;
+    }
+    const double t_start = MPI_Wtime();
+    gizmo_gpu_sync_all();
+    struct DriftKickTableView tables = drift_kick_table_view_host();
+#ifdef GR_DRIFT_REINVERTS
+    struct EosTableView eos_tables   = eos_tables_view();
+#endif
+    const size_t n_l1 = g_wss.l1_active_idx.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_l1 >= 1024)
+#endif
+    for(size_t a = 0; a < n_l1; ++a) {
+        if(g_wss.l1_own_state[a] != WS_OWN_ACTIVE) {continue;}
+        const int i = g_wss.l1_active_idx[a];
+        if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+        const bool is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas);
+        const Vec3<double> dvel = P[i].GravPM * dt_gravkick;
+        particle_data p_after = P[i], p_before = p_after;
+        p_before.Vel -= dvel;
+        p_before.Ti_current = All.Ti_Current;
+        p_after.Ti_current  = All.Ti_Current;
+        double dx0 = 0.0, dx1 = 0.0, dx2 = 0.0;
+#ifdef GR_DRIFT_REINVERTS
+        gas_cell_data c_after{}, c_before{};
+        if(is_gas) {c_after = c_before = CellP[i];}
+        drift_particle_impl(0, g_wss.l1_t1, &p_before, is_gas ? &c_before : nullptr, &tables, &eos_tables, -1);
+        drift_particle_impl(0, g_wss.l1_t1, &p_after,  is_gas ? &c_after  : nullptr, &tables, &eos_tables, -1);
+        dx0 = (double)p_after.Pos[0] - (double)p_before.Pos[0];
+        dx1 = (double)p_after.Pos[1] - (double)p_before.Pos[1];
+        dx2 = (double)p_after.Pos[2] - (double)p_before.Pos[2];
+#else
+        particle_motion_prediction m_before(&p_before, is_gas ? &CellP[i] : nullptr, 0);
+        particle_motion_prediction m_after(&p_after,   is_gas ? &CellP[i] : nullptr, 0);
+        predict_particle_motion(m_before, g_wss.l1_t1, &tables);
+        predict_particle_motion(m_after,  g_wss.l1_t1, &tables);
+        dx0 = (double)m_after.pos()[0] - (double)m_before.pos()[0];
+        dx1 = (double)m_after.pos()[1] - (double)m_before.pos()[1];
+        dx2 = (double)m_after.pos()[2] - (double)m_before.pos()[2];
+#endif
+        NEAREST_XYZ(dx0, dx1, dx2, -1);
+        const double dx_pm[3] = {dx0, dx1, dx2};
+        WsResidual &r = g_wss.l1_y_res[a];
+        for(int d = 0; d < 3; ++d) {
+            const double dv_pm = (double)dvel[d];
+            r.v_exp[d]    += dv_pm;
+            r.v_pm_abs[d] += fabs(dv_pm);
+            r.x_und[d]    += dx_pm[d];
+            r.x_abs[d]    += fabs(dx_pm[d]);
+        }
+    }
+    g_wss.wall_pm_track_s += (MPI_Wtime() - t_start);
+#else
+    (void)dt_gravkick;
+#endif
+}
+
+static bool ws_l1_after_drift_apply_item1(void)
+{
+    if(!g_wss.l1_active || All.Ti_Current < g_wss.l1_t1) {return true;}
+    const double t_start = MPI_Wtime();
+
+    int ok_loc = (!g_wss.l1_abort_pending &&
+                  All.Ti_Current == g_wss.l1_t1 &&
+                  ws_check_topo_collective(g_wss.l1_topo_decomps_t0, g_wss.l1_topo_rearranges_t0)) ? 1 : 0;
+#ifdef PMGRID
+    if(g_wss.l1_pm_expected_at_t1 && All.PM_Ti_endstep != g_wss.l1_t1) {ok_loc = 0;}
+#endif
+    int ok_pre = 0;
+    MPI_Allreduce(&ok_loc, &ok_pre, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+
+    std::vector<int> dirty_idx;
+    if(ok_pre) {
+        gizmo_gpu_sync_all();
+        const WsPartnerLayout &pl = g_wss.partners;
+        const double v_rel_tol = 64.0 * std::numeric_limits<double>::epsilon();
+        const size_t n_l1 = g_wss.l1_active_idx.size();
+#ifdef HERMITE_INTEGRATION
+        g_wss.l1_hermite_epoch = ws_alloc_hermite_epoch();
+#endif
+        int loop_ok = 1;
+        int outgrown_loc = 0;
+        long long ext_comp_loc = 0;
+        dirty_idx.reserve(n_l1);
+        for(size_t a = 0; a < n_l1; ++a) {
+            if(g_wss.l1_own_state[a] != WS_OWN_ACTIVE) {continue;}
+            const int i = g_wss.l1_active_idx[a];
+            if(i < 0 || i >= NumPart || P[i].TimeBin != g_wss.l1_bin || P[i].Ti_begstep != g_wss.l1_t0) {
+                g_wss.l1_own_state[a] = WS_OWN_RETIRED;
+                continue;
+            }
+#ifdef KETJU_REGULARIZATION
+            if(P[i].KetjuIntegrated != 0) {g_wss.l1_own_state[a] = WS_OWN_RETIRED; continue;}
+#endif
+            const WsResidual &r = g_wss.l1_y_res[a];
+            bool row_ok = true, any_ext = false;
+            double dx_ext[3] = {0.0, 0.0, 0.0};
+            if(g_wss.l1_exp_state_ready) {
+                const double xl[3] = {(double)P[i].Pos[0], (double)P[i].Pos[1], (double)P[i].Pos[2]};
+                if(!std::isfinite(xl[0]) || !std::isfinite(xl[1]) || !std::isfinite(xl[2])) {loop_ok = 0; break;}
+                double ddx = xl[0] - r.x_und[0], ddy = xl[1] - r.x_und[1], ddz = xl[2] - r.x_und[2];
+                NEAREST_XYZ(ddx, ddy, ddz, -1);
+                const double dr[3] = {ddx, ddy, ddz};
+                for(int d = 0; d < 3; ++d) {
+                    const double xs = std::max(std::max(fabs(xl[d]), fabs(r.x_und[d])), r.x_abs[d]);
+                    if(fabs(dr[d]) > v_rel_tol * xs) {dx_ext[d] = dr[d]; any_ext = true;}
+                }
+            }
+            double dv_corr[3] = {0.0, 0.0, 0.0};
+            for(int d = 0; d < 3; ++d) {
+                const double vl = (double)P[i].Vel[d];
+                if(!std::isfinite(vl) || !std::isfinite(r.x_tgt[d]) || !std::isfinite(r.v_tgt[d])) {row_ok = false; break;}
+                double dv_ext = 0.0;
+                if(g_wss.l1_exp_state_ready) {
+                    const bool vc = (r.v_pm_abs[d] == 0.0)
+                        ? (vl != r.v_exp[d])
+                        : (fabs(vl - r.v_exp[d]) > v_rel_tol * std::max(std::max(fabs(vl), fabs(r.v_exp[d])), r.v_pm_abs[d]));
+                    if(vc) {dv_ext = vl - r.v_exp[d]; any_ext = true;}
+                }
+                const double xf = r.x_tgt[d] + dx_ext[d];
+                const double vf = r.v_tgt[d] + dv_ext;
+                if(!std::isfinite(xf) || !std::isfinite(vf)) {row_ok = false; break;}
+                dv_corr[d] = vf - vl;
+                P[i].Pos[d] = (MyDouble)xf;
+                P[i].Vel[d] = (MyFloat)vf;
+            }
+            if(!row_ok) {loop_ok = 0; break;}
+            if(position_outside_domain_extent(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2],
+                                              DomainCorner[0], DomainCorner[1], DomainCorner[2], DomainLen)) {
+                outgrown_loc = 1;
+            }
+            if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
+                char *cb = reinterpret_cast<char *>(&CellP[i]);
+                if(pl.has_vel_pred) {
+                    auto *vp = reinterpret_cast<Vec3<MyFloat> *>(cb + pl.off_vel_pred);
+                    for(int d = 0; d < 3; ++d) {(*vp)[d] += (MyFloat)dv_corr[d];}
+                }
+                const double u_old = (double)CellP[i].InternalEnergy;
+                if(!std::isfinite(u_old)) {loop_ok = 0; break;}
+                double u_new = r.u_tgt;
+                bool u_ext_floor = false;
+                if(g_wss.l1_exp_state_ready && (u_old != r.u_exp)) {
+                    u_new = r.u_tgt + (u_old - r.u_exp);
+                    if(u_new <= All.MinEgySpec && u_old >= All.MinEgySpec) {u_new = u_old; u_ext_floor = true;}
+                    any_ext = true;
+                }
+                const double scale_u = (u_old > 0.0) ? (u_new / u_old) : 1.0;
+                double up_new = u_new;
+                if(pl.has_u_pred) {up_new = (double)(*reinterpret_cast<MyFloat *>(cb + pl.off_u_pred)) * scale_u;}
+                const bool u_bad = u_ext_floor
+                    ? (!std::isfinite(u_new) || !std::isfinite(up_new) || u_new < All.MinEgySpec || up_new < All.MinEgySpec)
+                    : (!std::isfinite(u_new) || !std::isfinite(up_new) || u_new <= All.MinEgySpec || up_new <= All.MinEgySpec);
+                if(u_bad) {loop_ok = 0; break;}
+                CellP[i].InternalEnergy = (MyFloat)u_new;
+                if(pl.has_u_pred) {*reinterpret_cast<MyFloat *>(cb + pl.off_u_pred) = (MyFloat)up_new;}
+#ifdef MAGNETIC
+                double dB_corr[3] = {0.0, 0.0, 0.0};
+                for(int d = 0; d < 3; ++d) {
+                    const double bl = (double)CellP[i].B[d];
+                    if(!std::isfinite(bl) || !std::isfinite(r.B_tgt[d])) {row_ok = false; break;}
+                    double bf = r.B_tgt[d];
+#ifndef MHD_ALTERNATIVE_LEAPFROG_SCHEME
+                    if(g_wss.l1_exp_state_ready && (bl != r.B_exp[d])) {bf = r.B_tgt[d] + (bl - r.B_exp[d]); any_ext = true;}
+#endif
+                    if(!std::isfinite(bf)) {row_ok = false; break;}
+                    dB_corr[d] = bf - bl;
+                    CellP[i].B[d] = (MyFloat)bf;
+                }
+                if(!row_ok) {loop_ok = 0; break;}
+                if(pl.has_B_pred) {
+                    auto *bp = reinterpret_cast<Vec3<MyFloat> *>(cb + pl.off_B_pred);
+                    for(int d = 0; d < 3; ++d) {
+                        (*bp)[d] += (MyFloat)dB_corr[d];
+#ifdef MHD_ALTERNATIVE_LEAPFROG_SCHEME
+                        CellP[i].B[d] = (*bp)[d];
+#endif
+                    }
+                }
+#if defined(MHD_ALTERNATIVE_LEAPFROG_SCHEME) && defined(DIVBCLEANING_DEDNER)
+                if(pl.has_phi_pred) {CellP[i].Phi = *reinterpret_cast<MyFloat *>(cb + pl.off_phi_pred);}
+#endif
+#endif
+            }
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+            /* Exact pre-force eligibility check BEFORE endpoint gravity (zero double-counting). */
+            {
+                const double dt_l1_phys = get_particle_timestep_in_physical(i, P);
+                const double tau_check  = (double)P[i].time_since_last_treeforce + dt_l1_phys;
+                if(tau_check >= (double)P[i].tdyn_step_for_treeforce * ADAPTIVE_TREEFORCE_UPDATE
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+                   || (P[i].Type == 0 && tau_check >= (double)P[i].Min_Sink_FeedbackTime)
+#endif
+                  ) {
+                    P[i].time_since_last_treeforce = 1.0e30;
+                }
+            }
+#endif
+#ifdef HERMITE_INTEGRATION
+            P[i].ml_ws_hermite_guard.guard_epoch     = g_wss.l1_hermite_epoch;
+            P[i].ml_ws_hermite_guard.guard_id        = P[i].ID;
+            P[i].ml_ws_hermite_guard.guard_child_num = P[i].ID_child_number;
+            P[i].ml_ws_hermite_guard.guard_gen       = P[i].ID_generation;
+            P[i].ml_ws_hermite_guard.guard_type      = (int32_t)P[i].Type;
+#endif
+#ifdef PM_PLACEHIGHRESREGION
+            if(((1 << P[i].Type) & (PM_PLACEHIGHRESREGION))) {
+                for(int d = 0; d < 3; ++d) {
+                    if(P[i].Pos[d] <= All.Xmintot[1][d] || P[i].Pos[d] >= All.Xmaxtot[1][d]) {loop_ok = 0; break;}
+                }
+            }
+#endif
+            host_walk_shadow_update_particle(i);
+            dirty_idx.push_back(i);
+            if(any_ext) {ext_comp_loc++;}
+        }
+        if(outgrown_loc) {DomainExtentOutgrownLocal = 1;}
+        if(!loop_ok) {ok_pre = 0;}
+        g_wss.n_item1_ext_comp_tot += ext_comp_loc;
+    }
+
+    int ok_all = 0;
+    MPI_Allreduce(&ok_pre, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    g_wss.wall_item1_s += (MPI_Wtime() - t_start);
+    if(!ok_all) {
+        if(g_wss.l1_s_idx >= 0 && g_wss.l1_s_idx < WS_NL1) {
+            g_wss.l1_rej_item1[g_wss.l1_s_idx]++;
+            ws_note_l1_slot_reject(g_wss.l1_s_idx);
+        }
+        ws_restore_rollback_ckpt();
+        return false;
+    }
+    /* Record migration-invariant identity provenance BEFORE endpoint domain_Decomposition can reorder P[]. */
+    g_wss.l1_endpoint_prov.clear();
+    ws_l1_record_provenance(g_wss.l1_endpoint_prov);
+    if(!dirty_idx.empty()) {
+        gizmo_mark_position_dirty_indices(dirty_idx.data(), (int)dirty_idx.size());
+    }
+    source_reach_map_drop();
+    gpu_sidx_notify_owned_changed();
+    gpu_particles_arena_invalidate();
+    return true;
+}
+
 static void ws_emit_summary(const char *tag)
 {
     int mpi_init = 0, mpi_fin = 0;
@@ -2843,7 +5152,7 @@ static void ws_emit_summary(const char *tag)
     MPI_Allreduce(loc_dis, glob_dis, WS_NK_ALL, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 
     if(g_ml_whole_state_mode_param == 2) {
-        for(int op = 0; op < WS_N_OPS; ++op) {
+        for(int op = 0; op < WS_N_OPS_L0; ++op) {
             if(g_wss.op_id[op] < 0) {continue;}
             for(int k = 0; k < WS_NK_ALL; ++k) {
                 const int sl = ws_op_slot_for_k(op, k);
@@ -2855,7 +5164,29 @@ static void ws_emit_summary(const char *tag)
                 }
             }
         }
+        for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+            const int op = WS_N_OPS_L0 + cls;
+            if(g_wss.op_id[op] < 0) {continue;}
+            for(int s = 0; s < WS_NL1; ++s) {
+                uint64_t gen = 0, cm = 0, tok = 0;
+                if(ml_schema_dag::get_slot_published_info(g_wss.op_id[op], s, gen, cm, tok)) {
+                    g_wss.l1_last_pub_gen[cls][s]   = gen;
+                    g_wss.l1_last_cert_mask[cls][s] = cm;
+                }
+            }
+        }
     }
+
+    long long loc_l1_ok[WS_NL1]{}, loc_l1_dis[WS_NL1]{};
+    for(int s = 0; s < WS_NL1; ++s) {
+        for(int st = 0; st < WS_N_CLASSES * WS_N_STRATA_L1; ++st) {
+            loc_l1_ok[s]  += g_wss.l1_preimage_ok[s][st];
+            loc_l1_dis[s] += g_wss.l1_preimage_dis[s][st];
+        }
+    }
+    long long glob_l1_ok[WS_NL1]{}, glob_l1_dis[WS_NL1]{};
+    MPI_Allreduce(loc_l1_ok,  glob_l1_ok,  WS_NL1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(loc_l1_dis, glob_l1_dis, WS_NL1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 
     long long dem_loc[2] = {g_wss.n_ood_demoted_tot, g_wss.n_item1_ext_comp_tot};
     long long dem_glob[2]{};
@@ -2896,6 +5227,24 @@ static void ws_emit_summary(const char *tag)
                    g_wss.n_macro_audits[k], g_wss.audit_pass_cnt[k],
                    g_wss.audit_fail_cnt[k], g_wss.audit_drop_cnt[k]);
         }
+        for(int s = 0; s < WS_NL1; ++s) {
+            printf("  L1 S=%d: cap_win=%lld rows(cl=%lld,g=%lld) preimg(ok=%lld dis=%lld) pub(cl=%llu/0x%llx,g=%llu/0x%llx) | l1(att=%lld nest=%lld stnd=%lld rej_pre=%lld rej_it1=%lld rej_post=%lld boff=%lld aud=%lld pass=%lld fail=%lld drop=%lld)\n",
+                   WS_L1_S_LIST[s], g_wss.l1_captured_windows[s],
+                   g_wss.l1_captured_rows_submitted[0][s], g_wss.l1_captured_rows_submitted[1][s],
+                   glob_l1_ok[s], glob_l1_dis[s],
+                   (unsigned long long)g_wss.l1_last_pub_gen[0][s],
+                   (unsigned long long)g_wss.l1_last_cert_mask[0][s],
+                   (unsigned long long)g_wss.l1_last_pub_gen[1][s],
+                   (unsigned long long)g_wss.l1_last_cert_mask[1][s],
+                   g_wss.l1_attempts[s], g_wss.l1_commits_nested[s], g_wss.l1_commits_standalone[s],
+                   g_wss.l1_rej_pre[s], g_wss.l1_rej_item1[s], g_wss.l1_rej_post[s],
+                   g_wss.l1_backoff_skips[s],
+                   g_wss.l1_audits[s], g_wss.l1_audit_pass[s],
+                   g_wss.l1_audit_fail[s], g_wss.l1_audit_drop[s]);
+        }
+        printf("[ML_WS_STEP] l1_modeb_gate: min_rank_frac=%.3f frac_vetos=%lld ema_ckpt=%.3fs ema_substep_rate=%.3e\n",
+               g_wss.l1_modeb_min_rank_frac_seen, g_wss.l1_modeb_frac_vetos,
+               g_wss.ema_ckpt_s, g_wss.ema_substep_s_per_pstep);
         printf("=========================================================================================\n");
         fflush(stdout);
     }
@@ -2913,10 +5262,14 @@ void ml_whole_state_step_register(void)
     ws_init_partner_layout();
     if(g_ml_whole_state_mode_param != 2) {return;}
 
-    const char *op_names[WS_N_OPS] = {"ml_ws_top_cl", "ml_ws_top_gas", "ml_ws_sub_cl", "ml_ws_sub_gas"};
+    const char *op_names[WS_N_OPS] = {
+        "ml_ws_top_cl", "ml_ws_top_gas", "ml_ws_sub_cl", "ml_ws_sub_gas",
+        "ml_ws_l1_cl", "ml_ws_l1_gas"
+    };
     for(int op = 0; op < WS_N_OPS; ++op) {
         const int  cls    = op % WS_N_CLASSES;
         const bool is_top = (op < WS_N_CLASSES);
+        const bool is_l1  = (op >= WS_N_OPS_L0);
         const int  d_out  = (cls == 0) ? WS_OUT_DIM_CL : WS_OUT_DIM_GAS;
         const int  n_sl   = ws_op_num_slots(op);
         ml_schema_dag::SchemaOpSpec spec{};
@@ -2935,9 +5288,11 @@ void ml_whole_state_step_register(void)
         };
         spec.n_global_target       = is_top ? 8192 : 4096;
         spec.n_slots               = n_sl;
-        spec.n_strata              = is_top ? 1 : (WS_N_STRATA_CLASS - 1);
+        spec.n_strata              = is_top ? 1 : (is_l1 ? WS_N_STRATA_L1 : (WS_N_STRATA_CLASS - 1));
         spec.topology_invariant    = 1;
-        spec.priority              = is_top ? ((cls == 0) ? 9.0 : 8.8) : ((cls == 0) ? 5.0 : 4.8);
+        spec.priority              = is_top ? ((cls == 0) ? 9.0 : 8.8)
+                                            : (is_l1 ? ((cls == 0) ? 8.5 : 8.3)
+                                                     : ((cls == 0) ? 4.5 : 4.3));
         spec.holdout_fraction      = 0.20;
         spec.learning_rate         = 0.008;
         spec.weight_decay          = 0.0;
@@ -2960,10 +5315,11 @@ void ml_whole_state_step_register(void)
                 gates[c].tol_max  = 0.25;
             }
             for(int k = 0; k < n_sl; ++k) {
-                /* Distribute primary (K=2 cl/gas -> ranks 0,1; K=4 cl/gas -> ranks 2,3) across
-                 * distinct owner ranks so all 4 train concurrently without head-of-line blocking. */
+                /* Distribute slot owners modulo NTask, keeping L0 primary K=2,4 on distinct ranks
+                 * and prioritizing L0 (9.0/8.8) & L1 (8.5/8.3) over op_sub (4.5/4.3). */
                 const int owner = (is_top ? (k * WS_N_CLASSES + cls)
-                                          : (k * WS_N_CLASSES + cls + WS_N_CLASSES)) % std::max(1, NTask);
+                                          : (is_l1 ? ((k + 1) * WS_N_CLASSES + cls)
+                                                   : (k * WS_N_CLASSES + cls + WS_N_CLASSES))) % std::max(1, NTask);
                 (void)ml_schema_dag::set_schema_slot_owner(g_wss.op_id[op], k, owner);
                 ml_schema_dag::set_slot_output_gates(g_wss.op_id[op], k, gates, d_out);
             }
@@ -2977,39 +5333,68 @@ void ml_whole_state_note_global_discrete_events(long long event_count)
 }
 
 bool ml_whole_state_is_macro_active(void)   {return g_wss.macro_active;}
-bool ml_whole_state_is_assigning_t0(void)   {return g_wss.macro_active && (All.Ti_Current == g_wss.macro_t0);}
+bool ml_whole_state_is_l1_active(void)      {return g_wss.l1_active;}
+bool ml_whole_state_window_open(void)       {return g_wss.macro_active || g_wss.l1_active;}
+void ml_whole_state_before_restart_write(void)
+{
+    if(g_wss.macro_active || g_wss.l1_active) {
+        ws_restore_rollback_ckpt();
+    }
+}
+bool ml_whole_state_is_assigning_t0(void)
+{
+    return (g_wss.l1_active && (All.Ti_Current == g_wss.l1_t0)) ||
+           (g_wss.macro_active && (All.Ti_Current == g_wss.macro_t0));
+}
 bool ml_whole_state_is_macro_endpoint(void) {return g_wss.macro_active && (All.Ti_Current >= g_wss.macro_t1);}
-bool ml_whole_state_all_promoted(void)      {return g_wss.macro_active && g_wss.macro_all_promoted;}
+bool ml_whole_state_is_l1_endpoint(void)    {return g_wss.l1_active && (All.Ti_Current >= g_wss.l1_t1);}
+bool ml_whole_state_has_abort_pending(void) {return g_wss.macro_abort_pending || g_wss.l1_abort_pending;}
+bool ml_whole_state_requires_native_all_ops(void)
+{
+    return (g_ml_whole_state_mode_param == 2) && ws_any_capture_or_audit_active();
+}
+bool ml_whole_state_all_promoted(void)
+{
+    if(g_wss.l1_active && (All.Ti_Current == g_wss.l1_t0)) {return g_wss.l1_all_promoted;}
+    return g_wss.macro_active && g_wss.macro_all_promoted;
+}
 bool ml_whole_state_particle_is_promoted(int i)
 {
-    return (i >= 0 && (size_t)i < g_wss.promoted_mask.size() && g_wss.promoted_mask[(size_t)i] != 0u);
+    if(g_wss.l1_active && (All.Ti_Current == g_wss.l1_t0)) {
+        return (i >= 0 && (size_t)i < g_wss.l1_assign_mark.size() &&
+                g_wss.l1_assign_mark[(size_t)i] == g_wss.l1_assign_stamp);
+    }
+    return (g_wss.macro_active && i >= 0 && (size_t)i < g_wss.promoted_mask.size() &&
+            g_wss.promoted_mask[(size_t)i] == WS_OWN_ACTIVE);
 }
 bool ml_whole_state_skip_hermite_particle(int i)
 {
-    if(!g_wss.macro_active || i < 0 || i >= NumPart) {return false;}
-    /* For K>=2, macro_bin > ro_top_bin strictly, so at t_0 NO unpromoted native particle can
-     * receive (TimeBin == macro_bin && Ti_begstep == macro_t0). Checking P[i] directly is exact
-     * and invariant across endpoint domain_Decomposition, Peano reordering, and MPI migration. */
-    if(g_wss.macro_K >= 2) {
-        return (g_wss.macro_bin > g_wss.ro_top_bin) &&
-               (P[i].TimeBin == g_wss.macro_bin) && (P[i].Ti_begstep == g_wss.macro_t0);
-    }
 #ifdef HERMITE_INTEGRATION
-    /* For K=1, macro_bin == ro_top_bin; use globally exchanged promoted WsIdentKey set
-     * (Bloom-prefiltered binary search) which is 100% invariant across MPI migration. */
-    if(g_wss.macro_K == 1 && !g_wss.k1_hermite_ids.empty() &&
-       P[i].TimeBin == g_wss.macro_bin && P[i].Ti_begstep == g_wss.macro_t0) {
-        const WsIdentKey q{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
-                           (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
-        return g_wss.k1_hermite_bloom.maybe_contains(q) &&
-               std::binary_search(g_wss.k1_hermite_ids.begin(), g_wss.k1_hermite_ids.end(), q, ws_ident_less);
+    if((g_wss.l0_hermite_epoch == 0ULL && g_wss.l1_hermite_epoch == 0ULL) || i < 0 || i >= NumPart || P[i].Mass <= 0.0) {return false;}
+    /* Exact R8 migration-carried Hermite guard written at Item-1 and cleared on init/restart/sink/merge_split:
+     * requires active epoch, matching (TimeBin, Ti_begstep) of that window, and exact 4-tuple identity match. */
+    const uint64_t ep = P[i].ml_ws_hermite_guard.guard_epoch;
+    if(ep == 0ULL) {return false;}
+    const bool match_l0 = (ep == g_wss.l0_hermite_epoch) && g_wss.macro_active &&
+                          (P[i].TimeBin == g_wss.macro_bin) && (P[i].Ti_begstep == g_wss.macro_t0);
+    const bool match_l1 = (ep == g_wss.l1_hermite_epoch) && g_wss.l1_active &&
+                          (P[i].TimeBin == g_wss.l1_bin) && (P[i].Ti_begstep == g_wss.l1_t0);
+    if((match_l0 || match_l1) &&
+       P[i].ml_ws_hermite_guard.guard_id        == P[i].ID &&
+       P[i].ml_ws_hermite_guard.guard_child_num == P[i].ID_child_number &&
+       P[i].ml_ws_hermite_guard.guard_gen       == P[i].ID_generation &&
+       P[i].ml_ws_hermite_guard.guard_type      == (int32_t)P[i].Type) {
+        return true;
     }
+#else
+    (void)i;
 #endif
     return false;
 }
 bool ml_whole_state_skip_hermite_pass(void)
 {
-    if(!g_wss.macro_active) {return false;}
+#ifdef HERMITE_INTEGRATION
+    if(g_wss.l0_hermite_epoch == 0ULL && g_wss.l1_hermite_epoch == 0ULL) {return false;}
     int all_skip_loc = 1;
     for(size_t a = 0; a < ActiveParticleList.size(); ++a) {
         const int i = ActiveParticleList[a];
@@ -3019,20 +5404,36 @@ bool ml_whole_state_skip_hermite_pass(void)
     int all_skip_glob = 0;
     MPI_Allreduce(&all_skip_loc, &all_skip_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     return (all_skip_glob != 0);
+#else
+    return false;
+#endif
 }
-int  ml_whole_state_active_bin(void)        {return g_wss.macro_bin;}
-integertime ml_whole_state_active_dt_step(void) {return g_wss.macro_active ? g_wss.macro_dt_step : 0;}
+int  ml_whole_state_active_bin(void)
+{
+    if(g_wss.l1_active && (All.Ti_Current == g_wss.l1_t0)) {return g_wss.l1_bin;}
+    return g_wss.macro_bin;
+}
+integertime ml_whole_state_active_dt_step(void)
+{
+    if(g_wss.l1_active && (All.Ti_Current == g_wss.l1_t0)) {return g_wss.l1_dt_step;}
+    return g_wss.macro_active ? g_wss.macro_dt_step : 0;
+}
 
 bool ml_whole_state_override_pm_step(integertime *out_ti_step_pm)
 {
-    if(!ml_whole_state_is_assigning_t0() || !g_wss.macro_override_pm || !out_ti_step_pm) {return false;}
+    if(!(g_wss.macro_active && All.Ti_Current == g_wss.macro_t0) || !g_wss.macro_override_pm || !out_ti_step_pm) {return false;}
     *out_ti_step_pm = g_wss.macro_dt_step;
     return true;
 }
 
 void ml_whole_state_after_opening_kick(void)
 {
-    if(g_ml_whole_state_mode_param != 2 || !ml_whole_state_is_assigning_t0()) {return;}
+    if(g_ml_whole_state_mode_param != 2) {return;}
+    if(g_wss.l1_active && All.Ti_Current == g_wss.l1_t0) {
+        ws_l1_after_opening_kick();
+        return;
+    }
+    if(!(g_wss.macro_active && All.Ti_Current == g_wss.macro_t0)) {return;}
     if(g_wss.y_res_valid_n != NumPart || (int)g_wss.y_res_host.size() < NumPart || (int)g_wss.promoted_mask.size() != NumPart) {return;}
     const double t_start = MPI_Wtime();
     gizmo_gpu_sync_all();
@@ -3046,7 +5447,7 @@ void ml_whole_state_after_opening_kick(void)
 #pragma omp parallel for schedule(static)
 #endif
     for(int i = 0; i < NumPart; ++i) {
-        if(g_wss.promoted_mask[(size_t)i] == 0u) {continue;}
+        if(g_wss.promoted_mask[(size_t)i] != WS_OWN_ACTIVE) {continue;}
         WsResidual &r = g_wss.y_res_host[(size_t)i];
         const bool is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas);
         particle_data p_tmp = P[i];
@@ -3091,12 +5492,20 @@ void ml_whole_state_after_opening_kick(void)
 void ml_whole_state_on_interior_pm_kick(double dt_gravkick)
 {
 #ifdef PMGRID
-    if(g_ml_whole_state_mode_param != 2 || !g_wss.macro_active || !g_wss.exp_state_ready) {return;}
+    if(g_ml_whole_state_mode_param != 2) {return;}
+    if(g_wss.l1_active) {
+        ws_l1_on_interior_pm_kick(dt_gravkick);
+    }
+    if(!g_wss.macro_active || !g_wss.exp_state_ready) {return;}
     if(All.Ti_Current <= g_wss.macro_t0 || All.Ti_Current >= g_wss.macro_t1) {return;}
-    long long dc = 0, rr = 0;
-    ghost_exchange_topology_stamp(&dc, &rr);
-    if(dc != g_wss.topo_decomps_t0 || rr != g_wss.topo_rearranges_t0) {return;}
-    if(g_wss.y_res_valid_n != NumPart || (int)g_wss.y_res_host.size() < NumPart || (int)g_wss.promoted_mask.size() != NumPart) {return;}
+    if(!ws_check_topo_collective(g_wss.topo_decomps_t0, g_wss.topo_rearranges_t0)) {
+        g_wss.macro_abort_pending = true;
+        return;
+    }
+    if(g_wss.y_res_valid_n != NumPart || (int)g_wss.y_res_host.size() < NumPart || (int)g_wss.promoted_mask.size() != NumPart) {
+        g_wss.macro_abort_pending = true;
+        return;
+    }
     const double t_start = MPI_Wtime();
     gizmo_gpu_sync_all();
     struct DriftKickTableView tables = drift_kick_table_view_host();
@@ -3109,7 +5518,7 @@ void ml_whole_state_on_interior_pm_kick(double dt_gravkick)
 #pragma omp parallel for schedule(static)
 #endif
     for(int i = 0; i < NumPart; ++i) {
-        if(g_wss.promoted_mask[(size_t)i] == 0u || P[i].Mass <= 0.0) {continue;}
+        if(g_wss.promoted_mask[(size_t)i] != WS_OWN_ACTIVE || P[i].Mass <= 0.0) {continue;}
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
         if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) {continue;}
 #endif
@@ -3181,13 +5590,23 @@ void ml_whole_state_on_interior_pm_kick(double dt_gravkick)
 void ml_whole_state_before_find_timesteps(double dt_disp)
 {
     if(g_ml_whole_state_mode_param < 2) {return;}
-    if(g_wss.macro_active) {return;} /* interior sub-step of active certified-stratum [t0, t1] window */
     g_wss.ro_valid_this_step = false;
     g_wss.req_strata_valid_this_step = false;
-    if(Flag_FullStep != 1) {return;}
+    g_wss.l1_ro_valid_this_step = false;
+
+    if(Flag_FullStep == 0) {
+        if(!g_wss.macro_active && !g_wss.l1_active) {
+            g_wss.last_substep_wtime  = MPI_Wtime();
+            g_wss.last_substep_psteps = (double)GlobNumForceUpdate;
+        }
+        ws_l1_before_find_timesteps(dt_disp);
+        return;
+    }
+
+    if(g_wss.macro_active || g_wss.l1_active) {return;} /* interior/endpoint of active window */
 
     /* Run cheap collective gates FIRST before any O(N) work (zero compile-time physics refusals). */
-    if(g_wss.parity_failed || g_wss.pending_audit.active) {return;}
+    if(g_wss.parity_failed || g_wss.pending_audit.active || g_wss.l1_pending_audit.active) {return;}
     if(!ws_mutually_exclusive_clear()) {return;}
     if(!ws_check_ram_gate_nbuf1()) {return;}
     ws_init_partner_layout();
@@ -3225,9 +5644,9 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
         g_wss.sts_min_gas_ro_ti_at_t0 = (integertime)min_gti_glob_ll;
     }
 #endif
-    /* Suppress immediate retry at rolled-back t0 (while pending_audit.active already returned
-     * above before O(N) work, so no new capture windows open during audit replay). */
-    if(t0 == g_wss.blocked_t0) {return;}
+    /* Suppress immediate retry at rolled-back t0, or while any capture/audit window is open
+     * (keeping all training captures 100% pure-native across L0 and L1). */
+    if(t0 == g_wss.blocked_t0 || ws_any_capture_or_audit_active()) {return;}
 #ifdef SUPER_TIMESTEP_DIFFUSION
     if(!g_wss.sts_boundary_at_t0) {g_wss.sts_skip_cnt++; return;}
 #endif
@@ -3235,6 +5654,30 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
     const integertime dti_top = g_wss.ro_dti_top;
     const bool pm_synced_t0   = g_wss.pm_synced_at_t0;
     const integertime ti_pm_nat = g_wss.ti_pm_nat_at_t0;
+
+    /* Scale-free K=8 and K=16 pure-native capture unlock: once K=4 (or K=8) has committed >=4 times
+     * on a sufficiently long run, yield a single aligned pure-native capture window so higher K can
+     * train without being permanently starved by K=4/K=8 deployments. */
+    if(g_ml_whole_state_mode_param == 2 && pm_synced_t0) {
+        for(int k_hi = 3; k_hi < WS_NK_ALL; ++k_hi) {
+            const int K_hi = WS_K_LIST[k_hi];
+            if(g_wss.n_macro_commits[k_hi - 1] >= 4 && g_wss.cap_open_attempts[k_hi] == 0 &&
+               dti_top <= TIMEBASE / (integertime)K_hi) {
+                const integertime dti_hi = (integertime)K_hi * dti_top;
+                const integertime t1_hi  = t0 + dti_hi;
+                const bool ok_hi = ((t0 % dti_hi) == 0) &&
+                                   (All.Ti_nextoutput < 0 || t1_hi < All.Ti_nextoutput) &&
+                                   (t1_hi <= TIMEBASE) &&
+                                   ws_check_physical_step_bounds(t0, t1_hi, dt_disp);
+#ifdef PMGRID
+                const bool pm_hi = (ti_pm_nat >= dti_top && ti_pm_nat <= dti_hi && (dti_hi % ti_pm_nat) == 0);
+#else
+                const bool pm_hi = true;
+#endif
+                if(ok_hi && pm_hi) {return;}
+            }
+        }
+    }
 
     /* Select highest certified (Mode 2) or admissible (Mode 3 classical control, K <= 4) power-of-two K */
     int chosen_k = -1;
@@ -3283,7 +5726,7 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
         if(!classical_mode) {
             if(req_strata_glob == 0ULL) {continue;}
             bool all_anchor_cert = true;
-            uint64_t op_gen[WS_N_OPS]{}, op_cm[WS_N_OPS]{};
+            uint64_t op_gen[WS_N_OPS_L0]{}, op_cm[WS_N_OPS_L0]{};
             uint64_t cls_cm[WS_N_CLASSES]{};
             for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
                 const uint64_t req_c    = ws_class_req_mask(req_strata_glob, cls);
@@ -3342,7 +5785,7 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
             }
             if(!ws_stratum_discard_gate_ok(k, cls_cm[0], cls_cm[1])) {continue;}
             for(int cls = 0; cls < WS_N_CLASSES; ++cls) {chosen_cm[cls] = cls_cm[cls];}
-            for(int op = 0; op < WS_N_OPS; ++op) {
+            for(int op = 0; op < WS_N_OPS_L0; ++op) {
                 if(op_gen[op] > 0) {
                     g_wss.last_pub_gen[op][k]   = op_gen[op];
                     g_wss.last_cert_mask[op][k] = op_cm[op];
@@ -3381,6 +5824,12 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
                                  g_wss.e_tot_t0, g_wss.e_abs_t0);
     ghost_exchange_topology_stamp(&g_wss.topo_decomps_t0, &g_wss.topo_rearranges_t0);
 
+    g_wss.deploy_audit_epoch++;
+    ws_invalidate_all_open_captures();
+    g_wss.l0_nested_prov.clear();
+    g_wss.l0_audit_forced_this_window = ws_any_l1_suspended_gen();
+    g_wss.macro_abort_pending         = false;
+    g_wss.macro_t0_wtime              = MPI_Wtime();
     g_wss.macro_active         = true;
     g_wss.macro_k_idx          = chosen_k;
     g_wss.macro_K              = K;
@@ -3403,8 +5852,13 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
 
 void ml_whole_state_after_find_timesteps_native(double dt_disp)
 {
-    if(g_ml_whole_state_mode_param < 2 || g_wss.macro_active) {return;}
-    if(Flag_FullStep != 1 || !g_wss.ro_valid_this_step) {return;}
+    if(g_ml_whole_state_mode_param < 2) {return;}
+    if(Flag_FullStep == 0) {
+        ws_l1_after_find_timesteps_native(dt_disp);
+        return;
+    }
+    if(g_wss.macro_active || g_wss.l1_active) {return;}
+    if(!g_wss.ro_valid_this_step) {return;}
 
     g_wss.parity_checked_steps++;
     if(g_wss.parity_checked_steps <= 3 || (g_wss.parity_checked_steps % 10) == 0) {
@@ -3444,14 +5898,31 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
 
 bool ml_whole_state_after_drift_apply_item1(void)
 {
+    /* Handle deferred interior topology/state abort flags first (triggered from void kick hooks). */
+    if((g_wss.l1_active && g_wss.l1_abort_pending) || (g_wss.macro_active && g_wss.macro_abort_pending)) {
+        if(g_wss.l1_active && g_wss.l1_abort_pending && g_wss.l1_s_idx >= 0 && g_wss.l1_s_idx < WS_NL1) {
+            g_wss.l1_rej_item1[g_wss.l1_s_idx]++;
+            ws_note_l1_slot_reject(g_wss.l1_s_idx);
+        }
+        if(g_wss.macro_active && g_wss.macro_abort_pending && g_wss.macro_k_idx >= 0 && g_wss.macro_k_idx < WS_NK_ALL) {
+            g_wss.n_macro_rej_item1[g_wss.macro_k_idx]++;
+            ws_note_slot_reject(g_wss.macro_k_idx);
+        }
+        ws_restore_rollback_ckpt();
+        return false;
+    }
+
+    /* Apply L1 Item-1 first if L1 reached its endpoint (disjoint from L0 promoted particles even when l1_t1 == macro_t1). */
+    if(g_wss.l1_active && All.Ti_Current >= g_wss.l1_t1) {
+        if(!ws_l1_after_drift_apply_item1()) {return false;}
+    }
+
     if(!g_wss.macro_active || All.Ti_Current < g_wss.macro_t1) {return true;}
     const double t_start = MPI_Wtime();
 
-    long long dc = 0, rr = 0;
-    ghost_exchange_topology_stamp(&dc, &rr);
     const bool classical_mode = (g_ml_whole_state_mode_param == 3);
     int ok_loc = (All.Ti_Current == g_wss.macro_t1 &&
-                  dc == g_wss.topo_decomps_t0 && rr == g_wss.topo_rearranges_t0 &&
+                  ws_check_topo_collective(g_wss.topo_decomps_t0, g_wss.topo_rearranges_t0) &&
                   (classical_mode || (g_wss.y_res_valid_n == NumPart && (int)g_wss.y_res_host.size() >= NumPart)) &&
                   (int)g_wss.promoted_mask.size() == NumPart) ? 1 : 0;
 #ifdef PMGRID
@@ -3460,6 +5931,9 @@ bool ml_whole_state_after_drift_apply_item1(void)
 
     if(ok_loc) {
         gizmo_gpu_sync_all();
+#ifdef HERMITE_INTEGRATION
+        g_wss.l0_hermite_epoch = ws_alloc_hermite_epoch();
+#endif
         const WsPartnerLayout &pl = g_wss.partners;
         const double v_rel_tol = 64.0 * std::numeric_limits<double>::epsilon();
         int loop_ok = 1;
@@ -3475,10 +5949,10 @@ bool ml_whole_state_after_drift_apply_item1(void)
              * an inactive promoted particle (feedback, local RT heating, sink accretion) is
              * detected scale-freely and composed additively onto the ML target rather than erased
              * or left on an uncorrected Kx native step; live P[i].Mass is never overwritten. */
-            bool skip_item1 = classical_mode ||
-                              (g_wss.promoted_mask[(size_t)i] == 0u) ||
-                              (P[i].TimeBin != g_wss.macro_bin) ||
-                              (P[i].Ti_begstep != g_wss.macro_t0);
+            const bool is_l0_member = (g_wss.promoted_mask[(size_t)i] == WS_OWN_ACTIVE) &&
+                                      (P[i].TimeBin == g_wss.macro_bin) &&
+                                      (P[i].Ti_begstep == g_wss.macro_t0);
+            bool skip_item1 = classical_mode || !is_l0_member;
 #ifdef KETJU_REGULARIZATION
             /* Preserve native MSTAR regularized trajectories and mergers for active Ketju members. */
             if(P[i].KetjuIntegrated != 0) {skip_item1 = true;}
@@ -3619,9 +6093,7 @@ bool ml_whole_state_after_drift_apply_item1(void)
             /* For promoted particles remaining on the uninterrupted macro interval [t_0, t_1],
              * check conservative elapsed time (time_since_last_treeforce + dt_macro_phys) against
              * the native adaptive threshold; woken or unpromoted particles keep native clock handling. */
-            if(g_wss.promoted_mask[(size_t)i] != 0u &&
-               P[i].TimeBin == g_wss.macro_bin &&
-               P[i].Ti_begstep == g_wss.macro_t0) {
+            if(is_l0_member) {
                 const double dt_macro_phys = get_particle_timestep_in_physical(i, P);
                 const double tau_check = (double)P[i].time_since_last_treeforce + dt_macro_phys;
                 if(tau_check >= (double)P[i].tdyn_step_for_treeforce * ADAPTIVE_TREEFORCE_UPDATE
@@ -3631,6 +6103,15 @@ bool ml_whole_state_after_drift_apply_item1(void)
                   ) {
                     P[i].time_since_last_treeforce = 1.0e30;
                 }
+            }
+#endif
+#ifdef HERMITE_INTEGRATION
+            if(is_l0_member) {
+                P[i].ml_ws_hermite_guard.guard_epoch     = g_wss.l0_hermite_epoch;
+                P[i].ml_ws_hermite_guard.guard_id        = P[i].ID;
+                P[i].ml_ws_hermite_guard.guard_child_num = P[i].ID_child_number;
+                P[i].ml_ws_hermite_guard.guard_gen       = P[i].ID_generation;
+                P[i].ml_ws_hermite_guard.guard_type      = (int32_t)P[i].Type;
             }
 #endif
 #ifdef PM_PLACEHIGHRESREGION
@@ -3681,8 +6162,301 @@ bool ml_whole_state_step_end(void)
 {
     if(g_ml_whole_state_mode_param < 2) {return true;}
 
+    /* Track pure-native sub-step cost per particle-step (rank-uniform via MPI_MAX) for Mode B profitability EMA. */
+    if(!g_wss.macro_active && !g_wss.l1_active && Flag_FullStep == 0 && g_wss.last_substep_psteps > 0.0) {
+        const double dt_loc = MPI_Wtime() - g_wss.last_substep_wtime;
+        double dt_max = 0.0;
+        MPI_Allreduce(&dt_loc, &dt_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if(dt_max > 0.0) {
+            const double rate = dt_max / g_wss.last_substep_psteps;
+            if(!g_wss.have_substep_rate) {
+                g_wss.ema_substep_s_per_pstep = rate;
+                g_wss.have_substep_rate = true;
+            } else {
+                g_wss.ema_substep_s_per_pstep = 0.85 * g_wss.ema_substep_s_per_pstep + 0.15 * rate;
+            }
+        }
+        g_wss.last_substep_psteps = 0.0;
+    }
+
+    /* 1. Handle active Level-1 (Sub-Hierarchy) window first (both Mode A nested and Mode B standalone). */
+    if(g_wss.l1_active) {
+        const int s = g_wss.l1_s_idx;
+        if(All.Ti_Current < g_wss.l1_t1) {
+            if(!ws_retire_woken_l1_interior()) {
+                if(s >= 0 && s < WS_NL1) {
+                    g_wss.l1_rej_post[s]++;
+                    ws_note_l1_slot_reject(s);
+                }
+                ws_restore_rollback_ckpt();
+                return false;
+            }
+            if(g_wss.macro_active && !ws_retire_woken_l0_interior()) {
+                if(g_wss.macro_k_idx >= 0 && g_wss.macro_k_idx < WS_NK_ALL) {
+                    g_wss.n_macro_rej_post[g_wss.macro_k_idx]++;
+                    ws_note_slot_reject(g_wss.macro_k_idx);
+                }
+                ws_restore_rollback_ckpt();
+                return false;
+            }
+            g_wss.l1_substeps_seen++;
+            return true;
+        }
+        if(All.Ti_Current > g_wss.l1_t1) {
+            if(s >= 0 && s < WS_NL1) {
+                g_wss.l1_rej_post[s]++;
+                ws_note_l1_slot_reject(s);
+            }
+            ws_restore_rollback_ckpt();
+            return false;
+        }
+
+        /* All.Ti_Current == g_wss.l1_t1 */
+        if(!g_wss.l1_is_standalone) {
+            /* Mode A (Nested inside L0): post-force sanity check on active L1 participants, record
+             * bounded provenance into enclosing L0, advance generation-bound 16/32 audit counters,
+             * and release ONLY the L1 context (preserving L0 context, rollback ckpt, and l0_hermite_epoch). */
+            int sane_loc = 1;
+            if(ws_check_topo_collective(g_wss.l1_topo_decomps_t0, g_wss.l1_topo_rearranges_t0)) {
+                const size_t n_l1 = g_wss.l1_active_idx.size();
+                for(size_t a = 0; a < n_l1; ++a) {
+                    if(g_wss.l1_own_state[a] != WS_OWN_ACTIVE) {continue;}
+                    const int i = g_wss.l1_active_idx[a];
+                    if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+                    for(int d = 0; d < 3; ++d) {
+                        if(!std::isfinite((double)P[i].Pos[d]) || !std::isfinite((double)P[i].Vel[d])) {sane_loc = 0; break;}
+                    }
+                    if(!sane_loc) {break;}
+                    if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
+                        const double u = (double)CellP[i].InternalEnergy;
+                        if(!std::isfinite(u) || u < All.MinEgySpec) {sane_loc = 0; break;}
+                    }
+                }
+            } else {
+                /* Endpoint domain_Decomposition ran after Item-1: check post-migration ActiveParticleList cleanly. */
+                for(size_t a = 0; a < ActiveParticleList.size(); ++a) {
+                    const int i = ActiveParticleList[a];
+                    if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+                    for(int d = 0; d < 3; ++d) {
+                        if(!std::isfinite((double)P[i].Pos[d]) || !std::isfinite((double)P[i].Vel[d])) {sane_loc = 0; break;}
+                    }
+                    if(!sane_loc) {break;}
+                    if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
+                        const double u = (double)CellP[i].InternalEnergy;
+                        if(!std::isfinite(u) || u < All.MinEgySpec) {sane_loc = 0; break;}
+                    }
+                }
+            }
+            int sane_all = 0;
+            MPI_Allreduce(&sane_loc, &sane_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!sane_all) {
+                if(s >= 0 && s < WS_NL1) {
+                    g_wss.l1_rej_post[s]++;
+                    ws_note_l1_slot_reject(s);
+                }
+                ws_restore_rollback_ckpt();
+                return false;
+            }
+            /* Merge pre-migration staged identity provenance into enclosing L0 (100% migration-safe!). */
+            ws_l1_merge_provenance(g_wss.l0_nested_prov, g_wss.l1_endpoint_prov);
+            if(s >= 0 && s < WS_NL1) {
+                g_wss.l1_commits_nested[s]++;
+                g_wss.l1_consec_rejects[s] = 0;
+                g_wss.l1_backoff_until_substep[s] = 0;
+                g_wss.l1_modea_reject_cost_ema[s] *= 0.90;
+                for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+                    if(g_wss.l1_active_gen[cls] > 0ULL) {
+                        ws_l1_sync_gen_counters(cls, s, g_wss.l1_active_gen[cls]);
+                        g_wss.l1_commits_since_audit[cls][s]++;
+                        if(g_wss.l1_commits_since_audit[cls][s] >= 16LL) {g_wss.l1_audit_due[cls][s] = true;}
+                        if(g_wss.l1_commits_since_audit[cls][s] >= 32LL) {g_wss.l1_audit_suspended[cls][s] = true;}
+                    }
+                }
+            }
+            ws_l1_release_context_only();
+            g_wss.l1_substeps_seen++;
+            /* If L1 ended strictly inside L0 (l1_t1 < macro_t1), stay in L0 and return;
+             * if l1_t1 == macro_t1, fall through to resolve enclosing L0 on this exact step! */
+            if(!g_wss.macro_active || All.Ti_Current < g_wss.macro_t1) {return true;}
+        } else {
+            /* Mode B (Standalone L1 outside L0): full global conservation + canonical momentum
+             * projection + exact deployed-vs-native audit schedule. */
+            double m_end = 0.0, p_end[3] = {0.0, 0.0, 0.0}, p_abs_end = 0.0, e_end = 0.0, e_abs_end = 0.0;
+            ws_compute_global_invariants(m_end, p_end, p_abs_end, e_end, e_abs_end);
+            const double dm_rel = fabs(m_end - g_wss.l1_m_tot_t0) / DMAX(g_wss.l1_m_tot_t0, 1.0e-30);
+            double dp_norm = 0.0;
+            for(int d = 0; d < 3; ++d) {
+                const double dd = p_end[d] - g_wss.l1_p_can_t0[d];
+                dp_norm += dd * dd;
+            }
+            const double dp_pre_rel = sqrt(dp_norm) / DMAX(g_wss.l1_p_abs_t0, 1.0e-30);
+            const double de_rel     = fabs(e_end - g_wss.l1_e_tot_t0) / DMAX(g_wss.l1_e_abs_t0, 1.0e-30);
+            const double e_lim      = All.ComovingIntegrationOn ? 0.05 : 0.005;
+            bool cons_ok = (dm_rel <= 1.0e-10) && (dp_pre_rel <= 1.0e-3) && (de_rel <= e_lim);
+#if defined(BOX_PERIODIC) && !defined(ANALYTIC_GRAVITY)
+            if(cons_ok && m_end > 0.0) {
+                const double dv_can[3] = {
+                    (g_wss.l1_p_can_t0[0] - p_end[0]) / m_end,
+                    (g_wss.l1_p_can_t0[1] - p_end[1]) / m_end,
+                    (g_wss.l1_p_can_t0[2] - p_end[2]) / m_end
+                };
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+                for(int i = 0; i < NumPart; ++i) {
+                    if(P[i].Mass <= 0.0) {continue;}
+                    for(int d = 0; d < 3; ++d) {P[i].Vel[d] += (MyFloat)dv_can[d];}
+                    if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
+                        for(int d = 0; d < 3; ++d) {CellP[i].VelPred[d] = P[i].Vel[d];}
+                    }
+                }
+                gpu_particles_arena_invalidate();
+            }
+#endif
+            bool audit_needed = g_wss.l1_reserved_audit_this_window;
+            if(s >= 0 && s < WS_NL1) {
+                for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+                    if(g_wss.l1_active_gen[cls] > 0ULL) {
+                        ws_l1_sync_gen_counters(cls, s, g_wss.l1_active_gen[cls]);
+                        if(g_wss.l1_audit_due[cls][s] || g_wss.l1_audit_suspended[cls][s] ||
+                           g_wss.l1_commits_since_audit[cls][s] == 3LL ||
+                           g_wss.l1_commits_since_audit[cls][s] >= 16LL) {
+                            audit_needed = true;
+                        }
+                    }
+                }
+            }
+            const bool do_l1_audit = cons_ok && (g_ml_whole_state_mode_param == 2) &&
+                                     (s >= 0 && s < WS_NL1) && audit_needed;
+            if(!cons_ok || do_l1_audit) {
+                if(s >= 0 && s < WS_NL1) {
+                    if(do_l1_audit) {
+                        g_wss.l1_audits[s]++;
+                        g_wss.deploy_audit_epoch++;
+                        g_wss.l1_pending_audit.active           = true;
+                        g_wss.l1_pending_audit.is_l1_standalone = true;
+                        g_wss.l1_pending_audit.k_idx            = s;
+                        g_wss.l1_pending_audit.t1               = g_wss.l1_t1;
+                        g_wss.l1_pending_audit.e_tot_ml         = e_end;
+                        g_wss.l1_pending_audit.e_abs_ml         = e_abs_end;
+                        for(int d = 0; d < 3; ++d) {g_wss.l1_pending_audit.p_can_ml[d] = p_end[d];}
+                        g_wss.l1_pending_audit.p_abs_ml         = p_abs_end;
+                        g_wss.l1_pending_audit.samples.clear();
+                        /* Use pre-migration staged identity provenance (invariant across endpoint domain_Decomposition!). */
+                        ws_l1_snapshot_audit_groups(g_wss.l1_endpoint_prov, g_wss.l1_pending_audit);
+                        g_wss.ema_audit_amort_s = 0.85 * g_wss.ema_audit_amort_s + 0.15 * (g_wss.ema_ckpt_s + g_wss.ema_inv_s) / 16.0;
+                    } else {
+                        g_wss.l1_rej_post[s]++;
+                        ws_note_l1_slot_reject(s);
+                    }
+                }
+                ws_restore_rollback_ckpt();
+                return false;
+            }
+            if(s >= 0 && s < WS_NL1) {
+                g_wss.l1_commits_standalone[s]++;
+                g_wss.l1_consec_rejects[s] = 0;
+                g_wss.l1_backoff_until_substep[s] = 0;
+                for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+                    if(g_wss.l1_active_gen[cls] > 0ULL) {
+                        ws_l1_sync_gen_counters(cls, s, g_wss.l1_active_gen[cls]);
+                        g_wss.l1_commits_since_audit[cls][s]++;
+                        if(g_wss.l1_commits_since_audit[cls][s] >= 16LL) {g_wss.l1_audit_due[cls][s] = true;}
+                        if(g_wss.l1_commits_since_audit[cls][s] >= 32LL) {g_wss.l1_audit_suspended[cls][s] = true;}
+                    }
+                }
+            }
+            ws_invalidate_all_open_captures();
+            ws_l1_release_context_only();
+            g_wss.ckpt.valid = false;
+            ws_sync_coexistence_overrides();
+            g_wss.l1_substeps_seen++;
+            if((g_wss.l1_substeps_seen % 50) == 0) {ws_emit_summary("periodic");}
+            return true;
+        }
+    }
+
     if(!g_wss.macro_active) {
-        /* Resolve any pending pure-native audit replay at t_1 (aggregate invariants + local matched-ID sample). */
+        /* 2A. Resolve any pending standalone Mode B L1 audit replay at exact t1 (any Flag_FullStep). */
+        if(g_wss.l1_pending_audit.active && All.Ti_Current >= g_wss.l1_pending_audit.t1) {
+            const int as = g_wss.l1_pending_audit.k_idx;
+            if(All.Ti_Current == g_wss.l1_pending_audit.t1) {
+                double m_n = 0.0, p_n[3]{}, pabs_n = 0.0, e_n = 0.0, eabs_n = 0.0;
+                ws_compute_global_invariants(m_n, p_n, pabs_n, e_n, eabs_n);
+                const double de_aud = fabs(g_wss.l1_pending_audit.e_tot_ml - e_n) / DMAX(eabs_n, 1.0e-30);
+                double dp2 = 0.0;
+                for(int d = 0; d < 3; ++d) {
+                    const double dd = g_wss.l1_pending_audit.p_can_ml[d] - p_n[d];
+                    dp2 += dd * dd;
+                }
+                const double dp_aud = sqrt(dp2) / DMAX(pabs_n, 1.0e-30);
+                std::vector<WsL1Participant> covered_parts;
+                double l1_dx = 0.0, l1_dv = 0.0, l1_du = 0.0;
+                const bool l1_rms_ok = ws_l1_verify_audit_groups(g_wss.l1_pending_audit, covered_parts,
+                                                                 l1_dx, l1_dv, l1_du);
+                const bool inv_ok = (de_aud <= 0.01 && dp_aud <= 1.0e-4);
+                const bool cov_ok = (!covered_parts.empty() &&
+                                     covered_parts.size() == g_wss.l1_pending_audit.l1_participants.size());
+                const bool aud_ok = inv_ok && l1_rms_ok && cov_ok;
+                if(as >= 0 && as < WS_NL1) {
+                    if(aud_ok) {
+                        g_wss.l1_audit_pass[as]++;
+                        for(const auto &p : covered_parts) {
+                            if(p.cls >= 0 && p.cls < WS_N_CLASSES && p.s_idx >= 0 && p.s_idx < WS_NL1 &&
+                               g_wss.l1_audit_gen[p.cls][p.s_idx] == p.pub_gen) {
+                                g_wss.l1_commits_since_audit[p.cls][p.s_idx] = 0;
+                                g_wss.l1_missed_audit_cnt[p.cls][p.s_idx]    = 0;
+                                g_wss.l1_audit_due[p.cls][p.s_idx]           = false;
+                                g_wss.l1_audit_suspended[p.cls][p.s_idx]     = false;
+                            }
+                        }
+                    } else {
+                        if(inv_ok && l1_rms_ok && !cov_ok) {g_wss.l1_audit_drop[as]++;}
+                        else                               {g_wss.l1_audit_fail[as]++;}
+                        ws_l1_retire_participants(g_wss.l1_pending_audit.l1_participants,
+                                                  g_wss.l1_pending_audit.l1_overflow);
+                    }
+                }
+                if(ThisTask == 0) {
+                    printf("[ML_WS_STEP] l1_audit: S=%d t1=%lld dE_rel=%.3e dP_rel=%.3e max_rms(dx=%.3e dv=%.3e du=%.3e cov=%zu/%zu) verdict=%s\n",
+                           (as >= 0 && as < WS_NL1) ? WS_L1_S_LIST[as] : 0,
+                           (long long)g_wss.l1_pending_audit.t1, de_aud, dp_aud,
+                           l1_dx, l1_dv, l1_du,
+                           covered_parts.size(), g_wss.l1_pending_audit.l1_participants.size(),
+                           aud_ok ? "PASS" : ((inv_ok && l1_rms_ok && !cov_ok) ? "LOW_COV_RETIRE" : "FAIL_RETIRE"));
+                    fflush(stdout);
+                }
+            } else {
+                /* Native replay skipped exact L1 endpoint t1: count drop, bump miss count & retire at 3 misses. */
+                if(as >= 0 && as < WS_NL1) {g_wss.l1_audit_drop[as]++;}
+                for(const auto &p : g_wss.l1_pending_audit.l1_participants) {
+                    if(p.cls >= 0 && p.cls < WS_N_CLASSES && p.s_idx >= 0 && p.s_idx < WS_NL1) {
+                        ws_l1_sync_gen_counters(p.cls, p.s_idx, p.pub_gen);
+                        g_wss.l1_missed_audit_cnt[p.cls][p.s_idx]++;
+                        if(g_wss.l1_missed_audit_cnt[p.cls][p.s_idx] >= 3) {
+                            ws_l1_retire_participants({p}, {});
+                        }
+                    }
+                }
+                if(!g_wss.l1_pending_audit.l1_overflow.empty()) {
+                    ws_l1_retire_participants({}, g_wss.l1_pending_audit.l1_overflow);
+                }
+                if(ThisTask == 0) {
+                    printf("[ML_WS_STEP] l1_audit: S=%d t1=%lld missed_endpoint(now=%lld full=%d) verdict=DROP\n",
+                           (as >= 0 && as < WS_NL1) ? WS_L1_S_LIST[as] : 0,
+                           (long long)g_wss.l1_pending_audit.t1, (long long)All.Ti_Current, Flag_FullStep);
+                    fflush(stdout);
+                }
+            }
+            g_wss.l1_pending_audit.active = false;
+            g_wss.l1_pending_audit.samples.clear();
+            g_wss.l1_pending_audit.l1_groups.clear();
+            g_wss.l1_pending_audit.l1_participants.clear();
+            g_wss.l1_pending_audit.l1_overflow.clear();
+            ws_sync_coexistence_overrides();
+        }
+
+        /* 2B. Resolve any pending pure-native L0 (+ joint nested L1) audit replay at t_1. */
         if(g_wss.pending_audit.active && All.Ti_Current >= g_wss.pending_audit.t1) {
             const int ak = g_wss.pending_audit.k_idx;
             if(All.Ti_Current == g_wss.pending_audit.t1 && Flag_FullStep == 1) {
@@ -3764,14 +6538,49 @@ bool ml_whole_state_step_end(void)
                 const double dv_rms = (glob_err[2] > 0.0) ? sqrt(glob_err[1] / glob_err[2]) : 0.0;
                 const double du_rms = (glob_err[4] > 0.0) ? sqrt(glob_err[3] / glob_err[4]) : 0.0;
 
-                const bool aud_ok = cov_ok && (de_aud <= 0.01 && dp_aud <= 1.0e-4 &&
-                                               dx_rms <= 0.15 && dv_rms <= 0.15 && du_rms <= 0.15);
+                /* Joint nested L1 verification against the same native replay endpoint. */
+                std::vector<WsL1Participant> l1_cov;
+                double l1_dx = 0.0, l1_dv = 0.0, l1_du = 0.0;
+                const bool l1_rms_ok = ws_l1_verify_audit_groups(g_wss.pending_audit, l1_cov, l1_dx, l1_dv, l1_du);
+                const bool l0_ok = cov_ok && (de_aud <= 0.01 && dp_aud <= 1.0e-4 &&
+                                              dx_rms <= 0.15 && dv_rms <= 0.15 && du_rms <= 0.15);
+                const bool aud_ok = l0_ok && l1_rms_ok;
                 if(ak >= 0 && ak < WS_NK_ALL) {
-                    if(aud_ok) {g_wss.audit_pass_cnt[ak]++;}
-                    else {
-                        if(!cov_ok) {g_wss.audit_drop_cnt[ak]++;}
-                        else        {g_wss.audit_fail_cnt[ak]++;}
-                        for(int op = 0; op < WS_N_OPS; ++op) {
+                    if(aud_ok) {
+                        g_wss.audit_pass_cnt[ak]++;
+                        /* Reset suspension/due counters ONLY for covered nested L1 participants. */
+                        for(const auto &p : l1_cov) {
+                            if(p.cls >= 0 && p.cls < WS_N_CLASSES && p.s_idx >= 0 && p.s_idx < WS_NL1) {
+                                g_wss.l1_audit_pass[p.s_idx]++;
+                                if(g_wss.l1_audit_gen[p.cls][p.s_idx] == p.pub_gen) {
+                                    g_wss.l1_commits_since_audit[p.cls][p.s_idx] = 0;
+                                    g_wss.l1_missed_audit_cnt[p.cls][p.s_idx]    = 0;
+                                    g_wss.l1_audit_due[p.cls][p.s_idx]           = false;
+                                    g_wss.l1_audit_suspended[p.cls][p.s_idx]     = false;
+                                }
+                            }
+                        }
+                        /* Uncovered suspended nested participants accumulate miss counts and retire at 3. */
+                        for(const auto &p : g_wss.pending_audit.l1_participants) {
+                            bool was_cov = false;
+                            for(const auto &c : l1_cov) {
+                                if(c.cls == p.cls && c.s_idx == p.s_idx && c.pub_gen == p.pub_gen) {was_cov = true; break;}
+                            }
+                            if(!was_cov && p.cls >= 0 && p.cls < WS_N_CLASSES && p.s_idx >= 0 && p.s_idx < WS_NL1 &&
+                               g_wss.l1_audit_gen[p.cls][p.s_idx] == p.pub_gen &&
+                               g_wss.l1_audit_suspended[p.cls][p.s_idx]) {
+                                g_wss.l1_missed_audit_cnt[p.cls][p.s_idx]++;
+                                if(g_wss.l1_missed_audit_cnt[p.cls][p.s_idx] >= 3) {
+                                    g_wss.l1_audit_drop[p.s_idx]++;
+                                    ws_l1_retire_participants({p}, {});
+                                }
+                            }
+                        }
+                    } else {
+                        /* Conservative joint retirement: ANY failure retires L0 AND all nested L1 participants. */
+                        if(!cov_ok && l1_rms_ok) {g_wss.audit_drop_cnt[ak]++;}
+                        else                     {g_wss.audit_fail_cnt[ak]++;}
+                        for(int op = 0; op < WS_N_OPS_L0; ++op) {
                             if(g_wss.pending_audit.audited_gen[op] > 0) {
                                 g_wss.audit_retired_gen[op][ak] = std::max(
                                     g_wss.audit_retired_gen[op][ak], g_wss.pending_audit.audited_gen[op]);
@@ -3779,21 +6588,30 @@ bool ml_whole_state_step_end(void)
                         }
                         g_wss.cap_backoff_gap[ak] = 0;
                         g_wss.next_cap_full_step[ak] = 0;
+                        if(!g_wss.pending_audit.l1_participants.empty() || !g_wss.pending_audit.l1_overflow.empty()) {
+                            for(const auto &p : g_wss.pending_audit.l1_participants) {
+                                if(p.s_idx >= 0 && p.s_idx < WS_NL1) {g_wss.l1_audit_fail[p.s_idx]++;}
+                            }
+                            ws_l1_retire_participants(g_wss.pending_audit.l1_participants,
+                                                      g_wss.pending_audit.l1_overflow);
+                        }
                     }
                 }
                 if(ThisTask == 0) {
-                    printf("[ML_WS_STEP] audit: K=%d t1=%lld dE_rel=%.3e dP_rel=%.3e local_rms(dx=%.3e dv=%.3e du=%.3e n=%.0f/%.0f) verdict=%s\n",
+                    printf("[ML_WS_STEP] audit: K=%d t1=%lld dE_rel=%.3e dP_rel=%.3e local_rms(dx=%.3e dv=%.3e du=%.3e n=%.0f/%.0f) l1_nested(parts=%zu cov=%zu max_rms=%.3e/%.3e/%.3e) verdict=%s\n",
                            (ak >= 0 && ak < WS_NK_ALL) ? WS_K_LIST[ak] : 0,
                            (long long)g_wss.pending_audit.t1, de_aud, dp_aud,
                            dx_rms, dv_rms, du_rms, glob_err[2], (double)all_samp.size(),
-                           aud_ok ? "PASS" : (cov_ok ? "FAIL_RETIRE" : "LOW_COV_RETIRE"));
+                           g_wss.pending_audit.l1_participants.size(), l1_cov.size(),
+                           l1_dx, l1_dv, l1_du,
+                           aud_ok ? "PASS" : ((!cov_ok && l1_rms_ok) ? "LOW_COV_RETIRE" : "FAIL_RETIRE"));
                     fflush(stdout);
                 }
             } else {
-                /* Native replay did not land on exact full-step t1: count drop & conservatively retire gen. */
+                /* Native replay did not land on exact full-step t1: count drop & conservatively retire L0 + L1. */
                 if(ak >= 0 && ak < WS_NK_ALL) {
                     g_wss.audit_drop_cnt[ak]++;
-                    for(int op = 0; op < WS_N_OPS; ++op) {
+                    for(int op = 0; op < WS_N_OPS_L0; ++op) {
                         if(g_wss.pending_audit.audited_gen[op] > 0) {
                             g_wss.audit_retired_gen[op][ak] = std::max(
                                 g_wss.audit_retired_gen[op][ak], g_wss.pending_audit.audited_gen[op]);
@@ -3801,6 +6619,13 @@ bool ml_whole_state_step_end(void)
                     }
                     g_wss.cap_backoff_gap[ak] = 0;
                     g_wss.next_cap_full_step[ak] = 0;
+                }
+                if(!g_wss.pending_audit.l1_participants.empty() || !g_wss.pending_audit.l1_overflow.empty()) {
+                    for(const auto &p : g_wss.pending_audit.l1_participants) {
+                        if(p.s_idx >= 0 && p.s_idx < WS_NL1) {g_wss.l1_audit_drop[p.s_idx]++;}
+                    }
+                    ws_l1_retire_participants(g_wss.pending_audit.l1_participants,
+                                              g_wss.pending_audit.l1_overflow);
                 }
                 if(ThisTask == 0) {
                     printf("[ML_WS_STEP] audit: K=%d t1=%lld missed_full_step(now=%lld full=%d) verdict=DROP_RETIRE\n",
@@ -3811,24 +6636,40 @@ bool ml_whole_state_step_end(void)
             }
             g_wss.pending_audit.active = false;
             g_wss.pending_audit.samples.clear();
+            g_wss.pending_audit.l1_groups.clear();
+            g_wss.pending_audit.l1_participants.clear();
+            g_wss.pending_audit.l1_overflow.clear();
             ws_sync_coexistence_overrides();
         }
         if(g_ml_whole_state_mode_param == 2) {
             ws_harvest_due_capture_slots();
+            ws_l1_harvest_due_capture_slots();
         }
         if(Flag_FullStep == 1) {
             g_wss.n_full_steps_seen++;
             if(g_wss.n_full_steps_seen <= 3 || (g_wss.n_full_steps_seen % 5) == 0) {
                 ws_emit_summary("periodic");
             }
+        } else {
+            g_wss.l1_substeps_seen++;
         }
         return true;
     }
 
     const int k = g_wss.macro_k_idx;
 
-    /* Interior sub-step of a certified-stratum partial-promotion window: stay active until t_1. */
-    if(All.Ti_Current < g_wss.macro_t1) {return true;}
+    /* Interior sub-step of a certified-stratum partial-promotion L0 window: retire woken L0 particles & stay active. */
+    if(All.Ti_Current < g_wss.macro_t1) {
+        if(!ws_retire_woken_l0_interior()) {
+            if(k >= 0 && k < WS_NK_ALL) {
+                g_wss.n_macro_rej_post[k]++;
+                ws_note_slot_reject(k);
+            }
+            ws_restore_rollback_ckpt();
+            return false;
+        }
+        return true;
+    }
     if(All.Ti_Current > g_wss.macro_t1) {
         if(k >= 0 && k < WS_NK_ALL) {
             g_wss.n_macro_rej_post[k]++;
@@ -3876,19 +6717,30 @@ bool ml_whole_state_step_end(void)
     }
 #endif
 
-    /* Advancing audit schedule (next_audit_commit[k] += 16*K -> never permanently latches!) */
+    /* Advancing L0 audit schedule + nested L1 audit triggers (due/suspended/forced). */
+    bool nested_l1_due = g_wss.l0_audit_forced_this_window;
+    for(const auto &p : g_wss.l0_nested_prov.participants) {
+        if(p.cls >= 0 && p.cls < WS_N_CLASSES && p.s_idx >= 0 && p.s_idx < WS_NL1 &&
+           g_wss.l1_audit_gen[p.cls][p.s_idx] == p.pub_gen &&
+           (g_wss.l1_audit_due[p.cls][p.s_idx] || g_wss.l1_audit_suspended[p.cls][p.s_idx])) {
+            nested_l1_due = true;
+            break;
+        }
+    }
+    const bool l0_sched_due = (k >= 0 && k < WS_NK_ALL) && (g_wss.n_macro_commits[k] >= g_wss.next_audit_commit[k]);
     const bool do_audit = cons_ok && (g_ml_whole_state_mode_param == 2) &&
-                          (k >= 0 && k < WS_NK_ALL) &&
-                          (g_wss.n_macro_commits[k] >= g_wss.next_audit_commit[k]);
+                          (k >= 0 && k < WS_NK_ALL) && (l0_sched_due || nested_l1_due);
 
     if(!cons_ok || do_audit) {
         if(k >= 0 && k < WS_NK_ALL) {
             if(do_audit) {
                 g_wss.n_macro_audits[k]++;
-                g_wss.next_audit_commit[k] += 16LL * (long long)g_wss.macro_K;
-                g_wss.pending_audit.active      = true;
-                g_wss.pending_audit.k_idx       = k;
-                for(int op = 0; op < WS_N_OPS; ++op) {
+                if(l0_sched_due) {g_wss.next_audit_commit[k] += 16LL * (long long)g_wss.macro_K;}
+                g_wss.deploy_audit_epoch++;
+                g_wss.pending_audit.active           = true;
+                g_wss.pending_audit.is_l1_standalone = false;
+                g_wss.pending_audit.k_idx            = k;
+                for(int op = 0; op < WS_N_OPS_L0; ++op) {
                     g_wss.pending_audit.audited_gen[op] = g_wss.last_pub_gen[op][k];
                 }
                 g_wss.pending_audit.t1          = g_wss.macro_t1;
@@ -3918,6 +6770,8 @@ bool ml_whole_state_step_end(void)
                         g_wss.pending_audit.samples.push_back(s);
                     }
                 }
+                /* Snapshot nested L1 provenance groups at the ML endpoint BEFORE rollback! */
+                ws_l1_snapshot_audit_groups(g_wss.l0_nested_prov, g_wss.pending_audit);
             } else {
                 g_wss.n_macro_rej_post[k]++;
                 ws_note_slot_reject(k);
@@ -3933,21 +6787,20 @@ bool ml_whole_state_step_end(void)
         g_wss.backoff_until_full_step[k] = 0;
     }
     /* Invalidate any open capture windows on macro-step commit so training data is 100% pure native. */
-    for(int j = 0; j < WS_NK_ALL; ++j) {
-        if(g_wss.cap_slots[j].active) {
-            g_wss.cap_slots[j].active = false;
-            g_wss.cap_slots[j].rows.clear();
-            g_wss.cap_slots[j].global_keys.clear();
-        }
-    }
+    ws_invalidate_all_open_captures();
     ws_sync_coexistence_overrides();
-    g_wss.macro_active       = false;
-    g_wss.macro_all_promoted = false;
-    g_wss.exp_state_ready    = false;
-    g_wss.y_res_valid_n      = 0;
+    g_wss.macro_active                = false;
+    g_wss.macro_all_promoted          = false;
+    g_wss.exp_state_ready             = false;
+    g_wss.l0_hermite_epoch            = 0ULL;
+    g_wss.l1_hermite_epoch            = 0ULL;
+    g_wss.macro_abort_pending         = false;
+    g_wss.l0_audit_forced_this_window = false;
+    g_wss.l0_nested_prov.clear();
+    g_wss.y_res_valid_n               = 0;
     g_wss.promoted_mask.clear();
     ws_clear_k1_hermite_ids();
-    g_wss.ckpt.valid         = false;
+    g_wss.ckpt.valid                  = false;
     g_wss.n_full_steps_seen++;
     if(g_wss.n_full_steps_seen <= 3 || (g_wss.n_full_steps_seen % 5) == 0) {
         ws_emit_summary("periodic");
@@ -3970,6 +6823,26 @@ void ml_whole_state_step_finalize(void)
     g_wss.promoted_mask.clear();
     g_wss.y_res_host.clear();
     g_wss.y_res_valid_n = 0;
+    g_wss.l1_ro_idx.clear();
+    g_wss.l1_ro_bins.clear();
+    g_wss.l1_ro_ti.clear();
+    g_wss.l1_active_idx.clear();
+    g_wss.l1_own_state.clear();
+    g_wss.l1_stratum_of.clear();
+    g_wss.l1_y_res.clear();
+    g_wss.l1_assign_mark.clear();
+    g_wss.l0_nested_prov.clear();
+    g_wss.l1_endpoint_prov.clear();
+    g_wss.l1_pending_audit.samples.clear();
+    g_wss.l1_pending_audit.l1_groups.clear();
+    g_wss.l1_pending_audit.l1_participants.clear();
+    g_wss.l1_pending_audit.l1_overflow.clear();
+    for(int s = 0; s < WS_NL1; ++s) {
+        g_wss.l1_cap_slots[s].rows.clear();
+        g_wss.l1_cap_slots[s].global_keys.clear();
+    }
+    g_wss.l0_hermite_epoch = 0ULL;
+    g_wss.l1_hermite_epoch = 0ULL;
     ws_clear_k1_hermite_ids();
     ml_pm_set_native_only_override(false);
     ml_op_cooling_set_native_only_override(false);

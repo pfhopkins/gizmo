@@ -29,8 +29,14 @@ void ml_whole_state_note_global_discrete_events(long long event_count);
 
 /* Active macro-step query hooks used by timestep.cc and run.cc. */
 bool        ml_whole_state_is_macro_active(void);
+bool        ml_whole_state_is_l1_active(void);
+bool        ml_whole_state_window_open(void);
+void        ml_whole_state_before_restart_write(void);
 bool        ml_whole_state_is_assigning_t0(void);
 bool        ml_whole_state_is_macro_endpoint(void);
+bool        ml_whole_state_is_l1_endpoint(void);
+bool        ml_whole_state_has_abort_pending(void);
+bool        ml_whole_state_requires_native_all_ops(void);
 bool        ml_whole_state_all_promoted(void);
 bool        ml_whole_state_particle_is_promoted(int i);
 bool        ml_whole_state_skip_hermite_particle(int i);

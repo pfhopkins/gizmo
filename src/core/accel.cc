@@ -49,7 +49,7 @@ void compute_grav_accelerations(void)
     if(All.PM_Ti_endstep == All.Ti_Current)
       {
 #ifdef ML_NEURAL_POTENTIAL
-        if(ml_whole_state_is_macro_active())
+        if(ml_whole_state_is_macro_active() || ml_whole_state_is_l1_active())
           {
             gizmo_full_drift_to(All.Ti_Current);
             cpu_charge(CPU_DRIFT, measure_time());

@@ -417,6 +417,7 @@ void run(void)
                 gizmo_request_controlled_stop(7885, "restart: ML_DEPLOY pre-restart rollback/drain failed", __FILE__, __LINE__, __FUNCTION__);
                 gizmo_exit_bad_stop_if_requested("run:ml_deploy_before_restart_write");
             }
+            ml_whole_state_before_restart_write();
 #endif
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
             rearrange_particle_sequence(); /* fold the last step's promoted grains into the gas block, so the restart carries their cells */
@@ -555,7 +556,7 @@ void run(void)
             ml_engine_schema_attrition_commit_non_hermite(ml_attr_glob);
 #endif
             ml_engine_schema_note_step_timebin(All.HighestOccupiedTimeBin, (uint64_t)All.Ti_Current, All.Time);
-            if(ml_pub_ready_now && !ml_whole_state_is_macro_active()) {
+            if(ml_pub_ready_now && !ml_whole_state_is_macro_active() && !ml_whole_state_is_l1_active()) {
                 long long ml_decomps = 0, ml_rearranges = 0;
                 ghost_exchange_topology_stamp(&ml_decomps, &ml_rearranges);
                 (void)ml_engine_collective_publish(MPI_COMM_WORLD, ml_engine_pack_topology_epoch(ml_decomps, ml_rearranges));
@@ -615,7 +616,8 @@ void run(void)
         cpu_charge(CPU_DRIFT, measure_time());
 #ifdef ML_NEURAL_POTENTIAL
         if(g_ml_whole_state_mode_param == 1) {ml_whole_state_census_after_drift();}
-        if(g_ml_whole_state_mode_param >= 2 && ml_whole_state_is_macro_endpoint()) {
+        if(g_ml_whole_state_mode_param >= 2 &&
+           (ml_whole_state_is_macro_endpoint() || ml_whole_state_is_l1_endpoint() || ml_whole_state_has_abort_pending())) {
             if(!ml_whole_state_after_drift_apply_item1()) {
                 continue; /* Item-1 rollback to t_0; re-enter native find_timesteps() cleanly */
             }
@@ -1042,7 +1044,13 @@ void run(void)
            )
         {
 #ifdef ML_SUPERSTEP
-            const bool ss_open_now = ml_superstep_is_window_open();
+            const bool ss_open_now = ml_superstep_is_window_open()
+#ifdef ML_NEURAL_POTENTIAL
+                                     || ml_whole_state_window_open()
+#endif
+                                     ;
+#elif defined(ML_NEURAL_POTENTIAL)
+            const bool ss_open_now = ml_whole_state_window_open();
 #else
             const bool ss_open_now = false;
 #endif
@@ -1089,6 +1097,7 @@ void run(void)
                 gizmo_request_controlled_stop(7885, "restart: ML_DEPLOY pre-restart rollback/drain failed", __FILE__, __LINE__, __FUNCTION__);
                 gizmo_exit_bad_stop_if_requested("run:ml_deploy_before_restart_write");
             }
+            ml_whole_state_before_restart_write();
 #endif
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
             rearrange_particle_sequence(); /* fold this step's promoted grains into the gas block, so the restart carries their cells */
@@ -1129,6 +1138,9 @@ void run(void)
 #ifdef ML_SUPERSTEP
                && !ml_superstep_is_window_open()
 #endif
+#ifdef ML_NEURAL_POTENTIAL
+               && !ml_whole_state_window_open()
+#endif
                )
             {
                 All.TimeLastRestartFile = CPUThisRun;
@@ -1148,6 +1160,7 @@ void run(void)
                 gizmo_request_controlled_stop(7885, "restart: ML_DEPLOY pre-restart rollback/drain failed", __FILE__, __LINE__, __FUNCTION__);
                 gizmo_exit_bad_stop_if_requested("run:ml_deploy_before_restart_write");
             }
+            ml_whole_state_before_restart_write();
 #endif
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
             rearrange_particle_sequence(); /* as above */
@@ -1598,7 +1611,7 @@ void find_next_sync_point_and_drift(void)
 #if defined(PMGRID) && defined(ML_NEURAL_POTENTIAL)
   /* When certified-stratum macro mode preserves native PM cadence (macro_override_pm == false),
    * never let promoted coarse bins step past a pending native PM endpoint. */
-  if(ml_whole_state_is_macro_active() &&
+  if((ml_whole_state_is_macro_active() || ml_whole_state_is_l1_active()) &&
      All.PM_Ti_endstep > All.Ti_Current && All.PM_Ti_endstep < ti_next_kick)
     ti_next_kick = All.PM_Ti_endstep;
 #endif

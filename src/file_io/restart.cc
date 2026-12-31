@@ -549,6 +549,12 @@ void restart(int modus)
 
 	  /* Particle data  */
 	  byten(&P[0], NumPart * sizeof(struct particle_data), modus);
+#if defined(HERMITE_INTEGRATION) && defined(ML_NEURAL_POTENTIAL)
+	  if(modus > 0)
+	    {
+	      for(int i_ws = 0; i_ws < NumPart; ++i_ws) {P[i_ws].ml_ws_hermite_guard.guard_epoch = 0ULL;}
+	    }
+#endif
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
 	  ledger_restart_io(byten, modus); /* this rank's cumulative rows */
 #endif

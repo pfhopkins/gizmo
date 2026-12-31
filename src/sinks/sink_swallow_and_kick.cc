@@ -1019,6 +1019,9 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 
         /* Clone the 'dummy' particle so various fields are set appropriately */
         P[j] = P[dummy_cell_i_to_clone]; CellP[j] = CellP[dummy_cell_i_to_clone]; /* set the pointers equal to one another -- all quantities get copied, we only have to modify what needs changing */
+#if defined(HERMITE_INTEGRATION) && defined(ML_NEURAL_POTENTIAL)
+        P[j].ml_ws_hermite_guard.guard_epoch = 0ULL;
+#endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
         cbe_on_gas_cell_destroy(j);
 #endif

@@ -1626,6 +1626,31 @@ TimestepBinEntry gizmo_timestep_readonly_bin_host(int p, double dt_displacement,
     return timestep_resolve_bin(raw, (int)P[p].TimeBin, All.Ti_Current, TimeBinActive);
 }
 
+void gizmo_timestep_readonly_bins_indexed_host(const int *active_idx, int n_active,
+                                               double dt_displacement, double dt_turb_driving,
+                                               int *bins_out, integertime *ti_out, int *out_max_bin)
+{
+    int max_b = 0;
+    if(active_idx != nullptr && n_active > 0 && bins_out != nullptr && ti_out != nullptr) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max:max_b) if(n_active >= 1024)
+#endif
+        for(int a = 0; a < n_active; ++a) {
+            const int p = active_idx[a];
+            if(p < 0 || p >= NumPart) {
+                bins_out[a] = 0;
+                ti_out[a] = 0;
+                continue;
+            }
+            const TimestepBinEntry e = gizmo_timestep_readonly_bin_host(p, dt_displacement, dt_turb_driving);
+            bins_out[a] = e.bin;
+            ti_out[a]   = e.ti;
+            if(e.bin > max_b) {max_b = e.bin;}
+        }
+    }
+    if(out_max_bin) {*out_max_bin = max_b;}
+}
+
 bool gizmo_timestep_policy_selfcheck_host(int *out_byte_exact, int *out_mono_ok, int *out_inf_ctrl, int *out_cap_ctrl)
 {
     int byte_exact = 1;

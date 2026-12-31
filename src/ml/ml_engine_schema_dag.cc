@@ -565,7 +565,10 @@ static bool g_v3_manifest_verified = false;
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
 static int g_test_inject_fifo_order[ML_SCHEMA_MAX_SLOTS_TOTAL]{};
-static int g_test_inject_pub_upload_fail[ML_SCHEMA_MAX_SLOTS_TOTAL]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+static int g_test_inject_pub_upload_fail[ML_SCHEMA_MAX_SLOTS_TOTAL]{
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+};
 #endif
 
 static const ExecSpace &schema_bg_exec(const void *bg_exec_ptr = nullptr)

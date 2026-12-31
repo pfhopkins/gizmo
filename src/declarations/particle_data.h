@@ -67,6 +67,15 @@ extern ALIGN(32) struct particle_data
     Vec3<MyFloat> OldVel;
     Vec3<MyFloat> OldJerk;
     short int AccretedThisTimestep;     /*!< set when a sink accreted this step (eligible_for_hermite does not read it) */
+#ifdef ML_NEURAL_POTENTIAL
+    struct {
+        uint64_t guard_epoch;           /*!< unique nonzero whole-state window epoch (0 = inactive) */
+        MyIDType guard_id;
+        MyIDType guard_child_num;
+        MyIDType guard_gen;
+        int32_t  guard_type;
+    } ml_ws_hermite_guard;
+#endif
 #endif
 #ifdef COUNT_MASS_IN_GRAVTREE
     MyFloat TreeMass;  /*!< Mass seen by the particle as it sums up the gravitational force from the tree - should be equal to total mass, a useful debug diagnostic  */

@@ -32,6 +32,7 @@
 
 #include "ml_engine.h"
 #include "ml_op_rt.h"
+#include "ml_whole_state_step.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1249,7 +1250,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
     int classical_mode = RT_IMPLICIT_MODE_SCHUR_PCG;
     if(mode == 2) {
         classical_mode = RT_IMPLICIT_MODE_EXPLICIT_FCT;
-    } else if(mode == 1) {
+    } else if(mode == 1 && !ml_whole_state_requires_native_all_ops()) {
         classical_mode          = RT_IMPLICIT_MODE_SCHUR_PCG;
         hooks.ctx               = &g_ml_rt_ctx;
         hooks.prepare_window    = ml_rt_hook_prepare_window;
