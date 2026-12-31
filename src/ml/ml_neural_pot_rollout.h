@@ -69,11 +69,15 @@ struct RolloutInput {
     const double *vx0 = nullptr, *vy0 = nullptr, *vz0 = nullptr;
     const double *ax0 = nullptr, *ay0 = nullptr, *az0 = nullptr; /* pure short-range GravAccel at t0 */
     const double *ax_pm0 = nullptr, *ay_pm0 = nullptr, *az_pm0 = nullptr;
+    const double *ax_ng0 = nullptr, *ay_ng0 = nullptr, *az_ng0 = nullptr; /* gas Hydro+Turb+Rad accel at t0 */
     const uint8_t *hermite_elig = nullptr;
     const uint8_t *has_gas = nullptr;
     const uint8_t *super_timestep_flag = nullptr;
+    const double *ax_com0 = nullptr, *ay_com0 = nullptr, *az_com0 = nullptr;
+    const double *com_vx0 = nullptr, *com_vy0 = nullptr, *com_vz0 = nullptr;
     const double *comp_dx0 = nullptr, *comp_dy0 = nullptr, *comp_dz0 = nullptr;
     const double *comp_dvx0 = nullptr, *comp_dvy0 = nullptr, *comp_dvz0 = nullptr;
+    const double *comp_mass_frac = nullptr; /* comp_Mass / (Mass + comp_Mass) */
 };
 
 struct RolloutOutput {

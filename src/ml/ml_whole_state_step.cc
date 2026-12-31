@@ -5353,8 +5353,10 @@ static bool ws_run_neural_pot_rollout_collective(
     const int n_loc = (int)P_t0.size();
     std::vector<double> x0, y0, z0, vx0, vy0, vz0, ax0, ay0, az0;
     std::vector<double> ax_pm, ay_pm, az_pm;
+    std::vector<double> ax_ng, ay_ng, az_ng;
     std::vector<uint8_t> hermite_elig;
     std::vector<uint8_t> sts_flag;
+    std::vector<double> ax_com0, ay_com0, az_com0, com_vx0, com_vy0, com_vz0, comp_mfrac;
     std::vector<double> cdx0, cdy0, cdz0, cdvx0, cdvy0, cdvz0;
     int alloc_ok_loc = 1;
     try {
@@ -5362,9 +5364,13 @@ static bool ws_run_neural_pot_rollout_collective(
         vx0.resize((size_t)n_loc); vy0.resize((size_t)n_loc); vz0.resize((size_t)n_loc);
         ax0.resize((size_t)n_loc); ay0.resize((size_t)n_loc); az0.resize((size_t)n_loc);
         ax_pm.assign((size_t)n_loc, 0.0); ay_pm.assign((size_t)n_loc, 0.0); az_pm.assign((size_t)n_loc, 0.0);
+        ax_ng.assign((size_t)n_loc, 0.0); ay_ng.assign((size_t)n_loc, 0.0); az_ng.assign((size_t)n_loc, 0.0);
         hermite_elig.assign((size_t)n_loc, 0u);
 #if defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)
         sts_flag.assign((size_t)n_loc, 0u);
+        ax_com0.assign((size_t)n_loc, 0.0); ay_com0.assign((size_t)n_loc, 0.0); az_com0.assign((size_t)n_loc, 0.0);
+        com_vx0.assign((size_t)n_loc, 0.0); com_vy0.assign((size_t)n_loc, 0.0); com_vz0.assign((size_t)n_loc, 0.0);
+        comp_mfrac.assign((size_t)n_loc, 0.0);
         cdx0.assign((size_t)n_loc, 0.0);  cdy0.assign((size_t)n_loc, 0.0);  cdz0.assign((size_t)n_loc, 0.0);
         cdvx0.assign((size_t)n_loc, 0.0); cdvy0.assign((size_t)n_loc, 0.0); cdvz0.assign((size_t)n_loc, 0.0);
 #endif
@@ -5406,6 +5412,21 @@ static bool ws_run_neural_pot_rollout_collective(
         ax0[(size_t)a] = ag_sr[0];
         ay0[(size_t)a] = ag_sr[1];
         az0[(size_t)a] = ag_sr[2];
+        if(ca != nullptr) {
+            ax_ng[(size_t)a] += (double)ca->HydroAccel[0];
+            ay_ng[(size_t)a] += (double)ca->HydroAccel[1];
+            az_ng[(size_t)a] += (double)ca->HydroAccel[2];
+#ifdef TURB_DRIVING
+            ax_ng[(size_t)a] += (double)ca->TurbAccel[0];
+            ay_ng[(size_t)a] += (double)ca->TurbAccel[1];
+            az_ng[(size_t)a] += (double)ca->TurbAccel[2];
+#endif
+#ifdef RT_RAD_PRESSURE_OUTPUT
+            ax_ng[(size_t)a] += (double)ca->Rad_Accel[0];
+            ay_ng[(size_t)a] += (double)ca->Rad_Accel[1];
+            az_ng[(size_t)a] += (double)ca->Rad_Accel[2];
+#endif
+        }
 #ifdef PMGRID
         ax_pm[(size_t)a] = (double)p.GravPM[0];
         ay_pm[(size_t)a] = (double)p.GravPM[1];
@@ -5416,6 +5437,19 @@ static bool ws_run_neural_pot_rollout_collective(
 #endif
 #if defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)
         sts_flag[(size_t)a] = (p.SuperTimestepFlag > 0) ? (uint8_t)std::min(255, (int)p.SuperTimestepFlag) : 0u;
+        ax_com0[(size_t)a]  = (double)p.COM_GravAccel[0];
+        ay_com0[(size_t)a]  = (double)p.COM_GravAccel[1];
+        az_com0[(size_t)a]  = (double)p.COM_GravAccel[2];
+        {
+            const Vec3<double> cv = super_timestepped_sink_com_velocity(a, P_t0.data());
+            com_vx0[(size_t)a] = cv[0];
+            com_vy0[(size_t)a] = cv[1];
+            com_vz0[(size_t)a] = cv[2];
+        }
+        {
+            const double mt = (double)p.Mass + (double)p.comp_Mass;
+            comp_mfrac[(size_t)a] = (mt > 0.0) ? ((double)p.comp_Mass / mt) : 0.0;
+        }
         cdx0[(size_t)a]     = (double)p.comp_dx[0];
         cdy0[(size_t)a]     = (double)p.comp_dx[1];
         cdz0[(size_t)a]     = (double)p.comp_dx[2];
@@ -5495,10 +5529,20 @@ static bool ws_run_neural_pot_rollout_collective(
     in.ax_pm0       = ax_pm.empty() ? nullptr : ax_pm.data();
     in.ay_pm0       = ay_pm.empty() ? nullptr : ay_pm.data();
     in.az_pm0       = az_pm.empty() ? nullptr : az_pm.data();
+    in.ax_ng0       = ax_ng.empty() ? nullptr : ax_ng.data();
+    in.ay_ng0       = ay_ng.empty() ? nullptr : ay_ng.data();
+    in.az_ng0       = az_ng.empty() ? nullptr : az_ng.data();
     in.hermite_elig = hermite_elig.empty() ? nullptr : hermite_elig.data();
     in.has_gas      = has_gas.empty() ? nullptr : has_gas.data();
 #if defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)
     in.super_timestep_flag = sts_flag.empty() ? nullptr : sts_flag.data();
+    in.ax_com0   = ax_com0.empty() ? nullptr : ax_com0.data();
+    in.ay_com0   = ay_com0.empty() ? nullptr : ay_com0.data();
+    in.az_com0   = az_com0.empty() ? nullptr : az_com0.data();
+    in.com_vx0   = com_vx0.empty() ? nullptr : com_vx0.data();
+    in.com_vy0   = com_vy0.empty() ? nullptr : com_vy0.data();
+    in.com_vz0   = com_vz0.empty() ? nullptr : com_vz0.data();
+    in.comp_mass_frac = comp_mfrac.empty() ? nullptr : comp_mfrac.data();
     in.comp_dx0  = cdx0.empty() ? nullptr : cdx0.data();
     in.comp_dy0  = cdy0.empty() ? nullptr : cdy0.data();
     in.comp_dz0  = cdz0.empty() ? nullptr : cdz0.data();
