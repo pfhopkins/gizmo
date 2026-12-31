@@ -859,7 +859,9 @@ static void collect_candidates_for_remote_queries(
                                                  (long long)K * nlr_spec_modeb_omp_work_per_active_v<Spec>);
     if(use_omp) {
         mode_b_host_tree_ensure_for_host_fallback_if_worth((long)K);
+        if(!mode_b_host_tree_view_if_ready()) {gpu_top_bounds_drain_async();}
         const int omp_chunk = nlr_modeb_omp_chunk(K, MODEB_OMP_CHUNK_RECV);
+        (void)omp_chunk;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, omp_chunk)
 #endif
@@ -4668,18 +4670,16 @@ static bool mode_b_native_prepare_peer(
             } else {
                 if(populate) {return false;} // raw rows never enter stock accepted cache
                 candidates.resize(missing.size());
-                /* No eager shadow build here: raw discovery does not require
-                 * accepted leaf data. Existing walk may refresh a populated
-                 * dirty shadow; see source proof before corridor integration. */
+                /* Validate ALL start nodes and counts serially before threading.
+                 * Empty true-h/full-node requests are explicit ZERO, not a root
+                 * walk; a skipped start node is not a complete-envelope witness. */
+                bool any_nonzero_nodes = false;
                 for(size_t mi = 0; mi < missing.size(); ++mi) {
-                    /* Empty true-h/full-node requests are explicit ZERO, not
-                     * a request to substitute a root walk. */
                     if(missing_counts[mi] == 0) {
                         if(raw_prefix_lengths) {raw_prefix_lengths[(size_t)missing[mi]] = 0;}
                         continue;
                     }
                     if(missing_counts[mi] < 0 || missing_counts[mi] > NODELISTLENGTH) {return false;}
-                    /* A skipped start node is not a complete-envelope witness. */
                     if(All.TreeNodeIndexBase <= 0 || !Nodes || !Nextnode) {return false;}
                     for(int ni = 0; ni < missing_counts[mi]; ++ni) {
                         const int node = missing_nodes[mi * NODELISTLENGTH + (size_t)ni];
@@ -4687,21 +4687,53 @@ static bool mode_b_native_prepare_peer(
                            || node - All.TreeNodeIndexBase >= Numnodestree
                            || node - All.TreeNodeIndexBase >= MaxNodes) {return false;}
                     }
-                    const auto &active = missing_actives[mi];
-                    const double pos[3] = {(double)active.pos[0], (double)active.pos[1], (double)active.pos[2]};
-                    const double h = complete_raw_radii[(size_t)missing[mi]];
-                    size_t prefix = size_t(-1);
-                    mode_b_walk_from_start_nodes_raw(pos, h, type_mask,
-                        Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                        missing_nodes.data() + mi * NODELISTLENGTH, missing_counts[mi], candidates[mi],
-                        nlr_spec_symmetric_j_radius_scale<Spec>(),
-                        ModeBRawShadowPolicy::IgnoreForConservativeRaw,
-                        raw_prefix_nodes ? raw_prefix_nodes[(size_t)missing[mi]] : 0,
-                        raw_prefix_lengths ? &prefix : nullptr);
-                    if(raw_prefix_lengths) {
-                        if(prefix == size_t(-1) || prefix > candidates[mi].size() || prefix > (size_t)INT_MAX) {return false;}
-                        raw_prefix_lengths[(size_t)missing[mi]] = (int)prefix;
+                    any_nonzero_nodes = true;
+                }
+                if(any_nonzero_nodes) {
+                    const int n_missing = (int)missing.size();
+                    mode_b_host_tree_ensure_for_host_fallback_if_worth((long)n_missing);
+                    const bool use_omp_raw = (n_missing >= 2) &&
+                        gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
+                                                (long long)n_missing * nlr_spec_modeb_omp_work_per_active_v<Spec>);
+                    if(use_omp_raw && !mode_b_host_tree_view_if_ready()) {gpu_top_bounds_drain_async();}
+#ifdef _OPENMP
+                    const int omp_chunk = nlr_modeb_omp_chunk(n_missing, MODEB_OMP_CHUNK_RECV);
+#else
+                    (void)use_omp_raw;
+#endif
+                    std::atomic<bool> walk_failed{false};
+                    /* No eager shadow build here: IgnoreForConservativeRaw uses a
+                     * null shadow and read-only tree view, so walks are thread-safe.
+                     * try/catch converts allocation failures to return false. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, omp_chunk) if(use_omp_raw)
+#endif
+                    for(int mi = 0; mi < n_missing; ++mi) {
+                        if(missing_counts[(size_t)mi] == 0 || walk_failed.load(std::memory_order_relaxed)) {continue;}
+                        try {
+                            const auto &active = missing_actives[(size_t)mi];
+                            const double pos[3] = {(double)active.pos[0], (double)active.pos[1], (double)active.pos[2]};
+                            const double h = complete_raw_radii[(size_t)missing[(size_t)mi]];
+                            size_t prefix = size_t(-1);
+                            mode_b_walk_from_start_nodes_raw(pos, h, type_mask,
+                                Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                missing_nodes.data() + (size_t)mi * NODELISTLENGTH, missing_counts[(size_t)mi],
+                                candidates[(size_t)mi], nlr_spec_symmetric_j_radius_scale<Spec>(),
+                                ModeBRawShadowPolicy::IgnoreForConservativeRaw,
+                                raw_prefix_nodes ? raw_prefix_nodes[(size_t)missing[(size_t)mi]] : 0,
+                                raw_prefix_lengths ? &prefix : nullptr);
+                            if(raw_prefix_lengths) {
+                                if(prefix == size_t(-1) || prefix > candidates[(size_t)mi].size() || prefix > (size_t)INT_MAX) {
+                                    walk_failed.store(true, std::memory_order_relaxed);
+                                } else {
+                                    raw_prefix_lengths[(size_t)missing[(size_t)mi]] = (int)prefix;
+                                }
+                            }
+                        } catch(...) {
+                            walk_failed.store(true, std::memory_order_relaxed);
+                        }
                     }
+                    if(walk_failed.load(std::memory_order_relaxed)) {return false;}
                 }
             }
         }
