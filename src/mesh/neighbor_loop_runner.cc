@@ -1074,6 +1074,31 @@ static inline size_t nlr_spec_modeb_fused_min_raw(void)
     return (nlr_spec_modeb_omp_work_per_active_v<Spec> < 64) ? 4096u : mode_b_gpu_filter_min_raw();
 }
 
+template <typename Spec>
+static inline int nlr_spec_modeb_native_min_n(void)
+{
+    /* Match evaluate_pairs_post_drift_with_getter's crossover: light RowSerial
+     * specs (DensitySpec) stay zero-launch on Zen3 L3 below 32 (discrete) /
+     * 64 (coherent) queries; heavy team-parallel specs stay GPU-eligible at N=1. */
+    constexpr bool use_row_serial =
+        (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial);
+    if constexpr (use_row_serial && nlr_spec_modeb_omp_work_per_active_v<Spec> < 64) {
+        return gizmo_gpu_memory_is_host_coherent() ? 64 : 32;
+    }
+    return 1;
+}
+
+template <typename Spec>
+static inline size_t nlr_spec_modeb_native_min_pairs(void)
+{
+    constexpr bool use_row_serial =
+        (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial);
+    if constexpr (use_row_serial && nlr_spec_modeb_omp_work_per_active_v<Spec> < 64) {
+        return gizmo_gpu_memory_is_host_coherent() ? 4096u : 1024u;
+    }
+    return 0u;
+}
+
 template <typename Spec, typename DeviceCtx, typename = void>
 struct NlrSpecHasModeBDeviceEvalAllowed : std::false_type {};
 template <typename Spec, typename DeviceCtx>
@@ -1303,6 +1328,8 @@ struct ModeBNativePairRow {
 };
 
 struct ModeBNativePairRows {
+    static constexpr unsigned char kKeepSentinel = (unsigned char)2u;
+    static constexpr int kTeamStride = 32;
     const ModeBNativePairRow *rows = nullptr;
     const int *staged_ids = nullptr;
     int *retained_ids = nullptr;
@@ -1320,9 +1347,8 @@ struct ModeBNativePairRows {
     }
 
     KOKKOS_INLINE_FUNCTION
-    bool accept(int row, int entry, int particle, const struct particle_data *particles) const {
-        const auto &span = rows[row];
-        if(span.storage == ModeBRowStorage::DeviceRows) {return retained_keep[span.offset + entry] != 0;}
+    bool test_host_candidate(const ModeBNativePairRow &span, int particle,
+                             const struct particle_data *particles) const {
         const auto &neighbor = particles[particle];
         const int type = neighbor.Type;
         bool keep = type >= 0 && type < 32 && (type_mask & (1u << type)) && neighbor.Mass > 0;
@@ -1334,6 +1360,14 @@ struct ModeBNativePairRows {
                                                 (double)neighbor.Pos[2] - span.filter_query.pos[2],
                                                 span.filter_query.h_search, reach, search_mode) != 0;
         }
+        return keep;
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    bool accept(int row, int entry, int particle, const struct particle_data *particles) const {
+        const auto &span = rows[row];
+        if(span.storage == ModeBRowStorage::DeviceRows) {return retained_keep[span.offset + entry] == (unsigned char)1u;}
+        const bool keep = test_host_candidate(span, particle, particles);
         if(span.cache_offset >= 0) {
             retained_ids[span.cache_offset + entry] = particle;
             retained_keep[span.cache_offset + entry] = (unsigned char)keep;
@@ -1343,6 +1377,7 @@ struct ModeBNativePairRows {
 };
 
 struct ModeBNoNativeRows {};
+struct ModeBNoForeign {};
 
 /* Foreign entries are read-only snapshots, never local P[] indices. Missing
  * capability defaults to false. Any Spec opting in must provide a cached loader
@@ -1870,21 +1905,53 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
                     Spec::bind_active_to_eval_context(dctx, a);
                 }
                 ScatterData scatter{};
-                int lo, hi;
-                if constexpr (NativeRows) {lo = 0; hi = native.rows[aa].length;}
-                else {lo = d_off_ptr[aa]; hi = d_off_ptr[aa + 1];}
-                for(int k = lo; k < hi; k++) {
-                    int j;
-                    if constexpr (NativeRows) {
-                        j = native.candidate(aa, (int)k);
-                        if(!native.accept(aa, (int)k, j, dctx.P)) {continue;}
-                    } else {j = d_cands_ptr[k];}
-                    if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {
-                        gx_motion_target_mark(targets, j);
+                if constexpr (NativeRows) {
+                    const int n_len = native.rows[aa].length;
+                    const int n_off = native.rows[aa].offset;
+                    const int n_coff = native.rows[aa].cache_offset;
+                    const ModeBRowStorage n_st = native.rows[aa].storage;
+                    int kept = 0;
+                    for(int k = 0; k < n_len; k++) {
+                        int j;
+                        if(n_st == ModeBRowStorage::DeviceRows) {
+                            const unsigned char fl = native.retained_keep[n_off + k];
+                            if(fl == ModeBNativePairRows::kKeepSentinel) {break;}
+                            if(fl == (unsigned char)0u) {continue;}
+                            j = native.retained_ids[n_off + k];
+                        } else {
+                            j = native.staged_ids[n_off + k];
+                            if(!native.test_host_candidate(native.rows[aa], j, dctx.P)) {continue;}
+                            if(n_coff >= 0) {
+                                native.retained_ids[n_coff + kept] = j;
+                                native.retained_keep[n_coff + kept] = (unsigned char)1u;
+                                ++kept;
+                            }
+                        }
+                        if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {
+                            gx_motion_target_mark(targets, j);
+                        }
+                        IdentitySidecar id{};
+                        NeighborData nb = Spec::load_neighbor(dctx, j, id, a);
+                        Spec::pair_kernel(a, nb, local, scatter, cs);
                     }
-                    IdentitySidecar id{};
-                    NeighborData nb = Spec::load_neighbor(dctx, j, id, a);
-                    Spec::pair_kernel(a, nb, local, scatter, cs);
+                    if(n_st != ModeBRowStorage::DeviceRows && n_coff >= 0) {
+                        const int sent_end = (kept + ModeBNativePairRows::kTeamStride < n_len)
+                            ? (kept + ModeBNativePairRows::kTeamStride) : n_len;
+                        for(int k = kept; k < sent_end; k++) {
+                            native.retained_keep[n_coff + k] = ModeBNativePairRows::kKeepSentinel;
+                        }
+                    }
+                } else {
+                    const int lo = d_off_ptr[aa], hi = d_off_ptr[aa + 1];
+                    for(int k = lo; k < hi; k++) {
+                        const int j = d_cands_ptr[k];
+                        if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {
+                            gx_motion_target_mark(targets, j);
+                        }
+                        IdentitySidecar id{};
+                        NeighborData nb = Spec::load_neighbor(dctx, j, id, a);
+                        Spec::pair_kernel(a, nb, local, scatter, cs);
+                    }
                 }
                 d_out_ptr[scalar_slot] = local;
             });
@@ -1899,7 +1966,8 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
 #endif
         const char *label = NativeRows ? "modeb_pair_native_team"
             : (CheckHeader ? "modeb_pair_fused_team" : "modeb_pair_flat_team");
-        ModeBTeamPolicy policy(exec, N, 32);
+        constexpr int kTeamWidth = ModeBNativePairRows::kTeamStride;
+        ModeBTeamPolicy policy(exec, N, kTeamWidth);
         Kokkos::parallel_for(label, policy,
             KOKKOS_LAMBDA(const typename ModeBTeamPolicy::member_type& team) {
                 if constexpr (CheckHeader) {
@@ -1927,11 +1995,19 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
                 else {lo = (long long)d_off_ptr[aa]; hi = (long long)d_off_ptr[aa + 1];}
                 auto eval_lane = [&](AccumData &local) {
                     Spec::zero_accum(local);
-                    for(long long k = lo + (long long)lane; k < hi; k += 32LL) {
+                    for(long long k = lo + (long long)lane; k < hi; k += (long long)kTeamWidth) {
                         int j;
                         if constexpr (NativeRows) {
-                            j = native.candidate(aa, (int)k);
-                            if(!native.accept(aa, (int)k, j, dctx.P)) {continue;}
+                            const auto &span = native.rows[aa];
+                            if(span.storage == ModeBRowStorage::DeviceRows) {
+                                const unsigned char fl = native.retained_keep[span.offset + (int)k];
+                                if(fl == ModeBNativePairRows::kKeepSentinel) {break;}
+                                if(fl == (unsigned char)0u) {continue;}
+                                j = native.retained_ids[span.offset + (int)k];
+                            } else {
+                                j = native.staged_ids[span.offset + (int)k];
+                                if(!native.accept(aa, (int)k, j, dctx.P)) {continue;}
+                            }
                         } else {j = d_cands_ptr[k];}
                         if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {
                             gx_motion_target_mark(targets, j);
@@ -1948,15 +2024,15 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
                 if constexpr (sizeof(AccumData) <= kModeBTeamRegAccumMaxBytes) {
                     AccumData local;
                     eval_lane(local);
-                    d_scratch_ptr[(size_t)scalar_slot * 32u + (size_t)lane] = local;
+                    d_scratch_ptr[(size_t)scalar_slot * (size_t)kTeamWidth + (size_t)lane] = local;
                 } else {
-                    eval_lane(d_scratch_ptr[(size_t)scalar_slot * 32u + (size_t)lane]);
+                    eval_lane(d_scratch_ptr[(size_t)scalar_slot * (size_t)kTeamWidth + (size_t)lane]);
                 }
                 team.team_barrier();
                 if(lane == 0) {
                     Spec::zero_accum(d_out_ptr[scalar_slot]);
-                    for(int t = 0; t < 32; t++) {
-                        Spec::merge_accum(d_out_ptr[scalar_slot], d_scratch_ptr[(size_t)scalar_slot * 32u + (size_t)t]);
+                    for(int t = 0; t < kTeamWidth; t++) {
+                        Spec::merge_accum(d_out_ptr[scalar_slot], d_scratch_ptr[(size_t)scalar_slot * (size_t)kTeamWidth + (size_t)t]);
                     }
                 }
             });
@@ -2079,7 +2155,7 @@ static bool evaluate_pairs_mode_b_device(const DeviceCtx& ctx,
  *    immediately run Spec::after_iter_device for iter_index and loop iter_index+1..max_iters-1
  *    directly on HBM d_off/d_cands with exact NlrModeBFixedIterCache::is_hit semantics,
  *    eliminating host XNACK reads of P[]/CellP[] across all Newton-Raphson iterations. */
-template <typename Spec, typename DeviceCtx, bool NativeRows = false>
+template <typename Spec, typename DeviceCtx, bool NativeRows = false, bool HasForeign = false>
 static void launch_modeb_pair_eval_local_epoch_kernel(const Kokkos::DefaultExecutionSpace& exec,
                                                       DeviceCtx dctx,
                                                       const typename Spec::ActiveData *d_active_ptr,
@@ -2106,7 +2182,7 @@ static void launch_modeb_pair_eval_local_epoch_kernel(const Kokkos::DefaultExecu
                                                       bool envelope_mode,
                                                       bool check_pos,
                                                       std::conditional_t<NativeRows, ModeBNativePairRows, ModeBNoNativeRows> native = {},
-                                                      ModeBForeignDensityDevice<Spec> foreign = {})
+                                                      std::conditional_t<HasForeign, ModeBForeignDensityDevice<Spec>, ModeBNoForeign> foreign = {})
 {
     using Exec         = Kokkos::DefaultExecutionSpace;
     using ActiveData   = typename Spec::ActiveData;
@@ -2122,7 +2198,9 @@ static void launch_modeb_pair_eval_local_epoch_kernel(const Kokkos::DefaultExecu
 #else
     using ModeBLocalEpochPol = Kokkos::RangePolicy<Exec, Kokkos::IndexType<int>>;
 #endif
-    const char *label = NativeRows ? "modeb_pair_native_local_epoch" : "modeb_pair_fused_local_epoch";
+    const char *label = NativeRows
+        ? (HasForeign ? "modeb_pair_native_foreign_local_epoch" : "modeb_pair_native_local_epoch")
+        : "modeb_pair_fused_local_epoch";
     Kokkos::parallel_for(label, ModeBLocalEpochPol(exec, 0, N),
         KOKKOS_LAMBDA(const int aa) {
             if constexpr (!NativeRows) {
@@ -2140,20 +2218,56 @@ static void launch_modeb_pair_eval_local_epoch_kernel(const Kokkos::DefaultExecu
                 Spec::bind_active_to_eval_context(dctx, a);
             }
             ScatterData scatter{};
-            int lo, hi;
-            if constexpr (NativeRows) {lo = 0; hi = native.rows[aa].length;}
-            else {lo = d_off_ptr[aa]; hi = d_off_ptr[aa + 1];}
-            for(int k = lo; k < hi; k++) {
-                int j;
-                if constexpr (NativeRows) {
-                    j = native.candidate(aa, k);
-                    if(!native.accept(aa, k, j, dctx.P)) {continue;}
-                } else {j = d_cands_ptr[k];}
-                IdentitySidecar id{};
-                NeighborData nb = Spec::load_neighbor(dctx, j, id, a);
-                Spec::pair_kernel(a, nb, local, scatter, cs);
+            int lo = 0, hi = 0;
+            int native_kept = -1;
+            if constexpr (NativeRows) {
+                const int n_len = native.rows[aa].length;
+                const int n_off = native.rows[aa].offset;
+                const int n_coff = native.rows[aa].cache_offset;
+                const ModeBRowStorage n_st = native.rows[aa].storage;
+                hi = n_len;
+                int kept = 0;
+                for(int k = 0; k < n_len; k++) {
+                    int j;
+                    if(n_st == ModeBRowStorage::DeviceRows) {
+                        const unsigned char fl = native.retained_keep[n_off + k];
+                        if(fl == ModeBNativePairRows::kKeepSentinel) {break;}
+                        if(fl == (unsigned char)0u) {continue;}
+                        j = native.retained_ids[n_off + k];
+                    } else {
+                        j = native.staged_ids[n_off + k];
+                        if(!native.test_host_candidate(native.rows[aa], j, dctx.P)) {continue;}
+                        if(n_coff >= 0) {
+                            native.retained_ids[n_coff + kept] = j;
+                            native.retained_keep[n_coff + kept] = (unsigned char)1u;
+                            ++kept;
+                        }
+                    }
+                    IdentitySidecar id{};
+                    NeighborData nb = Spec::load_neighbor(dctx, j, id, a);
+                    Spec::pair_kernel(a, nb, local, scatter, cs);
+                }
+                if(n_st != ModeBRowStorage::DeviceRows && n_coff >= 0) {
+                    const int sent_end = (kept + ModeBNativePairRows::kTeamStride < n_len)
+                        ? (kept + ModeBNativePairRows::kTeamStride) : n_len;
+                    for(int k = kept; k < sent_end; k++) {
+                        native.retained_keep[n_coff + k] = ModeBNativePairRows::kKeepSentinel;
+                    }
+                    native_kept = kept;
+                }
+            } else {
+                lo = d_off_ptr[aa];
+                hi = d_off_ptr[aa + 1];
+                for(int k = lo; k < hi; k++) {
+                    const int j = d_cands_ptr[k];
+                    IdentitySidecar id{};
+                    NeighborData nb = Spec::load_neighbor(dctx, j, id, a);
+                    Spec::pair_kernel(a, nb, local, scatter, cs);
+                }
             }
-            mode_b_add_foreign_density_runs<Spec>(foreign, aa, dctx, a, local, cs);
+            if constexpr (HasForeign) {
+                mode_b_add_foreign_density_runs<Spec>(foreign, aa, dctx, a, local, cs);
+            }
             if(!d_interior_ptr[aa]) {
                 d_out_ptr[aa] = local;
                 return;
@@ -2233,19 +2347,40 @@ static void launch_modeb_pair_eval_local_epoch_kernel(const Kokkos::DefaultExecu
                 if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
                     Spec::bind_active_to_eval_context(dctx, a_it);
                 }
-                for(int k = lo; k < hi; k++) {
-                    int j;
-                    if constexpr (NativeRows) {
-                        j = native.candidate(aa, k);
-                        // The descriptor's ORIGINAL envelope stays immutable: never
-                        // narrow a retained keep mask to this Newton iteration's h.
-                        if(!native.accept(aa, k, j, dctx.P)) {continue;}
-                    } else {j = d_cands_ptr[k];}
-                    IdentitySidecar id{};
-                    NeighborData nb = Spec::load_neighbor(dctx, j, id, a_it);
-                    Spec::pair_kernel(a_it, nb, local, scatter_it, cs);
+                if constexpr (NativeRows) {
+                    /* The descriptor's ORIGINAL envelope stays immutable: never
+                     * narrow a retained keep mask to this Newton iteration's h. */
+                    const int n_lim = (native_kept >= 0) ? native_kept : hi;
+                    const int n_off = (native_kept >= 0) ? native.rows[aa].cache_offset : native.rows[aa].offset;
+                    const ModeBRowStorage n_st = native.rows[aa].storage;
+                    for(int k = 0; k < n_lim; k++) {
+                        int j;
+                        if(native_kept >= 0) {
+                            j = native.retained_ids[n_off + k];
+                        } else if(n_st == ModeBRowStorage::DeviceRows) {
+                            const unsigned char fl = native.retained_keep[n_off + k];
+                            if(fl == ModeBNativePairRows::kKeepSentinel) {break;}
+                            if(fl == (unsigned char)0u) {continue;}
+                            j = native.retained_ids[n_off + k];
+                        } else {
+                            j = native.staged_ids[n_off + k];
+                            if(!native.test_host_candidate(native.rows[aa], j, dctx.P)) {continue;}
+                        }
+                        IdentitySidecar id{};
+                        NeighborData nb = Spec::load_neighbor(dctx, j, id, a_it);
+                        Spec::pair_kernel(a_it, nb, local, scatter_it, cs);
+                    }
+                } else {
+                    for(int k = lo; k < hi; k++) {
+                        const int j = d_cands_ptr[k];
+                        IdentitySidecar id{};
+                        NeighborData nb = Spec::load_neighbor(dctx, j, id, a_it);
+                        Spec::pair_kernel(a_it, nb, local, scatter_it, cs);
+                    }
                 }
-                mode_b_add_foreign_density_runs<Spec>(foreign, aa, dctx, a_it, local, cs);
+                if constexpr (HasForeign) {
+                    mode_b_add_foreign_density_runs<Spec>(foreign, aa, dctx, a_it, local, cs);
+                }
                 stop_code = 0;
                 const NlrDeviceIterContext<Spec> ci{
                     dctx.P, dctx.CellP, 0, cslot, pidx, next_it, radius, cs, sc, dctx, this_task, stop_code
@@ -2961,6 +3096,9 @@ struct ModeBNativeBatchRole {
             for(size_t k = 0; k < rows->size(); ++k) {
                 const int offset = (*owner_pack.rows)[k].output_offset;
                 if(offset == -1) {++scalar_count; continue;}
+                /* Owner-pack rows carry uncompacted HostRows raw discovery spans;
+                 * never allow a compacted DeviceRows span into ModeBForeignOwnerPackKernel. */
+                if((*rows)[k].storage != ModeBRowStorage::HostRows) {return false;}
                 const size_t length = (size_t)(*rows)[k].length;
                 if(offset < 0 || (size_t)offset != owner_entry_count ||
                    length > (size_t)INT_MAX - owner_entry_count) {return false;}
@@ -3207,7 +3345,28 @@ struct ModeBNativeBatchRole {
             }
             if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
                 if(run_epoch) {
-                    launch_modeb_pair_eval_local_epoch_kernel<Spec, typename Spec::DeviceContext, true>(
+                    if constexpr (ModeBForeignDensityEligible<Spec>::value) {
+                        if(foreign.rows != nullptr) {
+                            launch_modeb_pair_eval_local_epoch_kernel<Spec, typename Spec::DeviceContext, true, true>(
+                                Kokkos::DefaultExecutionSpace(), ctx,
+                                reinterpret_cast<const ActiveData*>(base + active_offset), nullptr, nullptr,
+                                reinterpret_cast<AccumData*>(base + accum_offset), nullptr, 0u, count(), cs,
+                                reinterpret_cast<const int*>(base + epoch_pidx),
+                                reinterpret_cast<const int*>(base + epoch_cslot),
+                                reinterpret_cast<const unsigned char*>(base + epoch_interior),
+                                reinterpret_cast<const double*>(base + epoch_cached_r),
+                                epoch_io->check_pos ? reinterpret_cast<const double*>(base + epoch_cached_pos) : nullptr,
+                                reinterpret_cast<double*>(base + epoch_radii),
+                                reinterpret_cast<IterScratch*>(base + epoch_scratch),
+                                reinterpret_cast<int*>(base + epoch_next),
+                                reinterpret_cast<unsigned char*>(base + epoch_done),
+                                reinterpret_cast<unsigned long long*>(base + epoch_stop),
+                                epoch_io->iter_index, epoch_io->this_task, epoch_io->ti_current,
+                                epoch_io->envelope_mode, epoch_io->check_pos, native, foreign_view);
+                            return;
+                        }
+                    }
+                    launch_modeb_pair_eval_local_epoch_kernel<Spec, typename Spec::DeviceContext, true, false>(
                         Kokkos::DefaultExecutionSpace(), ctx,
                         reinterpret_cast<const ActiveData*>(base + active_offset), nullptr, nullptr,
                         reinterpret_cast<AccumData*>(base + accum_offset), nullptr, 0u, count(), cs,
@@ -3222,7 +3381,7 @@ struct ModeBNativeBatchRole {
                         reinterpret_cast<unsigned char*>(base + epoch_done),
                         reinterpret_cast<unsigned long long*>(base + epoch_stop),
                         epoch_io->iter_index, epoch_io->this_task, epoch_io->ti_current,
-                        epoch_io->envelope_mode, epoch_io->check_pos, native, foreign_view);
+                        epoch_io->envelope_mode, epoch_io->check_pos, native, ModeBNoForeign{});
                     return;
                 }
             }
@@ -6181,13 +6340,21 @@ static bool mode_b_answer_entry_group(
          * reply residency must not send an otherwise native group to the CPU. */
         const integertime raw_ti = All.Ti_Current;
         const uint64_t raw_layout = particle_arena::layout_stamp().generation;
-        const bool raw_prepared = peer_cache && peer_cache->native_owner && ctx.P == P &&
-            nlr_spec_mode_b_device_eval_allowed<Spec>(ctx) &&
+        bool any_entry_request = false;
+        for(size_t k = 0; k < count; ++k) {
+            if(s.pack_rows[k].output_offset >= 0) {any_entry_request = true; break;}
+        }
+        const bool want_join_self = join_self && join_self_out && self_joined && !join_self->foreign.rows;
+        const bool allow_native_prepare = any_entry_request || want_join_self ||
+            count >= (size_t)nlr_spec_modeb_native_min_n<Spec>();
+        const bool raw_prepared = allow_native_prepare && peer_cache && peer_cache->native_owner &&
+            ctx.P == P && nlr_spec_mode_b_device_eval_allowed<Spec>(ctx) &&
             mode_b_native_prepare_peer<Spec>(*peer_cache, s.discovery, s.nodes, s.nnodes,
                 s.keys, type_mask, false, true, transaction, true, s.coverage.data(),
                 s.fallback_slots.data(), s.fallback_nnodes.data());
         bool native_ready = raw_prepared;
         size_t packed_count = 0;
+        bool any_entry_row = false;
         if(native_ready) {
             for(size_t k = 0; k < count; ++k) {
                 if(s.pack_rows[k].output_offset < 0) {continue;}
@@ -6202,11 +6369,20 @@ static bool mode_b_answer_entry_group(
                 if(length > (size_t)INT_MAX - packed_count) {native_ready = false; break;}
                 s.pack_rows[k].output_offset = (int)packed_count;
                 packed_count += length;
+                any_entry_row = true;
             }
             for(size_t k = 0; k < count; ++k) {
                 if(s.pack_rows[k].output_offset < 0) {
                     transaction.rows[k].length = s.fallback_nnodes[k];
                     transaction.rows[k].filter_query.h_search = (double)s.true_actives[k].h_search;
+                }
+            }
+            if(native_ready && !any_entry_row && !want_join_self) {
+                size_t scalar_edges = 0;
+                for(size_t k = 0; k < count; ++k) {scalar_edges += (size_t)transaction.rows[k].length;}
+                if(count < (size_t)nlr_spec_modeb_native_min_n<Spec>() ||
+                   scalar_edges < nlr_spec_modeb_native_min_pairs<Spec>()) {
+                    native_ready = false;
                 }
             }
             try {
@@ -6917,7 +7093,8 @@ static void mode_b_remote_evaluate_into_buffer_impl(
         }
     };
     if constexpr (nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> && nlr_local_epochs<Spec>::value) {
-        if(native_self_admit && N > 0 && !try_fused_self && (n_miss == 0 || use_flat_self_cands)) {
+        if(native_self_admit && N >= nlr_spec_modeb_native_min_n<Spec>() &&
+           !try_fused_self && (n_miss == 0 || use_flat_self_cands)) {
             self_native_ready = mode_b_native_self_prepare<Spec>(*iter_cache, actives, N,
                 subgroup_slots, aa_miss_idx, use_envelope ? &miss_walk_radii : nullptr,
                 csr_rec_off, csr_recs, csr_nodes, populate_cache,
@@ -6926,6 +7103,15 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                     return {ref.len ? flat_self_cands[(size_t)ref.tid].data() + ref.off : nullptr, ref.len};
                 }, ws.self_native_rows, ws.self_native_staged_ids, ws.self_native_drift_ids,
                 self_native_role, self_native_transaction);
+            if(self_native_ready) {
+                size_t total_self_edges = 0;
+                for(int aa = 0; aa < N; ++aa) {
+                    total_self_edges += (size_t)ws.self_native_rows[(size_t)aa].length;
+                }
+                if(total_self_edges < nlr_spec_modeb_native_min_pairs<Spec>()) {
+                    self_native_ready = false;
+                }
+            }
         }
     }
     if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
@@ -8074,7 +8260,11 @@ static void mode_b_remote_evaluate_into_buffer_impl(
             bool native_peer_done = false;
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
             if constexpr (nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> && nlr_local_epochs<Spec>::value) {
+                const bool join_self = defer_self_eval && !self_eval_done && self_native_ready &&
+                    !xch.has_more_incoming_groups() && peer_cache && iter_cache &&
+                    peer_cache->native_owner == iter_cache->native_owner;
                 if(use_peer_cache && peer_cache->native_owner && ctx.P == P &&
+                   (join_self || K >= nlr_spec_modeb_native_min_n<Spec>()) &&
                    xch.prepare_native_reply_group(group_peers.size()) &&
                    nlr_spec_mode_b_device_eval_allowed<Spec>(ctx)) {
                     ModeBPeerNativePrepared<Spec> transaction(ws.peer_native_rows,
@@ -8082,23 +8272,26 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                     if(mode_b_native_prepare_peer<Spec>(*peer_cache, peer_actives,
                            peer_nodelist_flat, peer_nnodes, peer_cache_keys, neighbor_type_mask,
                            peer_cache_populate, kSymPeerCache || kFixedIterPeerCache, transaction)) {
-                        auto peer_role = transaction.role();
-                        ModeBNativeBatchRole<Spec> no_self;
-                        const bool join_self = defer_self_eval && !self_eval_done && self_native_ready &&
-                            !xch.has_more_incoming_groups() &&
-                            peer_cache->native_owner == iter_cache->native_owner;
-                        auto &self_role = join_self ? self_native_role : no_self;
-                        native_peer_done = mode_b_native_evaluate_roles<Spec>(*peer_cache->native_owner,
-                            peer_role, self_role, ctx, cs, neighbor_type_mask,
-                            nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale,
-                            peer_replies.data(), join_self ? accums_out : nullptr, [&]() {xch.progress();});
-                        if(native_peer_done) {
-                            transaction.commit();
-                            if(join_self) {
-                                self_native_transaction.commit();
-                                publish_native_local_epoch();
-                                self_native_ready = false;
-                                self_eval_done = true;
+                        size_t peer_edges = 0;
+                        if(!join_self) {
+                            for(int k = 0; k < K; ++k) {peer_edges += (size_t)transaction.rows[(size_t)k].length;}
+                        }
+                        if(join_self || peer_edges >= nlr_spec_modeb_native_min_pairs<Spec>()) {
+                            auto peer_role = transaction.role();
+                            ModeBNativeBatchRole<Spec> no_self;
+                            auto &self_role = join_self ? self_native_role : no_self;
+                            native_peer_done = mode_b_native_evaluate_roles<Spec>(*peer_cache->native_owner,
+                                peer_role, self_role, ctx, cs, neighbor_type_mask,
+                                nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale,
+                                peer_replies.data(), join_self ? accums_out : nullptr, [&]() {xch.progress();});
+                            if(native_peer_done) {
+                                transaction.commit();
+                                if(join_self) {
+                                    self_native_transaction.commit();
+                                    publish_native_local_epoch();
+                                    self_native_ready = false;
+                                    self_eval_done = true;
+                                }
                             }
                         }
                     }
