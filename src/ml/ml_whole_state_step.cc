@@ -168,12 +168,15 @@ struct WsBasis {
     double w[WS_NVEC][3];
 };
 
+/* Reconciled pre-closing-kick endpoint state: exact ws_eval_macro_base(t_0) + decoded neural residual.
+ * Computing base + residual at t_0 guarantees capture and deployment share the exact same PM base
+ * even while Mode 2 preserves live native PM cadence for intermediate sub-steps. */
 struct WsResidual {
-    float dx[3];
-    float dv[3];
-    float dxi;
+    double x_tgt[3];
+    double v_tgt[3];
+    double u_tgt;
 #ifdef MAGNETIC
-    float dB[3];
+    double B_tgt[3];
 #endif
 };
 
@@ -1656,6 +1659,10 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                     break;
                 }
                 int unpack_ok = 1;
+                const integertime t0_step = All.Ti_Current;
+                const integertime t1_step = t0_step + dti_macro;
+                const integertime pm_step_base = g_wss.ti_pm_nat_at_t0;
+                const gas_cell_data c_zero{};
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(&:unpack_ok)
 #endif
@@ -1674,16 +1681,25 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                             dv[d] += cv * b.w[m][d];
                         }
                     }
+                    particle_data p_base{};
+                    gas_cell_data c_base{};
+                    const bool is_gas_row = (cls == 1 && CellP != nullptr && i < N_gas);
+                    ws_eval_macro_base(P[i], is_gas_row ? CellP[i] : c_zero, is_gas_row,
+                                       t0_step, t1_step, pm_step_base, p_base, c_base);
                     bool row_fin = true;
                     for(int d = 0; d < 3; ++d) {
-                        if(!std::isfinite(dx[d]) || !std::isfinite(dv[d])) {row_fin = false; break;}
-                        r.dx[d] = (float)(dx[d] * b.h_i);
-                        r.dv[d] = (float)(dv[d] * b.v_sig);
+                        const double xt = (double)p_base.Pos[d] + dx[d] * b.h_i;
+                        const double vt = (double)p_base.Vel[d] + dv[d] * b.v_sig;
+                        if(!std::isfinite(xt) || !std::isfinite(vt)) {row_fin = false; break;}
+                        r.x_tgt[d] = xt;
+                        r.v_tgt[d] = vt;
                     }
-                    if(cls == 1) {
+                    if(is_gas_row) {
                         const double dxi = ws_asinh_decode(yo[2 * WS_NVEC]);
                         if(!std::isfinite(dxi) || fabs(dxi) > 1.5) {unpack_ok = 0; continue;}
-                        r.dxi = (float)dxi;
+                        const double ut = (double)c_base.InternalEnergy * exp(dxi);
+                        if(!std::isfinite(ut) || ut <= All.MinEgySpec) {unpack_ok = 0; continue;}
+                        r.u_tgt = ut;
 #ifdef MAGNETIC
                         double dB[3] = {0.0, 0.0, 0.0};
                         for(int m = 0; m < WS_NVEC; ++m) {
@@ -1691,14 +1707,15 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                             for(int d = 0; d < 3; ++d) {dB[d] += cb * b.w[m][d];}
                         }
                         for(int d = 0; d < 3; ++d) {
-                            if(!std::isfinite(dB[d])) {row_fin = false; break;}
-                            r.dB[d] = (float)(dB[d] * b.b_scale);
+                            const double bt = (double)c_base.B[d] + dB[d] * b.b_scale;
+                            if(!std::isfinite(bt)) {row_fin = false; break;}
+                            r.B_tgt[d] = bt;
                         }
 #endif
                     } else {
-                        r.dxi = 0.0f;
+                        r.u_tgt = 0.0;
 #ifdef MAGNETIC
-                        for(int d = 0; d < 3; ++d) {r.dB[d] = 0.0f;}
+                        for(int d = 0; d < 3; ++d) {r.B_tgt[d] = 0.0;}
 #endif
                     }
                     if(!row_fin) {unpack_ok = 0;}
@@ -2464,6 +2481,19 @@ bool ml_whole_state_skip_hermite_particle(int i)
     return g_wss.macro_active && ml_whole_state_particle_is_promoted(i) &&
            (P[i].TimeBin == g_wss.macro_bin) && (P[i].Ti_begstep == g_wss.macro_t0);
 }
+bool ml_whole_state_skip_hermite_pass(void)
+{
+    if(!g_wss.macro_active) {return false;}
+    int all_skip_loc = 1;
+    for(size_t a = 0; a < ActiveParticleList.size(); ++a) {
+        const int i = ActiveParticleList[a];
+        if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+        if(!ml_whole_state_skip_hermite_particle(i)) {all_skip_loc = 0; break;}
+    }
+    int all_skip_glob = 0;
+    MPI_Allreduce(&all_skip_loc, &all_skip_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    return (all_skip_glob != 0);
+}
 int  ml_whole_state_active_bin(void)        {return g_wss.macro_bin;}
 integertime ml_whole_state_active_dt_step(void) {return g_wss.macro_active ? g_wss.macro_dt_step : 0;}
 
@@ -2747,11 +2777,12 @@ bool ml_whole_state_after_drift_apply_item1(void)
             if(!skip_item1) {
                 const WsResidual &r = g_wss.y_res_host[(size_t)i];
                 bool row_ok = true;
+                double dv_corr[3] = {0.0, 0.0, 0.0};
                 for(int d = 0; d < 3; ++d) {
-                    const double xnew = (double)P[i].Pos[d] + (double)r.dx[d];
-                    if(!std::isfinite(xnew)) {row_ok = false; break;}
-                    P[i].Pos[d] = (MyDouble)xnew;
-                    P[i].Vel[d] += (MyFloat)r.dv[d];
+                    if(!std::isfinite(r.x_tgt[d]) || !std::isfinite(r.v_tgt[d])) {row_ok = false; break;}
+                    dv_corr[d] = r.v_tgt[d] - (double)P[i].Vel[d];
+                    P[i].Pos[d] = (MyDouble)r.x_tgt[d];
+                    P[i].Vel[d] = (MyFloat)r.v_tgt[d];
                 }
                 if(!row_ok) {loop_ok = 0; continue;}
                 if(position_outside_domain_extent(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2],
@@ -2759,14 +2790,15 @@ bool ml_whole_state_after_drift_apply_item1(void)
                     outgrown_loc = 1;
                 }
                 if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
-                    /* Drive conserved + predicted_partner updates through ml_state::predicted_partner SSOT */
+                    /* Reconcile conserved + ml_state::predicted_partner fields identically to t_0 base + residual */
                     char *c_bytes = reinterpret_cast<char *>(&CellP[i]);
                     if(pl.has_vel_pred) {
                         auto *vp = reinterpret_cast<Vec3<MyFloat> *>(c_bytes + pl.off_vel_pred);
-                        for(int d = 0; d < 3; ++d) {(*vp)[d] += (MyFloat)r.dv[d];}
+                        for(int d = 0; d < 3; ++d) {(*vp)[d] += (MyFloat)dv_corr[d];}
                     }
-                    const double scale_u = exp((double)r.dxi);
-                    const double u_new   = (double)CellP[i].InternalEnergy * scale_u;
+                    const double u_old   = (double)CellP[i].InternalEnergy;
+                    const double u_new   = r.u_tgt;
+                    const double scale_u = (u_old > 0.0) ? (u_new / u_old) : 1.0;
                     double up_new = u_new;
                     if(pl.has_u_pred) {
                         auto *up = reinterpret_cast<MyFloat *>(c_bytes + pl.off_u_pred);
@@ -2782,11 +2814,15 @@ bool ml_whole_state_after_drift_apply_item1(void)
                         *reinterpret_cast<MyFloat *>(c_bytes + pl.off_u_pred) = (MyFloat)up_new;
                     }
 #ifdef MAGNETIC
-                    for(int d = 0; d < 3; ++d) {CellP[i].B[d] += (MyFloat)r.dB[d];}
+                    double dB_corr[3] = {0.0, 0.0, 0.0};
+                    for(int d = 0; d < 3; ++d) {
+                        dB_corr[d] = r.B_tgt[d] - (double)CellP[i].B[d];
+                        CellP[i].B[d] = (MyFloat)r.B_tgt[d];
+                    }
                     if(pl.has_B_pred) {
                         auto *bp = reinterpret_cast<Vec3<MyFloat> *>(c_bytes + pl.off_B_pred);
                         for(int d = 0; d < 3; ++d) {
-                            (*bp)[d] += (MyFloat)r.dB[d];
+                            (*bp)[d] += (MyFloat)dB_corr[d];
 #ifdef MHD_ALTERNATIVE_LEAPFROG_SCHEME
                             CellP[i].B[d] = (*bp)[d];
 #endif

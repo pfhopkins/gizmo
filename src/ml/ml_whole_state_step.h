@@ -34,6 +34,7 @@ bool        ml_whole_state_is_macro_endpoint(void);
 bool        ml_whole_state_all_promoted(void);
 bool        ml_whole_state_particle_is_promoted(int i);
 bool        ml_whole_state_skip_hermite_particle(int i);
+bool        ml_whole_state_skip_hermite_pass(void);
 int         ml_whole_state_active_bin(void);
 integertime ml_whole_state_active_dt_step(void);
 /* Returns true if macro-step overrides PM ti_step at t_0 (K>=2); false preserves native PM clock. */

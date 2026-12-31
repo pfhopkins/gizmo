@@ -525,7 +525,7 @@ void run(void)
         }
 #ifdef HERMITE_INTEGRATION
 #ifdef ML_NEURAL_POTENTIAL
-        if(!ml_whole_state_all_promoted())
+        if(!ml_whole_state_skip_hermite_pass())
 #endif
         {
             HermiteOnlyFlag = 1;
@@ -974,9 +974,9 @@ void run(void)
 #endif
 #ifdef HERMITE_INTEGRATION // we do a prediction step using the saved "old" pos, accel and jerk from the beginning of the timestep. Then we recompute accel and jerk and do the correction
 #ifdef ML_NEURAL_POTENTIAL
-        /* During an all-promoted whole-state macro-step, Item-1 residuals match the native endpoint
-         * on the KDK macro operator; skip the Hermite corrector so it does not overwrite them. */
-        if(!ml_whole_state_all_promoted())
+        /* Skip Hermite pass ONLY when every active particle across all ranks is still on the
+         * macro KDK trajectory; otherwise run Hermite while per-particle guards protect promoted ones. */
+        if(!ml_whole_state_skip_hermite_pass())
 #endif
         {
             do_hermite_prediction();
