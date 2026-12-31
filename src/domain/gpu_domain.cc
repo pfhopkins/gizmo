@@ -2024,27 +2024,43 @@ int gpu_domain_export_order(int n, int ntask, const int *togo, const int *togo_g
     if(gizmo_gpu_check_last_error("gpu_domain_export_list", n) || total != (int64_t) m) {return 0;}
 
     /* The scan's ascending slot order drives compaction. Keep it for direct
-     * exchange before sorting by destination for the wire order. */
-    if(slot_order && !gpu_domain_copy_export_indices(slot_order, order, m)) {return 0;}
+     * exchange before sorting by destination for the wire order. When both snapshots
+     * fit in two nonoverlapping halves of g_pin_small_d2h, enqueue both async copies
+     * around Kokkos::sort behind a single stream fence. */
+    const size_t order_bytes = (size_t) m * sizeof(unsigned long long);
+    const size_t pin_need = slot_order ? (2u * order_bytes) : order_bytes;
+    char *pin_out = dd_pin_small_reserve(pin_need);
+    const bool pin_both = (slot_order != nullptr && pin_out != nullptr);
+    if(slot_order && !pin_both && !gpu_domain_copy_export_indices(slot_order, order, m)) {return 0;}
+    if(!pin_out && slot_order) {pin_out = dd_pin_small_reserve(order_bytes);}
 
     /* 2. Sort.  Keys are distinct, so any sort yields the one order. */
-    const size_t order_bytes = (size_t) m * sizeof(unsigned long long);
-    char *pin_out = dd_pin_small_reserve(order_bytes);
     try {
         const DdExec ex;
-        Kokkos::View<unsigned long long *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> v(order, (size_t) m);
+        using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+        if(pin_both) {
+            Kokkos::deep_copy(ex,
+                Kokkos::View<unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(
+                    reinterpret_cast<unsigned char *>(pin_out), order_bytes),
+                Kokkos::View<const unsigned char *, DdDev, Unm>(
+                    reinterpret_cast<const unsigned char *>(order), order_bytes));
+        }
+        Kokkos::View<unsigned long long *, GIZMO_KOKKOS_DEVICE_SPACE, Unm> v(order, (size_t) m);
         Kokkos::sort(ex, v);
         if(pin_out) {
+            unsigned char *post_pin = reinterpret_cast<unsigned char *>(pin_out) + (pin_both ? order_bytes : 0u);
             Kokkos::deep_copy(ex,
-                Kokkos::View<unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
-                    reinterpret_cast<unsigned char *>(pin_out), order_bytes),
-                Kokkos::View<const unsigned char *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                Kokkos::View<unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(post_pin, order_bytes),
+                Kokkos::View<const unsigned char *, DdDev, Unm>(
                     reinterpret_cast<const unsigned char *>(order), order_bytes));
         }
         ex.fence("gpu_domain_export_sort");
     } catch(...) {dd_recover(); return 0;}
     if(gizmo_gpu_check_last_error("gpu_domain_export_sort", m)) {return 0;}
-    if(pin_out) {
+    if(pin_both) {
+        memcpy(slot_order, pin_out, order_bytes);
+        memcpy(order_out, pin_out + order_bytes, order_bytes);
+    } else if(pin_out) {
         memcpy(order_out, pin_out, order_bytes);
     } else if(slot_order) {
         if(!gpu_domain_copy_export_indices(order_out, order, m)) {return 0;}
@@ -2328,8 +2344,8 @@ int gpu_domain_exchange_begin(int nsend, const peanokey *send_keys, int nrecv, i
             const auto *keys = static_cast<const peanokey *>(g_keys.p);
             const auto *order = static_cast<const unsigned long long *>(g_bulk.p);
             auto *packed = static_cast<peanokey *>(g_xkeys.p);
-            if(!dd_for("gpu_domain_exchange_gather_keys", Kokkos::RangePolicy<DdExec>(0, nsend),
-                       KOKKOS_LAMBDA(const int j) {packed[j] = keys[(uint32_t) order[j]];}, nsend)) {return 0;}
+            if(!dd_for_async("gpu_domain_exchange_gather_keys", Kokkos::RangePolicy<DdExec>(0, nsend),
+                             KOKKOS_LAMBDA(const int j) {packed[j] = keys[(uint32_t) order[j]];})) {return 0;}
         }
     } catch(...) {dd_recover(); return 0;}
     g_xch_nsend = nsend; g_xch_nrecv = nrecv; g_xch_nrecv_gas = nrecv_gas;
@@ -2684,6 +2700,101 @@ int gpu_domain_move_records(const int *dst, const int *src, int n_moves, int wit
        || (with_cells && !dd_move_records_async("gpu_domain_move_gas", CellP, lists, lists + n_moves, (int64_t) n_moves))
        || !dd_fence("gpu_domain_move_all", n_moves)) {
         gizmo_request_controlled_stop(90032003, "gpu_domain_move_records failed after mutating launch",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return -1;
+    }
+    return 1;
+}
+
+int gpu_domain_exchange_compact_batch(const struct GpuDomainCompactBatch *batch)
+{
+    if(!batch) {return 0;}
+    const int n_pp = batch->n_park_part > 0 ? batch->n_park_part : 0;
+    const int n_pc = batch->n_park_cell > 0 ? batch->n_park_cell : 0;
+    const int n_g  = batch->n_gas > 0 ? batch->n_gas : 0;
+    const int n_o  = batch->n_other > 0 ? batch->n_other : 0;
+    const int n_sh = (batch->shift_count > 0 && batch->shift_dst != batch->shift_src) ? batch->shift_count : 0;
+    if(n_pp == 0 && n_pc == 0 && n_g == 0 && n_o == 0 && n_sh == 0) {return 1;}
+    if((n_pp && (!batch->park_part_dst || !batch->park_part_src))
+       || (n_pc && (!batch->park_cell_dst || !batch->park_cell_src))
+       || (n_g  && (!batch->gas_dst || !batch->gas_src))
+       || (n_o  && (!batch->other_dst || !batch->other_src))) {return 0;}
+    if(n_sh > 0) {
+        const long long gap = (long long) batch->shift_dst - (long long) batch->shift_src;
+        if((gap < 0 ? -gap : gap) < (long long) n_sh) {return 0;}
+    }
+
+    const size_t total_pairs = (size_t) n_pp + (size_t) n_pc + (size_t) n_g + (size_t) n_o;
+    const size_t total_bytes = 2u * total_pairs * sizeof(int);
+    int *lists = nullptr;
+    if(total_bytes > 0) {
+        if(g_small.cap < total_bytes || !g_small.p) {return 0;}
+        lists = static_cast<int *>(g_small.p);
+        char *pin_h2d = dd_pin_small_reserve(total_bytes);
+        if(pin_h2d) {
+            int *h_cur = reinterpret_cast<int *>(pin_h2d);
+            auto pack = [&](const int *dst, const int *src, int n) {
+                if(n <= 0) {return;}
+                memcpy(h_cur, dst, (size_t) n * sizeof(int)); h_cur += n;
+                memcpy(h_cur, src, (size_t) n * sizeof(int)); h_cur += n;
+            };
+            pack(batch->park_part_dst, batch->park_part_src, n_pp);
+            pack(batch->park_cell_dst, batch->park_cell_src, n_pc);
+            pack(batch->gas_dst,       batch->gas_src,       n_g);
+            pack(batch->other_dst,     batch->other_src,     n_o);
+            try {
+                using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                const DdExec ex;
+                Kokkos::deep_copy(ex,
+                    Kokkos::View<unsigned char *, DdDev, Unm>(reinterpret_cast<unsigned char *>(lists), total_bytes),
+                    Kokkos::View<const unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(
+                        reinterpret_cast<const unsigned char *>(pin_h2d), total_bytes));
+            } catch(...) {dd_recover(); return 0;}
+        } else {
+            struct gizmo_gpu_copy_region regs[8];
+            int nr = 0;
+            int *d_cur = lists;
+            auto add_reg = [&](const int *dst, const int *src, int n) {
+                if(n <= 0) {return;}
+                const size_t b = (size_t) n * sizeof(int);
+                regs[nr++] = {d_cur, dst, b}; d_cur += n;
+                regs[nr++] = {d_cur, src, b}; d_cur += n;
+            };
+            add_reg(batch->park_part_dst, batch->park_part_src, n_pp);
+            add_reg(batch->park_cell_dst, batch->park_cell_src, n_pc);
+            add_reg(batch->gas_dst,       batch->gas_src,       n_g);
+            add_reg(batch->other_dst,     batch->other_src,     n_o);
+            if(!gizmo_gpu_copy_to_device_staged_batch(regs, nr)) {return 0;}
+        }
+    }
+
+    int *d_cur = lists;
+    bool ok = true;
+    if(ok && n_pp > 0) {
+        const int *d_dst = d_cur; const int *d_src = d_cur + n_pp; d_cur += 2 * n_pp;
+        ok = dd_move_records_async("gpu_domain_move_part", P, d_dst, d_src, (int64_t) n_pp);
+    }
+    if(ok && n_pc > 0) {
+        const int *d_dst = d_cur; const int *d_src = d_cur + n_pc; d_cur += 2 * n_pc;
+        ok = dd_move_records_async("gpu_domain_move_gas", CellP, d_dst, d_src, (int64_t) n_pc);
+    }
+    if(ok && n_g > 0) {
+        const int *d_dst = d_cur; const int *d_src = d_cur + n_g; d_cur += 2 * n_g;
+        ok = dd_move_records_async("gpu_domain_move_part", P, d_dst, d_src, (int64_t) n_g)
+          && dd_move_records_async("gpu_domain_move_gas", CellP, d_dst, d_src, (int64_t) n_g);
+    }
+    if(ok && n_o > 0) {
+        const int *d_dst = d_cur; const int *d_src = d_cur + n_o; d_cur += 2 * n_o;
+        ok = dd_move_records_async("gpu_domain_move_part", P, d_dst, d_src, (int64_t) n_o);
+    }
+    if(ok && n_sh > 0) {
+        struct particle_data *pp = P;
+        ok = dd_gather_records_async("gpu_domain_move_range", pp + batch->shift_dst,
+                                     (const struct particle_data *) (pp + batch->shift_src),
+                                     (int64_t) n_sh, (const unsigned long long *) nullptr);
+    }
+    if(!ok || !dd_fence("gpu_domain_exchange_compact_batch", (long long) (total_pairs + (size_t) n_sh))) {
+        gizmo_request_controlled_stop(90032003, "gpu_domain_exchange_compact_batch failed after mutating launch",
                                       __FILE__, __LINE__, __FUNCTION__);
         return -1;
     }

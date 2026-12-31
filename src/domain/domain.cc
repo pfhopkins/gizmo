@@ -43,6 +43,7 @@ struct DomainExchangePrefetchInfo
     int other_start;
     int other_count;
     int device_written;   /* every received row was written by a device kernel: its pages are already in HBM */
+    int stop_polled;      /* 1 iff domain_exchange_direct completed its collective status/stop allreduce cleanly */
 };
 
 static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_info);
@@ -3418,7 +3419,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             if((long long)N_gas   - gas_out + gas_in > All.MaxPartGas) {endrun(90000016);}
         }
         gizmo_exit_bad_stop_if_requested("domain:exchange_capacity");
-        DomainExchangePrefetchInfo pass_info = {0, 0, 0, 0, 0, 0};
+        DomainExchangePrefetchInfo pass_info = {0, 0, 0, 0, 0, 0, 0};
         domain_exchange_with_prefetch(&pass_info);
         light_host_touched_particles |= domain_keys_host_read;
         /* Prefetch host-written ranges per pass immediately so a subsequent zero-traffic pass
@@ -3436,7 +3437,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         exchange_gpu_survived = exchange_gpu_survived && pass_info.gpu_survived;
         exchange_device_written = exchange_device_written && pass_info.device_written;
         exch_info = pass_info;
-        gizmo_exit_bad_stop_if_requested("domain:exchange");
+        if(!pass_info.stop_polled) {gizmo_exit_bad_stop_if_requested("domain:exchange");}
     }
     while(ret > 0);
     exch_info.gpu_survived = exchange_gpu_survived;
@@ -8301,8 +8302,10 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
         }
       const size_t park_bytes = (size_t) park_part.size() * sizeof(struct particle_data)
                               + (size_t) park_cell.size() * sizeof(struct gas_cell_data);
-      return gpu_domain_reserve_exchange_moves(std::max({park_part.size(), park_cell.size(), gas_moves.size(), other_moves.size()}),
-                                               park_bytes) ? (int) DD_OK : (int) DD_FB_PARK;
+      const long long sum_moves = (long long) park_part.size() + (long long) park_cell.size()
+                                + (long long) gas_moves.size() + (long long) other_moves.size();
+      if(sum_moves > (long long) INT_MAX) {return (int) DD_FB_PARK;}
+      return gpu_domain_reserve_exchange_moves((int) sum_moves, park_bytes) ? (int) DD_OK : (int) DD_FB_PARK;
     } catch(...) {return (int) DD_FB_PARK;}
   };
 
@@ -8448,22 +8451,29 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
    * while MPI owns the separate round-zero slabs. */
   const double comp_t0 = my_second();
   const bool progress_moves = nr && std::max(in, out) >= domain_migration_overlap_bytes;
-  auto move = [&](const DomainMigrationMoves &m, int cells, bool cells_only = false) {
-    const bool ok = gpu_domain_move_records(m.dst.data(), m.src.data(), m.size(), cells, true, cells_only) == 1;
-    if(progress_moves && !received && m.size()) {poll_recv();}
-    return ok;
-  };
   const bool remapped = park_part.size() || park_cell.size();
   try {
-    bool ready = !failed && move(park_part, 0) && move(park_cell, 1, true) && move(gas_moves, 1) && move(other_moves, 0);
+    bool ready = !failed;
     if(ready)
       {
-        if(!domain_keys_device_only)
+        const struct GpuDomainCompactBatch batch = {
+          park_part.dst.data(),   park_part.src.data(),   park_part.size(),
+          park_cell.dst.data(),   park_cell.src.data(),   park_cell.size(),
+          gas_moves.dst.data(),   gas_moves.src.data(),   gas_moves.size(),
+          other_moves.dst.data(), other_moves.src.data(), other_moves.size(),
+          shift_dst, shift_src, shift_count
+        };
+        ready = (gpu_domain_exchange_compact_batch(&batch) == 1);
+        if(progress_moves && !received) {poll_recv();}
+        if(ready && !domain_keys_device_only)
           {
             for(int i = 0; i < gas_moves.size(); ++i) {Key[gas_moves.dst[i]] = Key[gas_moves.src[i]];}
             for(int i = 0; i < other_moves.size(); ++i) {Key[other_moves.dst[i]] = Key[other_moves.src[i]];}
+            if(shift_count > 0 && shift_dst != shift_src)
+              {
+                memcpy(Key + shift_dst, Key + shift_src, (size_t) shift_count * sizeof(peanokey));
+              }
           }
-        ready = domain_shift_non_gas(new_gas + nrecv_gas, N_gas, new_other, true);
       }
     if(ready && remapped) {ready = gpu_domain_update_export_order(wire_order.data(), nsend);}
     failed = !ready;
@@ -8544,7 +8554,7 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
 
   NumPart = final_num;
   N_gas = new_gas + nrecv_gas;
-  if(prefetch_info) {*prefetch_info = {1, new_gas, nrecv_gas, recv_other_start, nrecv - nrecv_gas, 1};}
+  if(prefetch_info) {*prefetch_info = {1, new_gas, nrecv_gas, recv_other_start, nrecv - nrecv_gas, 1, 1};}
   domain_particle_leaf_invalidate();
   domain_dest_forget();
   ++g_domain_phase_diag.direct_ok;
@@ -8556,7 +8566,7 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
 
 static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_info)
 {
-  if(prefetch_info) {*prefetch_info = DomainExchangePrefetchInfo{0, 0, 0, 0, 0, 0};}
+  if(prefetch_info) {*prefetch_info = DomainExchangePrefetchInfo{0, 0, 0, 0, 0, 0, 0};}
     gravity_last_ninter_invalidate();
   if(ghost_require_no_live_pool_for_layout_change("domain_exchange")) {return;}
   const double domain_exchange_t0 = my_second();

@@ -406,7 +406,8 @@ struct PseudoPinBorrow {
         ptr = g_pseudo_pin_d2h;
         return ptr;
     }
-    ~PseudoPinBorrow() {if(active) {g_pseudo_pin_d2h_busy = false;}}
+    void release() {if(active) {g_pseudo_pin_d2h_busy = false; active = false; ptr = nullptr;}}
+    ~PseudoPinBorrow() {release();}
 };
 
 static void pseudo_pin_d2h_release(void)
@@ -4167,6 +4168,7 @@ static long long let_install_device_window(const unsigned char *d_recv_buf, size
     const auto rid_off = layout.add<int>(stage_rid ? rid_total_nodes : 0);
 
     LetScratchBorrow borrow(pool);
+    PseudoPinBorrow pin_win_b;
     auto ex = async ? pipeline->ex : Kokkos::DefaultExecutionSpace{};
     try
     {
@@ -4362,14 +4364,35 @@ static long long let_install_device_window(const unsigned char *d_recv_buf, size
             return result;
         }
 
-        Kokkos::deep_copy(ex, Kokkos::View<long long *, Kokkos::HostSpace, Unm>(bad_pair_host, 2),
-                          Kokkos::View<const long long *, DevSpace, Unm>(d_bad_pair, 2));
-        ex.fence();
+        {
+            long long *pin_bp = static_cast<long long *>(pin_win_b.acquire(2u * sizeof(long long)));
+            if(pin_bp) {
+                Kokkos::deep_copy(ex, Kokkos::View<long long *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(pin_bp, 2),
+                                  Kokkos::View<const long long *, DevSpace, Unm>(d_bad_pair, 2));
+                ex.fence();
+                bad_pair_host[0] = pin_bp[0];
+                bad_pair_host[1] = pin_bp[1];
+                pin_win_b.release();
+            } else {
+                Kokkos::deep_copy(ex, Kokkos::View<long long *, Kokkos::HostSpace, Unm>(bad_pair_host, 2),
+                                  Kokkos::View<const long long *, DevSpace, Unm>(d_bad_pair, 2));
+                ex.fence();
+            }
+        }
         const long long result = readback.status(bad_peer_out);
         if(result == -1 && stage_rid) {
-            Kokkos::deep_copy(ex, Kokkos::View<int *, Kokkos::HostSpace, Unm>(ids_host, rid_total_nodes),
-                              Kokkos::View<const int *, DevSpace, Unm>(d_rid, rid_total_nodes));
-            ex.fence();
+            const size_t rid_bytes = (size_t) rid_total_nodes * sizeof(int);
+            int *pin_rid = static_cast<int *>(pin_win_b.acquire(rid_bytes));
+            if(pin_rid) {
+                Kokkos::deep_copy(ex, Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(pin_rid, rid_total_nodes),
+                                  Kokkos::View<const int *, DevSpace, Unm>(d_rid, rid_total_nodes));
+                ex.fence();
+                memcpy(ids_host, pin_rid, rid_bytes);
+            } else {
+                Kokkos::deep_copy(ex, Kokkos::View<int *, Kokkos::HostSpace, Unm>(ids_host, rid_total_nodes),
+                                  Kokkos::View<const int *, DevSpace, Unm>(d_rid, rid_total_nodes));
+                ex.fence();
+            }
             readback.publish_ids();
         }
         return result;
@@ -4430,14 +4453,23 @@ int gpu_let_direct_topleaves(int *pairs, int count, int base, bool redirect, boo
     Kokkos::DefaultExecutionSpace ex;
     auto &pool = let_direct_install_pool;
     LetScratchBorrow borrow(pool);
+    PseudoPinBorrow pin_pairs_b;
     try {
-        if(!pool.reserve(2ULL * count * sizeof(int), "let_direct_install_scratch")) {
+        const size_t pair_bytes = 2ULL * (size_t) count * sizeof(int);
+        if(!pool.reserve(pair_bytes, "let_direct_install_scratch")) {
             if(capacity_refused) {*capacity_refused = true;}
             return 0;
         }
+        int *pin_pairs = static_cast<int *>(pin_pairs_b.acquire(pair_bytes));
         const auto device = Kokkos::View<int *, DevSpace, Unm>(reinterpret_cast<int *>(pool.data), 2ULL * count);
-        const auto host = Kokkos::View<int *, Kokkos::HostSpace, Unm>(pairs, 2ULL * count);
-        Kokkos::deep_copy(ex, device, host);
+        if(pin_pairs) {
+            memcpy(pin_pairs, pairs, pair_bytes);
+            const auto pin_v = Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(pin_pairs, 2ULL * count);
+            Kokkos::deep_copy(ex, device, pin_v);
+        } else {
+            const auto host = Kokkos::View<int *, Kokkos::HostSpace, Unm>(pairs, 2ULL * count);
+            Kokkos::deep_copy(ex, device, host);
+        }
         const int *sibling = soa->sibling;
         const long *npart = soa->N_part;
         int *next = soa->nextnode;
@@ -4450,9 +4482,19 @@ int gpu_let_direct_topleaves(int *pairs, int count, int base, bool redirect, boo
             }
             else {device(2ULL * i + 1) = sibling[k];}
         });
-        if(!redirect) {Kokkos::deep_copy(ex, host, device);}
+        if(!redirect) {
+            if(pin_pairs) {
+                const auto pin_v = Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(pin_pairs, 2ULL * count);
+                Kokkos::deep_copy(ex, pin_v, device);
+            } else {
+                const auto host = Kokkos::View<int *, Kokkos::HostSpace, Unm>(pairs, 2ULL * count);
+                Kokkos::deep_copy(ex, host, device);
+            }
+        }
         ex.fence();
-        return gizmo_gpu_check_last_error("let_direct_topleaves", count) == 0;
+        if(gizmo_gpu_check_last_error("let_direct_topleaves", count) != 0) {return 0;}
+        if(!redirect && pin_pairs) {memcpy(pairs, pin_pairs, pair_bytes);}
+        return 1;
     } catch(...) {
         try {ex.fence(g_let_install_recover_lbl);}
         catch(...) {

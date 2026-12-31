@@ -135,4 +135,14 @@ int  gpu_domain_pack_exports_reusing_order(int n, long count_togo, long count_to
 /* Device reduction for find_dt_displacement_constraint (avoids full-arena host P[] XNACK scan). */
 int  gpu_domain_displacement_stats(int n, double v[6], double mim[6], double mnm[6], long long count[6]);
 
+/* Batched single-fence compaction + disjoint non-gas boundary relocation for domain_exchange_direct. */
+struct GpuDomainCompactBatch {
+    const int *park_part_dst, *park_part_src; int n_park_part;
+    const int *park_cell_dst, *park_cell_src; int n_park_cell;
+    const int *gas_dst, *gas_src;             int n_gas;
+    const int *other_dst, *other_src;         int n_other;
+    int shift_dst, shift_src, shift_count;
+};
+int  gpu_domain_exchange_compact_batch(const struct GpuDomainCompactBatch *batch);
+
 #endif

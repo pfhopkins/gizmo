@@ -1091,9 +1091,11 @@ extern "C" int gpu_moment_refresh_ex(int active_root_node, int writeback_aos, in
             int warmup_ok = 1;
             try {
                 using UV_unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-                Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_SHARED_SPACE, UV_unmanaged>(wdst, warmup_elems),
+                Kokkos::DefaultExecutionSpace mr_exec;
+                Kokkos::deep_copy(mr_exec,
+                                  Kokkos::View<int*, GIZMO_KOKKOS_SHARED_SPACE, UV_unmanaged>(wdst, warmup_elems),
                                   Kokkos::View<const int*, MrMemSpace, UV_unmanaged>(wsrc, warmup_elems));
-                Kokkos::fence(g_lbl_mr_fence);
+                mr_exec.fence(g_lbl_mr_fence);
             } catch(const std::exception &e) {
                 (void) mr_handle_exception("mr_queue_warmup", e.what());
                 warmup_ok = 0;

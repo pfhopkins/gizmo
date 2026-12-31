@@ -692,11 +692,13 @@ extern "C" void gpu_tree_copy_to_host_bytes(void *dst_host, const void *src_shar
         memcpy(dst_host, src_shared, bytes);
         return;
     }
+    Kokkos::DefaultExecutionSpace exec;
     Kokkos::View<char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
         dst_v((char *) dst_host, bytes);
     Kokkos::View<const char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
         src_v((const char *) src_shared, bytes);
-    Kokkos::deep_copy(dst_v, src_v);
+    Kokkos::deep_copy(exec, dst_v, src_v);
+    exec.fence("gpu_tree_copy_to_host_bytes");
 }
 
 extern "C" void gpu_tree_copy_device_bytes(void *dst_shared, const void *src_shared, size_t bytes)

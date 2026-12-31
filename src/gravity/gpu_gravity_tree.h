@@ -206,6 +206,9 @@ int  gpu_gravity_tree_aos_canonical_retired(void);
 unsigned long long gpu_gravity_tree_aos_retired_builds(void);
 /* 1 while the CURRENT tree's AoS has not been materialized (the mirror is canonical). */
 int  gpu_gravity_tree_host_aos_stale(void);
+/* 1 if S3 donor launch should prefetch walk/foreign/nextnode slabs from SharedSpace to HBM;
+ * 0 when all three slabs are already device-placed and GPU-populated without host AoS writeback. */
+int  gpu_gravity_tree_slabs_need_s3_prefetch(void);
 /* 1 while the device kick/drift passes must update the LOCAL tree in the mirror alone: the AoS is
  * stale and the mirror carries the local pending-kick arrays for every local node. */
 int  gpu_gravity_tree_mirror_canonical(void);

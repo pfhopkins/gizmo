@@ -1140,6 +1140,15 @@ extern "C" int gpu_gravity_tree_aos_canonical_retired(void)
 #endif
 }
 
+extern "C" int gpu_gravity_tree_slabs_need_s3_prefetch(void)
+{
+#if GPU_TREE_STORAGE_PLACEMENT == GRAV_TREE_PLACEMENT_DEVICE
+    return gpu_gravity_tree_host_aos_stale() ? 0 : 1;
+#else
+    return 1;
+#endif
+}
+
 /* The record is live while it describes the tree in hand: the same node arrays, a held mirror, and the
  * generation it was made for -- which force_treebuild publishes only at its end, so while the build
  * that made it is still running the published generation is one behind.  Every build clears the record
