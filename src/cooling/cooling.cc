@@ -12311,11 +12311,30 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
  * (top-level function so nvcc extended-lambda rules are satisfied on CUDA as well as HIP/OpenMP). */
 /* File-scope launch descriptor & scratch record so NVCC extended-lambda rules
  * and 8-byte Kokkos team-scratch alignment hold across HIP, CUDA, and OpenMP. */
+#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+KOKKOS_INLINE_FUNCTION
+static void transport_substep_encode_compact_wire(const transport_substep_cell_compact &src,
+                                                   transport_substep_direct_ghost_wire_rec &dst)
+{
+    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+        dst.Rad_E_gamma_Pred[kf] = (MyFloat)src.Rad_E_gamma_Pred[kf];
+        dst.Rad_Flux_Pred[kf] = Vec3<MyFloat>{(MyFloat)src.Rad_Flux_Pred[kf][0],
+                                             (MyFloat)src.Rad_Flux_Pred[kf][1],
+                                             (MyFloat)src.Rad_Flux_Pred[kf][2]};
+    }
+    dst.Rad_Kappa_IR = (MyFloat)src.Rad_Kappa[RT_FREQ_BIN_INFRARED];
+    dst.Radiation_Temperature = (MyFloat)src.Radiation_Temperature;
+}
+#endif
+
 #ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
 struct TsubKickWire {
     transport_substep_direct_ghost_wire_rec *records = nullptr;
     const int *row_end = nullptr;
     const int *offsets = nullptr;
+    const int *unchanged_slots = nullptr;
+    int first_unchanged = 0;
+    int tot_send = 0;
 };
 
 #endif
@@ -12387,10 +12406,35 @@ static void transport_substep_kick_launch_slice(
 #else
     constexpr int team_size = 1;
 #endif
-    const int teams = (count - 1) / team_size + 1;
+    const int exp_teams = (count - 1) / team_size + 1;
+#ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+    const int n_unchanged = (wire.records && wire.unchanged_slots && wire.first_unchanged < wire.tot_send)
+        ? (wire.tot_send - wire.first_unchanged) : 0;
+    const int unch_teams = (n_unchanged > 0) ? ((n_unchanged - 1) / team_size + 1) : 0;
+#else
+    const int unch_teams = 0;
+#endif
+    const int teams = exp_teams + unch_teams;
     Policy policy(space, teams, team_size);
     policy.set_scratch_size(0, Kokkos::PerTeam(ScratchView::shmem_size(team_size)));
     Kokkos::parallel_for(lbl, policy, KOKKOS_LAMBDA(const Policy::member_type &team) {
+#ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+            if(team.league_rank() >= exp_teams) {
+                const int pos = kick.wire.first_unchanged
+                              + (team.league_rank() - exp_teams) * team_size + team.team_rank();
+                if(pos < kick.wire.tot_send) {
+                    const int k = kick.wire.offsets ? kick.wire.offsets[pos] : pos;
+                    const int slot = kick.wire.unchanged_slots[k];
+                    auto &dst = kick.wire.records[k];
+                    if(slot >= 0 && slot < kick.cell_slots) {
+                        transport_substep_encode_compact_wire(kick.cells[slot], dst);
+                    } else {
+                        dst = {};
+                    }
+                }
+                return;
+            }
+#endif
             ScratchView ir_state(team.team_scratch(0), team_size);
             auto &state = ir_state(team.team_rank());
             const int q_idx = team.league_rank() * team_size + team.team_rank();
@@ -13172,20 +13216,6 @@ int transport_substep_kick_prepare_round(int n_act, int c_max, int is_last_round
     return 1;
 }
 
-KOKKOS_INLINE_FUNCTION
-static void transport_substep_encode_compact_wire(const transport_substep_cell_compact &src,
-                                                   transport_substep_direct_ghost_wire_rec &dst)
-{
-    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-        dst.Rad_E_gamma_Pred[kf] = (MyFloat)src.Rad_E_gamma_Pred[kf];
-        dst.Rad_Flux_Pred[kf] = Vec3<MyFloat>{(MyFloat)src.Rad_Flux_Pred[kf][0],
-                                             (MyFloat)src.Rad_Flux_Pred[kf][1],
-                                             (MyFloat)src.Rad_Flux_Pred[kf][2]};
-    }
-    dst.Rad_Kappa_IR = (MyFloat)src.Rad_Kappa[RT_FREQ_BIN_INFRARED];
-    dst.Radiation_Temperature = (MyFloat)src.Radiation_Temperature;
-}
-
 #ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
 static void transport_substep_pack_unchanged_boundary(const Kokkos::DefaultExecutionSpace &exec,
     const int *slots, char *buf, int count, const GhostStrideKickSend &fanout,
@@ -13373,7 +13403,8 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 TsubKickWire kick_wire{};
                 if(defer_boundary_publish && tot_send > 0) {
                     kick_wire = {reinterpret_cast<transport_substep_direct_ghost_wire_rec *>(d_send_buf),
-                                 pipeline.fanout.row_end, pipeline.fanout.wire_offsets};
+                                 pipeline.fanout.row_end, pipeline.fanout.wire_offsets,
+                                 d_send_slots, pipeline.fanout.first_unchanged, tot_send};
                 }
 #endif
                 if(n_exp_now > 0) {
@@ -13393,7 +13424,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                     if(defer_boundary_publish) {
 #ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
-                        if(pipeline.fanout.first_unchanged < tot_send) {
+                        if(n_exp_now == 0 && pipeline.fanout.first_unchanged < tot_send) {
                             transport_substep_pack_unchanged_boundary(exec, d_send_slots, d_send_buf, tot_send,
                                                                       pipeline.fanout, kcells, cells_slots);
                         }

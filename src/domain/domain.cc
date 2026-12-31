@@ -280,8 +280,18 @@ static inline double dp_cooling_raw_work(int i) {return (dp_type(i) == 0) ? doma
 static inline int dp_cooling_hinted(int i) {return (dp_type(i) == 0) ? domain_cooling_hinted_core(dp_cool_bucket(i)) : 0;}
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-static inline double dp_subcycle_raw_work(int i) {return g_dprec ? fabs((double) g_dprec[i].subcycle_work) : domain_subcycle_raw_work_core(i, P, CellP);}
-static inline double dp_subcycle_hifreq_raw_work(int i) {return g_dprec ? ((g_dprec[i].subcycle_work < 0.0f) ? -(double) g_dprec[i].subcycle_work : 0.0) : domain_subcycle_hifreq_raw_work_core(i, P, CellP);}
+/* Rank-local closed-loop subcycle work multiplier from measured kick/halo runtime
+ * (cost-weighted global mean 1.0). Applied uniformly at every subcycle work site
+ * after unscaled hifreq classification so stiff-RT ranks shed work cleanly. */
+static double g_domain_subcycle_rank_scale = 1.0;
+static inline double dp_subcycle_raw_work(int i)
+{
+    return (g_dprec ? fabs((double) g_dprec[i].subcycle_work) : domain_subcycle_raw_work_core(i, P, CellP)) * g_domain_subcycle_rank_scale;
+}
+static inline double dp_subcycle_hifreq_raw_work(int i)
+{
+    return (g_dprec ? ((g_dprec[i].subcycle_work < 0.0f) ? -(double) g_dprec[i].subcycle_work : 0.0) : domain_subcycle_hifreq_raw_work_core(i, P, CellP)) * g_domain_subcycle_rank_scale;
+}
 #endif
 #ifdef SUBFIND
 /* left out of a SUBFIND group decomposition */
@@ -1886,6 +1896,13 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
     mode_b_host_tree_invalidate();
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+#ifdef SUBFIND
+    g_domain_subcycle_rank_scale = (GrNr < 0) ? ghost_refresh_subcycle_work_scale() : 1.0;
+#else
+    g_domain_subcycle_rank_scale = ghost_refresh_subcycle_work_scale();
+#endif
+#endif
     int i, ret, retsum; size_t bytes, all_bytes; double t0, t1;
     
     /* call first -before- a merge-split, to be sure particles are in the correct order in the tree */
@@ -2272,6 +2289,7 @@ static void domain_fill_gpu_sumcost_params(struct GpuDomainSumCostParams &sp,
     sp.stellar_prior_scale = domain_stellar_prior_scale;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     sp.subcycle_norm_factor = SubcycleWorkNormFactor;
+    sp.subcycle_rank_scale = g_domain_subcycle_rank_scale;
     sp.subcycle_ref_bin = SubcycleWorkRefBin;
     sp.n_sub_bands = nsub_alloc;
 #if !(DOMAIN_TIMEBINS == 1)
@@ -2347,6 +2365,13 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
     mode_b_host_tree_invalidate();
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+#ifdef SUBFIND
+    g_domain_subcycle_rank_scale = (GrNr < 0) ? ghost_refresh_subcycle_work_scale() : 1.0;
+#else
+    g_domain_subcycle_rank_scale = ghost_refresh_subcycle_work_scale();
+#endif
+#endif
     int i; double t0, t1;
     int light_host_touched_particles = 0;
     LightRepartitionCount++;
@@ -2556,6 +2581,19 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             const int sub_ref = -1;
 #endif
             gpu_tot_ok = gpu_domain_cost_totals(NumPart, prepay, -1, active_mask, sub_ref, &ct);
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+            if(gpu_tot_ok && g_domain_subcycle_rank_scale != 1.0)
+            {
+                ct.subcycle_total *= g_domain_subcycle_rank_scale;
+#if !(DOMAIN_TIMEBINS == 1)
+                for(int b = 0; b < TIMEBINS; b++)
+                {
+                    ct.subcycle_raw_by_bin[b]        *= g_domain_subcycle_rank_scale;
+                    ct.subcycle_hifreq_raw_by_bin[b] *= g_domain_subcycle_rank_scale;
+                }
+#endif
+            }
+#endif
         }
 #endif
         /* Fuse gpu_tot_ok + sums[5] + extra_all + NtypeLocal[6] + optional subcycle/cooling bin totals
@@ -8602,6 +8640,7 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
     if(domain_exchange_direct(count_togo, count_togo_gas, count_get, count_get_gas, vote,
                               prefetch_info, direct_order))
       {
+        ghost_refresh_subcycle_work_scale_reset_window();
         g_domain_phase_diag.exch += timediff(domain_exchange_t0, my_second());
         return;
       }
@@ -9317,6 +9356,7 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
   myfree(count);
   g_domain_phase_diag.exch_post += timediff(exch_post_t0, my_second());
   g_domain_phase_diag.exch += timediff(domain_exchange_t0, my_second());
+  ghost_refresh_subcycle_work_scale_reset_window();
 }
 
 void domain_exchange(void)

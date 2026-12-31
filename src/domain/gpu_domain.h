@@ -50,6 +50,7 @@ struct GpuDomainSumCostParams {
     double inv_hydro_total;
     double stellar_prior_scale;
     double subcycle_norm_factor;
+    double subcycle_rank_scale;
     int subcycle_ref_bin;
     int n_sub_bands;
     int n_sub_total_bands;

@@ -653,6 +653,21 @@ int transport_subcycle_keep_topology(void)
     return 1;
 }
 
+/* Collective: called on every rank uniformly right after a rank-uniform sequence
+ * mutation (e.g. spawn_sink_wind_feedback -> rearrange_particle_sequence) that
+ * structurally guarantees identity_epoch mismatch, skipping the guaranteed-fail
+ * reuse_kept_topology() scan and 12-flag Allreduce. */
+void transport_subcycle_invalidate_kept_topology(void)
+{
+    if(!g_kept_topology.kept) {return;}
+    g_kept_topology.kept = 0;
+    g_kept_host_rows = {};
+    g_kept_native_rows = {};
+    g_substep_ghosts_compact_only = 0;
+    ghost_pool_discard_parked();
+    transport_release_symmetric_list();
+}
+
 /* Collective. 1 = the kept topology is live again with current ghost values; 0 = it was
  * dropped (or there was none) and the caller builds a fresh one.
  *

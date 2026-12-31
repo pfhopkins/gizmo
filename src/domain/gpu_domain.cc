@@ -1097,6 +1097,7 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
     const double inv_hydro = params->inv_hydro_total;
     const double stellar_scale = params->stellar_prior_scale;
     const double sub_norm = params->subcycle_norm_factor;
+    const double sub_rank_scale = (params->subcycle_rank_scale > 0.0) ? params->subcycle_rank_scale : 1.0;
     const int sub_ref_bin = params->subcycle_ref_bin;
     const double cool_norm = params->cooling_norm_factor;
     const int cool_ref_bin = params->cooling_ref_bin;
@@ -1212,7 +1213,7 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
                                 if(sub_multi) {
                                     const double base_s = domain_subcycle_base_raw_work_core(p, pp, cp);
                                     if(base_s > 0.0) {
-                                        const double raw_s = base_s * domain_subcycle_stiff_mult_core(p, cp);
+                                        const double raw_s = base_s * domain_subcycle_stiff_mult_core(p, cp) * sub_rank_scale;
                                         sub_w = raw_s;
                                         sb = sb_map.lookup(tb, nsub_tot);
                                         if(nsub_hi > 0) {
@@ -1227,12 +1228,12 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
                                         }
                                     }
                                 } else {
-                                    const double sw_raw = domain_subcycle_work_core(p, pp, cp, sub_ref_bin);
+                                    const double sw_raw = domain_subcycle_work_core(p, pp, cp, sub_ref_bin) * sub_rank_scale;
                                     if(sw_raw > 0.0) {sub_w = sub_norm * sw_raw;}
                                 }
                             }
 #else
-                            (void) sub_norm; (void) sub_ref_bin; (void) sub_hi_w; (void) sb_hi;
+                            (void) sub_norm; (void) sub_rank_scale; (void) sub_ref_bin; (void) sub_hi_w; (void) sb_hi;
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
                             if(d_work_cool && type == 0 && cool_norm > 0.0) {
@@ -1420,7 +1421,7 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
                     if(sub_multi) {
                         const double base_s = domain_subcycle_base_raw_work_core(p, pp, cp);
                         if(base_s > 0.0) {
-                            const double raw_s = base_s * domain_subcycle_stiff_mult_core(p, cp);
+                            const double raw_s = base_s * domain_subcycle_stiff_mult_core(p, cp) * sub_rank_scale;
                             const int sb = sb_map.lookup(tb, nsub_tot);
                             if(sb >= 0) {Kokkos::atomic_add(&d_work_sub[(size_t) sb * (size_t) ntl + (size_t) leaf], raw_s);}
                             if(nsub_hi > 0) {
@@ -1435,7 +1436,7 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
 #endif
                         }
                     } else {
-                        const double sw_raw = domain_subcycle_work_core(p, pp, cp, sub_ref_bin);
+                        const double sw_raw = domain_subcycle_work_core(p, pp, cp, sub_ref_bin) * sub_rank_scale;
                         if(sw_raw > 0.0) {
                             const double sub_w = sub_norm * sw_raw;
                             if(sub_w > 0.0) {Kokkos::atomic_add(&d_work_sub[leaf], sub_w);}
@@ -1443,7 +1444,7 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
                     }
                 }
 #else
-                (void) sub_norm; (void) sub_ref_bin;
+                (void) sub_norm; (void) sub_rank_scale; (void) sub_ref_bin;
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
                 if(d_work_cool && type == 0 && cool_norm > 0.0) {

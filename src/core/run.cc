@@ -1398,6 +1398,9 @@ void calculate_non_standard_physics(void)
             gizmo_exit_bad_stop_if_requested("run:before_wind_spawn");
             spawn_sink_wind_feedback();
             rearrange_particle_sequence(0, true);
+#ifdef TRANSPORT_SUBCYCLE
+            transport_subcycle_invalidate_kept_topology();
+#endif
             Max_Unspawned_MassUnits_fromSink=Max_Unspawned_MassUnits_fromSink_global=0.;
             sink_note_wind_spawn_checked_quiet();
             sink_stop_polled = false;

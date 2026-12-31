@@ -44,12 +44,10 @@
 KOKKOS_INLINE_FUNCTION double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
 #endif
 
-/* Keep the HIP device math temporaries out of the fused kick's register frame. */
+/* Inline math wrappers inside the single-eval-site dust solver (eliminates 45/48
+ * s_swappc_b64 ABI stalls on gfx90a with vsp=0, buf_st=0, buf_ld=0, priv=8 B). */
 template <typename T>
 static KOKKOS_INLINE_FUNCTION
-#if defined(__HIP_DEVICE_COMPILE__)
-__attribute__((noinline))
-#endif
 auto rt_dust_exp(T value) -> decltype(exp(value))
 {
     return exp(value);
@@ -57,9 +55,6 @@ auto rt_dust_exp(T value) -> decltype(exp(value))
 
 template <typename T>
 static KOKKOS_INLINE_FUNCTION
-#if defined(__HIP_DEVICE_COMPILE__)
-__attribute__((noinline))
-#endif
 auto rt_dust_pow(T value, double exponent) -> decltype(pow(value, exponent))
 {
     return pow(value, exponent);
@@ -83,9 +78,6 @@ auto rt_dust_pow(T value, double exponent) -> decltype(pow(value, exponent))
  kappa_dust: Planck-mean dust opacity in cm^2/g assuming Solar metallicity
  */
 KOKKOS_INLINE_FUNCTION
-#if defined(__HIP_DEVICE_COMPILE__)
-__attribute__((noinline))
-#endif
 MyFloat dust_planck_mean_opacity(MyFloat Trad, MyFloat Tdust) {
     static constexpr int N_TRAD_loc = 15;
     static constexpr int N_TDUST_loc = 5;
@@ -316,8 +308,10 @@ void rt_ir_trad_gas_eval(const struct rt_ir_gas_cell_state &st, double Trad, int
     }
     if(want_tot && !tc->have_k_electron)
     {
+        /* exp2(0.86 * log2(x)) matches pow(x, 0.86) on x >= 0, negative->NaN, +inf->+inf,
+         * avoiding HIP __noinline__ pow ABI calls inside transport_substep_kick. */
         tc->k_electron = (st.x_elec != 0.0)
-            ? (0.4 * HYDROGEN_MASSFRAC * st.x_elec / (st.k_electron_T_denom * (1. + rt_dust_pow(Trad / 4.5e8, 0.86))))
+            ? (0.4 * HYDROGEN_MASSFRAC * st.x_elec / (st.k_electron_T_denom * (1. + exp2(0.86 * log2(Trad * (1.0 / 4.5e8))))))
             : 0.0;
         tc->have_k_electron = 1;
     }
@@ -574,110 +568,140 @@ double dust_dEdt_with_context(int i, double T, double Tdust, double dust_absorpt
 #ifdef COOLING
 /* Shared bracketed + secant/bisection equilibrium dust temperature solver.
  * Single source of truth for both rt_eqm_dust_temp() (general path) and
- * rt_eqm_dust_temp_from_context_pure() (zero P/CellP reads, compact HBM kick). */
+ * rt_eqm_dust_temp_from_context_pure() (zero P/CellP reads, compact HBM kick).
+ * Structured as a single-eval-site state machine so GPU compilers emit exactly
+ * one inline copy of eval_dEdt() instead of 4x duplicated copies. */
 template <typename EvalFn>
 static KOKKOS_INLINE_FUNCTION
 double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, double dEdt_guess, EvalFn &&eval_dEdt)
 {
     const double Tmax = MAX_DUST_TEMP;
-    double T_old, T_lower = 0, T_upper = MAX_REAL_NUMBER, T_secant, Tdust = Tdust_guess;
-    double dEdt = dEdt_guess, dEdt_upper = 0, dEdt_lower = 0, fac, scalefac;
+    double T_old = 0., T_lower = 0., T_upper = MAX_REAL_NUMBER, T_secant = 0., Tdust = Tdust_guess;
+    double dEdt = dEdt_guess, dEdt_upper = 0., dEdt_lower = 0., dEdt_old = 0., fac = 0., scalefac = 0.;
+    double Tdust_floor = 0., scale_step = 0., dT_dustgas = 0.;
+    int bracket_cooling = 0;
     int n_iter = 0;
 
     if(dEdt == 0) {return Tdust_guess;}
-    if(dEdt < 0 && Tdust > Tmax) {
+
+    enum DustSolvePhase { kDustInitClamp, kDustBracketSetup, kDustProbe, kDustBracketCheck, kDustBracketEval, kDustSecantStep, kDustSecantEval };
+    DustSolvePhase phase = (dEdt < 0 && Tdust > Tmax) ? kDustInitClamp : kDustBracketSetup;
+    if(phase == kDustInitClamp) {
         Tdust = Tmax;
+    }
+
+    for(;;) {
+        bool do_eval = false;
+        if(phase == kDustInitClamp) {
+            do_eval = true;
+        } else if(phase == kDustBracketSetup) {
+            bracket_cooling = (dEdt < 0) ? 1 : 0;
+            Tdust_floor = bracket_cooling ? 2.73 / All.cf_atime : 0.;
+            scale_step = bracket_cooling ? 0.9 : 1.1;
+            scalefac = scale_step;
+            if(bracket_cooling) {
+                T_upper = Tdust; dEdt_upper = dEdt;
+            } else {
+                T_lower = Tdust; dEdt_lower = dEdt_guess;
+            }
+            /* Warm-started substeps typically sit close to the new equilibrium; probe a tight 0.5%
+             * step before expanding by +/-10% so converged cells bracket tightly in one evaluation. */
+            if(bracket_cooling ? (Tdust > Tdust_floor) : (Tdust < Tmax)) {
+                const double T_probe = bracket_cooling
+                    ? DMAX(Tdust * 0.995, Tdust_floor)
+                    : DMIN(Tdust * 1.005, Tmax);
+                if(T_probe != Tdust) {
+                    Tdust = T_probe;
+                    phase = kDustProbe;
+                    do_eval = true;
+                } else {
+                    phase = kDustBracketCheck;
+                    continue;
+                }
+            } else {
+                phase = kDustBracketCheck;
+                continue;
+            }
+        } else if(phase == kDustBracketCheck) {
+            if((bracket_cooling ? (dEdt < 0 && Tdust > Tdust_floor) : (dEdt > 0 && Tdust < Tmax))
+               && n_iter < MAXITER) {
+                if(bracket_cooling) {
+                    T_upper = Tdust; dEdt_upper = dEdt;
+                } else {
+                    T_lower = Tdust; dEdt_lower = dEdt;
+                }
+                Tdust *= scalefac;
+                Tdust = bracket_cooling ? DMAX(Tdust, Tdust_floor) : DMIN(Tdust, Tmax);
+                phase = kDustBracketEval;
+                do_eval = true;
+            } else {
+                if(bracket_cooling) {
+                    if(dEdt < 0) {
+                        if(n_iter >= MAXITER) {PRINT_WARNING("Dust temperature bracketing (cooling side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g Tfloor=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_floor, dEdt);}
+                        return DMAX(Tdust, Tdust_floor);
+                    }
+                    T_lower = Tdust; dEdt_lower = dEdt;
+                } else {
+                    if(n_iter >= MAXITER && dEdt > 0) {PRINT_WARNING("Dust temperature bracketing (heating side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, dEdt); return DMIN(Tdust, Tmax);}
+                    T_upper = Tdust; dEdt_upper = dEdt;
+                }
+                if(T_upper == Tmax && dEdt_upper > 0) {return Tmax;}
+                if(T_lower >= Tmax) {return Tmax;}
+                /* secant-method Tdust iteration (seed from tightened bracket endpoints [T_lower, T_upper]). */
+                if(bracket_cooling) {
+                    T_old = T_lower; dEdt_old = dEdt_lower;
+                    Tdust = T_upper; dEdt     = dEdt_upper;
+                } else {
+                    T_old = T_upper; dEdt_old = dEdt_upper;
+                    Tdust = T_lower; dEdt     = dEdt_lower;
+                }
+                phase = kDustSecantStep;
+                continue;
+            }
+        } else if(phase == kDustSecantStep) {
+            dT_dustgas = T - Tdust;
+            T_secant = Tdust - dEdt * (Tdust - T_old) / (dEdt - dEdt_old);
+            T_secant = DMAX(DMIN(T_secant, T_upper), T_lower);
+            dEdt_old = dEdt;
+            fac = fabs(T_secant - Tdust) / (MIN_REAL_NUMBER + fabs(Tdust - T_old));
+            if(fac < 0.5) {
+                T_old = Tdust;
+                Tdust = T_secant;
+            } else {
+                T_old = Tdust;
+                Tdust = sqrt(T_lower * T_upper);
+                fac = 0.5;
+            }
+            phase = kDustSecantEval;
+            do_eval = true;
+        }
+
+        if(!do_eval) {continue;}
         dEdt = eval_dEdt(Tdust);
-        if(dEdt >= 0) {return Tmax;}
-    }
-    const int bracket_cooling = (dEdt < 0) ? 1 : 0;
-    const double Tdust_floor = bracket_cooling ? 2.73 / All.cf_atime : 0.;
-    const double scale_step = bracket_cooling ? 0.9 : 1.1;
-    scalefac = scale_step;
-    if(bracket_cooling) {
-        T_upper = Tdust; dEdt_upper = dEdt;
-    } else {
-        T_lower = Tdust; dEdt_lower = dEdt_guess;
-    }
-    /* Warm-started substeps typically sit close to the new equilibrium; probe a tight 0.5%
-     * step before expanding by +/-10% so converged cells bracket tightly in one evaluation. */
-    if(bracket_cooling ? (Tdust > Tdust_floor) : (Tdust < Tmax)) {
-        const double T_probe = bracket_cooling
-            ? DMAX(Tdust * 0.995, Tdust_floor)
-            : DMIN(Tdust * 1.005, Tmax);
-        if(T_probe != Tdust) {
-            Tdust = T_probe;
-            dEdt = eval_dEdt(Tdust);
+
+        if(phase == kDustInitClamp) {
+            if(dEdt >= 0) {return Tmax;}
+            phase = kDustBracketSetup;
+        } else if(phase == kDustProbe) {
             if(dEdt == 0) {return Tdust;}
             n_iter++;
+            phase = kDustBracketCheck;
+        } else if(phase == kDustBracketEval) {
+            if(dEdt == 0) {return Tdust;}
+            scalefac *= scale_step;
+            n_iter++;
+            phase = kDustBracketCheck;
+        } else { /* kDustSecantEval */
+            if(dEdt > 0) {T_lower = Tdust;} else {T_upper = Tdust;}
+            n_iter++;
+            if(n_iter > MAXITER - 10) {
+                PRINT_WARNING("Warning: Dust temperature iteration converging slowly: ID=%lld iter=%d T=%g Tdust=%g Tdust_guess=%g T_upper=%g T_lower=%g dEdt=%g fac=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_guess, T_upper, T_lower, dEdt, fac);
+                if(n_iter > MAXITER) {break;}
+            }
+            if(!(fabs(dT_dustgas - (T - Tdust)) > 1.e-3 * fabs(T - Tdust))) {break;}
+            phase = kDustSecantStep;
         }
     }
-    while((bracket_cooling ? dEdt < 0 && Tdust > Tdust_floor : dEdt > 0 && Tdust < Tmax)
-          && n_iter < MAXITER) {
-        if(bracket_cooling) {
-            T_upper = Tdust; dEdt_upper = dEdt;
-        } else {
-            T_lower = Tdust; dEdt_lower = dEdt;
-        }
-        Tdust *= scalefac;
-        Tdust = bracket_cooling ? DMAX(Tdust, Tdust_floor) : DMIN(Tdust, Tmax);
-        dEdt = eval_dEdt(Tdust);
-        if(dEdt == 0) {return Tdust;}
-        scalefac *= scale_step;
-        n_iter++;
-    }
-    if(bracket_cooling) {
-        if(dEdt < 0) {
-            if(n_iter >= MAXITER) {PRINT_WARNING("Dust temperature bracketing (cooling side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g Tfloor=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_floor, dEdt);}
-            return DMAX(Tdust, Tdust_floor);
-        }
-        T_lower = Tdust; dEdt_lower = dEdt;
-    } else {
-        if(n_iter >= MAXITER && dEdt > 0) {PRINT_WARNING("Dust temperature bracketing (heating side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, dEdt); return DMIN(Tdust, Tmax);}
-        T_upper = Tdust; dEdt_upper = dEdt;
-    }
-    if(T_upper == Tmax && dEdt_upper > 0) {return Tmax;}
-    if(T_lower >= Tmax) {return Tmax;}
-
-    /* secant-method Tdust iteration (a Brent-style bracketed rootfind here was
-       tested but became unreliable in hyper-zoom-in runs with dust near max
-       temperature; the secant method below is more robust for this case).
-       Seed from the tightened bracket endpoints [T_lower, T_upper] (bit-identical
-       to (Tdust, Tdust_guess) for 1-step brackets, strictly tighter for multi-step). */
-    double dEdt_old;
-    if(bracket_cooling) {
-        T_old = T_lower; dEdt_old = dEdt_lower;
-        Tdust = T_upper; dEdt     = dEdt_upper;
-    } else {
-        T_old = T_upper; dEdt_old = dEdt_upper;
-        Tdust = T_lower; dEdt     = dEdt_lower;
-    }
-    double dT_dustgas = T - Tdust;
-    do
-    {
-        dT_dustgas = T - Tdust;
-        T_secant = Tdust - dEdt * (Tdust - T_old) / (dEdt - dEdt_old);
-        T_secant = DMAX(DMIN(T_secant, T_upper), T_lower);
-        dEdt_old = dEdt;
-        fac = fabs(T_secant - Tdust) / (MIN_REAL_NUMBER + fabs(Tdust - T_old));
-        if(fac < 0.5) {
-            T_old = Tdust;
-            Tdust = T_secant;
-        } else {
-            T_old = Tdust;
-            Tdust = sqrt(T_lower * T_upper);
-            fac = 0.5;
-        }
-        // The safeguard depends only on temperatures. Evaluate the selected
-        // point once so the legacy bracket and accepted iterates stay identical.
-        dEdt = eval_dEdt(Tdust);
-        if(dEdt > 0) {T_lower = Tdust;} else {T_upper = Tdust;}
-        n_iter++;
-        if(n_iter > MAXITER - 10) {
-            PRINT_WARNING("Warning: Dust temperature iteration converging slowly: ID=%lld iter=%d T=%g Tdust=%g Tdust_guess=%g T_upper=%g T_lower=%g dEdt=%g fac=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_guess, T_upper, T_lower, dEdt, fac);
-            if(n_iter > MAXITER) {break;}
-        }
-    } while(fabs(dT_dustgas - (T - Tdust)) > 1.e-3 * fabs(T - Tdust));
     (void)dEdt_lower;
     return Tdust;
 }
@@ -687,9 +711,6 @@ double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, doubl
 /* Pure dust-to-metals ratio vs solar for RT_INFRARED (zero P/CellP reads; identical to
  * return_dust_to_metals_ratio_vs_solar() lines 313-317). */
 static KOKKOS_INLINE_FUNCTION
-#if defined(__HIP_DEVICE_COMPILE__)
-__attribute__((noinline))
-#endif
 double rt_ir_fdust_vs_solar_pure(double T_dust)
 {
     const double Tdust_Tsub = T_dust / 1500.;
