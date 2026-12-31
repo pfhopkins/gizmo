@@ -175,6 +175,8 @@ struct WsResidual {
     double x_tgt[3];
     double v_tgt[3];
     double u_tgt;
+    double x_und[3];
+    double x_abs[3];
     double v_exp[3];
     double v_pm_abs[3];
     double u_exp;
@@ -399,7 +401,7 @@ struct WsStepState {
     long long n_macro_rej_post[WS_NK_ALL]{};
     long long n_macro_audits[WS_NK_ALL]{};
     long long n_ood_demoted_tot = 0;
-    long long n_item1_ext_skip_tot = 0;
+    long long n_item1_ext_comp_tot = 0;
     double    wall_ro_bins_s  = 0.0;
     double    wall_prop_s     = 0.0;
     double    wall_ckpt_s     = 0.0;
@@ -2447,7 +2449,7 @@ static void ws_emit_summary(const char *tag)
         }
     }
 
-    long long dem_loc[2] = {g_wss.n_ood_demoted_tot, g_wss.n_item1_ext_skip_tot};
+    long long dem_loc[2] = {g_wss.n_ood_demoted_tot, g_wss.n_item1_ext_comp_tot};
     long long dem_glob[2]{};
     MPI_Allreduce(dem_loc, dem_glob, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 
@@ -2599,17 +2601,31 @@ void ml_whole_state_after_opening_kick(void)
     if(g_ml_whole_state_mode_param != 2 || !ml_whole_state_is_assigning_t0()) {return;}
     if((int)g_wss.y_res_host.size() != NumPart || (int)g_wss.promoted_mask.size() != NumPart) {return;}
     gizmo_gpu_sync_all();
+    struct DriftKickTableView tables = drift_kick_table_view_host();
+    struct EosTableView eos_tables   = eos_tables_view();
+    const integertime t1_step = g_wss.macro_t1;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
     for(int i = 0; i < NumPart; ++i) {
         if(g_wss.promoted_mask[(size_t)i] == 0u) {continue;}
         WsResidual &r = g_wss.y_res_host[(size_t)i];
+        const bool is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas);
+        particle_data p_tmp = P[i];
+        gas_cell_data c_tmp{};
+        if(is_gas) {c_tmp = CellP[i];}
+        /* Canonical SSOT drift from t_0 to t_1 gives exact undisturbed endpoint position
+         * under all active drift physics (cosmology, dilation, MFV, GR, shearing box). */
+        drift_particle_impl(0, t1_step, &p_tmp, is_gas ? &c_tmp : nullptr, &tables, &eos_tables, -1);
         for(int d = 0; d < 3; ++d) {
+            const double x0 = (double)P[i].Pos[d];
+            const double x1 = (double)p_tmp.Pos[d];
+            r.x_und[d]    = x1;
+            r.x_abs[d]    = fabs(x0) + fabs(x1 - x0);
             r.v_exp[d]    = (double)P[i].Vel[d];
             r.v_pm_abs[d] = 0.0;
         }
-        if(P[i].Type == 0 && CellP != nullptr && i < N_gas) {
+        if(is_gas) {
             r.u_exp = (double)CellP[i].InternalEnergy;
 #ifdef MAGNETIC
             for(int d = 0; d < 3; ++d) {r.B_exp[d] = (double)CellP[i].B[d];}
@@ -2634,6 +2650,9 @@ void ml_whole_state_on_interior_pm_kick(double dt_gravkick)
     if(dc != g_wss.topo_decomps_t0 || rr != g_wss.topo_rearranges_t0) {return;}
     if((int)g_wss.y_res_host.size() != NumPart || (int)g_wss.promoted_mask.size() != NumPart) {return;}
     gizmo_gpu_sync_all();
+    struct DriftKickTableView tables = drift_kick_table_view_host();
+    const integertime t_now = All.Ti_Current;
+    const integertime t1_step = g_wss.macro_t1;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -2643,10 +2662,20 @@ void ml_whole_state_on_interior_pm_kick(double dt_gravkick)
         if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) {continue;}
 #endif
         WsResidual &r = g_wss.y_res_host[(size_t)i];
+        const double dt_drift_rem = get_drift_factor_impl(t_now, t1_step, timestep_dilation_factor(i, P), &tables);
+        bool gas_static_pos = false;
+#if defined(HYDRO_REGULAR_GRID) || defined(HYDRO_PSEUDOSPECTRAL)
+        if(P[i].Type == 0) {gas_static_pos = true;}
+#endif
         for(int d = 0; d < 3; ++d) {
             const double dv_pm = (double)P[i].GravPM[d] * dt_gravkick;
             r.v_exp[d]    += dv_pm;
             r.v_pm_abs[d] += fabs(dv_pm);
+            if(!gas_static_pos) {
+                const double dx_pm = dv_pm * dt_drift_rem;
+                r.x_und[d] += dx_pm;
+                r.x_abs[d] += fabs(dx_pm);
+            }
         }
     }
 #else
@@ -2937,6 +2966,29 @@ bool ml_whole_state_after_drift_apply_item1(void)
                 const WsResidual &r = g_wss.y_res_host[(size_t)i];
                 bool row_ok = true;
                 bool any_ext = false;
+                double dx_ext[3] = {0.0, 0.0, 0.0};
+                if(g_wss.exp_state_ready) {
+                    const double x0_live = (double)P[i].Pos[0];
+                    const double x1_live = (double)P[i].Pos[1];
+                    const double x2_live = (double)P[i].Pos[2];
+                    if(!std::isfinite(x0_live) || !std::isfinite(x1_live) || !std::isfinite(x2_live)) {
+                        loop_ok = 0;
+                        continue;
+                    }
+                    double ddx = x0_live - r.x_und[0];
+                    double ddy = x1_live - r.x_und[1];
+                    double ddz = x2_live - r.x_und[2];
+                    NEAREST_XYZ(ddx, ddy, ddz, -1);
+                    const double d_raw[3] = {ddx, ddy, ddz};
+                    const double x_live_a[3] = {x0_live, x1_live, x2_live};
+                    for(int d = 0; d < 3; ++d) {
+                        const double x_scale = std::max(std::max(fabs(x_live_a[d]), fabs(r.x_und[d])), r.x_abs[d]);
+                        if(fabs(d_raw[d]) > v_rel_tol * x_scale) {
+                            dx_ext[d] = d_raw[d];
+                            any_ext = true;
+                        }
+                    }
+                }
                 double dv_corr[3] = {0.0, 0.0, 0.0};
                 for(int d = 0; d < 3; ++d) {
                     const double v_live = (double)P[i].Vel[d];
@@ -2955,10 +3007,11 @@ bool ml_whole_state_after_drift_apply_item1(void)
                             any_ext = true;
                         }
                     }
+                    const double x_final = r.x_tgt[d] + dx_ext[d];
                     const double v_final = r.v_tgt[d] + dv_ext;
-                    if(!std::isfinite(v_final)) {row_ok = false; break;}
+                    if(!std::isfinite(x_final) || !std::isfinite(v_final)) {row_ok = false; break;}
                     dv_corr[d] = v_final - v_live;
-                    P[i].Pos[d] = (MyDouble)r.x_tgt[d];
+                    P[i].Pos[d] = (MyDouble)x_final;
                     P[i].Vel[d] = (MyFloat)v_final;
                 }
                 if(!row_ok) {loop_ok = 0; continue;}
@@ -2976,10 +3029,14 @@ bool ml_whole_state_after_drift_apply_item1(void)
                     const double u_old = (double)CellP[i].InternalEnergy;
                     if(!std::isfinite(u_old)) {loop_ok = 0; continue;}
                     double u_new = r.u_tgt;
+                    bool u_ext_floor = false;
                     if(g_wss.exp_state_ready && (u_old != r.u_exp)) {
                         const double du_ext = u_old - r.u_exp;
                         u_new = r.u_tgt + du_ext;
-                        if(u_new <= All.MinEgySpec && u_old >= All.MinEgySpec) {u_new = u_old;}
+                        if(u_new <= All.MinEgySpec && u_old >= All.MinEgySpec) {
+                            u_new = u_old;
+                            u_ext_floor = true;
+                        }
                         any_ext = true;
                     }
                     const double scale_u = (u_old > 0.0) ? (u_new / u_old) : 1.0;
@@ -2988,8 +3045,10 @@ bool ml_whole_state_after_drift_apply_item1(void)
                         auto *up = reinterpret_cast<MyFloat *>(c_bytes + pl.off_u_pred);
                         up_new = (double)(*up) * scale_u;
                     }
-                    if(!std::isfinite(u_new) || !std::isfinite(up_new) ||
-                       u_new <= All.MinEgySpec || up_new <= All.MinEgySpec) {
+                    const bool u_bad = u_ext_floor
+                        ? (!std::isfinite(u_new) || !std::isfinite(up_new) || u_new < All.MinEgySpec || up_new < All.MinEgySpec)
+                        : (!std::isfinite(u_new) || !std::isfinite(up_new) || u_new <= All.MinEgySpec || up_new <= All.MinEgySpec);
+                    if(u_bad) {
                         loop_ok = 0;
                         continue;
                     }
@@ -3008,6 +3067,9 @@ bool ml_whole_state_after_drift_apply_item1(void)
                             b_final = r.B_tgt[d] + (b_live - r.B_exp[d]);
                             any_ext = true;
                         }
+#else
+                        /* Under MHD_ALTERNATIVE_LEAPFROG_SCHEME, drift writes B = BPred; mid-window
+                         * external B writes are not distinguished from drift-predicted B here. */
 #endif
                         if(!std::isfinite(b_final)) {row_ok = false; break;}
                         dB_corr[d] = b_final - b_live;
@@ -3050,7 +3112,7 @@ bool ml_whole_state_after_drift_apply_item1(void)
         }
         if(outgrown_loc) {DomainExtentOutgrownLocal = 1;}
         if(!loop_ok) {ok_loc = 0;}
-        g_wss.n_item1_ext_skip_tot += ext_comp_loc;
+        g_wss.n_item1_ext_comp_tot += ext_comp_loc;
     }
 
     int ok_all = 0;
