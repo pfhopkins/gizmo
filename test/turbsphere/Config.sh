@@ -20,5 +20,5 @@ EOS_ENFORCE_ADIABAT=0.04
 TURB_DRIVING
 # force recomputed only on driving updates: the only way turbsphere stirring runs are made
 TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE
-# the loop measures only gas within 2 nominal cloud radii (2R = 10 pc) of the box centre
-TURB_DRIVING_TARGET_VRMS_REGION=2
+# PID loop on the driving amplitude; it measures v_rms within TurbDrive_TargetVrmsRadius (2R = 10 pc) of the box centre
+TURB_DRIVING_TARGET_VRMS

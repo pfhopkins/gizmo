@@ -67,3 +67,4 @@ TurbDrive_CoherenceTime             2.5             % R / v_rms = t_cross/2, as 
 TurbDrive_TimeBetweenTurbUpdates    0.5             % t_cross/10, as STARFORGE stirring runs use with the lazy force
 TurbDrive_RandomNumberSeed          42
 TurbDrive_PID_Kp                    1.0             % the default 2 alternates update to update with this band and cadence
+TurbDrive_TargetVrmsRadius          10.0            % 2R: v_rms is held within this radius of the box centre

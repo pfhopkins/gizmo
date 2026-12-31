@@ -1,8 +1,7 @@
 # turbsphere
 
-The STARFORGE stirring setup, held at a target Mach number by the `TURB_DRIVING_TARGET_VRMS_REGION` control
-loop measuring only the gas within 2R of the box centre. With `STARFORGE_GMC_TURBINIT` the region radius
-`TURB_DRIVING_TARGET_VRMS_REGION=2` is in units of the nominal cloud radius R.
+The STARFORGE stirring setup, held at a target Mach number by the `TURB_DRIVING_TARGET_VRMS` control
+loop measuring only the gas within 2R of the box centre (`TurbDrive_TargetVrmsRadius` = 10 pc).
 
 | | |
 |-|-|

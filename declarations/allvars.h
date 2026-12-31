@@ -658,13 +658,14 @@ extern struct global_data_all_processes
     double TimeNextTurbSpectrum;
     int FileNumberTurbSpectrum;
 #endif
-#ifdef TURB_DRIVING_TARGET_VRMS_REGION
+#ifdef TURB_DRIVING_TARGET_VRMS
     double TurbDriving_DrivingNormFactor; /* gain on the driving acceleration, set by the PID loop on ln(v_target/v_rms) */
     double TurbDriving_PID_Integral;      /* integral term, in units of ln(gain) */
     double TurbDriving_PID_Derivative;    /* low-pass filtered derivative term, in units of ln(gain) */
     double TurbDriving_PID_LastError;     /* error at the previous update */
     int TurbDriving_PID_Started;          /* 0 until the first measurement seeds the loop */
     double TurbDriving_PID_Kp, TurbDriving_PID_Ti, TurbDriving_PID_Td; /* gains; Ti, Td in units of TurbDrive_MaxWavelength/TurbDrive_ApproxRMSVturb */
+    double TurbDriving_TargetVrmsRadius;  /* v_rms is measured within this radius of the box centre (code units); 0 = all gas */
 #endif
 #endif
     

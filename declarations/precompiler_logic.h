@@ -810,8 +810,8 @@
 #ifdef SINGLE_STAR_FIND_BINARIES
 #error "SINGLE_STAR_FIND_BINARIES has been removed: its only consumer was SINGLE_STAR_TIMESTEPPING > 0 (super-timestepping). Remove it from Config.sh."
 #endif
-#ifdef TURB_DRIVING_TARGET_SIGMA
-#error "TURB_DRIVING_TARGET_SIGMA has been renamed TURB_DRIVING_TARGET_VRMS_REGION (same value: radius of the measured region, 0 for all gas). The target velocity is TurbDrive_ApproxRMSVturb."
+#if defined(TURB_DRIVING_TARGET_SIGMA) || defined(TURB_DRIVING_TARGET_VRMS_REGION)
+#error "TURB_DRIVING_TARGET_SIGMA/TURB_DRIVING_TARGET_VRMS_REGION are replaced by TURB_DRIVING_TARGET_VRMS (no value) and the parameter TurbDrive_TargetVrmsRadius: the radius of the measured region in code units, 0 for all gas. The old value was in code units, except with STARFORGE_GMC_TURBINIT, where it was in nominal cloud radii (0.1 BoxSize). The target velocity is TurbDrive_ApproxRMSVturb."
 #endif
 
 

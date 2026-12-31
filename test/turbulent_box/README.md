@@ -1,7 +1,7 @@
 # turbulent_box
 
 Driven isothermal turbulence in a periodic box, held at a target Mach number by the
-`TURB_DRIVING_TARGET_VRMS_REGION` control loop.
+`TURB_DRIVING_TARGET_VRMS` control loop.
 
 | | |
 |-|-|
