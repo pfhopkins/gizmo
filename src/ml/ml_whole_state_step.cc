@@ -981,6 +981,7 @@ struct WsStepState {
     uint64_t     l1_pot_ctx_epoch       = 1ULL;
     long long    l1_pot_rows_submitted  = 0;
     long long    l1_pot_last_freeze_rows = 0;
+    long long    l1_pot_accum_rows      = 0;
     uint64_t     l1_pot_last_pub_gen    = 0ULL;
     bool         l1_pot_retrain_needed  = false;
     uint64_t     l1_pot_frame_pending_tok = 0ULL;
@@ -5010,10 +5011,12 @@ static void ws_sync_neural_pot_published_frame(void)
             g_wss.l1_pot_frame_active = g_wss.l1_pot_frame_pending;
             g_wss.l1_pot_frame_active.generation = min_gen;
             g_wss.l1_pot_retrain_needed = false;
+            g_wss.l1_pot_accum_rows     = 0;
         } else if(!ctx_ok_all &&
                   (!g_wss.l1_pot_frame_active.valid || min_gen > g_wss.l1_pot_frame_active.generation)) {
             /* Published generation moved past active frame with mismatched context hash: schedule retrain. */
             g_wss.l1_pot_retrain_needed = true;
+            g_wss.l1_pot_accum_rows     = 0;
         }
     }
 #endif
@@ -5107,113 +5110,139 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
     if(!need_train) {return;}
 
     const int n_act = (int)active_idx.size();
-    /* Pass 1: empirical mass-weighted cohort origin x0 (handling periodic wrap cleanly). */
-    double anchor_loc[4] = {0.0, 0.0, 0.0, 0.0};
-    for(int a = 0; a < n_act; ++a) {
-        const int i = active_idx[(size_t)a];
-        if(i >= 0 && i < NumPart && P[i].Mass > 0.0) {
-            anchor_loc[0] = (double)P[i].Pos[0];
-            anchor_loc[1] = (double)P[i].Pos[1];
-            anchor_loc[2] = (double)P[i].Pos[2];
-            anchor_loc[3] = 1.0;
-            break;
-        }
-    }
-    int src_rank_loc = (anchor_loc[3] > 0.5) ? ThisTask : NTask;
-    int src_rank_glob = NTask;
-    MPI_Allreduce(&src_rank_loc, &src_rank_glob, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(src_rank_glob >= NTask) {return;}
-    MPI_Bcast(anchor_loc, 3, MPI_DOUBLE, src_rank_glob, MPI_COMM_WORLD);
-
-    double com_loc[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
-    for(int a = 0; a < n_act; ++a) {
-        const int i = active_idx[(size_t)a];
-        if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
-        double dx = (double)P[i].Pos[0] - anchor_loc[0];
-        double dy = (double)P[i].Pos[1] - anchor_loc[1];
-        double dz = (double)P[i].Pos[2] - anchor_loc[2];
-        NEAREST_XYZ(dx, dy, dz, -1);
-        const double m = (double)P[i].Mass;
-        com_loc[0] += m * dx; com_loc[1] += m * dy; com_loc[2] += m * dz;
-        com_loc[3] += m;
-        com_loc[4] += 1.0;
-    }
-    double com_glob[5]{};
-    MPI_Allreduce(com_loc, com_glob, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    if(!(com_glob[3] > 0.0) || com_glob[4] < 64.0) {return;}
-
-    double x0[3] = {
-        anchor_loc[0] + com_glob[0] / com_glob[3],
-        anchor_loc[1] + com_glob[1] / com_glob[3],
-        anchor_loc[2] + com_glob[2] / com_glob[3]
-    };
-#ifdef BOX_PERIODIC
-    for(int d = 0; d < 3; ++d) {
-        while(x0[d] < 0.0)          {x0[d] += All.BoxSize;}
-        while(x0[d] >= All.BoxSize) {x0[d] -= All.BoxSize;}
-    }
-#endif
-
-    /* Pass 2: empirical max radius r_max and empirical RMS short-range acceleration a0. */
-    double rmax_loc = 0.0;
-    double asq_loc[2] = {0.0, 0.0};
-    for(int a = 0; a < n_act; ++a) {
-        const int i = active_idx[(size_t)a];
-        if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
-        double dx = (double)P[i].Pos[0] - x0[0];
-        double dy = (double)P[i].Pos[1] - x0[1];
-        double dz = (double)P[i].Pos[2] - x0[2];
-        NEAREST_XYZ(dx, dy, dz, -1);
-        const double r = sqrt(dx * dx + dy * dy + dz * dz);
-        if(std::isfinite(r) && r > rmax_loc) {rmax_loc = r;}
-        double ag[3];
-        const gas_cell_data *ci = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? &CellP[i] : nullptr;
-        if(ws_extract_grav_sr_part(P[i], ci, ag)) {
-            asq_loc[0] += ag[0] * ag[0] + ag[1] * ag[1] + ag[2] * ag[2];
-            asq_loc[1] += 1.0;
-        }
-    }
+    const bool reuse_pending_frame = (g_wss.l1_pot_accum_rows > 0 &&
+                                      g_wss.l1_pot_frame_pending.valid &&
+                                      g_wss.l1_pot_frame_pending_tok != 0ULL);
+    double x0[3] = {0.0, 0.0, 0.0};
     double rmax_glob = 0.0;
-    double asq_glob[2]{};
-    MPI_Allreduce(&rmax_loc, &rmax_glob, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    MPI_Allreduce(asq_loc, asq_glob, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    if(!(rmax_glob > 0.0) || !(asq_glob[1] >= 64.0)) {return;}
-    const double a0 = sqrt(asq_glob[0] / (3.0 * asq_glob[1]));
-    if(!(a0 > 1.0e-30) || !std::isfinite(a0)) {return;}
+    double r0 = 0.0;
+    double a0 = 0.0;
 
-    /* Compute purely empirical r_25 quantile via a 128-bin log(r/rmax) histogram (100% scale-free). */
-    constexpr int kRHistBins = 128;
-    constexpr double kLogRMin = -10.0;
-    long long rhist_loc[kRHistBins]{}, rhist_glob[kRHistBins]{};
-    for(int a = 0; a < n_act; ++a) {
-        const int i = active_idx[(size_t)a];
-        if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
-        double dx = (double)P[i].Pos[0] - x0[0];
-        double dy = (double)P[i].Pos[1] - x0[1];
-        double dz = (double)P[i].Pos[2] - x0[2];
-        NEAREST_XYZ(dx, dy, dz, -1);
-        const double r = sqrt(dx * dx + dy * dy + dz * dz);
-        const double lr = log(DMAX(exp(kLogRMin), r / rmax_glob));
-        int hb = (int)floor((lr - kLogRMin) / (-kLogRMin) * (double)kRHistBins);
-        if(hb < 0) {hb = 0;} else if(hb >= kRHistBins) {hb = kRHistBins - 1;}
-        rhist_loc[hb]++;
-    }
-    MPI_Allreduce(rhist_loc, rhist_glob, kRHistBins, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    long long rtot = 0;
-    for(int hb = 0; hb < kRHistBins; ++hb) {rtot += rhist_glob[hb];}
-    double r0 = 0.25 * rmax_glob;
-    if(rtot > 0) {
-        long long acc = 0;
-        for(int hb = 0; hb < kRHistBins; ++hb) {
-            acc += rhist_glob[hb];
-            if(acc * 4 >= rtot) {
-                const double lr25 = kLogRMin + ((double)hb + 0.5) / (double)kRHistBins * (-kLogRMin);
-                r0 = rmax_glob * exp(lr25);
+    if(reuse_pending_frame) {
+        x0[0] = g_wss.l1_pot_frame_pending.x0[0];
+        x0[1] = g_wss.l1_pot_frame_pending.x0[1];
+        x0[2] = g_wss.l1_pot_frame_pending.x0[2];
+        r0    = g_wss.l1_pot_frame_pending.r0;
+        a0    = g_wss.l1_pot_frame_pending.a0;
+        double rmax_loc = 0.0;
+        for(int a = 0; a < n_act; ++a) {
+            const int i = active_idx[(size_t)a];
+            if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+            double dx = (double)P[i].Pos[0] - x0[0];
+            double dy = (double)P[i].Pos[1] - x0[1];
+            double dz = (double)P[i].Pos[2] - x0[2];
+            NEAREST_XYZ(dx, dy, dz, -1);
+            const double r = sqrt(dx * dx + dy * dy + dz * dz);
+            if(std::isfinite(r) && r > rmax_loc) {rmax_loc = r;}
+        }
+        MPI_Allreduce(&rmax_loc, &rmax_glob, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if(!(rmax_glob > 0.0)) {rmax_glob = r0;}
+    } else {
+        /* Pass 1: empirical mass-weighted cohort origin x0 (handling periodic wrap cleanly). */
+        double anchor_loc[4] = {0.0, 0.0, 0.0, 0.0};
+        for(int a = 0; a < n_act; ++a) {
+            const int i = active_idx[(size_t)a];
+            if(i >= 0 && i < NumPart && P[i].Mass > 0.0) {
+                anchor_loc[0] = (double)P[i].Pos[0];
+                anchor_loc[1] = (double)P[i].Pos[1];
+                anchor_loc[2] = (double)P[i].Pos[2];
+                anchor_loc[3] = 1.0;
                 break;
             }
         }
+        int src_rank_loc = (anchor_loc[3] > 0.5) ? ThisTask : NTask;
+        int src_rank_glob = NTask;
+        MPI_Allreduce(&src_rank_loc, &src_rank_glob, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(src_rank_glob >= NTask) {return;}
+        MPI_Bcast(anchor_loc, 3, MPI_DOUBLE, src_rank_glob, MPI_COMM_WORLD);
+
+        double com_loc[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+        for(int a = 0; a < n_act; ++a) {
+            const int i = active_idx[(size_t)a];
+            if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+            double dx = (double)P[i].Pos[0] - anchor_loc[0];
+            double dy = (double)P[i].Pos[1] - anchor_loc[1];
+            double dz = (double)P[i].Pos[2] - anchor_loc[2];
+            NEAREST_XYZ(dx, dy, dz, -1);
+            const double m = (double)P[i].Mass;
+            com_loc[0] += m * dx; com_loc[1] += m * dy; com_loc[2] += m * dz;
+            com_loc[3] += m;
+            com_loc[4] += 1.0;
+        }
+        double com_glob[5]{};
+        MPI_Allreduce(com_loc, com_glob, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        if(!(com_glob[3] > 0.0) || com_glob[4] < 2.0) {return;}
+
+        x0[0] = anchor_loc[0] + com_glob[0] / com_glob[3];
+        x0[1] = anchor_loc[1] + com_glob[1] / com_glob[3];
+        x0[2] = anchor_loc[2] + com_glob[2] / com_glob[3];
+#ifdef BOX_PERIODIC
+        for(int d = 0; d < 3; ++d) {
+            while(x0[d] < 0.0)          {x0[d] += All.BoxSize;}
+            while(x0[d] >= All.BoxSize) {x0[d] -= All.BoxSize;}
+        }
+#endif
+
+        /* Pass 2: empirical max radius r_max and empirical RMS short-range acceleration a0. */
+        double rmax_loc = 0.0;
+        double asq_loc[2] = {0.0, 0.0};
+        for(int a = 0; a < n_act; ++a) {
+            const int i = active_idx[(size_t)a];
+            if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+            double dx = (double)P[i].Pos[0] - x0[0];
+            double dy = (double)P[i].Pos[1] - x0[1];
+            double dz = (double)P[i].Pos[2] - x0[2];
+            NEAREST_XYZ(dx, dy, dz, -1);
+            const double r = sqrt(dx * dx + dy * dy + dz * dz);
+            if(std::isfinite(r) && r > rmax_loc) {rmax_loc = r;}
+            double ag[3];
+            const gas_cell_data *ci = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? &CellP[i] : nullptr;
+            if(ws_extract_grav_sr_part(P[i], ci, ag)) {
+                asq_loc[0] += ag[0] * ag[0] + ag[1] * ag[1] + ag[2] * ag[2];
+                asq_loc[1] += 1.0;
+            }
+        }
+        double asq_glob[2]{};
+        MPI_Allreduce(&rmax_loc, &rmax_glob, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(asq_loc, asq_glob, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        if(!(rmax_glob > 0.0) || !(asq_glob[1] >= 2.0)) {return;}
+        a0 = sqrt(asq_glob[0] / (3.0 * asq_glob[1]));
+        if(!(a0 > 1.0e-30) || !std::isfinite(a0)) {return;}
+
+        /* Compute purely empirical r_25 quantile via a 128-bin log(r/rmax) histogram (100% scale-free). */
+        constexpr int kRHistBins = 128;
+        constexpr double kLogRMin = -10.0;
+        long long rhist_loc[kRHistBins]{}, rhist_glob[kRHistBins]{};
+        for(int a = 0; a < n_act; ++a) {
+            const int i = active_idx[(size_t)a];
+            if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+            double dx = (double)P[i].Pos[0] - x0[0];
+            double dy = (double)P[i].Pos[1] - x0[1];
+            double dz = (double)P[i].Pos[2] - x0[2];
+            NEAREST_XYZ(dx, dy, dz, -1);
+            const double r = sqrt(dx * dx + dy * dy + dz * dz);
+            const double lr = log(DMAX(exp(kLogRMin), r / rmax_glob));
+            int hb = (int)floor((lr - kLogRMin) / (-kLogRMin) * (double)kRHistBins);
+            if(hb < 0) {hb = 0;} else if(hb >= kRHistBins) {hb = kRHistBins - 1;}
+            rhist_loc[hb]++;
+        }
+        MPI_Allreduce(rhist_loc, rhist_glob, kRHistBins, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        long long rtot = 0;
+        for(int hb = 0; hb < kRHistBins; ++hb) {rtot += rhist_glob[hb];}
+        r0 = 0.25 * rmax_glob;
+        if(rtot > 0) {
+            long long acc = 0;
+            for(int hb = 0; hb < kRHistBins; ++hb) {
+                acc += rhist_glob[hb];
+                if(acc * 4 >= rtot) {
+                    const double lr25 = kLogRMin + ((double)hb + 0.5) / (double)kRHistBins * (-kLogRMin);
+                    r0 = rmax_glob * exp(lr25);
+                    break;
+                }
+            }
+        }
+        if(!(r0 > 0.0) || !std::isfinite(r0)) {r0 = 0.25 * rmax_glob;}
     }
-    if(!(r0 > 0.0) || !std::isfinite(r0)) {r0 = 0.25 * rmax_glob;}
     const double inv_r0 = 1.0 / r0;
     const double inv_a0 = 1.0 / a0;
 
@@ -5299,22 +5328,24 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
 
     long long np_loc = (long long)pot_metas.size(), np_glob = 0;
     MPI_Allreduce(&np_loc, &np_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    if(np_glob < 64) {return;}
+    if(np_glob <= 0) {return;}
 
-    /* Bind exact empirical frame to pending Head::Potential training attempt across all ranks. */
-    uint64_t fhash = 0x504f544652414d45ULL ^ (++g_wss.l1_pot_ctx_epoch * 0x9e3779b97f4a7c15ULL);
-    if(fhash == 0ULL) {fhash = 1ULL;}
-    ml_schema_dag::set_slot_encoding_context(g_wss.op_id[WS_OP_L1_POT], 0, fhash);
+    if(!reuse_pending_frame) {
+        /* Bind exact empirical frame to pending Head::Potential training attempt across all ranks. */
+        uint64_t fhash = 0x504f544652414d45ULL ^ (++g_wss.l1_pot_ctx_epoch * 0x9e3779b97f4a7c15ULL);
+        if(fhash == 0ULL) {fhash = 1ULL;}
+        ml_schema_dag::set_slot_encoding_context(g_wss.op_id[WS_OP_L1_POT], 0, fhash);
 
-    g_wss.l1_pot_frame_pending            = ml_neural_pot::NeuralPotFrame{};
-    g_wss.l1_pot_frame_pending.generation = g_wss.l1_pot_last_pub_gen + 1ULL;
-    g_wss.l1_pot_frame_pending.x0[0]      = x0[0];
-    g_wss.l1_pot_frame_pending.x0[1]      = x0[1];
-    g_wss.l1_pot_frame_pending.x0[2]      = x0[2];
-    g_wss.l1_pot_frame_pending.r0         = r0;
-    g_wss.l1_pot_frame_pending.a0         = a0;
-    g_wss.l1_pot_frame_pending.valid      = true;
-    g_wss.l1_pot_frame_pending_tok        = fhash;
+        g_wss.l1_pot_frame_pending            = ml_neural_pot::NeuralPotFrame{};
+        g_wss.l1_pot_frame_pending.generation = g_wss.l1_pot_last_pub_gen + 1ULL;
+        g_wss.l1_pot_frame_pending.x0[0]      = x0[0];
+        g_wss.l1_pot_frame_pending.x0[1]      = x0[1];
+        g_wss.l1_pot_frame_pending.x0[2]      = x0[2];
+        g_wss.l1_pot_frame_pending.r0         = r0;
+        g_wss.l1_pot_frame_pending.a0         = a0;
+        g_wss.l1_pot_frame_pending.valid      = true;
+        g_wss.l1_pot_frame_pending_tok        = fhash;
+    }
 
     long long dc = 0, rr = 0;
     ghost_exchange_topology_stamp(&dc, &rr);
@@ -5326,14 +5357,18 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
                                             topo, nullptr);
     }
     g_wss.l1_pot_rows_submitted += np_glob;
-    /* Use Engine 1's clean monotonic request token (custom_req_tok = 0ULL); frame identity is bound
-     * via pool_context_hash = fhash, and trigger status is MPI_LOR-synced across all ranks. */
-    int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 1024, topo, false, 0ULL) ? 1 : 0;
-    int trig_glob = 0;
-    MPI_Allreduce(&trig_loc, &trig_glob, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
-    if(trig_glob) {
-        g_wss.l1_pot_last_freeze_rows = g_wss.l1_pot_rows_submitted;
-        g_wss.l1_pot_retrain_needed   = false;
+    g_wss.l1_pot_accum_rows     += np_glob;
+    if(g_wss.l1_pot_accum_rows >= 64) {
+        /* Use Engine 1's clean monotonic request token (custom_req_tok = 0ULL); frame identity is bound
+         * via pool_context_hash = fhash, and trigger status is MPI_LOR-synced across all ranks. */
+        int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 1024, topo, false, 0ULL) ? 1 : 0;
+        int trig_glob = 0;
+        MPI_Allreduce(&trig_loc, &trig_glob, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(trig_glob) {
+            g_wss.l1_pot_last_freeze_rows = g_wss.l1_pot_rows_submitted;
+            g_wss.l1_pot_retrain_needed   = false;
+            g_wss.l1_pot_accum_rows       = 0;
+        }
     }
 #endif
 }
@@ -7539,9 +7574,10 @@ static void ws_l1_before_find_timesteps(double dt_disp)
 #endif
 
     auto eval_l1_slot_cands = [&](long long n_act_check, const int *b_dom_opt,
-                                  bool &out_deploy, bool &out_cap) {
-        out_deploy = false;
-        out_cap    = false;
+                                  bool &out_deploy, bool &out_cap, bool &out_pot_cap) {
+        out_deploy  = false;
+        out_cap     = false;
+        out_pot_cap = false;
         const int exp_reg = ws_l1_expected_regime(n_act_check);
         for(int s = 0; s < WS_NL1; ++s) {
             if(b_dom_opt != nullptr && b_dom_opt[s] <= 0) {continue;}
@@ -7605,17 +7641,17 @@ static void ws_l1_before_find_timesteps(double dt_disp)
                 }
             }
             if(!g_wss.macro_active && !g_wss.l1_pending_audit.active && !g_wss.l1_shadow_active &&
-               n_act_check >= 64 && !pot_pend_all &&
+               n_act_check >= 2 && !pot_pend_all &&
                (!pot_ready_all || g_wss.l1_pot_retrain_needed)) {
-                out_cap = true;
+                out_pot_cap = true;
             }
         }
 #endif
     };
 
-    bool pre_deploy_cand = false, pre_cap_cand = false;
-    eval_l1_slot_cands(glob_n_raw, nullptr, pre_deploy_cand, pre_cap_cand);
-    if(!pre_deploy_cand && !pre_cap_cand) {return;}
+    bool pre_deploy_cand = false, pre_cap_cand = false, pre_pot_cap_cand = false;
+    eval_l1_slot_cands(glob_n_raw, nullptr, pre_deploy_cand, pre_cap_cand, pre_pot_cap_cand);
+    if(!pre_deploy_cand && !pre_cap_cand && !pre_pot_cap_cand) {return;}
 
     int b_hi = 0, b_dom = 0;
     integertime ti_next_coarse = TIMEBASE, ti_pm_nat = 0, ti_pm_ceil = TIMEBASE;
@@ -7647,12 +7683,13 @@ static void ws_l1_before_find_timesteps(double dt_disp)
     }
     if(!any_s_fits) {return;}
 
-    bool any_deploy_cand = false;
-    bool any_cap_cand    = false;
-    eval_l1_slot_cands(n_act_glob, b_dom_for_s, any_deploy_cand, any_cap_cand);
-    if(!any_deploy_cand && !any_cap_cand) {return;}
+    bool any_deploy_cand  = false;
+    bool any_cap_cand     = false;
+    bool any_pot_cap_cand = false;
+    eval_l1_slot_cands(n_act_glob, b_dom_for_s, any_deploy_cand, any_cap_cand, any_pot_cap_cand);
+    if(!any_deploy_cand && !any_cap_cand && !any_pot_cap_cand) {return;}
 
-    if(!ws_l1_run_readonly_bins(dt_disp, (!any_deploy_cand && any_cap_cand))) {return;}
+    if(!ws_l1_run_readonly_bins(dt_disp, (!any_deploy_cand && (any_cap_cand || any_pot_cap_cand)))) {return;}
     g_wss.l1_ro_dom_bin = b_dom;
     g_wss.l1_ro_dti_dom = GET_INTEGERTIME_FROM_TIMEBIN(b_dom);
     g_wss.l1_ro_ti_next_coarse = ti_next_coarse;
