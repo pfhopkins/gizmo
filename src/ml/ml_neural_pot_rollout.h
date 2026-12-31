@@ -32,11 +32,12 @@ namespace ml_neural_pot {
 /* Pure on-the-fly ML Neural Potential frame bound to a published Head::Potential generation.
  * All scales are purely empirical from the active cohort at capture time (zero hardcoded scales). */
 struct NeuralPotFrame {
-    uint64_t generation = 0ULL;
-    double   x0[3]      = {0.0, 0.0, 0.0}; /* cohort empirical origin */
-    double   r0         = 1.0;             /* empirical spatial scale (e.g. r_25 quantile) */
-    double   a0         = 1.0;             /* cohort empirical RMS acceleration scale */
-    bool     valid      = false;
+    uint64_t generation   = 0ULL;
+    double   x0[3]        = {0.0, 0.0, 0.0}; /* cohort empirical origin */
+    double   r0           = 1.0;             /* empirical spatial scale (e.g. r_05 quantile) */
+    double   a0           = 1.0;             /* cohort empirical RMS acceleration scale */
+    int64_t  ref_dti_ceil = 0;               /* training reference cohort timestep ceiling */
+    bool     valid        = false;
 };
 
 struct RolloutHooks {

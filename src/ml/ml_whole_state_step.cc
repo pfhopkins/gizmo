@@ -5092,13 +5092,14 @@ static inline bool ws_extract_grav_sr_part(const particle_data &p, const gas_cel
 }
 
 /* Pure on-the-fly ML direct live (Pos, GravAccel) sampling for Head::Potential (WS_OP_L1_POT).
- * Runs strictly O(N_active) on active particles, computes empirical r_25 quantile & RMS a0,
- * stratifies across 4 empirical log-radius bins with 1/(|g| + 0.1)^1.5 weighting,
- * and queues idle-GPU training immediately (collective-safe for 0-particle ranks). */
-static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx)
+ * Runs strictly O(N_active) on promoted L1 particles, computes live Galilean |a|^2-weighted
+ * center x0_a2, empirical r_05 quantile & unweighted RMS a0, stratifies across 8 empirical
+ * log-radius bins with 1/(|g| + 0.1) weighting + 7 bbox extrema, and queues idle-GPU training
+ * immediately (collective-safe for 0-particle ranks). */
+static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx, integertime ref_dti_ceil)
 {
 #if !ML_ANY_GRAVITY_ACTIVE
-    (void)active_idx;
+    (void)active_idx; (void)ref_dti_ceil;
     return;
 #else
     if(g_ml_whole_state_mode_param != 2 || g_wss.op_id[WS_OP_L1_POT] < 0) {return;}
@@ -5206,12 +5207,11 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
             x0[1] = anchor_loc[1] + com_glob[1] / com_glob[3];
             x0[2] = anchor_loc[2] + com_glob[2] / com_glob[3];
         }
-#ifdef BOX_PERIODIC
-        for(int d = 0; d < 3; ++d) {
-            while(x0[d] < 0.0)          {x0[d] += All.BoxSize;}
-            while(x0[d] >= All.BoxSize) {x0[d] -= All.BoxSize;}
+        {
+            Vec3<MyDouble> x0_wrap{(MyDouble)x0[0], (MyDouble)x0[1], (MyDouble)x0[2]};
+            (void)box_wrap_position_to_primary_image(x0_wrap);
+            x0[0] = (double)x0_wrap[0]; x0[1] = (double)x0_wrap[1]; x0[2] = (double)x0_wrap[2];
         }
-#endif
 
         /* Pass 2: empirical max radius r_max and empirical RMS short-range acceleration a0. */
         double rmax_loc = 0.0;
@@ -5386,9 +5386,10 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
         g_wss.l1_pot_frame_pending.x0[0]      = x0[0];
         g_wss.l1_pot_frame_pending.x0[1]      = x0[1];
         g_wss.l1_pot_frame_pending.x0[2]      = x0[2];
-        g_wss.l1_pot_frame_pending.r0         = r0;
-        g_wss.l1_pot_frame_pending.a0         = a0;
-        g_wss.l1_pot_frame_pending.valid      = true;
+        g_wss.l1_pot_frame_pending.r0           = r0;
+        g_wss.l1_pot_frame_pending.a0           = a0;
+        g_wss.l1_pot_frame_pending.ref_dti_ceil = (int64_t)ref_dti_ceil;
+        g_wss.l1_pot_frame_pending.valid        = true;
         g_wss.l1_pot_frame_pending_tok        = fhash;
     }
 
@@ -5622,21 +5623,30 @@ static bool ws_run_neural_pot_rollout_collective(
 #if defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)
     cfg.single_star_binary = true;
 #endif
-    /* Live Galilean |a|^2-weighted center x0_a2(t0) tracks moving cores/galaxies across windows
-     * while keeping r0 and a0 fixed and preserving exact curl-free -grad_x Phi_theta((x - x0)/r0). */
+    /* Live Galilean |a|^2-weighted center x0_a2(t0) computed strictly over the SAME full
+     * dynamical reference cohort as training (g_wss.l1_ro_idx with dti_i < ref_dti_ceil,
+     * independent of S or certification masks) so core motion is tracked without S-dependent
+     * origin shifts while preserving exact curl-free -grad_x Phi_theta((x - x0)/r0). */
     ml_neural_pot::NeuralPotFrame live_frame = g_wss.l1_pot_frame_active;
-    {
+    if(live_frame.ref_dti_ceil > 0) {
         double a2_loc[4] = {0.0, 0.0, 0.0, 0.0};
-        for(int a = 0; a < n_loc; ++a) {
-            const double m = (double)P_t0[(size_t)a].Mass;
-            if(!(m > 0.0)) {continue;}
-            const double wa2 = m * (ax0[(size_t)a] * ax0[(size_t)a] +
-                                    ay0[(size_t)a] * ay0[(size_t)a] +
-                                    az0[(size_t)a] * az0[(size_t)a]);
+        const size_t n_ro = g_wss.l1_ro_idx.size();
+        for(size_t a = 0; a < n_ro; ++a) {
+            const int i = g_wss.l1_ro_idx[a];
+            if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
+#ifdef KETJU_REGULARIZATION
+            if(P[i].KetjuIntegrated != 0) {continue;}
+#endif
+            const integertime dti_i = (a < g_wss.l1_ro_ti.size()) ? g_wss.l1_ro_ti[a] : 0;
+            if(!(dti_i > 0) || (int64_t)dti_i >= live_frame.ref_dti_ceil) {continue;}
+            double ag[3];
+            const gas_cell_data *ci = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? &CellP[i] : nullptr;
+            if(!ws_extract_grav_sr_part(P[i], ci, ag)) {continue;}
+            const double wa2 = (double)P[i].Mass * (ag[0] * ag[0] + ag[1] * ag[1] + ag[2] * ag[2]);
             if(!std::isfinite(wa2) || !(wa2 > 0.0)) {continue;}
-            double dx = x0[(size_t)a] - live_frame.x0[0];
-            double dy = y0[(size_t)a] - live_frame.x0[1];
-            double dz = z0[(size_t)a] - live_frame.x0[2];
+            double dx = (double)P[i].Pos[0] - live_frame.x0[0];
+            double dy = (double)P[i].Pos[1] - live_frame.x0[1];
+            double dz = (double)P[i].Pos[2] - live_frame.x0[2];
             NEAREST_XYZ(dx, dy, dz, -1);
             a2_loc[0] += wa2 * dx; a2_loc[1] += wa2 * dy; a2_loc[2] += wa2 * dz;
             a2_loc[3] += wa2;
@@ -5644,15 +5654,15 @@ static bool ws_run_neural_pot_rollout_collective(
         double a2_glob[4]{};
         MPI_Allreduce(a2_loc, a2_glob, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         if(a2_glob[3] > 0.0 && std::isfinite(a2_glob[3])) {
-            live_frame.x0[0] += a2_glob[0] / a2_glob[3];
-            live_frame.x0[1] += a2_glob[1] / a2_glob[3];
-            live_frame.x0[2] += a2_glob[2] / a2_glob[3];
-#ifdef BOX_PERIODIC
-            for(int d = 0; d < 3; ++d) {
-                while(live_frame.x0[d] < 0.0)          {live_frame.x0[d] += All.BoxSize;}
-                while(live_frame.x0[d] >= All.BoxSize) {live_frame.x0[d] -= All.BoxSize;}
-            }
-#endif
+            Vec3<MyDouble> x0_wrap{
+                (MyDouble)(live_frame.x0[0] + a2_glob[0] / a2_glob[3]),
+                (MyDouble)(live_frame.x0[1] + a2_glob[1] / a2_glob[3]),
+                (MyDouble)(live_frame.x0[2] + a2_glob[2] / a2_glob[3])
+            };
+            (void)box_wrap_position_to_primary_image(x0_wrap);
+            live_frame.x0[0] = (double)x0_wrap[0];
+            live_frame.x0[1] = (double)x0_wrap[1];
+            live_frame.x0[2] = (double)x0_wrap[2];
         }
     }
     cfg.ood_pad_frac  = 0.10;
@@ -6003,7 +6013,7 @@ static void ws_l1_open_capture_slots(double dt_disp)
                 const integertime dti_i = g_wss.l1_ro_ti[(size_t)a];
                 if(dti_i > 0 && dti_i < pot_dti_ceil) {pot_idx.push_back(i);}
             }
-            ws_submit_live_neural_pot_samples(pot_idx);
+            ws_submit_live_neural_pot_samples(pot_idx, pot_dti_ceil);
         }
     }
 #endif
