@@ -525,7 +525,7 @@ void run(void)
         }
 #ifdef HERMITE_INTEGRATION
 #ifdef ML_NEURAL_POTENTIAL
-        if(!ml_whole_state_is_macro_active())
+        if(!ml_whole_state_all_promoted())
 #endif
         {
             HermiteOnlyFlag = 1;
@@ -612,7 +612,7 @@ void run(void)
         cpu_charge(CPU_DRIFT, measure_time());
 #ifdef ML_NEURAL_POTENTIAL
         if(g_ml_whole_state_mode_param == 1) {ml_whole_state_census_after_drift();}
-        if(g_ml_whole_state_mode_param >= 2 && ml_whole_state_is_macro_active()) {
+        if(g_ml_whole_state_mode_param >= 2 && ml_whole_state_is_macro_endpoint()) {
             if(!ml_whole_state_after_drift_apply_item1()) {
                 continue; /* Item-1 rollback to t_0; re-enter native find_timesteps() cleanly */
             }
@@ -710,6 +710,15 @@ void run(void)
         MPI_Allreduce(MPI_IN_PLACE, &DomainReconstructFlag, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         if(DomainReconstructFlag == 2 && ThisTask == 0) {printf("Domain: a particle has drifted outside the extent the domain was built on; doing a full decomposition.\n"); fflush(stdout);}
         int domain_cadence_reached = (GlobNumForceUpdate > All.DomainBuild_ActiveFraction * All.TotNumPart);
+#ifdef ML_NEURAL_POTENTIAL
+        if(domain_cadence_reached && !DomainReconstructFlag &&
+           ml_whole_state_is_macro_active() && !ml_whole_state_is_macro_endpoint()) {
+            /* Defer optional cadence-only domain rebalance during interior sub-steps of an
+             * active certified-stratum macro window (mandatory DomainReconstructFlag still runs). */
+            domain_cadence_reached = 0;
+            TreeReconstructFlag = 1;
+        }
+#endif
 #ifdef ML_SUPERSTEP
         if(domain_cadence_reached && !DomainReconstructFlag &&
            (ml_superstep_is_modeb_active() || ml_superstep_is_window_open())) {
@@ -965,9 +974,9 @@ void run(void)
 #endif
 #ifdef HERMITE_INTEGRATION // we do a prediction step using the saved "old" pos, accel and jerk from the beginning of the timestep. Then we recompute accel and jerk and do the correction
 #ifdef ML_NEURAL_POTENTIAL
-        /* During an active whole-state macro-step, Item-1 residuals match the native endpoint
+        /* During an all-promoted whole-state macro-step, Item-1 residuals match the native endpoint
          * on the KDK macro operator; skip the Hermite corrector so it does not overwrite them. */
-        if(!ml_whole_state_is_macro_active())
+        if(!ml_whole_state_all_promoted())
 #endif
         {
             do_hermite_prediction();

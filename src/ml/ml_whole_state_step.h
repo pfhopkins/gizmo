@@ -29,9 +29,13 @@ void ml_whole_state_note_global_discrete_events(long long event_count);
 
 /* Active macro-step query hooks used by timestep.cc and run.cc. */
 bool        ml_whole_state_is_macro_active(void);
+bool        ml_whole_state_is_assigning_t0(void);
+bool        ml_whole_state_is_macro_endpoint(void);
+bool        ml_whole_state_all_promoted(void);
+bool        ml_whole_state_particle_is_promoted(int i);
 int         ml_whole_state_active_bin(void);
 integertime ml_whole_state_active_dt_step(void);
-/* Returns true if macro-step overrides PM ti_step (K>=2); false preserves native PM clock (K==1). */
+/* Returns true if macro-step overrides PM ti_step at t_0 (K>=2); false preserves native PM clock. */
 bool        ml_whole_state_override_pm_step(integertime *out_ti_step_pm);
 
 /* Pre-find_timesteps entry (after storage adaptive step and find_dt_displacement_constraint()):

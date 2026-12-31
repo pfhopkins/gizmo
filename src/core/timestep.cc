@@ -288,12 +288,12 @@ void find_timesteps(void)
     !defined(SPECIAL_POINT_MOTION) && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && \
     !(SINGLE_STAR_TIMESTEPPING > 0) && \
     !(defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) && defined(SINGLE_STAR_FB_WINDS))
-        ml_whole_state_is_macro_active();
+        (ml_whole_state_is_assigning_t0() && ml_whole_state_all_promoted());
 #else
         false;
 #endif
 #ifdef ML_NEURAL_POTENTIAL
-    if(ml_whole_state_is_macro_active()) {allow_inplace = false;}
+    if(ml_whole_state_is_assigning_t0()) {allow_inplace = false;}
 #endif
 #ifdef ML_SUPERSTEP
     if(ml_ss_two_pass) {allow_inplace = false;}
@@ -659,7 +659,7 @@ void find_timesteps(void)
             }
 #endif
 #ifdef ML_NEURAL_POTENTIAL
-            if(ml_whole_state_is_macro_active()) {
+            if(ml_whole_state_is_assigning_t0() && ml_whole_state_particle_is_promoted(i)) {
                 const int ws_bin = ml_whole_state_active_bin();
                 const integertime ws_dt = ml_whole_state_active_dt_step();
                 if(ws_bin > 0 && ws_bin < TIMEBINS && ws_dt > 0) {

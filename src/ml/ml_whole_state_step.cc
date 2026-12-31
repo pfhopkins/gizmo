@@ -61,7 +61,7 @@ static_assert(std::is_trivially_copyable_v<struct global_data_all_processes>,
               "global_data_all_processes must be trivially copyable for rollback checkpointing");
 
 static constexpr int WS_NK_ALL = 4; /* matches ML_SCHEMA_MAX_SLOTS_PER_OP = 4 */
-static constexpr int WS_K_LIST[WS_NK_ALL] = {1, 2, 4, 8};
+static constexpr int WS_K_LIST[WS_NK_ALL] = {2, 4, 8, 16};
 static constexpr int WS_NVEC = 4;
 static constexpr int WS_IN_DIM = 32;
 static constexpr int WS_N_CLASSES = 2; /* 0 = collisionless (Type!=0), 1 = gas (Type==0) */
@@ -331,6 +331,7 @@ struct WsStepState {
 
     /* Active macro-step state */
     bool        macro_active         = false;
+    bool        macro_all_promoted   = false;
     int         macro_k_idx          = -1;
     int         macro_K              = 1;
     int         macro_bin            = 0;
@@ -338,6 +339,7 @@ struct WsStepState {
     integertime macro_t0             = -1;
     integertime macro_t1             = -1;
     bool        macro_override_pm    = false;
+    uint64_t    macro_cert_mask[WS_N_CLASSES]{};
     long long   topo_decomps_t0      = 0;
     long long   topo_rearranges_t0   = 0;
     uint64_t    macro_event_epoch_t0 = 0;
@@ -349,6 +351,7 @@ struct WsStepState {
     double      m_tot_t0             = 0.0;
     double      p_can_t0[3]          = {0.0, 0.0, 0.0}; /* conserved canonical sum m_i * P[i].Vel */
     double      p_abs_t0             = 0.0;
+    std::vector<uint8_t>    promoted_mask;
     std::vector<WsResidual> y_res_host;
     WsRollbackCkpt          ckpt;
     WsPendingAudit          pending_audit;
@@ -365,7 +368,7 @@ struct WsStepState {
     uint64_t     last_cert_mask[WS_N_CLASSES][WS_NK_ALL]{};
     uint64_t     last_req_strata = 0ULL;
     bool         req_strata_valid_this_step = false;
-    long long    next_audit_commit[WS_NK_ALL] = {16, 32, 64, 128};
+    long long    next_audit_commit[WS_NK_ALL] = {4, 4, 4, 4};
     uint64_t     audit_retired_gen[WS_N_CLASSES][WS_NK_ALL]{}; /* rank-uniform: retired while pub_gen <= audit_retired_gen */
     long long    audit_pass_cnt[WS_NK_ALL]{};
     long long    audit_fail_cnt[WS_NK_ALL]{};
@@ -1192,8 +1195,10 @@ static void ws_restore_rollback_ckpt(void)
     domain_Decomposition(0, 0, 1, 1);
     gpu_particles_arena_invalidate();
 
-    g_wss.blocked_t0   = c.saved_all.Ti_Current;
-    g_wss.macro_active = false;
+    g_wss.blocked_t0         = c.saved_all.Ti_Current;
+    g_wss.macro_active       = false;
+    g_wss.macro_all_promoted = false;
+    g_wss.promoted_mask.clear();
     g_wss.y_res_host.clear();
     c.valid = false;
     g_wss.wall_restore_s += (MPI_Wtime() - t0);
@@ -1487,26 +1492,92 @@ static void ws_count_identities_global(const std::vector<WsIdentKey> &sorted_ids
     }
 }
 
-static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, bool classical_zero_res,
-                                       uint64_t req_strata_glob)
+/* Single-source-of-truth 16-stratum regime mapping shared by capture, discard gate, and deployment:
+ * 2 particle classes (collisionless 0..7, gas 8..15) x 8 fixed log2(dti_top / dti_i) depth buckets
+ * [0..7]. Uses 1-cycle clzll instead of 64-bit integer division; keeps every sub-bin depth strictly
+ * separate across certification, discard checks, and selective certified-stratum promotion. */
+static inline int ws_particle_stratum(int i, integertime dti_top)
+{
+    const int is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
+    const integertime dti_i = ((size_t)i < g_wss.h_ro_ti.size() && g_wss.h_ro_ti[(size_t)i] > 0)
+                            ? g_wss.h_ro_ti[(size_t)i] : dti_top;
+    int jb = 0;
+    if(dti_top > dti_i && dti_i > 0) {
+        const unsigned long long utop = (unsigned long long)dti_top;
+        const unsigned long long ui   = (unsigned long long)dti_i;
+        jb = __builtin_clzll(ui) - __builtin_clzll(utop);
+        if(jb >= WS_N_STRATA_CLASS) {
+            jb = WS_N_STRATA_CLASS - 1;
+        } else if((ui << jb) > utop && jb > 0) {
+            jb--;
+        }
+    }
+    return (is_gas ? WS_N_STRATA_CLASS : 0) + jb;
+}
+
+static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integertime dti_top,
+                                       bool classical_zero_res, uint64_t cert_cl, uint64_t cert_gas)
 {
     const double t0 = MPI_Wtime();
     g_wss.y_res_host.assign((size_t)NumPart, WsResidual{});
+    g_wss.promoted_mask.assign((size_t)NumPart, 0u);
     if(classical_zero_res) {
+        for(int i = 0; i < NumPart; ++i) {
+            if(P[i].Mass <= 0.0) {continue;}
+#ifdef KETJU_REGULARIZATION
+            if(P[i].KetjuIntegrated != 0) {continue;}
+#endif
+            g_wss.promoted_mask[(size_t)i] = 1u;
+        }
+        g_wss.macro_all_promoted = true;
         g_wss.wall_prop_s += (MPI_Wtime() - t0);
         return true;
     }
     ws_ensure_global_kinematics();
 
-    const bool need_cls[WS_N_CLASSES] = {
-        ws_class_req_mask(req_strata_glob, 0) != 0ULL,
-        ws_class_req_mask(req_strata_glob, 1) != 0ULL
-    };
+    const uint64_t cert_cls[WS_N_CLASSES] = {cert_cl, cert_gas};
+    std::vector<int> cls_idx[WS_N_CLASSES];
+    cls_idx[0].reserve((size_t)std::max(0, NumPart - N_gas));
+    cls_idx[1].reserve((size_t)std::max(0, N_gas));
+    int all_prom_loc = 1;
+    long long n_prom_loc = 0;
+    for(int i = 0; i < NumPart; ++i) {
+        if(P[i].Mass <= 0.0) {continue;}
+#ifdef KETJU_REGULARIZATION
+        if(P[i].KetjuIntegrated != 0) {all_prom_loc = 0; continue;}
+#endif
+        const int st  = ws_particle_stratum(i, dti_top);
+        const int cls = (st >= WS_N_STRATA_CLASS) ? 1 : 0;
+        const int jb  = st - cls * WS_N_STRATA_CLASS;
+        if((cert_cls[cls] & (1ULL << jb)) != 0ULL) {
+            g_wss.promoted_mask[(size_t)i] = 1u;
+            cls_idx[cls].push_back(i);
+            n_prom_loc++;
+        } else {
+            all_prom_loc = 0;
+        }
+    }
+    long long n_prom_glob = 0;
+    int all_prom_glob = 0;
+    MPI_Allreduce(&n_prom_loc,   &n_prom_glob,   1, MPI_LONG_LONG, MPI_SUM,  MPI_COMM_WORLD);
+    MPI_Allreduce(&all_prom_loc, &all_prom_glob, 1, MPI_INT,       MPI_LAND, MPI_COMM_WORLD);
+    if(n_prom_glob <= 0) {
+        g_wss.y_res_host.clear();
+        g_wss.promoted_mask.clear();
+        g_wss.macro_all_promoted = false;
+        g_wss.wall_prop_s += (MPI_Wtime() - t0);
+        return false;
+    }
+
+    int need_cls_loc[WS_N_CLASSES] = {cls_idx[0].empty() ? 0 : 1, cls_idx[1].empty() ? 0 : 1};
+    int need_cls_glob[WS_N_CLASSES] = {0, 0};
+    MPI_Allreduce(need_cls_loc, need_cls_glob, WS_N_CLASSES, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+
     ml_schema_dag::SchemaModelLease leases[WS_N_CLASSES]{};
     int has_lease_loc[WS_N_CLASSES] = {0, 0};
-    int all_req_ok_loc = (need_cls[0] || need_cls[1]) ? 1 : 0;
+    int all_req_ok_loc = (need_cls_glob[0] || need_cls_glob[1]) ? 1 : 0;
     for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
-        if(!need_cls[cls]) {continue;}
+        if(!need_cls_glob[cls]) {continue;}
         if(g_wss.op_id[cls] >= 0 && ml_schema_dag::acquire_lease(g_wss.op_id[cls], k_idx, leases[cls])) {
             has_lease_loc[cls] = 1;
         } else {
@@ -1519,6 +1590,9 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, bool cl
         for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
             if(has_lease_loc[cls]) {(void)ml_schema_dag::release_lease(leases[cls], nullptr);}
         }
+        g_wss.y_res_host.clear();
+        g_wss.promoted_mask.clear();
+        g_wss.macro_all_promoted = false;
         g_wss.wall_prop_s += (MPI_Wtime() - t0);
         return false;
     }
@@ -1533,18 +1607,6 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, bool cl
     if(!d_x || !d_y || !d_o) {
         all_ok_loc = 0;
     } else if(NumPart > 0) {
-        std::vector<int> cls_idx[WS_N_CLASSES];
-        cls_idx[0].reserve((size_t)std::max(0, NumPart - N_gas));
-        cls_idx[1].reserve((size_t)std::max(0, N_gas));
-        for(int i = 0; i < NumPart; ++i) {
-            if(P[i].Mass <= 0.0) {continue;}
-#ifdef KETJU_REGULARIZATION
-            if(P[i].KetjuIntegrated != 0) {continue;}
-#endif
-            const int cls = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
-            cls_idx[cls].push_back(i);
-        }
-
         std::vector<double>  h_x((size_t)WS_TILE_N * WS_IN_DIM);
         std::vector<double>  h_y((size_t)WS_TILE_N * WS_OUT_DIM);
         std::vector<uint8_t> h_o((size_t)WS_TILE_N);
@@ -1637,42 +1699,29 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, bool cl
 
     int all_ok_glob = 0;
     MPI_Allreduce(&all_ok_loc, &all_ok_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    if(!all_ok_glob) {g_wss.y_res_host.clear();}
+    if(!all_ok_glob) {
+        g_wss.y_res_host.clear();
+        g_wss.promoted_mask.clear();
+        g_wss.macro_all_promoted = false;
+    } else {
+        g_wss.macro_all_promoted = (all_prom_glob != 0);
+    }
     g_wss.wall_prop_s += (MPI_Wtime() - t0);
     return (all_ok_glob != 0);
-}
-
-/* Single-source-of-truth 16-stratum regime mapping shared by capture, discard gate, and deployment:
- * 2 particle classes (collisionless 0..7, gas 8..15) x 8 fixed log2(dti_top / dti_i) depth buckets
- * [0..7]. Keeps every sub-bin depth (dti_top/2, /4, /8, /16, /32, /64, <=/128) strictly separate
- * across certification, discard checks, and deployment coverage without j_max_glob drift across steps. */
-static inline int ws_particle_stratum(int i, integertime dti_top)
-{
-    const int is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
-    const integertime dti_i = ((size_t)i < g_wss.h_ro_ti.size() && g_wss.h_ro_ti[(size_t)i] > 0)
-                            ? g_wss.h_ro_ti[(size_t)i] : dti_top;
-    int jb = 0;
-    if(dti_top > dti_i && dti_i > 0) {
-        integertime ratio = dti_top / dti_i;
-        while(ratio > 1 && jb < (WS_N_STRATA / 2 - 1)) {
-            ratio >>= 1;
-            jb++;
-        }
-    }
-    return (is_gas ? (WS_N_STRATA / 2) : 0) + jb;
 }
 
 static uint64_t ws_compute_required_strata_mask(integertime dti_top)
 {
     uint64_t req_loc = 0ULL;
-    const uint64_t full_mask = (1ULL << WS_N_STRATA) - 1ULL;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:req_loc)
+#endif
     for(int i = 0; i < NumPart; ++i) {
         if(P[i].Mass <= 0.0) {continue;}
 #ifdef KETJU_REGULARIZATION
         if(P[i].KetjuIntegrated != 0) {continue;}
 #endif
         req_loc |= (1ULL << ws_particle_stratum(i, dti_top));
-        if(req_loc == full_mask) {break;}
     }
     uint64_t req_glob = 0ULL;
     MPI_Allreduce(&req_loc, &req_glob, 1, MPI_UNSIGNED_LONG_LONG, MPI_BOR, MPI_COMM_WORLD);
@@ -1717,13 +1766,14 @@ static void ws_open_capture_slots(double dt_disp)
         bool any_retired  = false;
         for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
             const uint64_t req_c = ws_class_req_mask(req_strata_glob, cls);
-            if(req_c == 0ULL || g_wss.op_id[cls] < 0) {continue;}
+            const uint64_t anchor_c = req_c & 1ULL; /* top-bin anchor bit when class occupies dti_top */
+            if(anchor_c == 0ULL || g_wss.op_id[cls] < 0) {continue;}
             if(pending_glob[cls * WS_NK_ALL + k] != 0) {continue;}
             uint64_t pgen = 0, pcm = 0, ptok = 0;
             (void)ml_schema_dag::get_slot_published_info(g_wss.op_id[cls], k, pgen, pcm, ptok);
             const bool ret = ws_slot_is_retired(cls, k, pgen);
             if(ret) {any_retired = true;}
-            if(pgen == 0 || (pcm & req_c) != req_c || ret) {
+            if(pgen == 0 || (pcm & anchor_c) != anchor_c || ret) {
                 need_any_cls = true;
             }
         }
@@ -1771,16 +1821,44 @@ static void ws_open_capture_slots(double dt_disp)
 #endif
             cnt_st[ws_particle_stratum(i, dti_top)]++;
         }
-        int n_pop = 0;
-        for(int st = 0; st < WS_N_STRATA; ++st) {if(cnt_st[st] > 0) {n_pop++;}}
-        if(n_pop > 0) {
+        int cls_pop[WS_N_CLASSES] = {0, 0};
+        for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+            for(int jb = 0; jb < WS_N_STRATA_CLASS; ++jb) {
+                if(cnt_st[cls * WS_N_STRATA_CLASS + jb] > 0) {cls_pop[cls]++;}
+            }
+        }
+        const int n_cls_active = (cls_pop[0] > 0 ? 1 : 0) + (cls_pop[1] > 0 ? 1 : 0);
+        if(n_cls_active > 0) {
+            /* Allocate 50% of each populated class's quota to its top-bin stratum (jb==0, >99% of box)
+             * and split the remaining 50% across populated sub-bins (jb=1..7) so deep multi-orbit
+             * outliers cannot drown bulk certification while learnable sub-bins still certify cleanly. */
             size_t q_st[WS_N_STRATA]{};
             size_t rem = (size_t)loc_quota;
-            for(int st = 0; st < WS_N_STRATA; ++st) {
-                if(cnt_st[st] > 0) {
-                    const size_t share = std::min((size_t)cnt_st[st], (size_t)loc_quota / (size_t)n_pop);
-                    q_st[st] = share;
-                    rem -= share;
+            for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+                if(cls_pop[cls] == 0) {continue;}
+                const size_t cls_q = (size_t)loc_quota / (size_t)n_cls_active;
+                const int st0 = cls * WS_N_STRATA_CLASS;
+                size_t cls_rem = cls_q;
+                if(cnt_st[st0] > 0) {
+                    const size_t q0 = std::min((size_t)cnt_st[st0],
+                                               (cls_pop[cls] == 1) ? cls_q : (cls_q / 2));
+                    q_st[st0] = q0;
+                    cls_rem -= q0;
+                    rem = (rem >= q0) ? (rem - q0) : 0;
+                }
+                int n_sub = 0;
+                for(int jb = 1; jb < WS_N_STRATA_CLASS; ++jb) {
+                    if(cnt_st[st0 + jb] > 0) {n_sub++;}
+                }
+                if(n_sub > 0 && cls_rem > 0) {
+                    for(int jb = 1; jb < WS_N_STRATA_CLASS; ++jb) {
+                        const int st = st0 + jb;
+                        if(cnt_st[st] > 0) {
+                            const size_t qs = std::min((size_t)cnt_st[st], cls_rem / (size_t)n_sub);
+                            q_st[st] = qs;
+                            rem = (rem >= qs) ? (rem - qs) : 0;
+                        }
+                    }
                 }
             }
             for(int st = 0; st < WS_N_STRATA && rem > 0; ++st) {
@@ -2167,16 +2245,17 @@ static void ws_harvest_due_capture_slots(void)
                                                         (uint64_t)NumPart, topo, nullptr);
                 }
                 g_wss.captured_rows_submitted[cls][k] += n_sub_glob[cls];
-                const uint64_t req_c = ws_class_req_mask(slot.req_strata_t0, cls);
+                const uint64_t req_c    = ws_class_req_mask(slot.req_strata_t0, cls);
+                const uint64_t anchor_c = req_c & 1ULL;
                 uint64_t pgen = 0, pcm = 0, ptok = 0;
                 (void)ml_schema_dag::get_slot_published_info(g_wss.op_id[cls], k, pgen, pcm, ptok);
-                const bool need_train = (req_c != 0ULL) &&
-                                        ((pgen == 0) || ((pcm & req_c) != req_c) || ws_slot_is_retired(cls, k, pgen));
+                const bool need_train = (anchor_c != 0ULL) &&
+                                        ((pgen == 0) || ((pcm & anchor_c) != anchor_c) || ws_slot_is_retired(cls, k, pgen));
                 if(need_train) {any_still_needs = true;}
                 if(need_train &&
                    (g_wss.captured_rows_submitted[cls][k] - g_wss.last_freeze_rows[cls][k]) >= 2048LL &&
                    !ml_schema_dag::slot_has_pending_work(g_wss.op_id[cls], k)) {
-                    if(ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[cls], k, 1024, topo, false, 0ULL)) {
+                    if(ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[cls], k, 320, topo, false, 0ULL)) {
                         g_wss.last_freeze_rows[cls][k] = g_wss.captured_rows_submitted[cls][k];
                     }
                 }
@@ -2196,12 +2275,16 @@ static void ws_harvest_due_capture_slots(void)
     g_wss.wall_capture_s += (MPI_Wtime() - t_start);
 }
 
-static bool ws_stratum_discard_gate_ok(int k_idx)
+static bool ws_stratum_discard_gate_ok(int k_idx, uint64_t active_cl_mask, uint64_t active_gas_mask)
 {
     long long ok_glob[WS_N_STRATA]{}, dis_glob[WS_N_STRATA]{};
     MPI_Allreduce(g_wss.preimage_ok_stratum[k_idx], ok_glob, WS_N_STRATA, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(g_wss.preimage_discard_stratum[k_idx], dis_glob, WS_N_STRATA, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     for(int st = 0; st < WS_N_STRATA; ++st) {
+        const int cls = (st >= WS_N_STRATA_CLASS) ? 1 : 0;
+        const int jb  = st - cls * WS_N_STRATA_CLASS;
+        const uint64_t cm = (cls == 0) ? active_cl_mask : active_gas_mask;
+        if((cm & (1ULL << jb)) == 0ULL) {continue;}
         const long long tot = ok_glob[st] + dis_glob[st];
         if(tot >= 16 && (double)dis_glob[st] > 0.05 * (double)tot) {return false;}
     }
@@ -2309,9 +2392,9 @@ void ml_whole_state_step_register(void)
         spec.n_slots               = WS_NK_ALL;
         spec.n_strata              = WS_N_STRATA_CLASS;
         spec.topology_invariant    = 1;
-        spec.priority              = 7.0;
+        spec.priority              = (cls == 0) ? 7.5 : 7.0;
         spec.holdout_fraction      = 0.20;
-        spec.learning_rate         = 0.005;
+        spec.learning_rate         = 0.008;
         spec.weight_decay          = 0.0;
         spec.grad_clip_norm        = 10.0;
         spec.huber_delta           = 1.0;
@@ -2345,13 +2428,20 @@ void ml_whole_state_note_global_discrete_events(long long event_count)
     if(event_count > 0) {g_wss.discrete_event_epoch++;}
 }
 
-bool ml_whole_state_is_macro_active(void) {return g_wss.macro_active;}
-int  ml_whole_state_active_bin(void)      {return g_wss.macro_bin;}
+bool ml_whole_state_is_macro_active(void)   {return g_wss.macro_active;}
+bool ml_whole_state_is_assigning_t0(void)   {return g_wss.macro_active && (All.Ti_Current == g_wss.macro_t0);}
+bool ml_whole_state_is_macro_endpoint(void) {return g_wss.macro_active && (All.Ti_Current >= g_wss.macro_t1);}
+bool ml_whole_state_all_promoted(void)      {return g_wss.macro_active && g_wss.macro_all_promoted;}
+bool ml_whole_state_particle_is_promoted(int i)
+{
+    return (i >= 0 && (size_t)i < g_wss.promoted_mask.size() && g_wss.promoted_mask[(size_t)i] != 0u);
+}
+int  ml_whole_state_active_bin(void)        {return g_wss.macro_bin;}
 integertime ml_whole_state_active_dt_step(void) {return g_wss.macro_active ? g_wss.macro_dt_step : 0;}
 
 bool ml_whole_state_override_pm_step(integertime *out_ti_step_pm)
 {
-    if(!g_wss.macro_active || !g_wss.macro_override_pm || !out_ti_step_pm) {return false;}
+    if(!ml_whole_state_is_assigning_t0() || !g_wss.macro_override_pm || !out_ti_step_pm) {return false;}
     *out_ti_step_pm = g_wss.macro_dt_step;
     return true;
 }
@@ -2359,7 +2449,7 @@ bool ml_whole_state_override_pm_step(integertime *out_ti_step_pm)
 void ml_whole_state_before_find_timesteps(double dt_disp)
 {
     if(g_ml_whole_state_mode_param < 2) {return;}
-    g_wss.macro_active = false;
+    if(g_wss.macro_active) {return;} /* interior sub-step of active certified-stratum [t0, t1] window */
     g_wss.ro_valid_this_step = false;
     g_wss.kin_valid_this_step = false;
     g_wss.req_strata_valid_this_step = false;
@@ -2425,6 +2515,7 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
         g_wss.last_req_strata = req_strata_glob;
         g_wss.req_strata_valid_this_step = true;
     }
+    uint64_t chosen_cm[WS_N_CLASSES]{};
     for(int k = WS_NK_ALL - 1; k >= 0; --k) {
         const int K = WS_K_LIST[k];
         if(classical_mode && K > 4) {continue;}
@@ -2459,24 +2550,32 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
         }
         if(!classical_mode) {
             if(req_strata_glob == 0ULL) {continue;}
-            bool all_cls_cert = true;
+            bool all_anchor_cert = true;
             uint64_t cls_gen[WS_N_CLASSES]{}, cls_cm[WS_N_CLASSES]{};
             for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
-                const uint64_t req_c = ws_class_req_mask(req_strata_glob, cls);
+                const uint64_t req_c    = ws_class_req_mask(req_strata_glob, cls);
+                const uint64_t anchor_c = req_c & 1ULL;
                 if(req_c == 0ULL) {continue;}
-                if(g_wss.op_id[cls] < 0) {all_cls_cert = false; break;}
+                if(g_wss.op_id[cls] < 0) {
+                    if(anchor_c != 0ULL) {all_anchor_cert = false; break;}
+                    continue;
+                }
                 uint64_t gen = 0, cm = 0, tok = 0;
-                if(!ml_schema_dag::get_slot_published_info(g_wss.op_id[cls], k, gen, cm, tok) ||
-                   gen == 0 || (cm & req_c) != req_c || ws_slot_is_retired(cls, k, gen)) {
-                    all_cls_cert = false;
+                const bool have = ml_schema_dag::get_slot_published_info(g_wss.op_id[cls], k, gen, cm, tok) &&
+                                  gen > 0 && !ws_slot_is_retired(cls, k, gen);
+                if(anchor_c != 0ULL && (!have || (cm & anchor_c) != anchor_c)) {
+                    all_anchor_cert = false;
                     break;
                 }
-                cls_gen[cls] = gen;
-                cls_cm[cls]  = cm;
+                if(have) {
+                    cls_gen[cls] = gen;
+                    cls_cm[cls]  = cm & req_c;
+                }
             }
-            if(!all_cls_cert) {continue;}
-            if(!ws_stratum_discard_gate_ok(k)) {continue;}
+            if(!all_anchor_cert || (cls_cm[0] == 0ULL && cls_cm[1] == 0ULL)) {continue;}
+            if(!ws_stratum_discard_gate_ok(k, cls_cm[0], cls_cm[1])) {continue;}
             for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+                chosen_cm[cls] = cls_cm[cls];
                 if(cls_gen[cls] > 0) {
                     g_wss.last_pub_gen[cls][k]   = cls_gen[cls];
                     g_wss.last_cert_mask[cls][k] = cls_cm[cls];
@@ -2507,7 +2606,7 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
 
     g_wss.n_macro_attempts[chosen_k]++;
 
-    if(!ws_eval_residuals_pre_move(chosen_k, dti_macro, classical_mode, req_strata_glob)) {
+    if(!ws_eval_residuals_pre_move(chosen_k, dti_macro, dti_top, classical_mode, chosen_cm[0], chosen_cm[1])) {
         g_wss.n_macro_rej_pre[chosen_k]++;
         ws_note_slot_reject(chosen_k);
         return;
@@ -2515,6 +2614,8 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
 
     if(!ws_save_rollback_ckpt()) {
         g_wss.y_res_host.clear();
+        g_wss.promoted_mask.clear();
+        g_wss.macro_all_promoted = false;
         g_wss.n_macro_rej_pre[chosen_k]++;
         ws_note_slot_reject(chosen_k);
         return;
@@ -2531,6 +2632,8 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
     g_wss.macro_t0             = t0;
     g_wss.macro_t1             = t0 + dti_macro;
     g_wss.macro_override_pm    = (K >= 2);
+    g_wss.macro_cert_mask[0]   = chosen_cm[0];
+    g_wss.macro_cert_mask[1]   = chosen_cm[1];
     g_wss.macro_event_epoch_t0 = g_wss.discrete_event_epoch;
     g_wss.macro_tot_numpart_t0 = All.TotNumPart;
     g_wss.macro_tot_ngas_t0    = All.TotN_gas;
@@ -2579,13 +2682,15 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
 
 bool ml_whole_state_after_drift_apply_item1(void)
 {
-    if(!g_wss.macro_active) {return true;}
+    if(!g_wss.macro_active || All.Ti_Current < g_wss.macro_t1) {return true;}
     const double t_start = MPI_Wtime();
 
     long long dc = 0, rr = 0;
     ghost_exchange_topology_stamp(&dc, &rr);
-    int ok_loc = (dc == g_wss.topo_decomps_t0 && rr == g_wss.topo_rearranges_t0 &&
-                  (int)g_wss.y_res_host.size() == NumPart) ? 1 : 0;
+    int ok_loc = (All.Ti_Current == g_wss.macro_t1 &&
+                  dc == g_wss.topo_decomps_t0 && rr == g_wss.topo_rearranges_t0 &&
+                  (int)g_wss.y_res_host.size() == NumPart &&
+                  (int)g_wss.promoted_mask.size() == NumPart) ? 1 : 0;
 
     if(ok_loc) {
         gizmo_gpu_sync_all();
@@ -2597,7 +2702,13 @@ bool ml_whole_state_after_drift_apply_item1(void)
 #pragma omp parallel for schedule(static) reduction(&:loop_ok) reduction(|:outgrown_loc)
 #endif
         for(int i = 0; i < NumPart; ++i) {
-            bool skip_item1 = classical_mode;
+            /* Apply Item 1 strictly to certified-stratum promoted particles that remained on the
+             * macro step through [t_0, t_1] (uncertified native sub-bin particles and any particle
+             * woken up early during interior sub-steps keep their exact native trajectories). */
+            bool skip_item1 = classical_mode ||
+                              (g_wss.promoted_mask[(size_t)i] == 0u) ||
+                              (P[i].TimeBin != g_wss.macro_bin) ||
+                              (P[i].Ti_begstep != g_wss.macro_t0);
 #ifdef KETJU_REGULARIZATION
             /* Preserve native MSTAR regularized trajectories and mergers for active Ketju members. */
             if(P[i].KetjuIntegrated != 0) {skip_item1 = true;}
@@ -2852,6 +2963,17 @@ bool ml_whole_state_step_end(void)
 
     const int k = g_wss.macro_k_idx;
 
+    /* Interior sub-step of a certified-stratum partial-promotion window: stay active until t_1. */
+    if(All.Ti_Current < g_wss.macro_t1) {return true;}
+    if(All.Ti_Current > g_wss.macro_t1) {
+        if(k >= 0 && k < WS_NK_ALL) {
+            g_wss.n_macro_rej_post[k]++;
+            ws_note_slot_reject(k);
+        }
+        ws_restore_rollback_ckpt();
+        return false;
+    }
+
     /* Native in-step discrete events (SF/merge/split) executed natively at the macro step size;
      * validate physical conservation invariants (mass, canonical momentum, energy) instead of
      * forcing rollback on every star formation event. */
@@ -2954,8 +3076,10 @@ bool ml_whole_state_step_end(void)
             g_wss.cap_slots[j].global_keys.clear();
         }
     }
-    g_wss.macro_active = false;
-    g_wss.ckpt.valid   = false;
+    g_wss.macro_active       = false;
+    g_wss.macro_all_promoted = false;
+    g_wss.promoted_mask.clear();
+    g_wss.ckpt.valid         = false;
     g_wss.n_full_steps_seen++;
     if(g_wss.n_full_steps_seen <= 3 || (g_wss.n_full_steps_seen % 5) == 0) {
         ws_emit_summary("periodic");
@@ -2975,6 +3099,7 @@ void ml_whole_state_step_finalize(void)
     g_wss.d_ro_cap = 0;
     g_wss.ckpt.P_buf.clear();
     g_wss.ckpt.CellP_buf.clear();
+    g_wss.promoted_mask.clear();
     g_wss.y_res_host.clear();
 
     if(g_ml_whole_state_mode_param >= 2) {
