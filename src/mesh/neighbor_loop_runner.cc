@@ -10732,12 +10732,15 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
         && ctx.P == P_gpu && ctx.P_write == P_gpu && ctx.CellP == CellP_gpu
         && !_nlr_hbm_mirror_guard.owns_alloc && !_nlr_hbm_mirror_guard.pinned_use
         && !gizmo_gpu_memory_is_host_coherent();
-    // Retained resident rows use the row evaluator without edge partial buffers.
+    // Small (<=128) or device-count-only retained resident rows use the row evaluator
+    // without edge partial buffers; larger host-count-ready retained rows keep edge-packed
+    // evaluation (edge_defer_fence) and still chain writeback/wakeup into stack_tail.
     const bool can_retain_writeback = NlrHasPrepareDeviceContextEnd<Spec>::value
         && std::is_copy_assignable_v<DeviceCtx> && stack_tail && args.mode_a_stack_tail_enabled
         && resident_row_assignment && K == N && !batch_host_result
         && dep.borrowed_csr == external->device && dep.row_order == external->row_order
         && dep.layout.generation == external->layout.generation;
+    const bool prefer_row_over_edge = can_retain_writeback && (!gnl.host_count_ready || N <= 128);
     bool whole_batch_wb_pending = false;
     for(int c0 = 0; !probe_exc && c0 < N; c0 += K) {
         const int n = (N - c0 < K) ? (N - c0) : K;
@@ -10749,7 +10752,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
              * route whenever the existing edge admission could succeed, without
              * adding a host count/offset projection merely to select fusion. */
             if(Kokkos::HIP::hip_device_prop().warpSize == nlr_edge_wave
-               && gnl.host_count_ready && !can_retain_writeback
+               && gnl.host_count_ready && !prefer_row_over_edge
                && (c0 != 0 || n != N || gnl.total_pairs >= nlr_edge_min_edges)) {
                 fuse_stage_pair = false;
             }
@@ -10881,7 +10884,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                 if constexpr (nlr_mode_a_edge_pack_v<Spec>) {
                     /* Optional host-sized edge packing never requests a
                      * device-count projection just to choose its assignment. */
-                    if(!pair_dispatched && !can_retain_writeback && gnl.host_count_ready && n >= 1 && Kokkos::HIP::hip_device_prop().warpSize == nlr_edge_wave) {
+                    if(!pair_dispatched && !prefer_row_over_edge && gnl.host_count_ready && n >= 1 && Kokkos::HIP::hip_device_prop().warpSize == nlr_edge_wave) {
                         int64_t chunk_base_edge = 0;
                         int64_t chunk_edges = gnl.total_pairs;
                         bool bounds_ok = true;
@@ -14681,12 +14684,13 @@ static const int *nlr_mode_d_packet_top_rank(const GxDeviceTreeView &tree, int *
 
     /* Fast path: prove by induction on device that the cached DFS sequence matches the
      * current tree's top-level traversal starting at tree.node_base and terminating at
-     * foreign_base (or outside [node_base, foreign_base)). Any non-top-level skip or
-     * topology change fails verification cleanly and falls through to full rebuild. */
+     * foreign_base (or outside [node_base, foreign_base)), skipping non-top-level siblings
+     * identically to the host walk below. Any topology change fails cleanly into rebuild. */
     if(w.top_rank && w.top_order_kn && w.top_order_count > 0 && w.top_rank_span > 0 &&
        w.top_rank_span <= tree.node_capacity && w.top_order_count <= tree.node_capacity) {
         const int count = w.top_order_count;
         const int span = w.top_rank_span;
+        const int node_cap = tree.node_capacity;
         const int node_base = tree.node_base;
         const int foreign_base = tree.foreign_base;
         const int *order = w.top_order_kn;
@@ -14703,7 +14707,22 @@ static const int *nlr_mode_d_packet_top_rank(const GxDeviceTreeView &tree, int *
                     if(kn < 0 || kn >= span) {bad += 1; return;}
                     const unsigned int flags = bitflags[kn];
                     if(!(flags & (1u << BITFLAG_TOPLEVEL))) {bad += 1; return;}
-                    const int next_no = (flags & (1u << BITFLAG_INTERNAL_TOPLEVEL)) ? nextnode[kn] : sibling[kn];
+                    constexpr int kMaxNonTopSkipHops = 64;
+                    int next_no = (flags & (1u << BITFLAG_INTERNAL_TOPLEVEL)) ? nextnode[kn] : sibling[kn];
+                    int hops = 0;
+                    while(next_no >= node_base && next_no < foreign_base && hops < kMaxNonTopSkipHops) {
+                        const int nkn = next_no - node_base;
+                        if(nkn < 0 || nkn >= node_cap) {bad += 1; return;}
+                        if(bitflags[nkn] & (1u << BITFLAG_TOPLEVEL)) {break;}
+                        next_no = sibling[nkn];
+                        ++hops;
+                    }
+                    if(next_no >= node_base && next_no < foreign_base) {
+                        const int nkn = next_no - node_base;
+                        if(nkn < 0 || nkn >= node_cap || !(bitflags[nkn] & (1u << BITFLAG_TOPLEVEL))) {
+                            bad += 1; return;
+                        }
+                    }
                     if(r + 1 < count) {
                         if(next_no < node_base || next_no >= foreign_base || (next_no - node_base) != order[r + 1]) {
                             bad += 1;
@@ -16205,11 +16224,10 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 const int feed = std::max(S, gizmo_gpu_lane_count());
                 constexpr bool chunk_locals = nlr_mode_d_iterates_on_device_v<Spec> &&
                     (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly);
-                /* Separate locals from received queries whenever MPI traffic is active on a
-                 * read-only device-iterating Spec (even when N <= feed) so peers receive replies
-                 * immediately instead of waiting behind this rank's full local evaluation. */
-                const bool split_for_mpi = chunk_locals && device_queries && (W.sent || W.received);
-                const int with_locals = (!locals_done && (!chunk_locals || (!split_for_mpi && N <= feed))) ? N : 0;
+                /* Keep N <= feed on the packet-vectorized walk: forcing flat async_locals
+                 * concurrently with query_recv on N <= feed regressed 16N CAAR (6256744) by
+                 * +1.84 s gpu_kern and +0.925 s r_wait_s from CU/HBM contention. */
+                const int with_locals = (!locals_done && (!chunk_locals || N <= feed)) ? N : 0;
                 const bool separate_locals = !locals_done && !with_locals && N;
                 const bool full_drift_now = (gizmo_full_drift_ti() == All.Ti_Current);
                 const struct GxTouchedSet union_ts = (!locals_done && N > 0 && !full_drift_now)
