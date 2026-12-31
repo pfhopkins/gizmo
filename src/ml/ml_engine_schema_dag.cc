@@ -4631,6 +4631,13 @@ void reset_all_for_test(void)
  * Async Sample Submission & Non-Blocking Main-Thread Progress
  * ============================================================================ */
 
+KOKKOS_INLINE_FUNCTION static double ml_scale_sample_weight(double raw_w, double ht_w)
+{
+    const double rw = (Kokkos::isfinite(raw_w) && raw_w > 0.0) ? raw_w : 1.0;
+    const double w  = rw * ht_w;
+    return (Kokkos::isfinite(w) && w > 0.0) ? w : ht_w;
+}
+
 static void poll_dev_submit_d2h(SchemaSlotState &sl, const SchemaOpState &op)
 {
     if(!sl.dev_submit_busy) {return;}
@@ -4661,8 +4668,7 @@ static void poll_dev_submit_d2h(SchemaSlotState &sl, const SchemaOpState &op)
             sm.route       = fm.route;
             sm.ti_begin    = fm.ti_begin;
             sm.dti         = fm.dti;
-            const double rw = (std::isfinite(fm.weight) && fm.weight > 0.0) ? fm.weight : 1.0;
-            sm.weight      = rw * ht_w;
+            sm.weight      = ml_scale_sample_weight(fm.weight, ht_w);
             sm.flags       = fm.flags & ml_freeze::Eligible;
             sl.pending_dev_submit_meta[static_cast<size_t>(r)] = sm;
         }
@@ -4771,8 +4777,7 @@ bool submit_samples(int op_id, int slot_id,
                             static_cast<double>(std::max<uint64_t>(1ULL, n_rows));
         std::vector<SampleRowMeta> m_adj(meta_host, meta_host + n_rows);
         for(auto &m : m_adj) {
-            const double rw = (std::isfinite(m.weight) && m.weight > 0.0) ? m.weight : 1.0;
-            m.weight = rw * ht_w;
+            m.weight = ml_scale_sample_weight(m.weight, ht_w);
         }
 
         if(sl.collecting_train) {
@@ -4887,8 +4892,7 @@ bool submit_samples_device(int op_id, int slot_id,
                     fm.route           = fm.route % n_strata;
                     fm.rule_generation = rule_gen;
                     fm.flags           = fm.flags & ml_freeze::Eligible;
-                    const double rw    = (Kokkos::isfinite(fm.weight) && fm.weight > 0.0) ? fm.weight : 1.0;
-                    fm.weight          = rw * ht_w;
+                    fm.weight          = ml_scale_sample_weight(fm.weight, ht_w);
                     dst_meta[ur]       = fm;
                 });
             Kokkos::parallel_for("ml_schema_submit_dev_vals",

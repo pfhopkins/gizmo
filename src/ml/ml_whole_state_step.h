@@ -66,8 +66,10 @@ void        ml_whole_state_after_hermite_opening_pass(void);
 void        ml_whole_state_after_opening_kick(void);
 void        ml_whole_state_on_interior_pm_kick(double dt_gravkick);
 #ifdef BOX_SHEARING
-/* Record exact pre-Coriolis short-range GravAccel right before shearing_sheet_coriolis_boris(). */
+/* Record exact pre-Coriolis short-range GravAccel right before shearing_sheet_coriolis_boris()
+ * and right before explicit Coriolis addition in GravAccel_ShearingSheet() Hermite pass. */
 void        ml_whole_state_record_pre_coriolis_grav(void);
+void        ml_whole_state_record_pre_coriolis_grav_particle(int p_idx);
 #endif
 
 /* Pre-find_timesteps entry (after storage adaptive step and find_dt_displacement_constraint()):
