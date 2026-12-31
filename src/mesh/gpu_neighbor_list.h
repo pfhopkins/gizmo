@@ -90,14 +90,16 @@ gpu_ngb_completion_t gpu_ngb_settle_pending(gpu_neighbor_list_t *list, bool alre
 /* Terminal history only: the token does not retain CSR or device-ready storage. */
 bool gpu_ngb_completed_outcome(gpu_ngb_pending_token_t token, gpu_ngb_completion_t *out) noexcept;
 void gpu_ngb_drain_pending(void);
-/* Host-only request-byte allowance; recompute after allocations and before submission. */
-bool gpu_ngb_queued_consumer_budget(int num_active, size_t *consumer_bytes);
+/* Host-only HBM headroom check against Phil's dynamic cap; callers certifying
+ * consumer_retained_bytes > 0 MUST verify this before submitting a queued request. */
+bool gpu_ngb_queued_consumer_fits(int num_active, size_t consumer_bytes);
 
 /* Internal producer request; null/default callers remain synchronous. */
 struct gpu_ngb_queued_request_t {
     gpu_neighbor_list_t *stable_destination = nullptr;
     bool enable = false;
     size_t consumer_retained_bytes = 0;
+    /* Caller certifies gpu_ngb_queued_consumer_fits(num_active, consumer_retained_bytes) passed. */
     bool consumer_retention_certified = false;
     /* Nonzero retention requires a live, non-allocating check before submission. */
     bool (*consumer_retention_valid)(const void *, size_t) = nullptr;
@@ -366,7 +368,7 @@ extern "C" int gpu_ngb_build_scratch_trim_if_idle(void);
  * The default policy is absent; stock callers keep their synchronous behavior. */
 using gpu_ngb_prepared_build_t = bool (*)(struct particle_data *, int, int *, int,
     neighbor_list_t *, double, int, gpu_neighbor_list_t *, int, double *, const int *);
-inline gpu_ngb_prepared_build_t gpu_ngb_prepared_sym_builder() {return nullptr;}
+gpu_ngb_prepared_build_t gpu_ngb_prepared_sym_builder(void);
 
 void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_total, int *active_indices, int num_active,
                                        neighbor_list_t *out, double search_radius_factor, int try_heap,

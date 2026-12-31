@@ -2254,14 +2254,12 @@ static bool grad_small_init_resources_ok()
 bool hydro_gradient_corridor_prepare_resources(int num_active, size_t *retained_bytes)
 {
     if(retained_bytes) {*retained_bytes = 0;}
-#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
-#ifdef MHD_CONSTRAINED_GRADIENT
+#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED && defined(MHD_CONSTRAINED_GRADIENT) \
+    && !defined(HYDRO_VOLUME_CORRECTIONS) && !defined(TURB_DIFF_DYNAMIC)
     constexpr bool has_forward_boundary = NUMBER_OF_GRADIENT_ITERATIONS > 1;
-#else
-    constexpr bool has_forward_boundary = false;
-#endif
     /* Called after import: any repaired row has at most NumPart entries. */
     if(!has_forward_boundary || NTask <= 1 || !gizmo_sym_all_active_gas_eligible
+       || gizmo_hydro_corridor_mg_step()
        || NumPart <= 0 || num_active > INT_MAX / NumPart
        || !retained_bytes || num_active <= 0 || num_active >= GIZMO_GRAD_SMALL_FUSED_MAX_ROWS
        || gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent()
@@ -2269,11 +2267,11 @@ bool hydro_gradient_corridor_prepare_resources(int num_active, size_t *retained_
        || g_grad_dev_pool.in_use != 0 || g_corridor_grad_gate.valid
        || g_corridor_grad_gate.lease.held || g_corridor_grad_gate.resources_prepared) {return false;}
     GradPoolRequired required;
-    size_t budget = 0, retained = 0;
+    size_t retained = 0;
     if(!grad_pool_required(num_active, true, required)
        || !grad_pool_covers(required, true) || !grad_small_init_resources_ok()
-       || !gpu_ngb_queued_consumer_budget(num_active, &budget)
-       || !grad_pool_retained_bound(retained) || retained > budget) {return false;}
+       || !grad_pool_retained_bound(retained)
+       || !gpu_ngb_queued_consumer_fits(num_active, retained)) {return false;}
     g_grad_dev_pool.in_use++;
     g_corridor_grad_gate.lease.held = true;
     g_corridor_grad_gate.resources_prepared = true;
@@ -2288,6 +2286,67 @@ bool hydro_gradient_corridor_prepare_resources(int num_active, size_t *retained_
     return false;
 #endif
 }
+
+#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED && defined(MHD_CONSTRAINED_GRADIENT) \
+    && !defined(HYDRO_VOLUME_CORRECTIONS) && !defined(TURB_DIFF_DYNAMIC)
+struct GradPreparedRetentionCtx {
+    int num_active;
+    int64_t step;
+    integertime ti;
+};
+
+static bool hydro_gradient_prepared_retention_valid(const void *ctx, size_t retained_bytes)
+{
+    if(!ctx) {return false;}
+    const auto &c = *static_cast<const GradPreparedRetentionCtx *>(ctx);
+    GradPoolRequired required;
+    size_t now = 0;
+    return g_corridor_grad_gate.resources_prepared && !g_corridor_grad_gate.valid
+        && g_corridor_grad_gate.lease.held && g_grad_dev_pool.in_use == 1
+        && g_corridor_grad_gate.n_act == c.num_active && g_corridor_grad_gate.step == c.step
+        && g_corridor_grad_gate.ti == c.ti && c.step == All.NumCurrentTiStep && c.ti == All.Ti_Current
+        && !gizmo_controlled_stop_local_reason()
+        && grad_pool_required(c.num_active, true, required)
+        && grad_pool_covers(required, true)
+        && grad_pool_retained_bound(now) && now <= retained_bytes;
+}
+
+static bool hydro_gradient_prepared_sym_builder(struct particle_data *P_host, int num_total,
+                                                int *active_indices, int num_active,
+                                                neighbor_list_t *out, double search_radius_factor,
+                                                int try_heap, gpu_neighbor_list_t *keep_device,
+                                                int copy_host_neighbors, double *raw_radii_out,
+                                                const int *device_active_indices)
+{
+    /* try_heap (keep_for_substeps) is unused on device_only (copy_host_neighbors == 0), and
+     * GradFirstSegment settles gizmo_sym_neighbor_list_device in mhd_cg_iter before grad_iter 1,
+     * well before hydro_force or transport_subcycle consume the CSR. */
+    size_t retained_bytes = 0;
+    if(copy_host_neighbors != 0 || keep_device != &gizmo_sym_neighbor_list_device
+       || out != &gizmo_sym_neighbor_list || raw_radii_out != nullptr
+       || search_radius_factor != 1.0 || !device_active_indices
+       || NTask <= 1 || !ghost_pool_is_live() || gizmo_hydro_corridor_mg_step()
+       || num_active <= 0 || num_active >= GIZMO_GRAD_SMALL_FUSED_MAX_ROWS
+       || !hydro_gradient_corridor_prepare_resources(num_active, &retained_bytes)) {
+        return false;
+    }
+    const GradPreparedRetentionCtx ctx{num_active, All.NumCurrentTiStep, All.Ti_Current};
+    gpu_ngb_queued_request_t req{};
+    req.stable_destination = &gizmo_sym_neighbor_list_device;
+    req.enable = true;
+    req.consumer_retained_bytes = retained_bytes;
+    req.consumer_retention_certified = true;
+    req.consumer_retention_valid = &hydro_gradient_prepared_retention_valid;
+    req.consumer_retention_context = &ctx;
+    gpu_build_symmetric_neighbor_list(P_host, num_total, active_indices, num_active, out,
+                                      search_radius_factor, try_heap, keep_device,
+                                      copy_host_neighbors, raw_radii_out, device_active_indices, &req);
+    if(!gpu_ngb_has_pending(keep_device)) {
+        hydro_gradient_corridor_release_prepared_resources();
+    }
+    return true;
+}
+#endif
 
 #ifdef MHD_CONSTRAINED_GRADIENT
 struct GradNonfinalCgArgs {
@@ -4760,4 +4819,15 @@ void hydro_gradient_calc(void)
     double t1 = my_second(); cpu_chain_sync(t1);
 
     (void)t0; (void)t1;
+}
+
+gpu_ngb_prepared_build_t gpu_ngb_prepared_sym_builder(void)
+{
+#if GIZMO_GRADIENTS_GPU_PIPELINE && GIZMO_GRAD_SMALL_FUSED_SUPPORTED \
+    && defined(MHD_CONSTRAINED_GRADIENT) \
+    && !defined(HYDRO_VOLUME_CORRECTIONS) && !defined(TURB_DIFF_DYNAMIC)
+    return (NUMBER_OF_GRADIENT_ITERATIONS > 1) ? &hydro_gradient_prepared_sym_builder : nullptr;
+#else
+    return nullptr;
+#endif
 }

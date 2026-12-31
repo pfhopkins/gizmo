@@ -9952,30 +9952,27 @@ static bool ngl_scratch_pool_ensure_scratch(size_t na, int scratch_stride, int *
 
 } /* anonymous namespace */
 
-bool gpu_ngb_queued_consumer_budget(int num_active, size_t *consumer_bytes)
+bool gpu_ngb_queued_consumer_fits(int num_active, size_t consumer_bytes)
 {
-    if(!consumer_bytes) {return false;}
-    *consumer_bytes = 0;
     const auto &pool = g_ngl_scratch_pool;
-    if(num_active <= 0 || pool.closed || pool.pending_owner || !pool.radii || !pool.src_pos) {return false;}
+    if(num_active <= 0 || pool.closed || pool.pending_owner) {return false;}
     const size_t rows = std::max((size_t)num_active, pool.pending_receipt_rows);
     if(rows > (SIZE_MAX - 2 * sizeof(int64_t)) / (4 * sizeof(double))) {return false;}
     const size_t requests[] = {
         (NGL_SLICE_MAX_TOTAL + 1u) * sizeof(int64_t) + NGL_SLICE_MAX_TOTAL * sizeof(int),
         2 * sizeof(int), 2 * sizeof(int64_t) + 4 * rows * sizeof(double)};
-    size_t retained = 0;
+    size_t retained = consumer_bytes;
     for(size_t request : requests) {
         const size_t bound = gizmo_gpu_device_reservation_bound(request);
         if(bound > SIZE_MAX - retained) {return false;}
         retained += bound;
     }
-    if(pool.src_pos_cap > SIZE_MAX - pool.radii_cap) {return false;}
-    const size_t query_words = pool.radii_cap + pool.src_pos_cap;
-    if(query_words > SIZE_MAX / sizeof(double)) {return false;}
-    const size_t released = query_words * sizeof(double);
-    if(released < retained) {return false;}
-    *consumer_bytes = released - retained;
-    return true;
+    /* Conservative non-trimming headroom multiplier below Phil's dynamic HBM cap
+     * (gizmo_gpu_let_hbm_fits SSOT, zero allocations/trims/fences): leaves 3x spare
+     * headroom for concurrent corridor/plan allocations while the consumer pool is pinned. */
+    constexpr size_t kQueuedRetentionHeadroom = 4u;
+    if(retained > SIZE_MAX / kQueuedRetentionHeadroom) {return false;}
+    return gizmo_gpu_let_hbm_fits(kQueuedRetentionHeadroom * retained) != 0;
 }
 
 /* Compact the original walk order into CSR neighbors[].
@@ -13379,25 +13376,24 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                             && ngl_pending_owner().state == gpu_ngb_pending_owner_t::State::Idle
                             && ngl_pending_owner().generation != UINT64_MAX;
                         if(queue_admitted) {
-                            size_t consumer_budget = 0;
-                            queue_admitted = gpu_ngb_queued_consumer_budget(num_active, &consumer_budget)
-                                && queued_request->consumer_retained_bytes <= consumer_budget;
-                        }
-                        if(queue_admitted) {
                             receipt_guard.engage();
                             const size_t rows = (size_t)num_active;
                             const size_t receipt_bytes = 2 * sizeof(int64_t) + 4 * rows * sizeof(double);
-                            if(pool.pending_receipt && pool.pending_receipt_rows < rows) {
+                            const bool need_receipt_alloc = !pool.pending_receipt || pool.pending_receipt_rows < rows;
+                            if(need_receipt_alloc) {
+                                queue_admitted = gpu_ngb_queued_consumer_fits(num_active, queued_request->consumer_retained_bytes);
+                            }
+                            if(queue_admitted && pool.pending_receipt && pool.pending_receipt_rows < rows) {
                                 gizmo_gpu_free_device_unfenced(pool.pending_receipt);
                                 pool.pending_receipt = nullptr;
                                 pool.pending_receipt_rows = 0;
                             }
-                            if(!pool.pending_receipt && !ngl_optional_device_fits_no_trim(gizmo_gpu_device_reservation_bound(receipt_bytes), 0.25)) {queue_admitted = false;}
+                            if(queue_admitted && !pool.pending_receipt && !ngl_optional_device_fits_no_trim(gizmo_gpu_device_reservation_bound(receipt_bytes), 0.25)) {queue_admitted = false;}
                             if(queue_admitted && !pool.pending_receipt) {
                                 pool.pending_receipt = (int64_t *)gizmo_gpu_alloc_device(receipt_bytes, "ngl_pending_receipt");
                                 if(pool.pending_receipt) {pool.pending_receipt_rows = rows;}
                             }
-                            if(!pool.pending_receipt_pin) {pool.pending_receipt_pin = (int64_t *)gizmo_gpu_alloc_pinned_host(2 * sizeof(int64_t), "ngl_pending_receipt_pin");}
+                            if(queue_admitted && !pool.pending_receipt_pin) {pool.pending_receipt_pin = (int64_t *)gizmo_gpu_alloc_pinned_host(2 * sizeof(int64_t), "ngl_pending_receipt_pin");}
                             queue_admitted = queue_admitted && pool.pending_receipt && pool.pending_receipt_pin;
                         }
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
