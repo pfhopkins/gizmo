@@ -4661,7 +4661,8 @@ static void poll_dev_submit_d2h(SchemaSlotState &sl, const SchemaOpState &op)
             sm.route       = fm.route;
             sm.ti_begin    = fm.ti_begin;
             sm.dti         = fm.dti;
-            sm.weight      = ht_w;
+            const double rw = (std::isfinite(fm.weight) && fm.weight > 0.0) ? fm.weight : 1.0;
+            sm.weight      = rw * ht_w;
             sm.flags       = fm.flags & ml_freeze::Eligible;
             sl.pending_dev_submit_meta[static_cast<size_t>(r)] = sm;
         }
@@ -4886,7 +4887,8 @@ bool submit_samples_device(int op_id, int slot_id,
                     fm.route           = fm.route % n_strata;
                     fm.rule_generation = rule_gen;
                     fm.flags           = fm.flags & ml_freeze::Eligible;
-                    fm.weight          = ht_w;
+                    const double rw    = (fm.weight > 0.0 && fm.weight < 1.0e300) ? fm.weight : 1.0;
+                    fm.weight          = rw * ht_w;
                     dst_meta[ur]       = fm;
                 });
             Kokkos::parallel_for("ml_schema_submit_dev_vals",
@@ -4894,7 +4896,7 @@ bool submit_samples_device(int op_id, int slot_id,
                 KOKKOS_LAMBDA(const int64_t idx) {
                     const uint64_t r = static_cast<uint64_t>(idx) / stride;
                     const uint64_t c = static_cast<uint64_t>(idx) % stride;
-                    dst_vals[r * freeze_cols + c] = (c + 1ULL < stride) ? d_values[r * stride + c] : ht_w;
+                    dst_vals[r * freeze_cols + c] = (c + 1ULL < stride) ? d_values[r * stride + c] : dst_meta[r].weight;
                 });
         } catch(...) {
             sl.prod_stream_unconfirmed = true;

@@ -5010,6 +5010,10 @@ static void ws_sync_neural_pot_published_frame(void)
             g_wss.l1_pot_frame_active = g_wss.l1_pot_frame_pending;
             g_wss.l1_pot_frame_active.generation = min_gen;
             g_wss.l1_pot_retrain_needed = false;
+        } else if(!ctx_ok_all &&
+                  (!g_wss.l1_pot_frame_active.valid || min_gen > g_wss.l1_pot_frame_active.generation)) {
+            /* Published generation moved past active frame with mismatched context hash: schedule retrain. */
+            g_wss.l1_pot_retrain_needed = true;
         }
     }
 #endif
@@ -5465,9 +5469,7 @@ static bool ws_run_neural_pot_rollout_collective(
         az_pm[(size_t)a] = (double)p.GravPM[2];
 #endif
 #ifdef HERMITE_INTEGRATION
-        hermite_elig[(size_t)a] = ((size_t)a < herm_elig_in.size())
-                                ? herm_elig_in[(size_t)a]
-                                : (eligible_for_hermite(a, P_t0.data()) ? 1u : 0u);
+        hermite_elig[(size_t)a] = ((size_t)a < herm_elig_in.size()) ? herm_elig_in[(size_t)a] : 0u;
 #else
         (void)herm_elig_in;
 #endif
@@ -9140,7 +9142,7 @@ static void ws_emit_summary(const char *tag)
 #ifdef BOX_SHEARING
 void ml_whole_state_record_pre_coriolis_grav(void)
 {
-    if(g_ml_whole_state_mode_param != 2) {return;}
+    if(g_ml_whole_state_mode_param != 2 || g_wss.op_id[WS_OP_L1_POT] < 0) {return;}
     g_wss.pre_coriolis_grav.clear();
     g_wss.pre_coriolis_ti = All.Ti_Current;
     const size_t n_act = ActiveParticleList.size();
@@ -9717,6 +9719,19 @@ void ml_whole_state_after_hermite_opening_pass(void)
         particle_data &pt0 = g_wss.modeb.cohort_t0_P[a];
         pt0.GravAccel = P[i].GravAccel;
         pt0.GravJerk  = P[i].GravJerk;
+#ifdef BOX_SHEARING
+        if(g_wss.pre_coriolis_ti == All.Ti_Current && !g_wss.pre_coriolis_grav.empty()) {
+            const WsIdentKey key{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
+                                 (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
+            auto it = std::lower_bound(g_wss.pre_coriolis_grav.begin(), g_wss.pre_coriolis_grav.end(), key,
+                                       [](const std::pair<WsIdentKey, Vec3<double>> &e, const WsIdentKey &k) {
+                                           return ws_ident_less(e.first, k);
+                                       });
+            if(it != g_wss.pre_coriolis_grav.end() && ws_ident_eq(it->first, key)) {
+                it->second = Vec3<double>{(double)P[i].GravAccel[0], (double)P[i].GravAccel[1], (double)P[i].GravAccel[2]};
+            }
+        }
+#endif
 #if defined(EVALPOTENTIAL) || defined(COMPUTE_POTENTIAL_ENERGY) || defined(OUTPUT_POTENTIAL)
         pt0.Potential = P[i].Potential;
 #endif

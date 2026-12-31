@@ -997,13 +997,13 @@ bool ml_engine_idle_tick_if_ready(int phase_id)
     if(g_job_inflight) {ml_engine_poll_and_publish();}
     (void)ml_engine_dag_poll();
     if(g_job_inflight || ml_engine_dag_is_inflight() || g_bg_stream_quarantined) {return false;}
+    const double elapsed_ms = std::max(0.0, (now - g_phase_t0[phase_id]) * 1000.0);
+    const double rem_ms     = ml_phase_p10_ms(phase_id) - elapsed_ms;
+    if(rem_ms < 4.0) {return false;}
     if(!ml_primary_stream_is_idle()) {
         g_stat_primary_busy_skips++;
         return false;
     }
-    const double elapsed_ms = std::max(0.0, (now - g_phase_t0[phase_id]) * 1000.0);
-    const double rem_ms     = ml_phase_p10_ms(phase_id) - elapsed_ms;
-    if(rem_ms < 4.0) {return false;}
     if((ml_engine_num_operators() > 0 || ml_schema_dag::total_schema_slots() > 0) &&
        ml_engine_dag_dispatch(phase_id, false, rem_ms)) {
         g_stat_idle_dispatches++;
