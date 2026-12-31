@@ -29,7 +29,7 @@
 struct AnalyticGravPointCtx {
     double G             = 1.0;
     double BoxSize       = 0.0;
-    double boxHalf[3]    = {0.0, 0.0, 0.0};
+    double half_box[3]   = {0.0, 0.0, 0.0};
     double cf_atime      = 1.0;
     double cf_a2inv      = 1.0;
     double HubbleParam   = 1.0;
@@ -195,9 +195,9 @@ void eval_analytic_gravity_point(const AnalyticGravPointCtx &ctx,
 #ifdef BOX_SHEARING
     {
         const double omega2 = BOX_SHEARING_OMEGA_BOX_CENTER * BOX_SHEARING_OMEGA_BOX_CENTER;
-        acc_out[0] += 2.0 * (pos[0] - ctx.boxHalf[0]) * BOX_SHEARING_Q * omega2;
+        acc_out[0] += 2.0 * (pos[0] - ctx.half_box[0]) * BOX_SHEARING_Q * omega2;
 #if (BOX_SHEARING == 4)
-        acc_out[2] -= omega2 * (pos[2] - ctx.boxHalf[2]);
+        acc_out[2] -= omega2 * (pos[2] - ctx.half_box[2]);
 #endif
     }
 #endif

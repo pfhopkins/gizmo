@@ -42,6 +42,8 @@ void ml_whole_state_note_rearrange_end(int final_numpart, bool overflow_or_err);
 /* Active macro-step query hooks used by timestep.cc and run.cc. */
 bool        ml_whole_state_is_macro_active(void);
 bool        ml_whole_state_is_l1_active(void);
+bool        ml_whole_state_has_modeb_staged(void);
+void        ml_whole_state_on_controlled_stop(void);
 bool        ml_whole_state_window_open(void);
 void        ml_whole_state_before_restart_write(void);
 bool        ml_whole_state_is_assigning_t0(void);

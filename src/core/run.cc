@@ -480,6 +480,9 @@ void run(void)
 #ifdef HYDRO_DIFFERENTIABLE
             gizmo_diff_finalize();
 #endif
+#ifdef ML_NEURAL_POTENTIAL
+            ml_whole_state_on_controlled_stop();
+#endif
             break;
         }
 
@@ -544,7 +547,7 @@ void run(void)
 #endif
         do_first_halfstep_kick();	/* half-step kick at beginning of timestep for synchronous particles */
 #ifdef ML_NEURAL_POTENTIAL
-        if(ml_whole_state_is_assigning_t0()) {ml_whole_state_after_opening_kick();}
+        if(ml_whole_state_is_assigning_t0() || ml_whole_state_has_modeb_staged()) {ml_whole_state_after_opening_kick();}
 #endif
 #ifdef ML_NEURAL_POTENTIAL
         /* Synchronized all-rank publication boundary bound to authoritative ghost_exchange topology epoch:
