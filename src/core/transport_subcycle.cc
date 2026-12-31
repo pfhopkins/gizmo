@@ -3773,8 +3773,8 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                && g_substep_geom_active && g_substep_geom != nullptr && n_rows_now > 0
                && transport_subcycle_prefix_pairs(n_rows_now) <= g_substep_geom_pairs
                /* First-compact pack snapshots ghost gradients ahead of hydro_evaluate_gpu(),
-                * so keep that regime synchronous until the gradient refresh has unpacked. */
-               && (later_ok || !hydro_substep_dev_cache_can_run_first_compact(n_rows_now, transport_subcycle_prefix_pairs(n_rows_now)))
+                * so keep round 0 / FIRST mode synchronous until the gradient refresh has unpacked. */
+               && ((transport_sub > 0 && later_ok) || !hydro_substep_dev_cache_can_run_first_compact(n_rows_now, transport_subcycle_prefix_pairs(n_rows_now)))
                && gradient_record.pack_device(nullptr, nullptr, 0, gradient_record.bytes) != 0
                && gradient_record.unpack_device(nullptr, nullptr, 0, gradient_record.bytes, nullptr, -1) != 0) {
                 const bool use_stride = (g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch);
@@ -4113,7 +4113,13 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
             const int skip_local_scan = (g_transport_substep_flush_failed || n_rows_now <= 0 || !hydro_evaluate_gpu_last_call_had_wakeup()) ? 1 : 0;
             if(tsub_prezeroed_gpu_wb) {
-                ghost_writeback_begin_wakeup_prezeroed_gpu_async("transport_substep", skip_local_scan, g_substep_run_on_host);
+                /* Post async wakeup writeback strictly on rank-uniform round 0 when subsequent
+                 * substeps exist to overlap; single-substep or post-rebuild FIRST uses stock sync. */
+                if(transport_sub == 0 && All.Transport_Subcycle_N > 1) {
+                    ghost_writeback_begin_wakeup_prezeroed_gpu_async("transport_substep", skip_local_scan, g_substep_run_on_host);
+                } else {
+                    ghost_writeback_end_wakeup_prezeroed_gpu("transport_substep", skip_local_scan, g_substep_run_on_host);
+                }
             } else {
                 ghost_writeback_end_bundle_ex(transport_substep_ghost_writeback_bundle_ptr(), skip_local_scan);
             }
