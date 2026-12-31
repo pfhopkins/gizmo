@@ -1631,6 +1631,12 @@ static bool gx_settle_pack_hook_host_boundary(const struct ghost_compact_record 
     return gx_invoke_pack_completion_hook(rec, nullptr, nullptr, 0, rb, fence_only);
 }
 
+bool ghost_pack_settle_host_boundary(const struct ghost_compact_record *rec)
+{
+    if(rec == nullptr || rec->on_pack_fenced == nullptr) {return true;}
+    return gx_settle_pack_hook_host_boundary(*rec, rec->bytes);
+}
+
 namespace {
 constexpr size_t gx_full_cell_off = sizeof(particle_data);
 constexpr size_t gx_full_home_off = sizeof(particle_data) + sizeof(gas_cell_data);

@@ -1539,6 +1539,9 @@ struct ghost_compact_record {
                                               char *d_buf, int n, size_t rb) = nullptr;
     void *on_pack_fenced_ctx = nullptr;
 };
+/* Settle optional rec->on_pack_fenced once at a host-boundary fallback or early exit
+ * (null/no-hook safe no-op returning true; never retains rec->on_pack_fenced_ctx). */
+bool ghost_pack_settle_host_boundary(const struct ghost_compact_record *rec);
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
 int ghost_refresh_values_compact_restore(const struct ghost_compact_record *rec);
 typedef int (*ghost_slot_predicate_fn)(int slot, const void *ctx);

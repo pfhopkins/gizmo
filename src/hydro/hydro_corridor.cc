@@ -525,7 +525,11 @@ void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &que
     csr->num_active            = n_rows;
     csr->offsets               = gizmo_sym_csr_offsets();
     csr->neighbors             = gizmo_sym_neighbor_list.neighbors;
-    csr->total_pairs           = (n_rows == gizmo_sym_num_active) ? gizmo_sym_neighbor_list.total_pairs : gizmo_sym_csr_offsets()[n_rows];
+    csr->total_pairs           = (device && n_rows == device->num_active && device->total_pairs < 0)
+                                 ? device->total_pairs
+                                 : ((n_rows == gizmo_sym_num_active)
+                                    ? gizmo_sym_neighbor_list.total_pairs
+                                    : gizmo_sym_csr_offsets()[n_rows]);
     csr->owner_name            = owner_name;
     csr->type_mask             = 1u;
     csr->search_mode           = MODE_B_SEARCH_SYMMETRIC;
@@ -607,6 +611,15 @@ int *gizmo_hydro_corridor_take_transport_row_reserve(void)
 const nlr_external_csr * gizmo_hydro_corridor_external_csr(bool need_host_rows)
 {
     if(!g_corridor_csr_valid) {return nullptr;}
+    if(g_corridor_csr.device) {
+        if(g_corridor_csr.num_active == g_corridor_csr.device->num_active
+           && g_corridor_csr.device->total_pairs >= 0) {
+            g_corridor_csr.total_pairs = g_corridor_csr.device->total_pairs;
+        }
+        if(g_corridor_csr.device_active_indices != nullptr) {
+            g_corridor_csr.device_active_indices = g_corridor_csr.device->d_active;
+        }
+    }
     if(need_host_rows && g_corridor_deferred_rows) {
         (void)gizmo_hydro_corridor_host_rows_for_csr(&g_corridor_csr, g_corridor_csr.row_order, "compatibility");
     }
@@ -665,8 +678,12 @@ static void corridor_refresh(const char *stage, bool values_current,
      * Mode B / fallback paths keep their own refresh semantics. At NTask==1
      * there are no ghosts and owner values are read directly: nothing to
      * refresh. */
-    if(!g_corridor_csr_valid) return;
-    if(NTask <= 1) return;
+    if(!g_corridor_csr_valid || NTask <= 1) {
+        if(rec && rec->on_pack_fenced && gizmo_controlled_stop_local_reason() == NULL) {
+            (void)ghost_pack_settle_host_boundary(rec);
+        }
+        return;
+    }
     OTH_SPLIT_REGION(OTH_CORRIDOR);
 
     /* FAST PATH: value-only in-place refresh of the existing ghost pool along
@@ -687,7 +704,12 @@ static void corridor_refresh(const char *stage, bool values_current,
      *    pre-bucketed TimeBin classes (O(N_active) on sub-bin steps). */
     const int plan_ready = (ghost_pool_is_live() && ghost_provenance_epoch() == g_corridor_pool_epoch
                             && ghost_corridor_plan_is_valid()) ? 1 : 0;
-    if(plan_ready && values_current) {return;}
+    if(plan_ready && values_current) {
+        if(rec && rec->on_pack_fenced && gizmo_controlled_stop_local_reason() == NULL) {
+            (void)ghost_pack_settle_host_boundary(rec);
+        }
+        return;
+    }
     if(plan_ready && rec) {
         const int range_id = (active_gas_only && All.HighestActiveTimeBin < All.HighestOccupiedTimeBin)
                              ? GHOST_CORRIDOR_ACTIVE_GAS : GHOST_CORRIDOR_ALL_GAS;
@@ -700,18 +722,46 @@ static void corridor_refresh(const char *stage, bool values_current,
         if(refreshed) {return;}
     }
 
-    if(rec && rec->prepare_host_pack) {rec->prepare_host_pack();}
-    int same_pool = (ghost_pool_is_live() && ghost_provenance_epoch() == g_corridor_pool_epoch) ? 1 : 0;
+    /* Settle optional per-call forward pack hook ONCE before any host-pack prep,
+     * same_pool refresh, or full re-import can run; pass a cleared copy downstream
+     * so fallback refresh helpers never invoke on_pack_fenced a second time. */
+    struct ghost_compact_record settled_rec;
+    const struct ghost_compact_record *rec_for_fallback = rec;
+    if(rec && rec->on_pack_fenced) {
+        if(gizmo_controlled_stop_local_reason() == NULL) {
+            (void)ghost_pack_settle_host_boundary(rec);
+        }
+        settled_rec = *rec;
+        settled_rec.on_pack_fenced = nullptr;
+        settled_rec.on_pack_fenced_ctx = nullptr;
+        rec_for_fallback = &settled_rec;
+    }
+    if(rec_for_fallback && rec_for_fallback->prepare_host_pack && gizmo_controlled_stop_local_reason() == NULL) {
+        rec_for_fallback->prepare_host_pack();
+    }
+    int pool_vote[2] = {
+        (ghost_pool_is_live() && ghost_provenance_epoch() == g_corridor_pool_epoch) ? 1 : 0,
+        (gizmo_controlled_stop_local_reason() == NULL) ? 1 : 0
+    };
     OTH_SPLIT_START();
-    MPI_Allreduce(MPI_IN_PLACE, &same_pool, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);   /* both paths are collective */
+    MPI_Allreduce(MPI_IN_PLACE, pool_vote, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);   /* both paths are collective */
+    if(pool_vote[1] == 0) {
+        if(gizmo_controlled_stop_local_reason() == NULL) {
+            gizmo_request_controlled_stop(90009004, "corridor_refresh: peer aborted host pack boundary",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        OTH_SPLIT_FINISH();
+        return;
+    }
+    const int same_pool = pool_vote[0];
     if(same_pool && values_current) {return;}
     if(same_pool) {
         const double started = ThisTask == 0 ? MPI_Wtime() : 0.0;
         int refresh_rc;
-        if(rec && active_gas_only && All.HighestActiveTimeBin < All.HighestOccupiedTimeBin) {
-            refresh_rc = ghost_refresh_values_compact_filtered(rec, corridor_active_gas_ghost_pred, NULL);
-        } else if(rec) {
-            refresh_rc = ghost_refresh_values_compact(rec);
+        if(rec_for_fallback && active_gas_only && All.HighestActiveTimeBin < All.HighestOccupiedTimeBin) {
+            refresh_rc = ghost_refresh_values_compact_filtered(rec_for_fallback, corridor_active_gas_ghost_pred, NULL);
+        } else if(rec_for_fallback) {
+            refresh_rc = ghost_refresh_values_compact(rec_for_fallback);
         } else {
             refresh_rc = ghost_refresh_values();
         }
