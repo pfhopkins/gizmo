@@ -9431,14 +9431,22 @@ static bool ghost_s2_try_build_and_import(double safety_factor, const ghost_comp
         return false;
     }
 
-    /* Fold local anti-churn / disabled state into the histogram Allreduce so all ranks agree
-     * uniformly before deciding whether to build or pause until the next domain decomposition. */
-    long long loc_hist[TIMEBINS + 1], glob_hist[TIMEBINS + 1];
-    for(int b = 0; b < TIMEBINS; ++b) {loc_hist[b] = TimeBinCountGas[b];}
-    const int loc_disabled = (h.disabled_until_domain || (h.builds >= 8 && (h.hits * 2 < h.builds * 3))) ? 1 : 0;
-    loc_hist[TIMEBINS] = loc_disabled;
-    MPI_Allreduce(loc_hist, glob_hist, TIMEBINS + 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    if(glob_hist[TIMEBINS] > 0) {
+    /* Fold local anti-churn / disabled + readiness state into one MPI_MAX over per-rank
+     * cumulative TimeBinCountGas so all ranks uniformly pick the largest b_target whose
+     * max-rank query count fits the halo budget on Build #1 (zero extra collective). */
+    constexpr long long kMaxRankBuildQueryCap = 1024;
+    long long loc_max[TIMEBINS + 2], glob_max[TIMEBINS + 2];
+    long long run_q = 0;
+    for(int b = 0; b < TIMEBINS; ++b) {
+        run_q += (long long)TimeBinCountGas[b];
+        loc_max[b] = run_q;
+    }
+    loc_max[TIMEBINS] = (h.disabled_until_domain || (h.builds >= 8 && (h.hits * 2 < h.builds * 3))) ? 1LL : 0LL;
+    loc_max[TIMEBINS + 1] = (!backing_ready || !gizmo_mpi_gpu_direct_enabled()
+                             || gizmo_gpu_is_host_backend()
+                             || gizmo_controlled_stop_local_reason() != NULL) ? 1LL : 0LL;
+    MPI_Allreduce(loc_max, glob_max, TIMEBINS + 2, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    if(glob_max[TIMEBINS] > 0) {
         if(!h.disabled_until_domain) {
             int dev_fenced = 0;
             h.release_all(dev_fenced);
@@ -9446,26 +9454,14 @@ static bool ghost_s2_try_build_and_import(double safety_factor, const ghost_comp
         }
         return false;
     }
+    if(glob_max[TIMEBINS + 1] > 0) {return false;}
     int b_target = -1;
-    long long cum_glob = 0;
-    const long long glob_lim = std::max(1024LL, (long long)All.TotN_gas / 100LL);
     const int b_max_cand = std::min(h.b_halo_cap, All.HighestOccupiedTimeBin - 1);
     for(int b = 0; b <= b_max_cand; ++b) {
-        cum_glob += glob_hist[b];
-        if(cum_glob <= glob_lim) {b_target = b;}
+        if(glob_max[b] <= kMaxRankBuildQueryCap) {b_target = b;}
         else {break;}
     }
     if(b_target < All.HighestActiveTimeBin) {return false;}
-
-    /* Verify local query count <= kMaxRankQueryCap across all ranks before snapshot. */
-    long long loc_q_est = 0;
-    for(int b = 0; b <= b_target; ++b) {loc_q_est += TimeBinCountGas[b];}
-    const int loc_ready_ok = (backing_ready && loc_q_est <= GhostS2Halo::kMaxRankQueryCap
-                              && gizmo_mpi_gpu_direct_enabled() && !gizmo_gpu_is_host_backend()
-                              && gizmo_controlled_stop_local_reason() == NULL) ? 1 : 0;
-    int all_ready = 0;
-    MPI_Allreduce(&loc_ready_ok, &all_ready, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(!all_ready) {return false;}
 
     const double build_t0 = MPI_Wtime();
     if(++h.halo_gen == 0u) {h.halo_gen = 1u;}
@@ -12192,17 +12188,27 @@ int *ghost_get_home_index(void)
 {
     if(int *map = __atomic_load_n(&ghost_home_index_map, __ATOMIC_ACQUIRE)) {return map;}
     std::lock_guard<std::mutex> lock(g_home_materialize_mutex);
-    if(!ghost_home_index_map && NumGhostParticles > 0) {
-        const int *device = ghost_get_home_index_device();
-        if(!device) {
-            gizmo_fatal_hard_exit_reviewed(90009004, "ghost provenance: owner index unavailable on host or device",
+    if(!ghost_home_index_map && ghost_wb_recv_count) {
+        int *map = (int *)malloc((size_t)std::max(1, NumGhostParticles) * sizeof(int));
+        if(!map) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "ghost provenance: owner index allocation failed",
                                           __FILE__, __LINE__, __FUNCTION__);
         }
-        const size_t bytes = (size_t)NumGhostParticles * sizeof(int);
-        int *map = (int *)malloc(bytes);
-        if(!map || !gizmo_gpu_copy_from_device_staged(map, device, bytes)) {
-            gizmo_fatal_hard_exit_reviewed(90009004, "ghost provenance: owner index materialization failed",
-                                          __FILE__, __LINE__, __FUNCTION__);
+        if(NumGhostParticles > 0) {
+            const int *device = ghost_get_home_index_device();
+            if(!device) {
+                free(map);
+                gizmo_fatal_hard_exit_reviewed(90009004, "ghost provenance: owner index unavailable on host or device",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+            const size_t bytes = (size_t)NumGhostParticles * sizeof(int);
+            if(!gizmo_gpu_copy_from_device_staged(map, device, bytes)) {
+                free(map);
+                gizmo_fatal_hard_exit_reviewed(90009004, "ghost provenance: owner index materialization failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+        } else {
+            map[0] = 0;
         }
         __atomic_store_n(&ghost_home_index_map, map, __ATOMIC_RELEASE);
     }
