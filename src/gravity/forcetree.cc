@@ -6729,11 +6729,27 @@ void gizmo_tree_mem_breakdown(double *local_mb, double *foreign_cap_mb, double *
 /*! This function frees the memory allocated for the tree, i.e. it frees
  *  the space allocated by the function force_treeallocate().
  */
-void force_tree_retire_for_repartition(void)
+static int g_retired_toptree_indices_pending = 0;
+
+void force_tree_pop_retired_toptree_indices(void)
+{
+    if(g_retired_toptree_indices_pending) {
+        myfree(TopNodeNodeIndex);   /* LIFO: allocated right after DomainNodeIndex */
+        myfree(DomainNodeIndex);
+        TopNodeNodeIndex = NULL;
+        DomainNodeIndex  = NULL;
+        g_retired_toptree_indices_pending = 0;
+    }
+}
+
+static void force_tree_retire_for_repartition_impl(bool defer_toptree_indices)
 {
     source_reach_map_invalidate();   /* the map describes the tree being retired */
     mode_b_host_tree_invalidate();   /* retain host-DRAM capacity across repartition */
-    if(!tree_allocated_flag) {return;}
+    if(!tree_allocated_flag) {
+        if(!defer_toptree_indices) {force_tree_pop_retired_toptree_indices();}
+        return;
+    }
 
     gpu_gravity_tree_alias_nextnode(NULL, 0);
     gpu_gravity_tree_retire();
@@ -6741,8 +6757,15 @@ void force_tree_retire_for_repartition(void)
     nlr_mode_d_packet_workspace_release();
     gx_top_leaf_map_release();
     g_toptree_skel_cache.last_di_valid = 0;
-    myfree(TopNodeNodeIndex);   /* LIFO: allocated right after DomainNodeIndex */
-    myfree(DomainNodeIndex);
+    if(defer_toptree_indices) {
+        g_retired_toptree_indices_pending = 1;
+    } else {
+        myfree(TopNodeNodeIndex);   /* LIFO: allocated right after DomainNodeIndex */
+        myfree(DomainNodeIndex);
+        TopNodeNodeIndex = NULL;
+        DomainNodeIndex  = NULL;
+        g_retired_toptree_indices_pending = 0;
+    }
 
     if(g_retained_tree_pool.has_retained) {release_retained_pool_contents(&g_retained_tree_pool);}
     g_retained_tree_pool.nodes_base     = Nodes_base;    Nodes_base     = NULL; Nodes    = NULL;
@@ -6776,8 +6799,19 @@ void force_tree_retire_for_repartition(void)
     gizmo_mem_account_set(GIZMO_MEM_TREE_NODES, retained_pool_bytes(&g_retained_tree_pool));
 }
 
+void force_tree_retire_for_repartition(void)
+{
+    force_tree_retire_for_repartition_impl(/*defer_toptree_indices=*/false);
+}
+
+void force_tree_retire_for_repartition_defer_indices(void)
+{
+    force_tree_retire_for_repartition_impl(/*defer_toptree_indices=*/true);
+}
+
 void force_treefree(void)
 {
+    force_tree_pop_retired_toptree_indices();
     g_consecutive_tree_refits = 0;
     gpu_topology_forget_nominal_lens();
     let_release_foreign_receive_buffer();

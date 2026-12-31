@@ -354,6 +354,8 @@ int    force_treebuild_single(int npart, struct unbind_data *mp);
 int    force_treeevaluate_direct(int target, int mode);
 void   force_treefree(void);
 void   force_tree_retire_for_repartition(void);   /* logical retire keeping SharedSpace buffers for immediate reuse */
+void   force_tree_retire_for_repartition_defer_indices(void); /* same, deferring LIFO myfree(TopNodeNodeIndex/DomainNodeIndex) */
+void   force_tree_pop_retired_toptree_indices(void);          /* pop deferred TopNodeNodeIndex/DomainNodeIndex in exact LIFO order */
 void   force_tree_release_retained(void);         /* physically release any retained buffers */
 /* Split LET cover setup across the GPU tree finalization passes. */
 void let_begin_treebuild_setup(int native_eligible);

@@ -3469,12 +3469,14 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     }
 #endif
 
-    /* Migration is proceeding: apply deferred tree/SRM/SIDX invalidations now. */
+    /* Migration is proceeding: retire GPU/topology buffers now while deferring the
+     * LIFO myfree(TopNodeNodeIndex/DomainNodeIndex) until domain_light_free_work_arrays()
+     * pops the light-decomp work arrays allocated above them. */
     g_consecutive_zero_churn_light = 0;
     source_reach_map_invalidate();
     mode_b_host_tree_invalidate();
     gpu_step_sidx_invalidate_full();
-    force_tree_retire_for_repartition();
+    force_tree_retire_for_repartition_defer_indices();
     TreeReconstructFlag = 1;
 
     /* flag particles that need to move and accumulate exact export bytes for domain_countToGo() */
@@ -3552,6 +3554,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     exch_info.device_written = exchange_device_written;
 
     domain_light_free_work_arrays();
+    force_tree_pop_retired_toptree_indices();
     domain_particle_leaf_invalidate();
     g_local_leaf_counts_valid = 0;
     domain_trim_sumcost_retained(/*allow_leaf_free=*/1);
