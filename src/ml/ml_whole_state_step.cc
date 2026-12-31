@@ -1909,6 +1909,39 @@ static bool ws_check_physical_step_bounds(integertime t0, integertime t1, double
 
 /* Global conservation invariants using CANONICAL momentum sum m_i * P[i].Vel (strictly conserved
  * under comoving expansion where P[i].Vel = a * v_pec!) and total energy KE + Eth + Egrav + Emag. */
+static inline double ws_row_physical_energy(const particle_data &p, const gas_cell_data *c,
+                                            double inv_a, double a3inv,
+                                            double phi_delta_code, double &out_ekin)
+{
+    const double m  = (double)p.Mass;
+    const double vx = (double)p.Vel[0] * inv_a;
+    const double vy = (double)p.Vel[1] * inv_a;
+    const double vz = (double)p.Vel[2] * inv_a;
+    out_ekin = 0.5 * m * (vx * vx + vy * vy + vz * vz);
+    double e = out_ekin;
+#if defined(EVALPOTENTIAL) || defined(COMPUTE_POTENTIAL_ENERGY) || defined(OUTPUT_POTENTIAL)
+    e += 0.5 * m * ((double)p.Potential + phi_delta_code) * inv_a;
+#else
+    (void)phi_delta_code;
+#endif
+    if(c != nullptr) {
+        e += m * (double)c->InternalEnergy;
+#ifdef MAGNETIC
+        const double rho = (double)c->Density * a3inv;
+        if(rho > 0.0 && (double)c->Mass > 0.0) {
+            const double b_fac = (double)c->Density / (double)c->Mass;
+            const double b2    = (c->B.norm_sq() * b_fac * b_fac) * (inv_a * inv_a * inv_a * inv_a);
+            e += 0.5 * (b2 / (4.0 * M_PI)) * (m / rho);
+        }
+#else
+        (void)a3inv;
+#endif
+    } else {
+        (void)a3inv;
+    }
+    return e;
+}
+
 static void ws_compute_global_invariants(double &m_tot, double p_can[3], double &p_abs,
                                          double &e_tot, double &e_abs)
 {
@@ -10639,6 +10672,7 @@ bool ml_whole_state_step_end(void)
                     double dx_max_loc = 0.0, dv_sq_loc = 0.0, vs_sq_loc = 0.0, du_sq_loc = 0.0;
                     double dp_loc[3] = {0.0, 0.0, 0.0}, p_abs_loc = 0.0;
                     double e_roll_loc = 0.0, e_nat_loc = 0.0, e_kin_nat_loc = 0.0;
+                    const double inv_a_sh = (All.cf_atime > 0.0) ? (1.0 / All.cf_atime) : 1.0;
                     const double a3inv_sh = (All.cf_a3inv > 0.0) ? All.cf_a3inv : 1.0;
                     const int n_act_sh = (int)ActiveParticleList.size();
                     const gas_cell_data c_zero_sh{};
@@ -10663,7 +10697,10 @@ bool ml_whole_state_step_end(void)
                             if(has_cell) {
                                 c_pred.InternalEnergy = (MyFloat)sm.u_int;
 #ifdef MAGNETIC
-                                for(int d = 0; d < 3; ++d) {c_pred.B[d] = (MyFloat)sm.B_vec[d];}
+                                for(int d = 0; d < 3; ++d) {
+                                    c_pred.B[d]     = (MyFloat)sm.B_vec[d];
+                                    c_pred.BPred[d] = (MyFloat)sm.B_vec[d];
+                                }
 #endif
                             }
                             particle_data p_closed{};
@@ -10681,57 +10718,38 @@ bool ml_whole_state_step_end(void)
                             const double dr = sqrt(d0*d0 + d1*d1 + d2*d2) / sm.h_scale;
                             dr_loc.push_back(dr);
                             if(dr > dx_max_loc) {dx_max_loc = dr;}
-                            double v_nat2 = 0.0, v_rol2 = 0.0;
+                            double v_nat2 = 0.0;
                             for(int d = 0; d < 3; ++d) {
                                 const double vn = (double)P[i].Vel[d];
                                 const double vr = (double)p_closed.Vel[d];
                                 const double dv = vn - vr;
                                 dv_sq_loc += dv * dv;
                                 v_nat2    += vn * vn;
-                                v_rol2    += vr * vr;
                                 dp_loc[d] += (double)P[i].Mass * (vr - vn);
                             }
                             vs_sq_loc += sm.v_scale * sm.v_scale;
                             const double mi_nat = (double)P[i].Mass;
-                            p_abs_loc     += mi_nat * sqrt(v_nat2);
-                            e_kin_nat_loc += 0.5 * mi_nat * v_nat2;
-                            e_nat_loc     += 0.5 * mi_nat * v_nat2;
-                            e_roll_loc    += 0.5 * mi_nat * v_rol2;
-#if defined(EVALPOTENTIAL) || defined(COMPUTE_POTENTIAL_ENERGY) || defined(OUTPUT_POTENTIAL)
-                            {
-                                const double phi_n = (double)P[i].Potential;
-                                const double a_dot_dx = (double)P[i].GravAccel[0]*(-d0) +
-                                                        (double)P[i].GravAccel[1]*(-d1) +
-                                                        (double)P[i].GravAccel[2]*(-d2);
-                                e_nat_loc  += 0.5 * mi_nat * phi_n;
-                                e_roll_loc += 0.5 * mi_nat * (phi_n - a_dot_dx);
-                            }
-#endif
+                            p_abs_loc += mi_nat * sqrt(v_nat2);
+
+                            const double phi_delta_code =
+                                -((double)P[i].GravAccel[0] * (-d0) +
+                                  (double)P[i].GravAccel[1] * (-d1) +
+                                  (double)P[i].GravAccel[2] * (-d2));
+                            double ekin_n = 0.0, ekin_r = 0.0;
+                            e_nat_loc     += ws_row_physical_energy(P[i], has_cell ? &CellP[i] : nullptr,
+                                                                    inv_a_sh, a3inv_sh, 0.0, ekin_n);
+                            e_roll_loc    += ws_row_physical_energy(p_closed, has_cell ? &c_closed : nullptr,
+                                                                    inv_a_sh, a3inv_sh, phi_delta_code, ekin_r);
+                            e_kin_nat_loc += ekin_n;
                             if(has_cell) {
                                 gas_matched_loc++;
                                 const double un = (double)CellP[i].InternalEnergy;
                                 const double ur = (double)c_closed.InternalEnergy;
                                 const double du_rel = (ur - un) / DMAX(fabs(un), DMAX((double)All.MinEgySpec, 1.0e-30));
-                                du_sq_loc  += du_rel * du_rel;
-                                e_nat_loc  += mi_nat * un;
-                                e_roll_loc += mi_nat * ur;
-#ifdef MAGNETIC
-                                const double rho_n = DMAX((double)CellP[i].Density * a3inv_sh, 1.0e-30);
-                                const double vol_n = mi_nat / rho_n;
-                                double b_nat2 = 0.0, b_rol2 = 0.0;
-                                for(int d = 0; d < 3; ++d) {
-                                    const double bn = (double)CellP[i].B[d];
-                                    const double br = (double)c_closed.B[d];
-                                    b_nat2 += bn * bn;
-                                    b_rol2 += br * br;
-                                }
-                                e_nat_loc  += 0.5 * b_nat2 * vol_n;
-                                e_roll_loc += 0.5 * b_rol2 * vol_n;
-#endif
+                                du_sq_loc += du_rel * du_rel;
                             }
                         }
                     }
-                    (void)a3inv_sh;
 
                     const int n_dr_loc = (int)dr_loc.size();
                     MPI_Allgather(&n_dr_loc, 1, MPI_INT, dr_cnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
