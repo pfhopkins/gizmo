@@ -5288,7 +5288,18 @@ static ml_deep_grav::GravRolloutRegime ws_run_deep_grav_rollout_collective(
 #endif
 
     res.regime = ml_deep_grav::execute_deep_grav_rollout_collective(cfg, in, out, res.diag, MPI_COMM_WORLD);
-    if(has_pot_lease) {(void)ml_schema_dag::release_lease(pot_lease, nullptr);}
+    if(has_pot_lease) {
+        (void)ml_schema_dag::release_lease(pot_lease, nullptr);
+        has_pot_lease = false;
+    }
+    if(!pot_binding_enforced && cfg.pot_lease != nullptr &&
+       res.regime == ml_deep_grav::GRAV_REGIME_NATIVE_ABORT && res.diag.ood_rejects > 0ULL) {
+        g_wss.l1_grav_ood_rejects += res.diag.ood_rejects;
+        cfg.pot_lease    = nullptr;
+        res.pot_gen_used = 0ULL;
+        res.diag         = ml_deep_grav::GravRolloutDiag{};
+        res.regime = ml_deep_grav::execute_deep_grav_rollout_collective(cfg, in, out, res.diag, MPI_COMM_WORLD);
+    }
 
     g_wss.l1_grav_r31_rejects       += res.diag.r31_rejects;
     g_wss.l1_grav_sep_rejects       += res.diag.sep_rejects;
@@ -6303,6 +6314,8 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
 
     int all_ok_loc = 1;
     long long n_demoted_loc = 0;
+    long long n_ood_zero_res_loc = 0;
+    long long n_grav_cl_tot_loc = 0;
     if(!g_wss.d_eval_x)   {g_wss.d_eval_x   = (double *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * WS_IN_DIM * sizeof(double), "ml_ws_eval_x");}
     if(!g_wss.d_eval_y)   {g_wss.d_eval_y   = (double *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * WS_OUT_DIM * sizeof(double), "ml_ws_eval_y");}
     if(!g_wss.d_eval_ood) {g_wss.d_eval_ood = (uint8_t *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * sizeof(uint8_t), "ml_ws_eval_ood");}
@@ -6341,7 +6354,7 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
                 h_b.resize((size_t)n_tile);
                 const double t_ext0 = MPI_Wtime();
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:n_demoted_loc) if(n_tile >= 1024)
+#pragma omp parallel for schedule(static) if(n_tile >= 1024)
 #endif
                 for(int t = 0; t < n_tile; ++t) {
                     const int pos = pv[(size_t)(base + t)];
@@ -6364,8 +6377,6 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
                     } else {
                         h_feat_ok[(size_t)t] = 0u;
                         for(int d = 0; d < WS_IN_DIM; ++d) {h_x[(size_t)t * WS_IN_DIM + (size_t)d] = 0.0;}
-                        g_wss.l1_own_state[(size_t)pos] = WS_OWN_NONE;
-                        n_demoted_loc++;
                     }
                 }
                 const double t_gpu0 = MPI_Wtime();
@@ -6380,13 +6391,18 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
                 const double t_base0 = MPI_Wtime();
                 g_wss.wall_prop_gpu_s += (t_base0 - t_gpu0);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:n_demoted_loc) if(n_tile >= 1024)
+#pragma omp parallel for schedule(static) reduction(+:n_demoted_loc,n_ood_zero_res_loc,n_grav_cl_tot_loc) if(n_tile >= 1024)
 #endif
                 for(int t = 0; t < n_tile; ++t) {
                     const int pos = pv[(size_t)(base + t)];
                     const int i   = g_wss.l1_active_idx[(size_t)pos];
-                    if(!h_feat_ok[(size_t)t]) {continue;}
-                    if(!h_o[(size_t)t]) {
+                    const bool is_gas_row = from_snap
+                        ? (cls == 1 && (size_t)pos < hermite_snap->cohort_has_gas.size() && hermite_snap->cohort_has_gas[(size_t)pos])
+                        : (cls == 1 && CellP != nullptr && i < N_gas);
+                    const bool has_grav_row = (use_grav_base && !is_gas_row && (size_t)pos < grav_res.x_t1.size());
+                    if(has_grav_row) {n_grav_cl_tot_loc++;}
+                    const bool residual_ood = (!h_feat_ok[(size_t)t] || !h_o[(size_t)t]);
+                    if(residual_ood && !has_grav_row) {
                         g_wss.l1_own_state[(size_t)pos] = WS_OWN_NONE;
                         n_demoted_loc++;
                         continue;
@@ -6395,19 +6411,20 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
                     const WsBasis &b = h_b[(size_t)t];
                     WsResidual &r = g_wss.l1_y_res[(size_t)pos];
                     double dx[3] = {0.0, 0.0, 0.0}, dv[3] = {0.0, 0.0, 0.0};
-                    for(int m = 0; m < WS_NVEC; ++m) {
-                        const double cx = ws_asinh_decode(yo[m]);
-                        const double cv = ws_asinh_decode(yo[WS_NVEC + m]);
-                        for(int d = 0; d < 3; ++d) {
-                            dx[d] += cx * b.w[m][d];
-                            dv[d] += cv * b.w[m][d];
+                    if(residual_ood) {
+                        n_ood_zero_res_loc++;
+                    } else {
+                        for(int m = 0; m < WS_NVEC; ++m) {
+                            const double cx = ws_asinh_decode(yo[m]);
+                            const double cv = ws_asinh_decode(yo[WS_NVEC + m]);
+                            for(int d = 0; d < 3; ++d) {
+                                dx[d] += cx * b.w[m][d];
+                                dv[d] += cv * b.w[m][d];
+                            }
                         }
                     }
                     particle_data p_base{};
                     gas_cell_data c_base{};
-                    const bool is_gas_row = from_snap
-                        ? (cls == 1 && (size_t)pos < hermite_snap->cohort_has_gas.size() && hermite_snap->cohort_has_gas[(size_t)pos])
-                        : (cls == 1 && CellP != nullptr && i < N_gas);
                     const particle_data &p_src = from_snap ? hermite_snap->cohort_t0_P[(size_t)pos] : P[i];
                     const gas_cell_data &c_src = is_gas_row ? (from_snap ? hermite_snap->cohort_t0_C[(size_t)pos] : CellP[i]) : c_zero;
                     if(!use_grav_base || is_gas_row) {
@@ -6429,8 +6446,8 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
                     }
                     bool row_ok = true;
                     for(int d = 0; d < 3; ++d) {
-                        const double xt = xb[d] + dx[d] * b.h_i;
-                        const double vt = vb[d] + dv[d] * b.v_sig;
+                        const double xt = residual_ood ? xb[d] : (xb[d] + dx[d] * b.h_i);
+                        const double vt = residual_ood ? vb[d] : (vb[d] + dv[d] * b.v_sig);
                         if(!std::isfinite(xt) || !std::isfinite(vt)) {row_ok = false; break;}
                         r.x_tgt[d] = xt;
                         r.v_tgt[d] = vt;
@@ -6478,6 +6495,13 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
 
     for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
         if(has_lease[cls]) {(void)ml_schema_dag::release_lease(leases[cls], nullptr);}
+    }
+
+    long long ood_zr_loc[2] = {n_ood_zero_res_loc, n_grav_cl_tot_loc};
+    long long ood_zr_glob[2]{};
+    MPI_Allreduce(ood_zr_loc, ood_zr_glob, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(ood_zr_glob[1] > 0LL && ood_zr_glob[0] * 4LL > ood_zr_glob[1]) {
+        all_ok_loc = 0;
     }
 
     int all_ok_glob = 0;
