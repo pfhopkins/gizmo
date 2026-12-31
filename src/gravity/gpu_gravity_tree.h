@@ -537,7 +537,7 @@ int  gpu_gravity_tree_oneway_safe_at(integertime ti);
  *
  * Returns 0 on success, nonzero on failure (allocation, bad state, etc). */
 int gpu_moment_refresh(int active_root_node);
-int gpu_moment_refresh_ex(int active_root_node, int writeback_aos, int complete = 1);
+int gpu_moment_refresh_ex(int active_root_node, int writeback_aos, int complete = 1, int keep_internal_singleton = 0);
 /* Fused zero-XNACK SoA->AoS writeback on discrete non-coherent GPUs: packs complete
  * Nodes_base[0..n) + Extnodes_base[0..n) on device in 65536-node HBM chunks and DMAs D2H
  * directly into host-resident AoS without any GPU kernel touching Nodes_base/Extnodes_base.

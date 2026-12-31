@@ -2473,6 +2473,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
     const int node_limit = node_base + MaxNodes;
     /* Bounds: must be a local internal node */
     if(no < node_base || no >= node_limit) return;
+    if(Nodes[no].N_part <= 0 && Nodes[no].u.d.mass <= 0) return;
 
     /* Always ship the node (parent expects it).  Single-particle source-tree nodes have nothing
      * underneath to open and are always emitted as real leaves, so evaluate essentiality only
@@ -2635,7 +2636,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
         {
             /* Local internal node -- skip if emptied by zero-churn merge compaction, else recurse */
             int child_sib = Nodes[child].u.d.sibling;
-            if(Nodes[child].N_part <= 0 && Nodes[child].u.d.mass <= 0 && Nodes[child].u.d.nextnode == child_sib)
+            if(Nodes[child].N_part <= 0 && Nodes[child].u.d.mass <= 0)
             {
                 child_wire_idx = -1;
             }

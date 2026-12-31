@@ -885,7 +885,7 @@ static void mr_writeback_to_aos_(int n, bool direct_soa);
 /* =================================================================== */
 /*  Main entry: gpu_moment_refresh                                      */
 /* =================================================================== */
-extern "C" int gpu_moment_refresh_ex(int active_root_node, int writeback_aos, int complete)
+extern "C" int gpu_moment_refresh_ex(int active_root_node, int writeback_aos, int complete, int keep_internal_singleton)
 {
     (void) active_root_node; /* reserved hook, currently unused */
     if(Numnodestree <= 0) {return 0;}
@@ -1058,8 +1058,19 @@ extern "C" int gpu_moment_refresh_ex(int active_root_node, int writeback_aos, in
         });
 
         /* ---------------- Kernel 5: normalize ------------------------------ */
+        const int *nextnode_soa = (keep_internal_singleton && soa) ? soa->nextnode : nullptr;
         Kokkos::parallel_for(g_lbl_mr_normalize, n, KOKKOS_LAMBDA(int k) {
             mr_normalize_payloads_(scr, k, center_soa[k]);
+            /* On a standing-tree refit (nextnode already threaded), a merge-pruned internal node
+             * with N_part==1 whose nextnode is still a local internal sub-node must keep
+             * BITFLAG_MULTIPLEPARTICLES set so gravity/LET descend to its real leaf particle
+             * instead of treating its sub-node child as a particle index. */
+            if(nextnode_soa && scr.Npart(k) == 1) {
+                const int ch = nextnode_soa[k];
+                if(ch >= tree_base && ch < tree_base + n) {
+                    scr.bitflags(k) |= (1u << BITFLAG_MULTIPLEPARTICLES);
+                }
+            }
         });
 
         if(complete || writeback_aos) {Kokkos::fence(g_lbl_mr_fence);}

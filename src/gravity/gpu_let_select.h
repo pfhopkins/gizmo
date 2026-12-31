@@ -449,7 +449,7 @@ struct GpuLetFrontierSelect {
             } else if(src.is_node(child)) {
                 const int ci = child - in.node_base;
                 next = t.sibling[ci];
-                if(t.N_part[ci] <= 0 && t.mass[ci] <= 0 && t.nextnode[ci] == next) {
+                if(t.N_part[ci] <= 0 && t.mass[ci] <= 0) {
                     child = next;
                     continue;
                 }
@@ -483,7 +483,9 @@ struct GpuLetFrontierSelect {
             invalid(node);
         } else if(!(top_pruned ? (top_pruned[index] != 0) : top_range_closed(run, top, stats))) {
             const int i = node - in.node_base;
-            if((src.tree.bitflags[i] & (1u << BITFLAG_MULTIPLEPARTICLES)) && src.tree.mass[i] > 0) {
+            if(src.tree.N_part[i] <= 0 && src.tree.mass[i] <= 0) {
+                count = 0;
+            } else if((src.tree.bitflags[i] & (1u << BITFLAG_MULTIPLEPARTICLES)) && src.tree.mass[i] > 0) {
                 hint = opener(run, node_query(i), -1, run.flags & GpuLetRunLazy, stats);
                 if(hint >= 0) {count = children(node, run_id, hint);}
             } else {

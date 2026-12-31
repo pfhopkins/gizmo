@@ -738,7 +738,7 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     }
 
     const double t_mom = my_second();
-    if(gpu_moment_refresh_ex(-1, 0, /*complete=*/0) != 0) {endrun(90000068);}
+    if(gpu_moment_refresh_ex(-1, 0, /*complete=*/0, /*keep_internal_singleton=*/1) != 0) {endrun(90000068);}
     if(!gizmo_controlled_stop_local_reason() && gpu_refresh_hmax_per_type_soa_device_only(Numnodestree, /*complete=*/0) != 0) {endrun(90000068);}
     if(!gizmo_controlled_stop_local_reason()) {gpu_gravity_tree_mark_host_aos_stale_same_gen();}
     if(!gizmo_controlled_stop_local_reason() && gpu_force_flag_localnodes() != 0) {endrun(90000071);}
