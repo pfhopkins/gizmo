@@ -85,14 +85,21 @@ struct WsPmWindowDesc {
 struct GravNativeHooks {
     const void *user_ctx = nullptr;
 
-    /* Analytic gravity at (pos, vel, ptype, mass, t_phys, anchor_pos) -> acc_out[3], excise_hit.
+    /* Analytic gravity at (cohort_idx, pos, vel, anchor_pos, ptype, mass, t_phys) -> acc_out[3], excise_hit.
      * Note: under BOX_SHEARING, acc_out contains tidal/vertical terms ONLY; Coriolis is composed
      * separately via eval_shearing_coriolis_boris. */
-    void (*eval_analytic_point)(const void *ctx,
+    void (*eval_analytic_point)(const void *ctx, int cohort_idx,
                                 const double pos[3], const double vel[3],
                                 const double anchor_pos[3],
                                 int ptype, double mass, double t_phys,
                                 double acc_out[3], bool *excise_hit) = nullptr;
+
+    /* Native adaptive Hermite two-body super-timestep integrator for SINGLE_STAR_TIMESTEPPING > 0
+     * (matching src/gravity/binary_functions.h::odeint_super_timestep). When nullptr, the rollout
+     * uses the built-in adaptive 4th-order Hermite two-body integrator with native kernel_gravity. */
+    void (*eval_binary_superstep)(const void *ctx, int cohort_idx, double dt_phys,
+                                  double comp_dx_io[3], double comp_dv_io[3],
+                                  double drift_dx_out[3], double kick_dv_out[3]) = nullptr;
 
     /* Non-gravitational gas momentum delta dv_out[3] over integer-time interval [ti_a, ti_b]
      * matching kick_functions.h:425, 652-664 (HydroAccel/Rad_Accel with cf_atime*dt_hydrokick,
@@ -131,8 +138,12 @@ struct GravRolloutConfig {
     bool           pm_active         = false;
     double         pm_asmth          = 0.0;
     double         pm_rcut           = 0.0;
-    bool           ags_active        = false;
-    bool           ags_symmetrize_avg = false;
+    bool           ags_active                = false;
+    bool           ags_forgas                = false; /* ADAPTIVE_GRAVSOFT_FORGAS */
+    int            ags_forall_mask           = 0;     /* ADAPTIVE_GRAVSOFT_FORALL bitmask (0 if off) */
+    bool           ags_symmetrize_avg        = false; /* ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING */
+    bool           single_star_sink_dynamics = false; /* SINGLE_STAR_SINK_DYNAMICS */
+    int            ags_shared_bitflag[6]     = {1, 0, 0, 0, 0, 0}; /* gravtree_ags_kernel_shared_bitflag(tp) */
 
     bool           box_shearing       = false;
     int            shearing_phi_coord = 1;
@@ -185,6 +196,9 @@ struct GravRolloutInput {
     const double *jerk0_x = nullptr, *jerk0_y = nullptr, *jerk0_z = nullptr; /* optional */
     const int    *super_timestep_flag = nullptr; /* optional */
     const int    *binary_partner_local_idx = nullptr; /* cohort index [0..n_loc-1] or -1 if outside cohort, optional */
+    const double *comp_dx0 = nullptr, *comp_dy0 = nullptr, *comp_dz0 = nullptr; /* optional binary companion separation */
+    const double *comp_dvx0 = nullptr, *comp_dvy0 = nullptr, *comp_dvz0 = nullptr; /* optional binary relative velocity */
+    const double *comp_mass = nullptr; /* optional binary companion mass */
 };
 
 /* Output buffers written ONLY AFTER unconditional S5 collective err_end == 0. */
@@ -195,6 +209,8 @@ struct GravRolloutOutput {
     double *a_grav_x = nullptr, *a_grav_y = nullptr, *a_grav_z = nullptr; /* a_grav_roll(t1) incl. dt_l1 Boris if shearing */
     double *jerk_x = nullptr, *jerk_y = nullptr, *jerk_z = nullptr; /* optional (Hermite) */
     double *com_grav_x = nullptr, *com_grav_y = nullptr, *com_grav_z = nullptr; /* optional (binary COM_GravAccel) */
+    double *comp_dx1 = nullptr, *comp_dy1 = nullptr, *comp_dz1 = nullptr; /* optional evolved binary comp_dx */
+    double *comp_dvx1 = nullptr, *comp_dvy1 = nullptr, *comp_dvz1 = nullptr; /* optional evolved binary comp_dv */
 };
 
 struct ClumpBasisDiag {

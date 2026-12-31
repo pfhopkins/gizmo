@@ -37,6 +37,14 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+#ifndef GIZMO_GPU_FUNCTION
+#define GIZMO_GPU_FUNCTION KOKKOS_FUNCTION
+#endif
+#ifndef NUMDIMS
+#define NUMDIMS 3
+#endif
+#include "../mesh/kernel.h"
+
 namespace ml_deep_grav {
 
 namespace {
@@ -44,8 +52,8 @@ namespace {
 using ExecSpace = Kokkos::DefaultExecutionSpace;
 
 /* ============================================================================
- * 1. Native Cubic-Spline Gravity & TreePM Short-Range Kernels
- *    (Matching src/mesh/kernel.h KERNEL_FUNCTION==3 and src/gravity/gravtree_force_kernel.h)
+ * 1. Native Kernel Gravity (All KERNEL_FUNCTION 1..9) & TreePM Short-Range
+ *    (Direct reuse of src/mesh/kernel.h + src/gravity/gravtree_force_kernel.h)
  * ============================================================================ */
 
 KOKKOS_INLINE_FUNCTION double periodic_wrap_delta(double d, double box, bool periodic)
@@ -65,34 +73,24 @@ KOKKOS_INLINE_FUNCTION double periodic_wrap_pos(double x, double box, bool perio
     return x;
 }
 
-KOKKOS_INLINE_FUNCTION double cubic_kernel_grav_force(double r, double h)
+KOKKOS_INLINE_FUNCTION double native_kernel_grav_force(double r, double h)
 {
     if(h <= 0.0 || r >= h) {return (r > 0.0) ? (1.0 / (r * r * r)) : 0.0;}
     const double hi  = 1.0 / h;
     const double hi3 = hi * hi * hi;
-    const double u   = r * hi;
-    if(u < 0.5) {
-        return hi3 * ((32.0 / 3.0) + u * u * (32.0 * u - 38.4));
-    }
-    const double u3 = u * u * u;
-    return hi3 * ((64.0 / 3.0) - 48.0 * u + 38.4 * u * u
-                  - (32.0 / 3.0) * u3 - (1.0 / 15.0) / u3);
+    return kernel_gravity(r * hi, hi, hi3, 1);
 }
 
-KOKKOS_INLINE_FUNCTION double cubic_kernel_grav_pot(double r, double h)
+KOKKOS_INLINE_FUNCTION double native_kernel_grav_pot(double r, double h)
 {
     if(h <= 0.0 || r >= h) {return (r > 0.0) ? (-1.0 / r) : 0.0;}
-    const double hi = 1.0 / h;
-    const double u  = r * hi;
-    if(u < 0.5) {
-        return hi * (-2.8 + u * u * ((16.0 / 3.0) + u * u * (6.4 * u - 9.6)));
-    }
-    return hi * (-3.2 + (1.0 / 15.0) / u
-                 + u * u * ((32.0 / 3.0) + u * (-16.0 + u * (9.6 - (32.0 / 15.0) * u))));
+    const double hi  = 1.0 / h;
+    const double hi3 = hi * hi * hi;
+    return kernel_gravity(r * hi, hi, hi3, -1);
 }
 
-/* -(1/r) * d[cubic_kernel_grav_force(r, h)]/dr  (matches kernel_gravity mode == 2) */
-KOKKOS_INLINE_FUNCTION double cubic_kernel_grav_tidal(double r, double h)
+/* -(1/r) * d[native_kernel_grav_force(r, h)]/dr (exact native kernel_gravity mode == 2) */
+KOKKOS_INLINE_FUNCTION double native_kernel_grav_tidal(double r, double h)
 {
     if(h <= 0.0 || r >= h) {
         if(r <= 0.0) {return 0.0;}
@@ -100,43 +98,43 @@ KOKKOS_INLINE_FUNCTION double cubic_kernel_grav_tidal(double r, double h)
         return 3.0 / (r2 * r2 * r);
     }
     const double hi  = 1.0 / h;
-    const double hi5 = hi * hi * hi * hi * hi;
-    const double u   = r * hi;
-    if(u < 0.5) {
-        return hi5 * (76.8 - 96.0 * u);
-    }
-    const double u2 = u * u;
-    const double u5 = u2 * u2 * u;
-    return hi5 * (-0.2 / u5 + 48.0 / u - 76.8 + 32.0 * u);
+    const double hi3 = hi * hi * hi;
+    return kernel_gravity(r * hi, hi, hi3, 2);
 }
 
-/* dW/dr and -(1/r)*d[(dW/dr)/r]/dr for cubic spline (KERNEL_FUNCTION == 3, 3D KERNEL_NORM = 8/pi) */
-KOKKOS_INLINE_FUNCTION void cubic_kernel_dWdr_and_deriv(double r, double h,
-                                                        double &dWdr_over_r,
-                                                        double &neg_invr_d_dWdr_over_r)
+/* (dW/dr)/r and -(1/r)*d[(dW/dr)/r]/dr using native kernel_main() for ALL KERNEL_FUNCTION 1..9 */
+KOKKOS_INLINE_FUNCTION void native_kernel_dWdr_and_deriv(double r, double h,
+                                                         double &dWdr_over_r,
+                                                         double &neg_invr_d_dWdr_over_r)
 {
     if(h <= 0.0 || r >= h || r <= 0.0) {
         dWdr_over_r = 0.0;
         neg_invr_d_dWdr_over_r = 0.0;
         return;
     }
-    constexpr double kNorm = 8.0 / M_PI;
     const double hi  = 1.0 / h;
-    const double hi4 = hi * hi * hi * hi;
-    const double hi5 = hi4 * hi;
+    const double hi3 = hi * hi * hi;
+    const double hi4 = hi3 * hi;
     const double u   = r * hi;
-    if(u < 0.5) {
-        /* dW/dr = norm * hi4 * u * (18u - 12) => (dW/dr)/r = norm * hi5 * (18u - 12)
-         * d[(dW/dr)/r]/dr = norm * hi5 * 18 * hi => -(1/r) d[...]/dr = -18 * norm * hi6 / r */
-        dWdr_over_r = kNorm * hi5 * (18.0 * u - 12.0);
-        neg_invr_d_dWdr_over_r = -18.0 * kNorm * hi5 * hi / r;
+    double wk = 0.0, dWdr = 0.0;
+    kernel_main(u, hi3, hi4, &wk, &dWdr, 1);
+    dWdr_over_r = dWdr / r;
+
+    /* Dimensionless central difference in u on f(u) = (dW/dr)/(u*h) for exact jerk on all kernels */
+    const double du = 1.0e-6;
+    const double up = (u + du < 1.0 - 1.0e-8) ? (u + du) : (1.0 - 1.0e-8);
+    const double um = (u - du > 1.0e-8) ? (u - du) : 1.0e-8;
+    const double span = up - um;
+    if(span > 1.0e-12) {
+        double wp_p = 0.0, dw_p = 0.0, wp_m = 0.0, dw_m = 0.0;
+        kernel_main(up, hi3, hi4, &wp_p, &dw_p, 1);
+        kernel_main(um, hi3, hi4, &wp_m, &dw_m, 1);
+        const double fp = dw_p / (up * h);
+        const double fm = dw_m / (um * h);
+        const double df_dr = ((fp - fm) / span) * hi;
+        neg_invr_d_dWdr_over_r = -df_dr / r;
     } else {
-        const double om = 1.0 - u;
-        /* dW/dr = -6 * norm * hi4 * (1-u)^2 => (dW/dr)/r = -6 * norm * hi5 * (1-u)^2 / u
-         * d[(1-u)^2/u]/du = (-2u(1-u) - (1-u)^2)/u^2 = -(1-u)(1+u)/u^2 */
-        dWdr_over_r = -6.0 * kNorm * hi5 * (om * om) / u;
-        const double df_du = 6.0 * kNorm * hi5 * om * (1.0 + u) / (u * u);
-        neg_invr_d_dWdr_over_r = -(df_du * hi) / r;
+        neg_invr_d_dWdr_over_r = 0.0;
     }
 }
 
@@ -641,9 +639,148 @@ struct MultipoleBasisPOD {
     double eps_med = 0.0;
     double T[kNKnotVec];
     double R_eff[kNShell];
-    double inv_Reff_pow[kLMaxCap + 1][kNShell];
     double K_harm[kLMaxCap + 1][kNShell][kNShell];
 };
+
+/* Pre-allocated per-window device workspace for a multipole subset (allocated ONCE at window setup:
+ * ZERO per-microstep device malloc/free and ZERO per-microstep K_harm/T H2D transfers!). */
+struct MultipoleWorkspace {
+    int  n_cap        = 0;
+    bool hermite_cap  = false;
+    bool ready        = false;
+    Kokkos::View<double*, ExecSpace> d_pos;
+    Kokkos::View<double*, ExecSpace> d_vel;
+    Kokkos::View<double*, ExecSpace> d_m;
+    Kokkos::View<double*, ExecSpace> d_T;
+    Kokkos::View<double*, ExecSpace> d_K;
+    Kokkos::View<double*, ExecSpace> d_q;
+    Kokkos::View<double*, ExecSpace> d_Phi;
+    Kokkos::View<double*, ExecSpace> d_Phidot;
+    Kokkos::View<double*, ExecSpace> d_araw;
+    Kokkos::View<double*, ExecSpace> d_jraw;
+    Kokkos::View<double*, ExecSpace> d_com;
+    Kokkos::View<double*, ExecSpace>::HostMirror h_pos;
+    Kokkos::View<double*, ExecSpace>::HostMirror h_vel;
+    Kokkos::View<double*, ExecSpace>::HostMirror h_m;
+    Kokkos::View<double*, ExecSpace>::HostMirror h_q;
+    Kokkos::View<double*, ExecSpace>::HostMirror h_Phi;
+    Kokkos::View<double*, ExecSpace>::HostMirror h_Phidot;
+    Kokkos::View<double*, ExecSpace>::HostMirror h_araw;
+    Kokkos::View<double*, ExecSpace>::HostMirror h_jraw;
+    Kokkos::View<double*, ExecSpace>::HostMirror h_com;
+    std::vector<double> q_loc;
+    std::vector<double> q_glb;
+};
+
+static bool init_multipole_workspace_collective(const MultipoleBasisPOD &basis,
+                                                int n_sub, bool need_hermite,
+                                                MultipoleWorkspace &ws,
+                                                MPI_Comm comm)
+{
+    int loc_err = 0, glb_err = 0;
+    const int cap = std::max(n_sub, 1);
+    const int n_coeff = basis.n_modes * kNShell;
+    const int red_len = (need_hermite ? 2 * n_coeff : n_coeff) + 1;
+    try {
+        ws.n_cap       = cap;
+        ws.hermite_cap = need_hermite;
+        ws.d_pos    = Kokkos::View<double*, ExecSpace>("ml_dg_m_pos",  static_cast<size_t>(cap) * 3ULL);
+        ws.d_vel    = Kokkos::View<double*, ExecSpace>("ml_dg_m_vel",  static_cast<size_t>(cap) * 3ULL);
+        ws.d_m      = Kokkos::View<double*, ExecSpace>("ml_dg_m_mass", static_cast<size_t>(cap));
+        ws.d_T      = Kokkos::View<double*, ExecSpace>("ml_dg_m_T",    static_cast<size_t>(kNKnotVec));
+        ws.d_K      = Kokkos::View<double*, ExecSpace>("ml_dg_m_K",    static_cast<size_t>((kLMaxCap + 1) * kNShell * kNShell));
+        ws.d_q      = Kokkos::View<double*, ExecSpace>("ml_dg_m_q",    static_cast<size_t>(red_len));
+        ws.d_Phi    = Kokkos::View<double*, ExecSpace>("ml_dg_m_Phi",  static_cast<size_t>(n_coeff));
+        ws.d_Phidot = Kokkos::View<double*, ExecSpace>("ml_dg_m_Phid", static_cast<size_t>(need_hermite ? n_coeff : 1));
+        ws.d_araw   = Kokkos::View<double*, ExecSpace>("ml_dg_m_araw", static_cast<size_t>(cap) * 3ULL);
+        ws.d_jraw   = Kokkos::View<double*, ExecSpace>("ml_dg_m_jraw", static_cast<size_t>(need_hermite ? cap : 1) * 3ULL);
+        ws.d_com    = Kokkos::View<double*, ExecSpace>("ml_dg_m_com",  8ULL);
+
+        ws.h_pos    = Kokkos::create_mirror_view(ws.d_pos);
+        ws.h_vel    = Kokkos::create_mirror_view(ws.d_vel);
+        ws.h_m      = Kokkos::create_mirror_view(ws.d_m);
+        ws.h_q      = Kokkos::create_mirror_view(ws.d_q);
+        ws.h_Phi    = Kokkos::create_mirror_view(ws.d_Phi);
+        ws.h_Phidot = Kokkos::create_mirror_view(ws.d_Phidot);
+        ws.h_araw   = Kokkos::create_mirror_view(ws.d_araw);
+        ws.h_jraw   = Kokkos::create_mirror_view(ws.d_jraw);
+        ws.h_com    = Kokkos::create_mirror_view(ws.d_com);
+        ws.q_loc.assign(static_cast<size_t>(red_len), 0.0);
+        ws.q_glb.assign(static_cast<size_t>(red_len), 0.0);
+
+        /* Upload pinned T[] and K_harm[][][] ONCE per window */
+        auto h_T = Kokkos::create_mirror_view(ws.d_T);
+        auto h_K = Kokkos::create_mirror_view(ws.d_K);
+        for(int k = 0; k < kNKnotVec; k++) {h_T(k) = basis.T[k];}
+        for(int l = 0; l <= kLMaxCap; l++) {
+            for(int k = 0; k < kNShell; k++) {
+                for(int kp = 0; kp < kNShell; kp++) {
+                    h_K((l * kNShell + k) * kNShell + kp) = basis.K_harm[l][k][kp];
+                }
+            }
+        }
+        Kokkos::deep_copy(ws.d_T, h_T);
+        Kokkos::deep_copy(ws.d_K, h_K);
+        ExecSpace().fence("ml_dg_m_ws_init");
+        ws.ready = true;
+    } catch(...) {
+        loc_err = 1;
+        ws.ready = false;
+    }
+    MPI_Allreduce(&loc_err, &glb_err, 1, MPI_INT, MPI_MAX, comm);
+    if(glb_err != 0) {ws.ready = false;}
+    return (glb_err == 0);
+}
+
+/* Pre-allocated per-window Head::Potential device workspace */
+struct PotEvalWorkspace {
+    int  n_cap = 0; /* sized 2*n_sub when hermite_active else n_sub */
+    bool ready = false;
+    Kokkos::View<double*, ExecSpace>  d_in;
+    Kokkos::View<double*, ExecSpace>  d_phi;
+    Kokkos::View<double*, ExecSpace>  d_acc;
+    Kokkos::View<uint8_t*, ExecSpace> d_ood;
+    Kokkos::View<double*, ExecSpace>::HostMirror  h_in;
+    Kokkos::View<double*, ExecSpace>::HostMirror  h_phi;
+    Kokkos::View<double*, ExecSpace>::HostMirror  h_acc;
+    Kokkos::View<uint8_t*, ExecSpace>::HostMirror h_ood;
+    std::vector<double> ax_tmp, ay_tmp, az_tmp;
+    std::vector<double> jx_tmp, jy_tmp, jz_tmp, h_fd_tmp;
+};
+
+static bool init_pot_workspace_collective(int n_sub, bool need_hermite,
+                                          PotEvalWorkspace &pws, MPI_Comm comm)
+{
+    int loc_err = 0, glb_err = 0;
+    const int n_q = std::max(need_hermite ? (2 * n_sub) : n_sub, 1);
+    try {
+        pws.n_cap = n_q;
+        pws.d_in  = Kokkos::View<double*, ExecSpace>("ml_dg_pot_in",   static_cast<size_t>(n_q) * 3ULL);
+        pws.d_phi = Kokkos::View<double*, ExecSpace>("ml_dg_pot_phi",  static_cast<size_t>(n_q));
+        pws.d_acc = Kokkos::View<double*, ExecSpace>("ml_dg_pot_acc",  static_cast<size_t>(n_q) * 3ULL);
+        pws.d_ood = Kokkos::View<uint8_t*, ExecSpace>("ml_dg_pot_ood", static_cast<size_t>(n_q));
+        pws.h_in  = Kokkos::create_mirror_view(pws.d_in);
+        pws.h_phi = Kokkos::create_mirror_view(pws.d_phi);
+        pws.h_acc = Kokkos::create_mirror_view(pws.d_acc);
+        pws.h_ood = Kokkos::create_mirror_view(pws.d_ood);
+        pws.ax_tmp.assign(static_cast<size_t>(std::max(n_sub, 1)), 0.0);
+        pws.ay_tmp.assign(static_cast<size_t>(std::max(n_sub, 1)), 0.0);
+        pws.az_tmp.assign(static_cast<size_t>(std::max(n_sub, 1)), 0.0);
+        if(need_hermite) {
+            pws.jx_tmp.assign(static_cast<size_t>(std::max(n_sub, 1)), 0.0);
+            pws.jy_tmp.assign(static_cast<size_t>(std::max(n_sub, 1)), 0.0);
+            pws.jz_tmp.assign(static_cast<size_t>(std::max(n_sub, 1)), 0.0);
+            pws.h_fd_tmp.assign(static_cast<size_t>(std::max(n_sub, 1)), 0.0);
+        }
+        pws.ready = true;
+    } catch(...) {
+        loc_err = 1;
+        pws.ready = false;
+    }
+    MPI_Allreduce(&loc_err, &glb_err, 1, MPI_INT, MPI_MAX, comm);
+    if(glb_err != 0) {pws.ready = false;}
+    return (glb_err == 0);
+}
 
 /* Build pinned multipole basis for a subset of particles (either full clump or BRIDGE fast subset).
  * Every rank enters all collectives in S1-S3 order regardless of local subset count. */
@@ -741,16 +878,21 @@ static bool build_multipole_basis_collective(
     basis.l_max   = (ca < 0.5) ? 4 : 2;
     basis.n_modes = (basis.l_max == 4) ? kNModesL4 : kNModesL2;
 
-    /* S3: 577-bin log-radius & log-softening histograms */
+    /* S3: 577-bin log-radius & log-softening histograms (slot kHistTotal-1 = non-finite error) */
     const double log_r_span   = std::log(1.0 + r_max0 / r_reg);
     const bool   eps_has_span = (eps_min > 0.0 && eps_max > 1.01 * eps_min);
     const double log_eps_span = eps_has_span ? std::log(eps_max / eps_min) : 1.0;
-    std::vector<double> h_loc(kHistTotal, 0.0), h_glb(kHistTotal, 0.0);
+    double h_loc[kHistTotal] = {0};
+    double h_glb[kHistTotal] = {0};
     for(int i : subset_idx) {
         const double rx = periodic_wrap_delta(x[i] - xc[0], cfg.BoxSize, cfg.periodic);
         const double ry = periodic_wrap_delta(y[i] - xc[1], cfg.BoxSize, cfg.periodic);
         const double rz = periodic_wrap_delta(z[i] - xc[2], cfg.BoxSize, cfg.periodic);
         const double r  = std::sqrt(rx * rx + ry * ry + rz * rz);
+        if(!std::isfinite(r) || !std::isfinite(soft[i]) || !std::isfinite(mass[i]) || !(mass[i] >= 0.0)) {
+            h_loc[kHistTotal - 1] += 1.0;
+            continue;
+        }
         const double lr = std::log(1.0 + r / r_reg) / log_r_span;
         int br = static_cast<int>(lr * static_cast<double>(kHistBinsR));
         if(br < 0) {br = 0;}
@@ -764,7 +906,7 @@ static bool build_multipole_basis_collective(
             h_loc[kHistBinsR + be] += mass[i];
         }
     }
-    MPI_Allreduce(h_loc.data(), h_glb.data(), kHistTotal, MPI_DOUBLE, MPI_SUM, comm);
+    MPI_Allreduce(h_loc, h_glb, kHistTotal, MPI_DOUBLE, MPI_SUM, comm);
     if(h_glb[kHistTotal - 1] > 0.5) {return false;}
 
     /* Compute r_half_0, eps_med, and 32 strictly increasing radial knots R_knot[0..31] */
@@ -842,12 +984,6 @@ static bool build_multipole_basis_collective(
     basis.r_half_0 = r_half_0;
     basis.eps_med  = eps_med;
     build_clamped_knot_vector(R_knot, basis.T, basis.R_eff);
-
-    for(int l = 0; l <= kLMaxCap; l++) {
-        for(int k = 0; k < kNShell; k++) {
-            basis.inv_Reff_pow[l][k] = (l == 0) ? 1.0 : std::pow(basis.R_eff[k], -l);
-        }
-    }
 
     /* Precompute symmetric K_l^harm(R_eff[a], R_eff[b]) for l = 0..l_max */
     bool all_conv = true;
@@ -969,11 +1105,13 @@ KOKKOS_INLINE_FUNCTION bool eval_folded_c2_cubic_bspline_dev(double r, const dou
 }
 
 /* Evaluate self-force-free, COM-Jacobian-exact multipole acceleration (and optional Hermite jerk)
- * for a subset of particles (either full clump c or BRIDGE multipole fast subset F) on ExecSpace.
- * Returns false if any particle exceeds R_31 (increments r31_rejects). */
+ * for a subset of particles (either full clump c or BRIDGE multipole fast subset F) on ExecSpace,
+ * reusing pre-allocated per-window workspace views (ZERO per-step device allocs or K/T H2D copies).
+ * Returns false if any particle exceeds R_31 (increments r31_rejects) or on device/alloc error. */
 static bool eval_multipole_subset_forces(
     const GravRolloutConfig &cfg,
     const MultipoleBasisPOD &basis,
+    MultipoleWorkspace &ws,
     const std::vector<double> &x, const std::vector<double> &y, const std::vector<double> &z,
     const std::vector<double> &vx, const std::vector<double> &vy, const std::vector<double> &vz,
     const std::vector<double> &mass,
@@ -990,296 +1128,302 @@ static bool eval_multipole_subset_forces(
     const int n_sub   = static_cast<int>(subset_idx.size());
     const int red_len = (compute_jerk ? 2 * n_coeff : n_coeff) + 1;
 
-    std::vector<double> q_loc(static_cast<size_t>(red_len), 0.0);
-    std::vector<double> q_glb(static_cast<size_t>(red_len), 0.0);
-
-    /* Device-backed particle and basis views (zero-copy alias on CPU HostSpace, true GPU on CUDA) */
-    Kokkos::View<double*, ExecSpace> d_pos("ml_dg_m_pos", static_cast<size_t>(std::max(n_sub, 1)) * 3ULL);
-    Kokkos::View<double*, ExecSpace> d_vel("ml_dg_m_vel", static_cast<size_t>(std::max(n_sub, 1)) * 3ULL);
-    Kokkos::View<double*, ExecSpace> d_m("ml_dg_m_mass",  static_cast<size_t>(std::max(n_sub, 1)));
-    Kokkos::View<double*, ExecSpace> d_T("ml_dg_m_T",     static_cast<size_t>(kNKnotVec));
-    Kokkos::View<double*, ExecSpace> d_K("ml_dg_m_K",     static_cast<size_t>((kLMaxCap + 1) * kNShell * kNShell));
-    Kokkos::View<double*, ExecSpace> d_q("ml_dg_m_q",     static_cast<size_t>(red_len));
-
-    auto h_pos = Kokkos::create_mirror_view(d_pos);
-    auto h_vel = Kokkos::create_mirror_view(d_vel);
-    auto h_m   = Kokkos::create_mirror_view(d_m);
-    auto h_T   = Kokkos::create_mirror_view(d_T);
-    auto h_K   = Kokkos::create_mirror_view(d_K);
-
-    for(int s = 0; s < n_sub; s++) {
-        const int i = subset_idx[s];
-        h_pos(3 * s + 0) = periodic_wrap_delta(x[i] - x_com[0], cfg.BoxSize, cfg.periodic);
-        h_pos(3 * s + 1) = periodic_wrap_delta(y[i] - x_com[1], cfg.BoxSize, cfg.periodic);
-        h_pos(3 * s + 2) = periodic_wrap_delta(z[i] - x_com[2], cfg.BoxSize, cfg.periodic);
-        h_vel(3 * s + 0) = compute_jerk ? (vx[i] - v_com[0]) : 0.0;
-        h_vel(3 * s + 1) = compute_jerk ? (vy[i] - v_com[1]) : 0.0;
-        h_vel(3 * s + 2) = compute_jerk ? (vz[i] - v_com[2]) : 0.0;
-        h_m(s)           = mass[i];
-    }
-    for(int k = 0; k < kNKnotVec; k++) {h_T(k) = basis.T[k];}
-    for(int l = 0; l <= kLMaxCap; l++) {
-        for(int k = 0; k < kNShell; k++) {
-            for(int kp = 0; kp < kNShell; kp++) {
-                h_K((l * kNShell + k) * kNShell + kp) = basis.K_harm[l][k][kp];
+    int prep_err_loc = (!ws.ready || n_sub > ws.n_cap || (compute_jerk && !ws.hermite_cap)) ? 1 : 0;
+    int prep_err_glb = 0;
+    if(prep_err_loc == 0) {
+        try {
+            if(static_cast<int>(ws.q_loc.size()) < red_len) {
+                ws.q_loc.assign(static_cast<size_t>(red_len), 0.0);
+                ws.q_glb.assign(static_cast<size_t>(red_len), 0.0);
+            } else {
+                std::fill(ws.q_loc.begin(), ws.q_loc.begin() + red_len, 0.0);
+                std::fill(ws.q_glb.begin(), ws.q_glb.begin() + red_len, 0.0);
             }
+            for(int s = 0; s < n_sub; s++) {
+                const int i = subset_idx[s];
+                ws.h_pos(3 * s + 0) = periodic_wrap_delta(x[i] - x_com[0], cfg.BoxSize, cfg.periodic);
+                ws.h_pos(3 * s + 1) = periodic_wrap_delta(y[i] - x_com[1], cfg.BoxSize, cfg.periodic);
+                ws.h_pos(3 * s + 2) = periodic_wrap_delta(z[i] - x_com[2], cfg.BoxSize, cfg.periodic);
+                ws.h_vel(3 * s + 0) = compute_jerk ? (vx[i] - v_com[0]) : 0.0;
+                ws.h_vel(3 * s + 1) = compute_jerk ? (vy[i] - v_com[1]) : 0.0;
+                ws.h_vel(3 * s + 2) = compute_jerk ? (vz[i] - v_com[2]) : 0.0;
+                ws.h_m(s)           = mass[i];
+            }
+            if(n_sub > 0) {
+                Kokkos::deep_copy(ws.d_pos, ws.h_pos);
+                Kokkos::deep_copy(ws.d_vel, ws.h_vel);
+                Kokkos::deep_copy(ws.d_m,   ws.h_m);
+                Kokkos::deep_copy(ws.d_q,   0.0);
+            }
+        } catch(...) {
+            prep_err_loc = 1;
         }
     }
-    Kokkos::deep_copy(d_pos, h_pos);
-    Kokkos::deep_copy(d_vel, h_vel);
-    Kokkos::deep_copy(d_m, h_m);
-    Kokkos::deep_copy(d_T, h_T);
-    Kokkos::deep_copy(d_K, h_K);
-    Kokkos::deep_copy(d_q, 0.0);
+    MPI_Allreduce(&prep_err_loc, &prep_err_glb, 1, MPI_INT, MPI_MAX, comm);
+    if(prep_err_glb != 0) {return false;}
 
     const int l_max = basis.l_max;
     const double R_0 = basis.R_0;
     const double eps_med = basis.eps_med;
 
     /* Pass 1: Parallel moment projection on ExecSpace */
+    int p1_err_loc = 0, p1_err_glb = 0;
     if(n_sub > 0) {
-        const double *p_pos  = d_pos.data();
-        const double *p_vel  = d_vel.data();
-        const double *p_m    = d_m.data();
-        const double *p_T    = d_T.data();
-        double *p_q          = d_q.data();
+        try {
+            const double *p_pos  = ws.d_pos.data();
+            const double *p_vel  = ws.d_vel.data();
+            const double *p_m    = ws.d_m.data();
+            const double *p_T    = ws.d_T.data();
+            double *p_q          = ws.d_q.data();
 
-        Kokkos::parallel_for("ml_dg_mult_proj", Kokkos::RangePolicy<ExecSpace>(0, n_sub),
-            KOKKOS_LAMBDA(const int s) {
-                const double rx = p_pos[3 * s + 0];
-                const double ry = p_pos[3 * s + 1];
-                const double rz = p_pos[3 * s + 2];
-                const double r  = sqrt(rx * rx + ry * ry + rz * rz);
-                int idx[4], n_act = 0;
-                double phi[4], d1[4], d2[4];
-                if(!eval_folded_c2_cubic_bspline_dev(r, p_T, idx, phi, d1, d2, n_act)) {
-                    Kokkos::atomic_add(&p_q[red_len - 1], 1.0);
-                    return;
-                }
-                double Rlm[kNModesL4], dRlm[kNModesL4][3], d2Rlm[kNModesL4][6];
-                eval_orthonormal_solid_harmonics(rx, ry, rz, l_max, false, Rlm, dRlm, d2Rlm);
+            Kokkos::parallel_for("ml_dg_mult_proj", Kokkos::RangePolicy<ExecSpace>(0, n_sub),
+                KOKKOS_LAMBDA(const int s) {
+                    const double rx = p_pos[3 * s + 0];
+                    const double ry = p_pos[3 * s + 1];
+                    const double rz = p_pos[3 * s + 2];
+                    const double r  = sqrt(rx * rx + ry * ry + rz * rz);
+                    int idx[4], n_act = 0;
+                    double phi[4], d1[4], d2[4];
+                    if(!eval_folded_c2_cubic_bspline_dev(r, p_T, idx, phi, d1, d2, n_act)) {
+                        Kokkos::atomic_add(&p_q[red_len - 1], 1.0);
+                        return;
+                    }
+                    double Rlm[kNModesL4], dRlm[kNModesL4][3], d2Rlm[kNModesL4][6];
+                    eval_orthonormal_solid_harmonics(rx, ry, rz, l_max, false, Rlm, dRlm, d2Rlm);
 
-                const double mi     = p_m[s];
-                const bool   above  = (r > R_0);
-                const double inv_r  = above ? (1.0 / r) : 0.0;
-                const double s_reg  = r * r + eps_med * eps_med;
-                const double inv_s  = 1.0 / s_reg;
-                const double inv_sr = 1.0 / sqrt(s_reg);
-                double w_l[kLMaxCap + 1];
-                w_l[0] = 1.0;
-                for(int l = 1; l <= l_max; l++) {w_l[l] = w_l[l - 1] * inv_sr;}
+                    const double mi     = p_m[s];
+                    const bool   above  = (r > R_0);
+                    const double inv_r  = above ? (1.0 / r) : 0.0;
+                    const double s_reg  = r * r + eps_med * eps_med;
+                    const double inv_s  = 1.0 / s_reg;
+                    const double inv_sr = 1.0 / sqrt(s_reg);
+                    double w_l[kLMaxCap + 1];
+                    w_l[0] = 1.0;
+                    for(int l = 1; l <= l_max; l++) {w_l[l] = w_l[l - 1] * inv_sr;}
 
-                const double vrx   = p_vel[3 * s + 0];
-                const double vry   = p_vel[3 * s + 1];
-                const double vrz   = p_vel[3 * s + 2];
-                const double rdotv = rx * vrx + ry * vry + rz * vrz;
+                    const double vrx   = p_vel[3 * s + 0];
+                    const double vry   = p_vel[3 * s + 1];
+                    const double vrz   = p_vel[3 * s + 2];
+                    const double rdotv = rx * vrx + ry * vry + rz * vrz;
 
-                for(int m = 0; m < n_modes; m++) {
-                    const int l = mode_degree_l(m);
-                    const double wl  = w_l[l];
-                    const double w1r = -static_cast<double>(l) * wl * inv_s; /* w'(r)/r */
-                    const double Rm  = Rlm[m];
-                    const double dR_dot_v = compute_jerk
-                        ? (dRlm[m][0] * vrx + dRlm[m][1] * vry + dRlm[m][2] * vrz) : 0.0;
-                    for(int a = 0; a < n_act; a++) {
-                        const int k = idx[a];
-                        const double gk = phi[a] * wl;
-                        Kokkos::atomic_add(&p_q[m * kNShell + k], mi * gk * Rm);
-                        if(compute_jerk) {
-                            const double p1r  = above ? (d1[a] * inv_r) : 0.0;
-                            const double cB   = p1r * wl + phi[a] * w1r;
-                            const double bdot = cB * rdotv * Rm + gk * dR_dot_v;
-                            Kokkos::atomic_add(&p_q[n_coeff + m * kNShell + k], mi * bdot);
+                    for(int m = 0; m < n_modes; m++) {
+                        const int l = mode_degree_l(m);
+                        const double wl  = w_l[l];
+                        const double w1r = -static_cast<double>(l) * wl * inv_s; /* w'(r)/r */
+                        const double Rm  = Rlm[m];
+                        const double dR_dot_v = compute_jerk
+                            ? (dRlm[m][0] * vrx + dRlm[m][1] * vry + dRlm[m][2] * vrz) : 0.0;
+                        for(int a = 0; a < n_act; a++) {
+                            const int k = idx[a];
+                            const double gk = phi[a] * wl;
+                            Kokkos::atomic_add(&p_q[m * kNShell + k], mi * gk * Rm);
+                            if(compute_jerk) {
+                                const double p1r  = above ? (d1[a] * inv_r) : 0.0;
+                                const double cB   = p1r * wl + phi[a] * w1r;
+                                const double bdot = cB * rdotv * Rm + gk * dR_dot_v;
+                                Kokkos::atomic_add(&p_q[n_coeff + m * kNShell + k], mi * bdot);
+                            }
                         }
                     }
-                }
-            });
-        ExecSpace().fence("ml_dg_mult_proj");
-        auto h_q = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_q);
-        for(int k = 0; k < red_len; k++) {q_loc[k] = h_q(k);}
+                });
+            ExecSpace().fence("ml_dg_mult_proj");
+            Kokkos::deep_copy(ws.h_q, ws.d_q);
+            for(int k = 0; k < red_len; k++) {ws.q_loc[k] = ws.h_q(k);}
+        } catch(...) {
+            p1_err_loc = 1;
+        }
     }
+    MPI_Allreduce(&p1_err_loc, &p1_err_glb, 1, MPI_INT, MPI_MAX, comm);
+    if(p1_err_glb != 0) {return false;}
 
-    MPI_Allreduce(q_loc.data(), q_glb.data(), red_len, MPI_DOUBLE, MPI_SUM, comm);
-    if(q_glb[red_len - 1] > 0.5) {
+    MPI_Allreduce(ws.q_loc.data(), ws.q_glb.data(), red_len, MPI_DOUBLE, MPI_SUM, comm);
+    if(ws.q_glb[red_len - 1] > 0.5) {
         r31_rejects++;
         return false;
     }
 
     /* Pass 2: Contract Phi_tot[m, k] = sum_{k'} K_harm[l][k][k'] * q[m, k'] (and Phidot_tot) */
-    Kokkos::View<double*, ExecSpace> d_Phi("ml_dg_m_Phi", static_cast<size_t>(n_coeff));
-    Kokkos::View<double*, ExecSpace> d_Phidot("ml_dg_m_Phid", static_cast<size_t>(compute_jerk ? n_coeff : 1));
-    auto h_Phi    = Kokkos::create_mirror_view(d_Phi);
-    auto h_Phidot = Kokkos::create_mirror_view(d_Phidot);
-
-    for(int m = 0; m < n_modes; m++) {
-        const int l = mode_degree_l(m);
-        const double *qm = q_glb.data() + m * kNShell;
-        for(int k = 0; k < kNShell; k++) {
-            double s = 0.0;
-            const double *Krow = basis.K_harm[l][k];
-            for(int kp = 0; kp < kNShell; kp++) {s += Krow[kp] * qm[kp];}
-            h_Phi(m * kNShell + k) = s;
-        }
-        if(compute_jerk) {
-            const double *qdm = q_glb.data() + n_coeff + m * kNShell;
+    int p2_err_loc = 0, p2_err_glb = 0;
+    try {
+        for(int m = 0; m < n_modes; m++) {
+            const int l = mode_degree_l(m);
+            const double *qm = ws.q_glb.data() + m * kNShell;
             for(int k = 0; k < kNShell; k++) {
                 double s = 0.0;
                 const double *Krow = basis.K_harm[l][k];
-                for(int kp = 0; kp < kNShell; kp++) {s += Krow[kp] * qdm[kp];}
-                h_Phidot(m * kNShell + k) = s;
+                for(int kp = 0; kp < kNShell; kp++) {s += Krow[kp] * qm[kp];}
+                ws.h_Phi(m * kNShell + k) = s;
+            }
+            if(compute_jerk) {
+                const double *qdm = ws.q_glb.data() + n_coeff + m * kNShell;
+                for(int k = 0; k < kNShell; k++) {
+                    double s = 0.0;
+                    const double *Krow = basis.K_harm[l][k];
+                    for(int kp = 0; kp < kNShell; kp++) {s += Krow[kp] * qdm[kp];}
+                    ws.h_Phidot(m * kNShell + k) = s;
+                }
             }
         }
+        Kokkos::deep_copy(ws.d_Phi, ws.h_Phi);
+        if(compute_jerk) {Kokkos::deep_copy(ws.d_Phidot, ws.h_Phidot);}
+        Kokkos::deep_copy(ws.d_com, 0.0);
+    } catch(...) {
+        p2_err_loc = 1;
     }
-    Kokkos::deep_copy(d_Phi, h_Phi);
-    if(compute_jerk) {Kokkos::deep_copy(d_Phidot, h_Phidot);}
+    MPI_Allreduce(&p2_err_loc, &p2_err_glb, 1, MPI_INT, MPI_MAX, comm);
+    if(p2_err_glb != 0) {return false;}
 
     /* Pass 3: Parallel self-force-free raw force (+ full material-derivative Hermite jerk) on ExecSpace */
     double com_loc[8] = {0, 0, 0, 0, 0, 0, 0, 0}; /* [Fcom[3], U_self, Jcom[3], a2_sum] */
     double com_glb[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-    Kokkos::View<double*, ExecSpace> d_araw("ml_dg_m_araw", static_cast<size_t>(std::max(n_sub, 1)) * 3ULL);
-    Kokkos::View<double*, ExecSpace> d_jraw("ml_dg_m_jraw", static_cast<size_t>(compute_jerk ? std::max(n_sub, 1) : 1) * 3ULL);
-    Kokkos::View<double*, ExecSpace> d_com("ml_dg_m_com",   8ULL);
-    Kokkos::deep_copy(d_com, 0.0);
-
+    int p3_err_loc = 0, p3_err_glb = 0;
     const double G = cfg.G;
     if(n_sub > 0) {
-        const double *p_pos  = d_pos.data();
-        const double *p_vel  = d_vel.data();
-        const double *p_m    = d_m.data();
-        const double *p_T    = d_T.data();
-        const double *p_K    = d_K.data();
-        const double *p_Phi  = d_Phi.data();
-        const double *p_Phid = d_Phidot.data();
-        double *p_araw       = d_araw.data();
-        double *p_jraw       = d_jraw.data();
-        double *p_com        = d_com.data();
+        try {
+            const double *p_pos  = ws.d_pos.data();
+            const double *p_vel  = ws.d_vel.data();
+            const double *p_m    = ws.d_m.data();
+            const double *p_T    = ws.d_T.data();
+            const double *p_K    = ws.d_K.data();
+            const double *p_Phi  = ws.d_Phi.data();
+            const double *p_Phid = ws.d_Phidot.data();
+            double *p_araw       = ws.d_araw.data();
+            double *p_jraw       = ws.d_jraw.data();
+            double *p_com        = ws.d_com.data();
 
-        Kokkos::parallel_for("ml_dg_mult_force", Kokkos::RangePolicy<ExecSpace>(0, n_sub),
-            KOKKOS_LAMBDA(const int s) {
-                const double rx = p_pos[3 * s + 0];
-                const double ry = p_pos[3 * s + 1];
-                const double rz = p_pos[3 * s + 2];
-                const double r  = sqrt(rx * rx + ry * ry + rz * rz);
-                int idx[4], n_act = 0;
-                double phi[4], d1[4], d2[4];
-                eval_folded_c2_cubic_bspline_dev(r, p_T, idx, phi, d1, d2, n_act);
+            Kokkos::parallel_for("ml_dg_mult_force", Kokkos::RangePolicy<ExecSpace>(0, n_sub),
+                KOKKOS_LAMBDA(const int s) {
+                    const double rx = p_pos[3 * s + 0];
+                    const double ry = p_pos[3 * s + 1];
+                    const double rz = p_pos[3 * s + 2];
+                    const double r  = sqrt(rx * rx + ry * ry + rz * rz);
+                    int idx[4], n_act = 0;
+                    double phi[4], d1[4], d2[4];
+                    eval_folded_c2_cubic_bspline_dev(r, p_T, idx, phi, d1, d2, n_act);
 
-                double Rlm[kNModesL4], dRlm[kNModesL4][3], d2Rlm[kNModesL4][6];
-                eval_orthonormal_solid_harmonics(rx, ry, rz, l_max, compute_jerk, Rlm, dRlm, d2Rlm);
+                    double Rlm[kNModesL4], dRlm[kNModesL4][3], d2Rlm[kNModesL4][6];
+                    eval_orthonormal_solid_harmonics(rx, ry, rz, l_max, compute_jerk, Rlm, dRlm, d2Rlm);
 
-                const double mi     = p_m[s];
-                const bool   above  = (r > R_0);
-                const double inv_r  = above ? (1.0 / r) : 0.0;
-                const double inv_r2 = inv_r * inv_r;
-                const double inv_r3 = inv_r2 * inv_r;
-                const double s_reg  = r * r + eps_med * eps_med;
-                const double inv_s  = 1.0 / s_reg;
-                const double inv_sr = 1.0 / sqrt(s_reg);
-                double w_l[kLMaxCap + 1];
-                w_l[0] = 1.0;
-                for(int l = 1; l <= l_max; l++) {w_l[l] = w_l[l - 1] * inv_sr;}
+                    const double mi     = p_m[s];
+                    const bool   above  = (r > R_0);
+                    const double inv_r  = above ? (1.0 / r) : 0.0;
+                    const double inv_r2 = inv_r * inv_r;
+                    const double inv_r3 = inv_r2 * inv_r;
+                    const double s_reg  = r * r + eps_med * eps_med;
+                    const double inv_s  = 1.0 / s_reg;
+                    const double inv_sr = 1.0 / sqrt(s_reg);
+                    double w_l[kLMaxCap + 1];
+                    w_l[0] = 1.0;
+                    for(int l = 1; l <= l_max; l++) {w_l[l] = w_l[l - 1] * inv_sr;}
 
-                const double vrx   = p_vel[3 * s + 0];
-                const double vry   = p_vel[3 * s + 1];
-                const double vrz   = p_vel[3 * s + 2];
-                const double rdotv = rx * vrx + ry * vry + rz * vrz;
+                    const double vrx   = p_vel[3 * s + 0];
+                    const double vry   = p_vel[3 * s + 1];
+                    const double vrz   = p_vel[3 * s + 2];
+                    const double rdotv = rx * vrx + ry * vry + rz * vrz;
 
-                double ax = 0.0, ay = 0.0, az = 0.0;
-                double jx = 0.0, jy = 0.0, jz = 0.0;
-                double pot_i = 0.0;
+                    double ax = 0.0, ay = 0.0, az = 0.0;
+                    double jx = 0.0, jy = 0.0, jz = 0.0;
+                    double pot_i = 0.0;
 
-                for(int m = 0; m < n_modes; m++) {
-                    const int l = mode_degree_l(m);
-                    const double wl  = w_l[l];
-                    const double w1r = -static_cast<double>(l) * wl * inv_s; /* w'(r)/r */
-                    const double w2r = static_cast<double>(l * (l + 2)) * wl * inv_s * inv_s; /* (1/r) d(w'/r)/dr */
-                    const double Rm = Rlm[m];
-                    const double dRx = dRlm[m][0], dRy = dRlm[m][1], dRz = dRlm[m][2];
-                    const double dR_dot_v = compute_jerk ? (dRx * vrx + dRy * vry + dRz * vrz) : 0.0;
+                    for(int m = 0; m < n_modes; m++) {
+                        const int l = mode_degree_l(m);
+                        const double wl  = w_l[l];
+                        const double w1r = -static_cast<double>(l) * wl * inv_s; /* w'(r)/r */
+                        const double w2r = static_cast<double>(l * (l + 2)) * wl * inv_s * inv_s; /* (1/r) d(w'/r)/dr */
+                        const double Rm = Rlm[m];
+                        const double dRx = dRlm[m][0], dRy = dRlm[m][1], dRz = dRlm[m][2];
+                        const double dR_dot_v = compute_jerk ? (dRx * vrx + dRy * vry + dRz * vrz) : 0.0;
 
-                    double b_loc[4], bdot_loc[4];
-                    double dbx[4], dby[4], dbz[4];
-                    double gk_loc[4], cB_loc[4];
-                    for(int a = 0; a < n_act; a++) {
-                        const double gk  = phi[a] * wl;
-                        const double p1r = above ? (d1[a] * inv_r) : 0.0;
-                        const double cB  = p1r * wl + phi[a] * w1r;
-                        gk_loc[a] = gk;
-                        cB_loc[a] = cB;
-                        b_loc[a]  = gk * Rm;
-                        const double c_rad = cB * Rm;
-                        dbx[a] = c_rad * rx + gk * dRx;
-                        dby[a] = c_rad * ry + gk * dRy;
-                        dbz[a] = c_rad * rz + gk * dRz;
-                        bdot_loc[a] = compute_jerk ? (dbx[a] * vrx + dby[a] * vry + dbz[a] * vrz) : 0.0;
-                    }
-
-                    for(int a = 0; a < n_act; a++) {
-                        const int ka = idx[a];
-                        double self_phi = 0.0, self_phidot = 0.0;
-                        const double *Krow = p_K + (l * kNShell + ka) * kNShell;
-                        for(int b = 0; b < n_act; b++) {
-                            const double Kab = Krow[idx[b]];
-                            self_phi += Kab * b_loc[b];
-                            if(compute_jerk) {self_phidot += Kab * bdot_loc[b];}
-                        }
-                        const double Phi_i = p_Phi[m * kNShell + ka] - mi * self_phi;
-                        pot_i += Phi_i * b_loc[a];
-                        ax    += Phi_i * dbx[a];
-                        ay    += Phi_i * dby[a];
-                        az    += Phi_i * dbz[a];
-
-                        if(compute_jerk) {
-                            const double Phidot_i = p_Phid[m * kNShell + ka] - mi * self_phidot;
-                            jx += Phidot_i * dbx[a];
-                            jy += Phidot_i * dby[a];
-                            jz += Phidot_i * dbz[a];
-
-                            const double gk  = gk_loc[a];
-                            const double cB  = cB_loc[a];
+                        double b_loc[4], bdot_loc[4];
+                        double dbx[4], dby[4], dbz[4];
+                        double gk_loc[4], cB_loc[4];
+                        for(int a = 0; a < n_act; a++) {
+                            const double gk  = phi[a] * wl;
                             const double p1r = above ? (d1[a] * inv_r) : 0.0;
-                            const double p2r = above ? (d2[a] * inv_r2 - d1[a] * inv_r3) : 0.0;
-                            const double cA  = p2r * wl + 2.0 * p1r * w1r + phi[a] * w2r;
+                            const double cB  = p1r * wl + phi[a] * w1r;
+                            gk_loc[a] = gk;
+                            cB_loc[a] = cB;
+                            b_loc[a]  = gk * Rm;
+                            const double c_rad = cB * Rm;
+                            dbx[a] = c_rad * rx + gk * dRx;
+                            dby[a] = c_rad * ry + gk * dRy;
+                            dbz[a] = c_rad * rz + gk * dRz;
+                            bdot_loc[a] = compute_jerk ? (dbx[a] * vrx + dby[a] * vry + dbz[a] * vrz) : 0.0;
+                        }
 
-                            const double hRx = d2Rlm[m][0] * vrx + d2Rlm[m][1] * vry + d2Rlm[m][2] * vrz;
-                            const double hRy = d2Rlm[m][1] * vrx + d2Rlm[m][3] * vry + d2Rlm[m][4] * vrz;
-                            const double hRz = d2Rlm[m][2] * vrx + d2Rlm[m][4] * vry + d2Rlm[m][5] * vrz;
+                        for(int a = 0; a < n_act; a++) {
+                            const int ka = idx[a];
+                            double self_phi = 0.0, self_phidot = 0.0;
+                            const double *Krow = p_K + (l * kNShell + ka) * kNShell;
+                            for(int b = 0; b < n_act; b++) {
+                                const double Kab = Krow[idx[b]];
+                                self_phi += Kab * b_loc[b];
+                                if(compute_jerk) {self_phidot += Kab * bdot_loc[b];}
+                            }
+                            const double Phi_i = p_Phi[m * kNShell + ka] - mi * self_phi;
+                            pot_i += Phi_i * b_loc[a];
+                            ax    += Phi_i * dbx[a];
+                            ay    += Phi_i * dby[a];
+                            az    += Phi_i * dbz[a];
 
-                            const double c_r  = cA * Rm * rdotv + cB * dR_dot_v;
-                            const double c_dR = cB * rdotv;
-                            const double c_v  = cB * Rm;
+                            if(compute_jerk) {
+                                const double Phidot_i = p_Phid[m * kNShell + ka] - mi * self_phidot;
+                                jx += Phidot_i * dbx[a];
+                                jy += Phidot_i * dby[a];
+                                jz += Phidot_i * dbz[a];
 
-                            jx += Phi_i * (c_r * rx + c_v * vrx + c_dR * dRx + gk * hRx);
-                            jy += Phi_i * (c_r * ry + c_v * vry + c_dR * dRy + gk * hRy);
-                            jz += Phi_i * (c_r * rz + c_v * vrz + c_dR * dRz + gk * hRz);
+                                const double gk  = gk_loc[a];
+                                const double cB  = cB_loc[a];
+                                const double p1r = above ? (d1[a] * inv_r) : 0.0;
+                                const double p2r = above ? (d2[a] * inv_r2 - d1[a] * inv_r3) : 0.0;
+                                const double cA  = p2r * wl + 2.0 * p1r * w1r + phi[a] * w2r;
+
+                                const double hRx = d2Rlm[m][0] * vrx + d2Rlm[m][1] * vry + d2Rlm[m][2] * vrz;
+                                const double hRy = d2Rlm[m][1] * vrx + d2Rlm[m][3] * vry + d2Rlm[m][4] * vrz;
+                                const double hRz = d2Rlm[m][2] * vrx + d2Rlm[m][4] * vry + d2Rlm[m][5] * vrz;
+
+                                const double c_r  = cA * Rm * rdotv + cB * dR_dot_v;
+                                const double c_dR = cB * rdotv;
+                                const double c_v  = cB * Rm;
+
+                                jx += Phi_i * (c_r * rx + c_v * vrx + c_dR * dRx + gk * hRx);
+                                jy += Phi_i * (c_r * ry + c_v * vry + c_dR * dRy + gk * hRy);
+                                jz += Phi_i * (c_r * rz + c_v * vrz + c_dR * dRz + gk * hRz);
+                            }
                         }
                     }
-                }
 
-                const double axg = G * ax, ayg = G * ay, azg = G * az;
-                p_araw[3 * s + 0] = axg;
-                p_araw[3 * s + 1] = ayg;
-                p_araw[3 * s + 2] = azg;
-                Kokkos::atomic_add(&p_com[0], mi * axg);
-                Kokkos::atomic_add(&p_com[1], mi * ayg);
-                Kokkos::atomic_add(&p_com[2], mi * azg);
-                Kokkos::atomic_add(&p_com[3], -0.5 * G * mi * pot_i);
-                Kokkos::atomic_add(&p_com[7], mi * (axg * axg + ayg * ayg + azg * azg));
-                if(compute_jerk) {
-                    const double jxg = G * jx, jyg = G * jy, jzg = G * jz;
-                    p_jraw[3 * s + 0] = jxg;
-                    p_jraw[3 * s + 1] = jyg;
-                    p_jraw[3 * s + 2] = jzg;
-                    Kokkos::atomic_add(&p_com[4], mi * jxg);
-                    Kokkos::atomic_add(&p_com[5], mi * jyg);
-                    Kokkos::atomic_add(&p_com[6], mi * jzg);
-                }
-            });
-        ExecSpace().fence("ml_dg_mult_force");
-        auto h_com = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_com);
-        for(int k = 0; k < 8; k++) {com_loc[k] = h_com(k);}
+                    const double axg = G * ax, ayg = G * ay, azg = G * az;
+                    p_araw[3 * s + 0] = axg;
+                    p_araw[3 * s + 1] = ayg;
+                    p_araw[3 * s + 2] = azg;
+                    Kokkos::atomic_add(&p_com[0], mi * axg);
+                    Kokkos::atomic_add(&p_com[1], mi * ayg);
+                    Kokkos::atomic_add(&p_com[2], mi * azg);
+                    Kokkos::atomic_add(&p_com[3], -0.5 * G * mi * pot_i);
+                    Kokkos::atomic_add(&p_com[7], mi * (axg * axg + ayg * ayg + azg * azg));
+                    if(compute_jerk) {
+                        const double jxg = G * jx, jyg = G * jy, jzg = G * jz;
+                        p_jraw[3 * s + 0] = jxg;
+                        p_jraw[3 * s + 1] = jyg;
+                        p_jraw[3 * s + 2] = jzg;
+                        Kokkos::atomic_add(&p_com[4], mi * jxg);
+                        Kokkos::atomic_add(&p_com[5], mi * jyg);
+                        Kokkos::atomic_add(&p_com[6], mi * jzg);
+                    }
+                });
+            ExecSpace().fence("ml_dg_mult_force");
+            Kokkos::deep_copy(ws.h_com, ws.d_com);
+            for(int k = 0; k < 8; k++) {com_loc[k] = ws.h_com(k);}
+            Kokkos::deep_copy(ws.h_araw, ws.d_araw);
+            if(compute_jerk) {Kokkos::deep_copy(ws.h_jraw, ws.d_jraw);}
+        } catch(...) {
+            p3_err_loc = 1;
+        }
     }
+    MPI_Allreduce(&p3_err_loc, &p3_err_glb, 1, MPI_INT, MPI_MAX, comm);
+    if(p3_err_glb != 0) {return false;}
 
     /* Pass 4: COM-Jacobian subtraction guaranteeing sum_{i in c} m_i a_i^self === 0 */
     MPI_Allreduce(com_loc, com_glb, 8, MPI_DOUBLE, MPI_SUM, comm);
@@ -1290,15 +1434,12 @@ static bool eval_multipole_subset_forces(
     const double jcy = compute_jerk ? (com_glb[5] / M_c) : 0.0;
     const double jcz = compute_jerk ? (com_glb[6] / M_c) : 0.0;
 
-    auto h_araw = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_araw);
-    auto h_jraw = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_jraw);
-
     double res_loc[3] = {0, 0, 0}, res_glb[3] = {0, 0, 0};
     for(int s = 0; s < n_sub; s++) {
         const int i = subset_idx[s];
-        const double asx = h_araw(3 * s + 0) - acx;
-        const double asy = h_araw(3 * s + 1) - acy;
-        const double asz = h_araw(3 * s + 2) - acz;
+        const double asx = ws.h_araw(3 * s + 0) - acx;
+        const double asy = ws.h_araw(3 * s + 1) - acy;
+        const double asz = ws.h_araw(3 * s + 2) - acz;
         ax_out[i] += asx;
         ay_out[i] += asy;
         az_out[i] += asz;
@@ -1306,9 +1447,9 @@ static bool eval_multipole_subset_forces(
         res_loc[1] += mass[i] * asy;
         res_loc[2] += mass[i] * asz;
         if(compute_jerk && jx_out && jy_out && jz_out) {
-            (*jx_out)[i] += (h_jraw(3 * s + 0) - jcx);
-            (*jy_out)[i] += (h_jraw(3 * s + 1) - jcy);
-            (*jz_out)[i] += (h_jraw(3 * s + 2) - jcz);
+            (*jx_out)[i] += (ws.h_jraw(3 * s + 0) - jcx);
+            (*jy_out)[i] += (ws.h_jraw(3 * s + 1) - jcy);
+            (*jz_out)[i] += (ws.h_jraw(3 * s + 2) - jcz);
         }
     }
     MPI_Allreduce(res_loc, res_glb, 3, MPI_DOUBLE, MPI_SUM, comm);
@@ -1320,7 +1461,7 @@ static bool eval_multipole_subset_forces(
 }
 
 /* ============================================================================
- * 7. Direct Tiny-N Clump Solver (Fused Single MPI_Allgatherv across Direct Clumps)
+ * 7. Direct Tiny-N Clump Solver (Fused Single MPI_Allgatherv + Parallel Kokkos)
  * ============================================================================ */
 
 constexpr int kDirPackW = 11; /* [x, y, z, vx, vy, vz, mass, soft, zeta, ptype, group_id] */
@@ -1335,20 +1476,33 @@ struct DirectGatherPlan {
     std::vector<int> displs;        /* in doubles */
     std::vector<double> send_buf;
     std::vector<double> recv_buf;
+    /* Pre-allocated per-window Kokkos device buffers for parallel pair evaluation */
+    Kokkos::View<double*, ExecSpace> d_recv;
+    Kokkos::View<int*,    ExecSpace> d_excl_g;
+    Kokkos::View<double*, ExecSpace> d_out_a;  /* 3 * n_dir_loc */
+    Kokkos::View<double*, ExecSpace> d_out_j;  /* 3 * n_dir_loc */
+    Kokkos::View<double*, ExecSpace> d_out_ex; /* 3 * n_dir_loc */
+    Kokkos::View<double*, ExecSpace> d_res;    /* 6: [Fx, Fy, Fz, sum(m*a^2), M_dir, u_loc] */
+    Kokkos::View<double*, ExecSpace>::HostMirror h_recv;
+    Kokkos::View<int*,    ExecSpace>::HostMirror h_excl_g;
+    Kokkos::View<double*, ExecSpace>::HostMirror h_out_a;
+    Kokkos::View<double*, ExecSpace>::HostMirror h_out_j;
+    Kokkos::View<double*, ExecSpace>::HostMirror h_out_ex;
+    Kokkos::View<double*, ExecSpace>::HostMirror h_res;
 };
 
-/* Empty-rank-safe S0_dir_a/b plan construction */
+/* Empty-rank-safe S0_dir_a/b plan construction + one-time Kokkos workspace allocation */
 static bool build_direct_gather_plan(const std::vector<int> &dir_indices,
                                      DirectGatherPlan &plan,
                                      MPI_Comm comm)
 {
     MPI_Comm_size(comm, &plan.n_ranks);
     MPI_Comm_rank(comm, &plan.my_rank);
-    plan.local_indices = dir_indices;
-    plan.n_dir_loc = static_cast<int>(dir_indices.size());
 
     long long err_cd_loc = 0, err_cd_glb = 0;
     try {
+        plan.local_indices = dir_indices;
+        plan.n_dir_loc = static_cast<int>(dir_indices.size());
         plan.counts.assign(static_cast<size_t>(plan.n_ranks), 0);
         plan.displs.assign(static_cast<size_t>(plan.n_ranks), 0);
     } catch(...) {
@@ -1374,6 +1528,20 @@ static bool build_direct_gather_plan(const std::vector<int> &dir_indices,
     try {
         plan.send_buf.assign(static_cast<size_t>(std::max(my_cnt, 1)), 0.0);
         plan.recv_buf.assign(static_cast<size_t>(std::max<long long>(total_dbl, 1LL)), 0.0);
+        const size_t n_loc_cap = static_cast<size_t>(std::max(plan.n_dir_loc, 1));
+        const size_t n_rec_cap = static_cast<size_t>(std::max<long long>(total_dbl, 1LL));
+        plan.d_recv   = Kokkos::View<double*, ExecSpace>("ml_dg_dir_recv", n_rec_cap);
+        plan.d_excl_g = Kokkos::View<int*,    ExecSpace>("ml_dg_dir_excl", n_loc_cap);
+        plan.d_out_a  = Kokkos::View<double*, ExecSpace>("ml_dg_dir_a",    n_loc_cap * 3ULL);
+        plan.d_out_j  = Kokkos::View<double*, ExecSpace>("ml_dg_dir_j",    n_loc_cap * 3ULL);
+        plan.d_out_ex = Kokkos::View<double*, ExecSpace>("ml_dg_dir_ex",   n_loc_cap * 3ULL);
+        plan.d_res    = Kokkos::View<double*, ExecSpace>("ml_dg_dir_res",  6ULL);
+        plan.h_recv   = Kokkos::create_mirror_view(plan.d_recv);
+        plan.h_excl_g = Kokkos::create_mirror_view(plan.d_excl_g);
+        plan.h_out_a  = Kokkos::create_mirror_view(plan.d_out_a);
+        plan.h_out_j  = Kokkos::create_mirror_view(plan.d_out_j);
+        plan.h_out_ex = Kokkos::create_mirror_view(plan.d_out_ex);
+        plan.h_res    = Kokkos::create_mirror_view(plan.d_res);
     } catch(...) {
         err_buf_loc = 1;
     }
@@ -1381,8 +1549,9 @@ static bool build_direct_gather_plan(const std::vector<int> &dir_indices,
     return (err_buf_glb == 0);
 }
 
-/* Fused single MPI_Allgatherv evaluation across ALL direct clumps (matching group_id).
- * Also computes optional binary COM external accel (excluding own binary partner) if requested. */
+/* Fused single MPI_Allgatherv evaluation across ALL direct clumps (matching group_id),
+ * executed in parallel via Kokkos::parallel_for with native kernel_gravity/kernel_main
+ * and exact gravtree_force_kernel.h per-type AGS symmetrization & zeta gating. */
 static bool eval_direct_clumps_fused(
     const GravRolloutConfig &cfg,
     DirectGatherPlan &plan,
@@ -1427,141 +1596,233 @@ static bool eval_direct_clumps_fused(
                    plan.recv_buf.data(), plan.counts.data(), plan.displs.data(), MPI_DOUBLE, comm);
 
     const int my_global_off = plan.displs[plan.my_rank] / kDirPackW;
-    const double G = cfg.G;
-    double u_loc = 0.0;
-    double res_loc[5] = {0, 0, 0, 0, 0}; /* [Fx, Fy, Fz, sum(m*a^2), M_dir] */
+    const int n_dir_loc     = plan.n_dir_loc;
+    const int n_dir_glob    = plan.n_dir_glob;
+    const double G          = cfg.G;
+    const double box_size   = cfg.BoxSize;
+    const bool   periodic   = cfg.periodic;
+    const bool   pm_active  = cfg.pm_active;
+    const double pm_asmth   = cfg.pm_asmth;
+    const double pm_rcut    = cfg.pm_rcut;
+    const bool   ags_sym    = cfg.ags_symmetrize_avg;
+    const bool   ags_forgas = cfg.ags_forgas;
+    const int    ags_forall = cfg.ags_forall_mask;
+    const bool   ags_legacy = cfg.ags_active;
+    const bool   ags_on     = ags_legacy || ags_forgas || (ags_forall != 0);
+    const bool   ss_sink    = cfg.single_star_sink_dynamics;
+    const bool   want_excl  = (ax_excl_out && ay_excl_out && az_excl_out);
+    int ags_bits[6];
+    for(int tp = 0; tp < 6; tp++) {ags_bits[tp] = cfg.ags_shared_bitflag[tp];}
 
-    for(int s = 0; s < plan.n_dir_loc; s++) {
-        const int i   = plan.local_indices[s];
-        const int g_i = my_global_off + s;
-        const int cid = group_id[i];
-        const double xi = x[i], yi = y[i], zi = z[i];
-        const double vxi = vx[i], vyi = vy[i], vzi = vz[i];
-        const double mi = mass[i], hi = soft[i], zti = zeta[i];
-        const int    ti = ptype[i];
-
-        /* Optional partner exclusion index in global gathered array (same rank) */
-        int excl_g = -1;
-        if(exclude_partner_local && (*exclude_partner_local)[i] >= 0) {
-            const int partner_loc = (*exclude_partner_local)[i];
-            for(int sp = 0; sp < plan.n_dir_loc; sp++) {
-                if(plan.local_indices[sp] == partner_loc) {
-                    excl_g = my_global_off + sp;
-                    break;
-                }
-            }
-        }
-
-        double ax = 0.0, ay = 0.0, az = 0.0;
-        double jx = 0.0, jy = 0.0, jz = 0.0;
-        double ax_ex = 0.0, ay_ex = 0.0, az_ex = 0.0;
-        double pot_i = 0.0;
-
-        for(int g_j = 0; g_j < plan.n_dir_glob; g_j++) {
-            if(g_j == g_i) {continue;}
-            const double *src = plan.recv_buf.data() + static_cast<size_t>(g_j) * kDirPackW;
-            if(static_cast<int>(src[10] + 0.5) != cid) {continue;}
-
-            const double dx = periodic_wrap_delta(src[0] - xi, cfg.BoxSize, cfg.periodic);
-            const double dy = periodic_wrap_delta(src[1] - yi, cfg.BoxSize, cfg.periodic);
-            const double dz = periodic_wrap_delta(src[2] - zi, cfg.BoxSize, cfg.periodic);
-            const double r2 = dx * dx + dy * dy + dz * dz;
-            if(!(r2 > 0.0)) {continue;}
-            const double r = std::sqrt(r2);
-            if(cfg.pm_active && cfg.pm_rcut > 0.0 && r >= cfg.pm_rcut) {continue;}
-
-            const double mj  = src[6];
-            const double hj  = src[7];
-            const double ztj = src[8];
-            const int    tj  = static_cast<int>(src[9] + 0.5);
-
-            double fac_acc = 0.0, fac_pot = 0.0, fac_tid = 0.0;
-            if(r >= hi && r >= hj) {
-                fac_acc = mj / (r2 * r);
-                fac_pot = -mj / r;
-                fac_tid = 3.0 * mj / (r2 * r2 * r);
-            } else {
-                const bool use_avg = cfg.ags_symmetrize_avg && (hi > 0.0) && (hj > 0.0);
-                if(use_avg) {
-                    fac_acc = 0.5 * mj * (cubic_kernel_grav_force(r, hi) + cubic_kernel_grav_force(r, hj));
-                    fac_pot = 0.5 * mj * (cubic_kernel_grav_pot(r, hi)   + cubic_kernel_grav_pot(r, hj));
-                    fac_tid = 0.5 * mj * (cubic_kernel_grav_tidal(r, hi) + cubic_kernel_grav_tidal(r, hj));
-                } else {
-                    const double hg = (hj > hi) ? hj : hi;
-                    fac_acc = mj * cubic_kernel_grav_force(r, hg);
-                    fac_pot = mj * cubic_kernel_grav_pot(r, hg);
-                    fac_tid = mj * cubic_kernel_grav_tidal(r, hg);
-                }
-                if(cfg.ags_active && mi > 0.0 && mj > 0.0) {
-                    /* Match grav_ags_zeta_pair_corr for shared gas/AGS pairs */
-                    double dWo_i = 0.0, dtid_i = 0.0, dWo_j = 0.0, dtid_j = 0.0;
-                    const bool ok_type = (ti == 0 && tj == 0) || cfg.ags_symmetrize_avg;
-                    if(ok_type && zti != 0.0 && hi > 0.0 && r < hi) {
-                        cubic_kernel_dWdr_and_deriv(r, hi, dWo_i, dtid_i);
-                        fac_acc += -(zti / mi) * dWo_i;
-                        fac_tid += -(zti / mi) * dtid_i;
-                    }
-                    if(ok_type && ztj != 0.0 && hj > 0.0 && r < hj) {
-                        cubic_kernel_dWdr_and_deriv(r, hj, dWo_j, dtid_j);
-                        fac_acc += -(ztj / mi) * dWo_j;
-                        fac_tid += -(ztj / mi) * dtid_j;
+    double loc6[6] = {0, 0, 0, 0, 0, 0}; /* [Fx, Fy, Fz, sum(m*a^2), M_dir, u_loc] */
+    int k_err_loc = 0, k_err_glb = 0;
+    if(n_dir_loc > 0) {
+        try {
+            const size_t tot_dbl = static_cast<size_t>(n_dir_glob) * kDirPackW;
+            for(size_t k = 0; k < tot_dbl; k++) {plan.h_recv(k) = plan.recv_buf[k];}
+            for(int s = 0; s < n_dir_loc; s++) {
+                int eg = -1;
+                if(exclude_partner_local) {
+                    const int i = plan.local_indices[s];
+                    const int partner_loc = (*exclude_partner_local)[i];
+                    if(partner_loc >= 0) {
+                        for(int sp = 0; sp < n_dir_loc; sp++) {
+                            if(plan.local_indices[sp] == partner_loc) {
+                                eg = my_global_off + sp;
+                                break;
+                            }
+                        }
                     }
                 }
+                plan.h_excl_g(s) = eg;
             }
+            Kokkos::deep_copy(plan.d_recv,   plan.h_recv);
+            Kokkos::deep_copy(plan.d_excl_g, plan.h_excl_g);
+            Kokkos::deep_copy(plan.d_res,    0.0);
 
-            double f_pm_pot = 1.0, f_pm_acc = 1.0, f_pm_tid_ex = 0.0;
-            if(cfg.pm_active && cfg.pm_asmth > 0.0) {
-                pm_shortrange_factors(r, cfg.pm_asmth, f_pm_pot, f_pm_acc, f_pm_tid_ex);
-            }
-            const double fa = fac_acc * f_pm_acc;
-            const double fp = fac_pot * f_pm_pot;
-            ax    += fa * dx;
-            ay    += fa * dy;
-            az    += fa * dz;
-            pot_i += fp;
+            const double *p_recv = plan.d_recv.data();
+            const int    *p_excl = plan.d_excl_g.data();
+            double       *p_oa   = plan.d_out_a.data();
+            double       *p_oj   = plan.d_out_j.data();
+            double       *p_oex  = plan.d_out_ex.data();
+            double       *p_res  = plan.d_res.data();
+            const int b0 = ags_bits[0], b1 = ags_bits[1], b2 = ags_bits[2],
+                      b3 = ags_bits[3], b4 = ags_bits[4], b5 = ags_bits[5];
 
-            if(g_j != excl_g) {
-                ax_ex += fa * dx;
-                ay_ex += fa * dy;
-                az_ex += fa * dz;
-            }
+            Kokkos::parallel_for("ml_dg_dir_pairs", Kokkos::RangePolicy<ExecSpace>(0, n_dir_loc),
+                KOKKOS_LAMBDA(const int s) {
+                    const int g_i = my_global_off + s;
+                    const double *me = p_recv + static_cast<size_t>(g_i) * kDirPackW;
+                    const double xi = me[0], yi = me[1], zi = me[2];
+                    const double vxi = me[3], vyi = me[4], vzi = me[5];
+                    const double mi = me[6], hi = me[7], zti = me[8];
+                    const int    ti = static_cast<int>(me[9] + 0.5);
+                    const int    cid = static_cast<int>(me[10] + 0.5);
+                    const int    excl_g = p_excl[s];
+                    const int    bits[6] = {b0, b1, b2, b3, b4, b5};
+                    const int    ti_mask = (ti >= 0 && ti < 6) ? bits[ti] : 0;
 
-            if(compute_jerk) {
-                const double dvx = src[3] - vxi;
-                const double dvy = src[4] - vyi;
-                const double dvz = src[5] - vzi;
-                const double rdv = dx * dvx + dy * dvy + dz * dvz;
-                const double ft  = fac_tid * f_pm_acc + fac_acc * f_pm_tid_ex;
-                jx += fa * dvx - ft * rdv * dx;
-                jy += fa * dvy - ft * rdv * dy;
-                jz += fa * dvz - ft * rdv * dz;
-            }
+                    double ax = 0.0, ay = 0.0, az = 0.0;
+                    double jx = 0.0, jy = 0.0, jz = 0.0;
+                    double ax_ex = 0.0, ay_ex = 0.0, az_ex = 0.0;
+                    double pot_i = 0.0;
+
+                    for(int g_j = 0; g_j < n_dir_glob; g_j++) {
+                        if(g_j == g_i) {continue;}
+                        const double *src = p_recv + static_cast<size_t>(g_j) * kDirPackW;
+                        if(static_cast<int>(src[10] + 0.5) != cid) {continue;}
+
+                        const double dx = periodic_wrap_delta(src[0] - xi, box_size, periodic);
+                        const double dy = periodic_wrap_delta(src[1] - yi, box_size, periodic);
+                        const double dz = periodic_wrap_delta(src[2] - zi, box_size, periodic);
+                        const double r2 = dx * dx + dy * dy + dz * dz;
+                        if(!(r2 > 0.0)) {continue;}
+                        const double r = sqrt(r2);
+                        if(pm_active && pm_rcut > 0.0 && r >= pm_rcut) {continue;}
+
+                        const double mj  = src[6];
+                        const double hj  = src[7];
+                        const double ztj = src[8];
+                        const int    tj  = static_cast<int>(src[9] + 0.5);
+                        const int    tj_mask = (tj >= 0 && tj < 6) ? bits[tj] : 0;
+
+                        double fac_acc = 0.0, fac_pot = 0.0, fac_tid = 0.0;
+                        if(r >= hi && r >= hj) {
+                            fac_acc = mj / (r2 * r);
+                            fac_pot = -mj / r;
+                            fac_tid = 3.0 * mj / (r2 * r2 * r);
+                        } else {
+                            /* Match src/gravity/gravtree_force_kernel.h:319-355 exactly */
+                            bool sym_avg = false;
+                            if(ags_sym && hi > 0.0 && hj > 0.0 && tj >= 0 && tj < 6) {
+                                if(((1 << tj) & ti_mask) != 0) {sym_avg = true;}
+                                if(ss_sink && (ti != 0 || tj != 0)) {sym_avg = false;}
+                            }
+                            if(sym_avg) {
+                                fac_acc = 0.5 * mj * (native_kernel_grav_force(r, hi) + native_kernel_grav_force(r, hj));
+                                fac_pot = 0.5 * mj * (native_kernel_grav_pot(r, hi)   + native_kernel_grav_pot(r, hj));
+                                fac_tid = 0.5 * mj * (native_kernel_grav_tidal(r, hi) + native_kernel_grav_tidal(r, hj));
+                            } else {
+                                const double hg = (hj > hi) ? hj : hi;
+                                fac_acc = mj * native_kernel_grav_force(r, hg);
+                                fac_pot = mj * native_kernel_grav_pot(r, hg);
+                                fac_tid = mj * native_kernel_grav_tidal(r, hg);
+                            }
+                            if(ags_on && mi > 0.0 && mj > 0.0) {
+                                /* Match src/gravity/gravtree_force_kernel.h:256-282 exactly */
+                                bool add_pri = (zti != 0.0 && hi > 0.0 && r < hi);
+                                bool add_sec = (ztj != 0.0 && hj > 0.0 && r < hj);
+                                if(ti != 0 || tj != 0) {
+                                    if(ags_forall != 0 && ti >= 0 && ti < 6 && tj >= 0 && tj < 6) {
+                                        if(!((1 << ti) & ags_forall) || !((1 << tj) & ti_mask)) {add_pri = false;}
+                                        if(!((1 << tj) & ags_forall) || !((1 << ti) & tj_mask)) {add_sec = false;}
+                                    } else {
+                                        add_pri = false;
+                                        add_sec = false;
+                                    }
+                                } else {
+                                    /* Both gas (ti==0 && tj==0): active iff ags_forgas, (ags_forall & 1), or legacy ags_active */
+                                    if(!(ags_forgas || (ags_forall & 1) || ags_legacy)) {
+                                        add_pri = false;
+                                        add_sec = false;
+                                    }
+                                }
+                                if(add_pri) {
+                                    double dWo_i = 0.0, dtid_i = 0.0;
+                                    native_kernel_dWdr_and_deriv(r, hi, dWo_i, dtid_i);
+                                    fac_acc += -(zti / mi) * dWo_i;
+                                    fac_tid += -(zti / mi) * dtid_i;
+                                }
+                                if(add_sec) {
+                                    double dWo_j = 0.0, dtid_j = 0.0;
+                                    native_kernel_dWdr_and_deriv(r, hj, dWo_j, dtid_j);
+                                    fac_acc += -(ztj / mi) * dWo_j;
+                                    fac_tid += -(ztj / mi) * dtid_j;
+                                }
+                            }
+                        }
+
+                        double f_pm_pot = 1.0, f_pm_acc = 1.0, f_pm_tid_ex = 0.0;
+                        if(pm_active && pm_asmth > 0.0) {
+                            pm_shortrange_factors(r, pm_asmth, f_pm_pot, f_pm_acc, f_pm_tid_ex);
+                        }
+                        const double fa = fac_acc * f_pm_acc;
+                        const double fp = fac_pot * f_pm_pot;
+                        ax    += fa * dx;
+                        ay    += fa * dy;
+                        az    += fa * dz;
+                        pot_i += fp;
+
+                        if(g_j != excl_g) {
+                            ax_ex += fa * dx;
+                            ay_ex += fa * dy;
+                            az_ex += fa * dz;
+                        }
+
+                        if(compute_jerk) {
+                            const double dvx = src[3] - vxi;
+                            const double dvy = src[4] - vyi;
+                            const double dvz = src[5] - vzi;
+                            const double rdv = dx * dvx + dy * dvy + dz * dvz;
+                            const double ft  = fac_tid * f_pm_acc + fac_acc * f_pm_tid_ex;
+                            jx += fa * dvx - ft * rdv * dx;
+                            jy += fa * dvy - ft * rdv * dy;
+                            jz += fa * dvz - ft * rdv * dz;
+                        }
+                    }
+
+                    const double agx = G * ax, agy = G * ay, azg = G * az;
+                    p_oa[3 * s + 0] = agx;
+                    p_oa[3 * s + 1] = agy;
+                    p_oa[3 * s + 2] = azg;
+                    if(compute_jerk) {
+                        p_oj[3 * s + 0] = G * jx;
+                        p_oj[3 * s + 1] = G * jy;
+                        p_oj[3 * s + 2] = G * jz;
+                    }
+                    if(want_excl) {
+                        p_oex[3 * s + 0] = G * ax_ex;
+                        p_oex[3 * s + 1] = G * ay_ex;
+                        p_oex[3 * s + 2] = G * az_ex;
+                    }
+                    Kokkos::atomic_add(&p_res[0], mi * agx);
+                    Kokkos::atomic_add(&p_res[1], mi * agy);
+                    Kokkos::atomic_add(&p_res[2], mi * azg);
+                    Kokkos::atomic_add(&p_res[3], mi * (agx * agx + agy * agy + azg * azg));
+                    Kokkos::atomic_add(&p_res[4], mi);
+                    Kokkos::atomic_add(&p_res[5], 0.5 * G * mi * pot_i);
+                });
+            ExecSpace().fence("ml_dg_dir_pairs");
+            Kokkos::deep_copy(plan.h_out_a, plan.d_out_a);
+            if(compute_jerk) {Kokkos::deep_copy(plan.h_out_j,  plan.d_out_j);}
+            if(want_excl)    {Kokkos::deep_copy(plan.h_out_ex, plan.d_out_ex);}
+            Kokkos::deep_copy(plan.h_res, plan.d_res);
+            for(int k = 0; k < 6; k++) {loc6[k] = plan.h_res(k);}
+        } catch(...) {
+            k_err_loc = 1;
         }
+    }
+    MPI_Allreduce(&k_err_loc, &k_err_glb, 1, MPI_INT, MPI_MAX, comm);
+    if(k_err_glb != 0) {return false;}
 
-        const double agx = G * ax, agy = G * ay, agz = G * az;
-        ax_out[i] += agx;
-        ay_out[i] += agy;
-        az_out[i] += agz;
+    for(int s = 0; s < n_dir_loc; s++) {
+        const int i = plan.local_indices[s];
+        ax_out[i] += plan.h_out_a(3 * s + 0);
+        ay_out[i] += plan.h_out_a(3 * s + 1);
+        az_out[i] += plan.h_out_a(3 * s + 2);
         if(compute_jerk && jx_out && jy_out && jz_out) {
-            (*jx_out)[i] += G * jx;
-            (*jy_out)[i] += G * jy;
-            (*jz_out)[i] += G * jz;
+            (*jx_out)[i] += plan.h_out_j(3 * s + 0);
+            (*jy_out)[i] += plan.h_out_j(3 * s + 1);
+            (*jz_out)[i] += plan.h_out_j(3 * s + 2);
         }
-        if(ax_excl_out && ay_excl_out && az_excl_out) {
-            (*ax_excl_out)[i] += G * ax_ex;
-            (*ay_excl_out)[i] += G * ay_ex;
-            (*az_excl_out)[i] += G * az_ex;
+        if(want_excl) {
+            (*ax_excl_out)[i] += plan.h_out_ex(3 * s + 0);
+            (*ay_excl_out)[i] += plan.h_out_ex(3 * s + 1);
+            (*az_excl_out)[i] += plan.h_out_ex(3 * s + 2);
         }
-        u_loc      += 0.5 * G * mi * pot_i;
-        res_loc[0] += mi * agx;
-        res_loc[1] += mi * agy;
-        res_loc[2] += mi * agz;
-        res_loc[3] += mi * (agx * agx + agy * agy + agz * agz);
-        res_loc[4] += mi;
     }
 
     double glob[6] = {0, 0, 0, 0, 0, 0};
-    double loc6[6] = {res_loc[0], res_loc[1], res_loc[2], res_loc[3], res_loc[4], u_loc};
     MPI_Allreduce(loc6, glob, 6, MPI_DOUBLE, MPI_SUM, comm);
     U_self_out = glob[5];
     const double M_dir = glob[4];
@@ -1629,7 +1890,7 @@ static void add_interclump_forces_and_jerk(
     const std::vector<double> &x, const std::vector<double> &y, const std::vector<double> &z,
     const std::vector<double> &vx, const std::vector<double> &vy, const std::vector<double> &vz,
     const std::vector<int> &clump_id,
-    bool compute_jerk,
+    bool compute_jerk, double dt_sub_phys,
     std::vector<double> &ax, std::vector<double> &ay, std::vector<double> &az,
     std::vector<double> *jx, std::vector<double> *jy, std::vector<double> *jz,
     double &U_inter_out)
@@ -1707,9 +1968,27 @@ static void add_interclump_forces_and_jerk(
                         Tdot_tid[c][h]  += M_c[cp] * Hdot[h];
                         Tdot_tid[cp][h] += M_c[c]  * Hdot[h];
                     }
-                    /* Centered directional derivative of COM pair force g(t) along (dd, Idot) */
-                    double dt_fd = 1.0e-6;
-                    if(v_mag > 0.0) {dt_fd = std::min(dt_fd, 1.0e-6 * D / v_mag);}
+                    /* Scale-free centered directional derivative of COM pair force g(t) along (dd, Idot) */
+                    double t_scale = std::numeric_limits<double>::infinity();
+                    if(v_mag > 0.0) {t_scale = std::min(t_scale, D / v_mag);}
+                    const double tr_c  = std::fabs(I_c[c][0])  + std::fabs(I_c[c][3])  + std::fabs(I_c[c][5]);
+                    const double tr_cp = std::fabs(I_c[cp][0]) + std::fabs(I_c[cp][3]) + std::fabs(I_c[cp][5]);
+                    for(int h = 0; h < 6; h++) {
+                        const double idc  = std::fabs(Idot_c[c][h]);
+                        const double idcp = std::fabs(Idot_c[cp][h]);
+                        if(idc > 0.0) {
+                            const double ic_sc = std::max(tr_c, std::fabs(I_c[c][h]));
+                            if(ic_sc > 0.0) {t_scale = std::min(t_scale, ic_sc / idc);}
+                        }
+                        if(idcp > 0.0) {
+                            const double icp_sc = std::max(tr_cp, std::fabs(I_c[cp][h]));
+                            if(icp_sc > 0.0) {t_scale = std::min(t_scale, icp_sc / idcp);}
+                        }
+                    }
+                    if(!std::isfinite(t_scale) || !(t_scale > 0.0)) {
+                        t_scale = (dt_sub_phys > 0.0) ? dt_sub_phys : 1.0;
+                    }
+                    const double dt_fd = 1.0e-6 * t_scale;
                     double d_p[3], d_m[3], Ic_p[6], Ic_m[6], Icp_p[6], Icp_m[6];
                     for(int k = 0; k < 3; k++) {
                         d_p[k] = d[k] + dt_fd * dd[k];
@@ -1758,63 +2037,78 @@ static void add_interclump_forces_and_jerk(
 }
 
 /* ============================================================================
- * 9. Head::Potential Lease Evaluation for Multipole Clumps (Device-Backed)
+ * 9. Head::Potential Lease Evaluation for Multipole Clumps (Device-Backed,
+ *    COM-Jacobian-Exact, Energy-Consistent, with Scale-Free Hermite Jerk)
  * ============================================================================ */
 
 static bool eval_head_potential_clump(
     const GravRolloutConfig &cfg,
     const MultipoleBasisPOD &basis,
+    PotEvalWorkspace &pws,
     const std::vector<double> &x, const std::vector<double> &y, const std::vector<double> &z,
+    const std::vector<double> &vx, const std::vector<double> &vy, const std::vector<double> &vz,
+    const std::vector<double> &mass,
     const std::vector<int> &subset_idx,
-    const double x_com[3], double M_c,
+    const double x_com[3], const double v_com[3], double M_c,
+    bool compute_jerk,
     std::vector<double> &ax, std::vector<double> &ay, std::vector<double> &az,
+    std::vector<double> *jx, std::vector<double> *jy, std::vector<double> *jz,
+    double &U_pot_out,
     uint64_t &ood_rejects,
     MPI_Comm comm)
 {
+    U_pot_out = 0.0;
     if(!cfg.pot_lease || !cfg.pot_lease->valid) {return true;}
     const int n_sub = static_cast<int>(subset_idx.size());
-    const double inv_rh = (basis.r_half_0 > 0.0) ? (1.0 / basis.r_half_0) : 1.0;
-    const double a_scale = cfg.G * M_c * inv_rh * inv_rh;
+    const double inv_rh    = (basis.r_half_0 > 0.0) ? (1.0 / basis.r_half_0) : 1.0;
+    const double phi_scale = cfg.G * M_c * inv_rh;
+    const double a_scale   = phi_scale * inv_rh;
 
-    int loc_ok = 1;
-    if(n_sub > 0) {
+    int loc_ok = (pws.ready && n_sub <= pws.n_cap && (!compute_jerk || (2 * n_sub) <= pws.n_cap)) ? 1 : 0;
+    double pot_red_loc[5] = {0.0, 0.0, 0.0, 0.0, 0.0}; /* [sum m*ax, sum m*ay, sum m*az, sum m, sum m*phi] */
+    double pot_red_glb[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+
+    if(loc_ok && n_sub > 0) {
         try {
-            Kokkos::View<double*, ExecSpace>  d_in("ml_dg_pot_in", static_cast<size_t>(n_sub) * 3ULL);
-            Kokkos::View<double*, ExecSpace>  d_phi("ml_dg_pot_phi", static_cast<size_t>(n_sub));
-            Kokkos::View<double*, ExecSpace>  d_acc("ml_dg_pot_acc", static_cast<size_t>(n_sub) * 3ULL);
-            Kokkos::View<uint8_t*, ExecSpace> d_ood("ml_dg_pot_ood", static_cast<size_t>(n_sub));
-
-            auto h_in  = Kokkos::create_mirror_view(d_in);
-            auto h_acc = Kokkos::create_mirror_view(d_acc);
-            auto h_ood = Kokkos::create_mirror_view(d_ood);
             for(int s = 0; s < n_sub; s++) {
                 const int i = subset_idx[s];
-                h_in(3 * s + 0) = periodic_wrap_delta(x[i] - x_com[0], cfg.BoxSize, cfg.periodic) * inv_rh;
-                h_in(3 * s + 1) = periodic_wrap_delta(y[i] - x_com[1], cfg.BoxSize, cfg.periodic) * inv_rh;
-                h_in(3 * s + 2) = periodic_wrap_delta(z[i] - x_com[2], cfg.BoxSize, cfg.periodic) * inv_rh;
+                pws.h_in(3 * s + 0) = periodic_wrap_delta(x[i] - x_com[0], cfg.BoxSize, cfg.periodic) * inv_rh;
+                pws.h_in(3 * s + 1) = periodic_wrap_delta(y[i] - x_com[1], cfg.BoxSize, cfg.periodic) * inv_rh;
+                pws.h_in(3 * s + 2) = periodic_wrap_delta(z[i] - x_com[2], cfg.BoxSize, cfg.periodic) * inv_rh;
             }
-            Kokkos::deep_copy(d_in, h_in);
+            Kokkos::deep_copy(pws.d_in, pws.h_in);
             const bool eval_ok = ml_schema_dag::eval_potential_batch_device(
-                *cfg.pot_lease, d_in.data(), d_phi.data(), d_acc.data(), d_ood.data(),
+                *cfg.pot_lease, pws.d_in.data(), pws.d_phi.data(), pws.d_acc.data(), pws.d_ood.data(),
                 static_cast<uint64_t>(n_sub), cfg.pot_ood_pad_frac, nullptr);
             ExecSpace().fence("ml_dg_pot_eval");
             if(!eval_ok) {
                 loc_ok = 0;
             } else {
-                Kokkos::deep_copy(h_acc, d_acc);
-                Kokkos::deep_copy(h_ood, d_ood);
+                Kokkos::deep_copy(pws.h_phi, pws.d_phi);
+                Kokkos::deep_copy(pws.h_acc, pws.d_acc);
+                Kokkos::deep_copy(pws.h_ood, pws.d_ood);
                 for(int s = 0; s < n_sub; s++) {
-                    if(h_ood(s) == 0u ||
-                       !std::isfinite(h_acc(3 * s + 0)) ||
-                       !std::isfinite(h_acc(3 * s + 1)) ||
-                       !std::isfinite(h_acc(3 * s + 2))) {
+                    if(pws.h_ood(s) == 0u ||
+                       !std::isfinite(pws.h_phi(s)) ||
+                       !std::isfinite(pws.h_acc(3 * s + 0)) ||
+                       !std::isfinite(pws.h_acc(3 * s + 1)) ||
+                       !std::isfinite(pws.h_acc(3 * s + 2))) {
                         loc_ok = 0;
                         break;
                     }
                     const int i = subset_idx[s];
-                    ax[i] += a_scale * h_acc(3 * s + 0);
-                    ay[i] += a_scale * h_acc(3 * s + 1);
-                    az[i] += a_scale * h_acc(3 * s + 2);
+                    const double mi = mass[i];
+                    const double apx = a_scale * pws.h_acc(3 * s + 0);
+                    const double apy = a_scale * pws.h_acc(3 * s + 1);
+                    const double apz = a_scale * pws.h_acc(3 * s + 2);
+                    pws.ax_tmp[s] = apx;
+                    pws.ay_tmp[s] = apy;
+                    pws.az_tmp[s] = apz;
+                    pot_red_loc[0] += mi * apx;
+                    pot_red_loc[1] += mi * apy;
+                    pot_red_loc[2] += mi * apz;
+                    pot_red_loc[3] += mi;
+                    pot_red_loc[4] += mi * (phi_scale * pws.h_phi(s));
                 }
             }
         } catch(...) {
@@ -1826,6 +2120,112 @@ static bool eval_head_potential_clump(
     if(!glb_ok) {
         ood_rejects++;
         return false;
+    }
+
+    /* Exact COM-Jacobian subtraction on Head::Potential accelerations -> sum_i m_i * a_pot_i === 0 */
+    MPI_Allreduce(pot_red_loc, pot_red_glb, 5, MPI_DOUBLE, MPI_SUM, comm);
+    const double M_pot = pot_red_glb[3];
+    const double acx = (M_pot > 0.0) ? (pot_red_glb[0] / M_pot) : 0.0;
+    const double acy = (M_pot > 0.0) ? (pot_red_glb[1] / M_pot) : 0.0;
+    const double acz = (M_pot > 0.0) ? (pot_red_glb[2] / M_pot) : 0.0;
+    for(int s = 0; s < n_sub; s++) {
+        const int i = subset_idx[s];
+        ax[i] += pws.ax_tmp[s] - acx;
+        ay[i] += pws.ay_tmp[s] - acy;
+        az[i] += pws.az_tmp[s] - acz;
+    }
+    U_pot_out = pot_red_glb[4];
+
+    /* Optional scale-free directional FD Hermite material-derivative jerk (v_rel . grad a_pot) with COM subtraction */
+    if(compute_jerk && jx && jy && jz) {
+        double v2_loc[2] = {0.0, 0.0}, v2_glb[2] = {0.0, 0.0};
+        for(int s = 0; s < n_sub; s++) {
+            const int i = subset_idx[s];
+            const double vrx = vx[i] - v_com[0];
+            const double vry = vy[i] - v_com[1];
+            const double vrz = vz[i] - v_com[2];
+            v2_loc[0] += mass[i] * (vrx * vrx + vry * vry + vrz * vrz);
+            v2_loc[1] += mass[i];
+        }
+        MPI_Allreduce(v2_loc, v2_glb, 2, MPI_DOUBLE, MPI_SUM, comm);
+        const double v_rms_c = (v2_glb[1] > 0.0) ? std::sqrt(std::max(v2_glb[0] / v2_glb[1], 0.0)) : 0.0;
+
+        int j_ok_loc = 1, j_ok_glb = 0;
+        double jcom_loc[4] = {0.0, 0.0, 0.0, 0.0}, jcom_glb[4] = {0.0, 0.0, 0.0, 0.0};
+        if(n_sub > 0 && v_rms_c > 0.0 && basis.r_half_0 > 0.0) {
+            try {
+                for(int s = 0; s < n_sub; s++) {
+                    const int i = subset_idx[s];
+                    const double rx  = periodic_wrap_delta(x[i] - x_com[0], cfg.BoxSize, cfg.periodic);
+                    const double ry  = periodic_wrap_delta(y[i] - x_com[1], cfg.BoxSize, cfg.periodic);
+                    const double rz  = periodic_wrap_delta(z[i] - x_com[2], cfg.BoxSize, cfg.periodic);
+                    const double vrx = vx[i] - v_com[0];
+                    const double vry = vy[i] - v_com[1];
+                    const double vrz = vz[i] - v_com[2];
+                    const double vmag = std::sqrt(vrx * vrx + vry * vry + vrz * vrz);
+                    const double vden = std::max(vmag, v_rms_c);
+                    const double h_fd = 1.0e-5 * basis.r_half_0 / vden;
+                    pws.h_fd_tmp[s] = h_fd;
+                    const int sp = 2 * s;
+                    const int sm = 2 * s + 1;
+                    pws.h_in(3 * sp + 0) = (rx + h_fd * vrx) * inv_rh;
+                    pws.h_in(3 * sp + 1) = (ry + h_fd * vry) * inv_rh;
+                    pws.h_in(3 * sp + 2) = (rz + h_fd * vrz) * inv_rh;
+                    pws.h_in(3 * sm + 0) = (rx - h_fd * vrx) * inv_rh;
+                    pws.h_in(3 * sm + 1) = (ry - h_fd * vry) * inv_rh;
+                    pws.h_in(3 * sm + 2) = (rz - h_fd * vrz) * inv_rh;
+                }
+                Kokkos::deep_copy(pws.d_in, pws.h_in);
+                const bool ok_j = ml_schema_dag::eval_potential_batch_device(
+                    *cfg.pot_lease, pws.d_in.data(), pws.d_phi.data(), pws.d_acc.data(), pws.d_ood.data(),
+                    static_cast<uint64_t>(2 * n_sub), cfg.pot_ood_pad_frac + 0.05, nullptr);
+                ExecSpace().fence("ml_dg_pot_jerk");
+                if(!ok_j) {
+                    j_ok_loc = 0;
+                } else {
+                    Kokkos::deep_copy(pws.h_acc, pws.d_acc);
+                    for(int s = 0; s < n_sub; s++) {
+                        const int sp = 2 * s, sm = 2 * s + 1;
+                        const double inv_2h = 0.5 / pws.h_fd_tmp[s];
+                        const double jpx = a_scale * (pws.h_acc(3 * sp + 0) - pws.h_acc(3 * sm + 0)) * inv_2h;
+                        const double jpy = a_scale * (pws.h_acc(3 * sp + 1) - pws.h_acc(3 * sm + 1)) * inv_2h;
+                        const double jpz = a_scale * (pws.h_acc(3 * sp + 2) - pws.h_acc(3 * sm + 2)) * inv_2h;
+                        if(!std::isfinite(jpx) || !std::isfinite(jpy) || !std::isfinite(jpz)) {
+                            j_ok_loc = 0;
+                            break;
+                        }
+                        pws.jx_tmp[s] = jpx;
+                        pws.jy_tmp[s] = jpy;
+                        pws.jz_tmp[s] = jpz;
+                        const double mi = mass[subset_idx[s]];
+                        jcom_loc[0] += mi * jpx;
+                        jcom_loc[1] += mi * jpy;
+                        jcom_loc[2] += mi * jpz;
+                        jcom_loc[3] += mi;
+                    }
+                }
+            } catch(...) {
+                j_ok_loc = 0;
+            }
+        }
+        MPI_Allreduce(&j_ok_loc, &j_ok_glb, 1, MPI_INT, MPI_LAND, comm);
+        if(!j_ok_glb) {
+            ood_rejects++;
+            return false;
+        }
+        if(v_rms_c > 0.0 && basis.r_half_0 > 0.0) {
+            MPI_Allreduce(jcom_loc, jcom_glb, 4, MPI_DOUBLE, MPI_SUM, comm);
+            const double M_j = jcom_glb[3];
+            const double jcx = (M_j > 0.0) ? (jcom_glb[0] / M_j) : 0.0;
+            const double jcy = (M_j > 0.0) ? (jcom_glb[1] / M_j) : 0.0;
+            const double jcz = (M_j > 0.0) ? (jcom_glb[2] / M_j) : 0.0;
+            for(int s = 0; s < n_sub; s++) {
+                const int i = subset_idx[s];
+                (*jx)[i] += pws.jx_tmp[s] - jcx;
+                (*jy)[i] += pws.jy_tmp[s] - jcy;
+                (*jz)[i] += pws.jz_tmp[s] - jcz;
+            }
+        }
     }
     return true;
 }
@@ -1844,7 +2244,10 @@ struct FullRolloutState {
     GravRolloutRegime clump_regime[kMaxClumps];
     int64_t clump_n_glob[kMaxClumps];
     double  clump_M[kMaxClumps];
-    MultipoleBasisPOD clump_basis[kMaxClumps];
+    double  clump_r_scale[kMaxClumps];
+    MultipoleBasisPOD  clump_basis[kMaxClumps];
+    MultipoleWorkspace clump_ws[kMaxClumps];
+    PotEvalWorkspace   clump_pot_ws[kMaxClumps];
     std::vector<int> clump_id;
     std::vector<int> clump_members[kMaxClumps];
     DirectGatherPlan dir_plan;
@@ -1856,6 +2259,12 @@ struct FullRolloutState {
     std::vector<double> mass, mass_pred, mass_new, soft, zeta;
     std::vector<double> ax_nongrav0, ay_nongrav0, az_nongrav0;
     std::vector<int>    ptype, timebin, super_flag, partner_loc;
+
+    /* Live SINGLE_STAR_TIMESTEPPING binary companion state */
+    bool has_comp_input = false;
+    std::vector<double> comp_dx, comp_dy, comp_dz;
+    std::vector<double> comp_dvx, comp_dvy, comp_dvz;
+    std::vector<double> comp_mass;
 
     /* Anchors & live accelerations/jerks */
     std::vector<double> anc_x, anc_y, anc_z;
@@ -1882,7 +2291,7 @@ struct FullRolloutState {
  *   (b) Central moments [I_c[6], (Idot_c[6]), err] SUM + [r_max,c, err] MAX -> verify sep & R_31
  *   (c) Per-clump interior forces (Direct fused Allgatherv + Multipole + Head::Potential) + Inter-clump + Analytic */
 static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
-                                     bool add_anchor, bool compute_jerk,
+                                     bool add_anchor, bool compute_jerk, double dt_sub_phys,
                                      std::vector<double> &ax_out,
                                      std::vector<double> &ay_out,
                                      std::vector<double> &az_out,
@@ -1897,19 +2306,26 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
     const int n = st.n_loc;
     const int K = st.K_clump;
 
-    ax_out.assign(static_cast<size_t>(n), 0.0);
-    ay_out.assign(static_cast<size_t>(n), 0.0);
-    az_out.assign(static_cast<size_t>(n), 0.0);
-    if(compute_jerk && jx_out && jy_out && jz_out) {
-        jx_out->assign(static_cast<size_t>(n), 0.0);
-        jy_out->assign(static_cast<size_t>(n), 0.0);
-        jz_out->assign(static_cast<size_t>(n), 0.0);
+    int alloc_err_loc = 0, alloc_err_glb = 0;
+    try {
+        ax_out.assign(static_cast<size_t>(n), 0.0);
+        ay_out.assign(static_cast<size_t>(n), 0.0);
+        az_out.assign(static_cast<size_t>(n), 0.0);
+        if(compute_jerk && jx_out && jy_out && jz_out) {
+            jx_out->assign(static_cast<size_t>(n), 0.0);
+            jy_out->assign(static_cast<size_t>(n), 0.0);
+            jz_out->assign(static_cast<size_t>(n), 0.0);
+        }
+        if(com_ax_out && com_ay_out && com_az_out) {
+            com_ax_out->assign(static_cast<size_t>(n), 0.0);
+            com_ay_out->assign(static_cast<size_t>(n), 0.0);
+            com_az_out->assign(static_cast<size_t>(n), 0.0);
+        }
+    } catch(...) {
+        alloc_err_loc = 1;
     }
-    if(com_ax_out && com_ay_out && com_az_out) {
-        com_ax_out->assign(static_cast<size_t>(n), 0.0);
-        com_ay_out->assign(static_cast<size_t>(n), 0.0);
-        com_az_out->assign(static_cast<size_t>(n), 0.0);
-    }
+    MPI_Allreduce(&alloc_err_loc, &alloc_err_glb, 1, MPI_INT, MPI_MAX, st.comm);
+    if(alloc_err_glb != 0) {return false;}
 
     /* Update live anchor position if anchor particle is inside cohort */
     double anchor_loc[4] = {0.0, 0.0, 0.0, 0.0};
@@ -1935,10 +2351,10 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
     double U_tot = 0.0;
 
     if(cfg.selfgravity_on) {
-        /* (a) Live global COM (unconditional, ALL K >= 1) */
+        /* (a) Live global COM (unconditional, ALL K >= 1; fixed stack arrays -> zero heap throw!) */
         const int stride_a = compute_jerk ? 7 : 4;
-        std::vector<double> a_loc(static_cast<size_t>(stride_a * K + 1), 0.0);
-        std::vector<double> a_glb(static_cast<size_t>(stride_a * K + 1), 0.0);
+        double a_loc[7 * kMaxClumps + 1] = {0};
+        double a_glb[7 * kMaxClumps + 1] = {0};
         for(int i = 0; i < n; i++) {
             if(!std::isfinite(st.x[i]) || !std::isfinite(st.y[i]) || !std::isfinite(st.z[i])) {
                 a_loc[stride_a * K] = 1.0;
@@ -1956,7 +2372,7 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
                 a_loc[stride_a * c + 6] += mi * st.vz[i];
             }
         }
-        MPI_Allreduce(a_loc.data(), a_glb.data(), stride_a * K + 1, MPI_DOUBLE, MPI_SUM, st.comm);
+        MPI_Allreduce(a_loc, a_glb, stride_a * K + 1, MPI_DOUBLE, MPI_SUM, st.comm);
         if(a_glb[stride_a * K] > 0.5) {return false;}
 
         double M_live[kMaxClumps] = {0};
@@ -1977,10 +2393,10 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
 
         /* (b) Live central moments I_c[6] (and Idot_c[6] if Hermite) + live r_max,c(m) MAX */
         const int stride_b = compute_jerk ? 12 : 6;
-        std::vector<double> b_sum_loc(static_cast<size_t>(stride_b * K + 1), 0.0);
-        std::vector<double> b_sum_glb(static_cast<size_t>(stride_b * K + 1), 0.0);
-        std::vector<double> b_max_loc(static_cast<size_t>(K + 1), 0.0);
-        std::vector<double> b_max_glb(static_cast<size_t>(K + 1), 0.0);
+        double b_sum_loc[12 * kMaxClumps + 1] = {0};
+        double b_sum_glb[12 * kMaxClumps + 1] = {0};
+        double b_max_loc[kMaxClumps + 1]      = {0};
+        double b_max_glb[kMaxClumps + 1]      = {0};
 
         for(int i = 0; i < n; i++) {
             const int c = st.clump_id[i];
@@ -2008,8 +2424,8 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
                 b_sum_loc[stride_b * c + 11] += mi * (2.0 * rz * vrz);
             }
         }
-        MPI_Allreduce(b_sum_loc.data(), b_sum_glb.data(), stride_b * K + 1, MPI_DOUBLE, MPI_SUM, st.comm);
-        MPI_Allreduce(b_max_loc.data(), b_max_glb.data(), K + 1, MPI_DOUBLE, MPI_MAX, st.comm);
+        MPI_Allreduce(b_sum_loc, b_sum_glb, stride_b * K + 1, MPI_DOUBLE, MPI_SUM, st.comm);
+        MPI_Allreduce(b_max_loc, b_max_glb, K + 1, MPI_DOUBLE, MPI_MAX, st.comm);
         if(b_sum_glb[stride_b * K] > 0.5 || b_max_glb[K] > 0.5) {return false;}
 
         /* Live R_31 bound & inter-clump well-separatedness guard BEFORE any force eval */
@@ -2021,6 +2437,14 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
             if(cfg.periodic && cfg.BoxSize > 0.0 && b_max_glb[c] > 0.25 * cfg.BoxSize) {
                 st.sep_rejects++;
                 return false;
+            }
+            /* Update scale-free clump radius scale for FD steps */
+            if(st.clump_regime[c] == GRAV_REGIME_MULTIPOLE && st.clump_basis[c].r_half_0 > 0.0) {
+                st.clump_r_scale[c] = st.clump_basis[c].r_half_0;
+            } else {
+                const double trI = b_sum_glb[stride_b * c + 0] + b_sum_glb[stride_b * c + 3] + b_sum_glb[stride_b * c + 5];
+                const double r_rms = (M_live[c] > 0.0 && trI > 0.0) ? std::sqrt(trI / M_live[c]) : b_max_glb[c];
+                st.clump_r_scale[c] = (r_rms > 0.0) ? r_rms : b_max_glb[c];
             }
         }
         for(int c = 0; c < K; c++) {
@@ -2063,7 +2487,7 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
         for(int c = 0; c < K; c++) {
             if(st.clump_regime[c] != GRAV_REGIME_MULTIPOLE) {continue;}
             double u_m = 0.0, res_m = 0.0;
-            if(!eval_multipole_subset_forces(cfg, st.clump_basis[c],
+            if(!eval_multipole_subset_forces(cfg, st.clump_basis[c], st.clump_ws[c],
                                              st.x, st.y, st.z, st.vx, st.vy, st.vz, st.mass,
                                              st.clump_members[c], x_com[c], v_com[c], M_live[c],
                                              compute_jerk, ax_out, ay_out, az_out, jx_out, jy_out, jz_out,
@@ -2075,11 +2499,15 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
 
             /* Optional Head::Potential residual model lease on multipole clumps */
             if(cfg.pot_lease && cfg.pot_lease->valid) {
-                if(!eval_head_potential_clump(cfg, st.clump_basis[c], st.x, st.y, st.z,
-                                              st.clump_members[c], x_com[c], M_live[c],
-                                              ax_out, ay_out, az_out, st.ood_rejects, st.comm)) {
+                double u_pot = 0.0;
+                if(!eval_head_potential_clump(cfg, st.clump_basis[c], st.clump_pot_ws[c],
+                                              st.x, st.y, st.z, st.vx, st.vy, st.vz, st.mass,
+                                              st.clump_members[c], x_com[c], v_com[c], M_live[c],
+                                              compute_jerk, ax_out, ay_out, az_out, jx_out, jy_out, jz_out,
+                                              u_pot, st.ood_rejects, st.comm)) {
                     return false;
                 }
+                U_tot += u_pot;
             }
         }
 
@@ -2088,16 +2516,27 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
             double u_inter = 0.0;
             add_interclump_forces_and_jerk(cfg, K, M_live, x_com, v_com, I_live, Idot_live,
                                            st.x, st.y, st.z, st.vx, st.vy, st.vz, st.clump_id,
-                                           compute_jerk, ax_out, ay_out, az_out, jx_out, jy_out, jz_out,
+                                           compute_jerk, dt_sub_phys,
+                                           ax_out, ay_out, az_out, jx_out, jy_out, jz_out,
                                            u_inter);
             U_tot += u_inter;
             /* Also add inter-clump accelerations into binary COM external accel if requested */
             if(com_ax_out && com_ay_out && com_az_out) {
-                std::vector<double> dum_x(static_cast<size_t>(n), 0.0), dum_y(static_cast<size_t>(n), 0.0), dum_z(static_cast<size_t>(n), 0.0);
+                int dum_err_loc = 0, dum_err_glb = 0;
+                std::vector<double> dum_x, dum_y, dum_z;
+                try {
+                    dum_x.assign(static_cast<size_t>(n), 0.0);
+                    dum_y.assign(static_cast<size_t>(n), 0.0);
+                    dum_z.assign(static_cast<size_t>(n), 0.0);
+                } catch(...) {
+                    dum_err_loc = 1;
+                }
+                MPI_Allreduce(&dum_err_loc, &dum_err_glb, 1, MPI_INT, MPI_MAX, st.comm);
+                if(dum_err_glb != 0) {return false;}
                 double dum_u = 0.0;
                 add_interclump_forces_and_jerk(cfg, K, M_live, x_com, v_com, I_live, Idot_live,
                                                st.x, st.y, st.z, st.vx, st.vy, st.vz, st.clump_id,
-                                               false, dum_x, dum_y, dum_z, nullptr, nullptr, nullptr, dum_u);
+                                               false, dt_sub_phys, dum_x, dum_y, dum_z, nullptr, nullptr, nullptr, dum_u);
                 for(int i = 0; i < n; i++) {
                     (*com_ax_out)[i] += dum_x[i];
                     (*com_ay_out)[i] += dum_y[i];
@@ -2115,7 +2554,7 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
             const double v[3] = {st.vx[i], st.vy[i], st.vz[i]};
             double a_an[3] = {0.0, 0.0, 0.0};
             bool hit = false;
-            cfg.hooks.eval_analytic_point(cfg.hooks.user_ctx, p, v, st.anchor_pos,
+            cfg.hooks.eval_analytic_point(cfg.hooks.user_ctx, i, p, v, st.anchor_pos,
                                           st.ptype[i], st.mass[i], t_phys, a_an, &hit);
             if(hit || !std::isfinite(a_an[0]) || !std::isfinite(a_an[1]) || !std::isfinite(a_an[2])) {
                 excise_loc = 1;
@@ -2130,24 +2569,35 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
                 (*com_az_out)[i] += a_an[2];
             }
             if(compute_jerk && jx_out && jy_out && jz_out) {
-                /* Directional derivative of analytic gravity along v_i (0 identically if v_i == 0) */
+                /* Scale-free directional derivative of analytic gravity along v_i (0 identically if v_i == 0) */
                 const double vm = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
                 if(vm > 0.0) {
-                    const double r_scale = std::max(std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]), 1.0);
-                    const double eps = 1.0e-6 * r_scale / vm;
-                    const double pp[3] = {p[0] + eps * v[0], p[1] + eps * v[1], p[2] + eps * v[2]};
-                    const double pm[3] = {p[0] - eps * v[0], p[1] - eps * v[1], p[2] - eps * v[2]};
-                    double ap[3] = {0, 0, 0}, am[3] = {0, 0, 0};
-                    bool hp = false, hm = false;
-                    cfg.hooks.eval_analytic_point(cfg.hooks.user_ctx, pp, v, st.anchor_pos,
-                                                  st.ptype[i], st.mass[i], t_phys + eps, ap, &hp);
-                    cfg.hooks.eval_analytic_point(cfg.hooks.user_ctx, pm, v, st.anchor_pos,
-                                                  st.ptype[i], st.mass[i], t_phys - eps, am, &hm);
-                    if(!hp && !hm) {
-                        const double inv_2e = 0.5 / eps;
-                        (*jx_out)[i] += (ap[0] - am[0]) * inv_2e;
-                        (*jy_out)[i] += (ap[1] - am[1]) * inv_2e;
-                        (*jz_out)[i] += (ap[2] - am[2]) * inv_2e;
+                    const int cid = (i < static_cast<int>(st.clump_id.size())) ? st.clump_id[i] : 0;
+                    const double r_clump = (cid >= 0 && cid < K) ? st.clump_r_scale[cid] : 0.0;
+                    double r_scale = std::max(st.soft[i], r_clump);
+                    if(!(r_scale > 0.0)) {
+                        const double dx_a = periodic_wrap_delta(p[0] - st.anchor_pos[0], cfg.BoxSize, cfg.periodic);
+                        const double dy_a = periodic_wrap_delta(p[1] - st.anchor_pos[1], cfg.BoxSize, cfg.periodic);
+                        const double dz_a = periodic_wrap_delta(p[2] - st.anchor_pos[2], cfg.BoxSize, cfg.periodic);
+                        r_scale = std::sqrt(dx_a * dx_a + dy_a * dy_a + dz_a * dz_a);
+                    }
+                    if(!(r_scale > 0.0) && dt_sub_phys > 0.0) {r_scale = vm * dt_sub_phys;}
+                    if(r_scale > 0.0) {
+                        const double eps = 1.0e-6 * r_scale / vm;
+                        const double pp[3] = {p[0] + eps * v[0], p[1] + eps * v[1], p[2] + eps * v[2]};
+                        const double pm[3] = {p[0] - eps * v[0], p[1] - eps * v[1], p[2] - eps * v[2]};
+                        double ap[3] = {0, 0, 0}, am[3] = {0, 0, 0};
+                        bool hp = false, hm = false;
+                        cfg.hooks.eval_analytic_point(cfg.hooks.user_ctx, i, pp, v, st.anchor_pos,
+                                                      st.ptype[i], st.mass[i], t_phys + eps, ap, &hp);
+                        cfg.hooks.eval_analytic_point(cfg.hooks.user_ctx, i, pm, v, st.anchor_pos,
+                                                      st.ptype[i], st.mass[i], t_phys - eps, am, &hm);
+                        if(!hp && !hm) {
+                            const double inv_2e = 0.5 / eps;
+                            (*jx_out)[i] += (ap[0] - am[0]) * inv_2e;
+                            (*jy_out)[i] += (ap[1] - am[1]) * inv_2e;
+                            (*jz_out)[i] += (ap[2] - am[2]) * inv_2e;
+                        }
                     }
                 }
             }
@@ -2182,13 +2632,14 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
  * ============================================================================ */
 
 struct BridgeFastSolver {
-    bool              use_direct = true;
-    int64_t           n_fast_glob = 0;
-    std::vector<int>  fast_idx;
-    std::vector<int>  fast_group; /* all 0 for fast subset */
-    DirectGatherPlan  dir_plan;
-    MultipoleBasisPOD mult_basis;
-    double            M_fast = 0.0;
+    bool               use_direct = true;
+    int64_t            n_fast_glob = 0;
+    std::vector<int>   fast_idx;
+    std::vector<int>   fast_group; /* all 0 for fast subset */
+    DirectGatherPlan   dir_plan;
+    MultipoleBasisPOD  mult_basis;
+    MultipoleWorkspace mult_ws;
+    double             M_fast = 0.0;
 };
 
 static bool init_bridge_fast_solver(FullRolloutState &st,
@@ -2199,18 +2650,32 @@ static bool init_bridge_fast_solver(FullRolloutState &st,
 {
     const auto &cfg = *st.cfg;
     fs.n_fast_glob = n_fast_glob;
-    fs.fast_idx    = fast_idx;
     fs.use_direct  = (n_fast_glob <= kDirectMaxN);
+
+    int loc_err = 0, glb_err = 0;
+    try {
+        fs.fast_idx = fast_idx;
+        if(cfg.selfgravity_on && fs.use_direct) {
+            fs.fast_group.assign(static_cast<size_t>(st.n_loc), 0);
+        }
+    } catch(...) {
+        loc_err = 1;
+    }
+    MPI_Allreduce(&loc_err, &glb_err, 1, MPI_INT, MPI_MAX, st.comm);
+    if(glb_err != 0) {return false;}
     if(!cfg.selfgravity_on) {return true;}
 
     if(fs.use_direct) {
-        fs.fast_group.assign(static_cast<size_t>(st.n_loc), 0);
-        return build_direct_gather_plan(fast_idx, fs.dir_plan, st.comm);
+        return build_direct_gather_plan(fs.fast_idx, fs.dir_plan, st.comm);
     } else {
         double xc0[3] = {0, 0, 0}, ca = 1.0;
-        return build_multipole_basis_collective(cfg, st.x, st.y, st.z, st.vx, st.vy, st.vz,
-                                                st.mass, st.soft, fast_idx, dt_win_phys,
-                                                fs.mult_basis, xc0, fs.M_fast, ca, st.comm);
+        if(!build_multipole_basis_collective(cfg, st.x, st.y, st.z, st.vx, st.vy, st.vz,
+                                             st.mass, st.soft, fs.fast_idx, dt_win_phys,
+                                             fs.mult_basis, xc0, fs.M_fast, ca, st.comm)) {
+            return false;
+        }
+        return init_multipole_workspace_collective(fs.mult_basis, static_cast<int>(fs.fast_idx.size()),
+                                                   false, fs.mult_ws, st.comm);
     }
 }
 
@@ -2223,9 +2688,16 @@ static bool eval_bridge_fast_gravity(FullRolloutState &st, BridgeFastSolver &fs,
                                      std::vector<double> &az_f)
 {
     const auto &cfg = *st.cfg;
-    ax_f.assign(static_cast<size_t>(st.n_loc), 0.0);
-    ay_f.assign(static_cast<size_t>(st.n_loc), 0.0);
-    az_f.assign(static_cast<size_t>(st.n_loc), 0.0);
+    int loc_err = 0, glb_err = 0;
+    try {
+        ax_f.assign(static_cast<size_t>(st.n_loc), 0.0);
+        ay_f.assign(static_cast<size_t>(st.n_loc), 0.0);
+        az_f.assign(static_cast<size_t>(st.n_loc), 0.0);
+    } catch(...) {
+        loc_err = 1;
+    }
+    MPI_Allreduce(&loc_err, &glb_err, 1, MPI_INT, MPI_MAX, st.comm);
+    if(glb_err != 0) {return false;}
 
     if(cfg.selfgravity_on && fs.n_fast_glob > 0) {
         if(fs.use_direct) {
@@ -2251,7 +2723,7 @@ static bool eval_bridge_fast_gravity(FullRolloutState &st, BridgeFastSolver &fs,
             const double xc[3] = {fcom_glb[1] / fcom_glb[0], fcom_glb[2] / fcom_glb[0], fcom_glb[3] / fcom_glb[0]};
             const double vc[3] = {0.0, 0.0, 0.0};
             double u_f = 0.0, res_f = 0.0;
-            if(!eval_multipole_subset_forces(cfg, fs.mult_basis,
+            if(!eval_multipole_subset_forces(cfg, fs.mult_basis, fs.mult_ws,
                                              st.x, st.y, st.z, st.vx, st.vy, st.vz, st.mass,
                                              fs.fast_idx, xc, vc, fcom_glb[0],
                                              false, ax_f, ay_f, az_f, nullptr, nullptr, nullptr,
@@ -2268,7 +2740,7 @@ static bool eval_bridge_fast_gravity(FullRolloutState &st, BridgeFastSolver &fs,
             const double v[3] = {st.vx[i], st.vy[i], st.vz[i]};
             double a_an[3] = {0, 0, 0};
             bool hit = false;
-            cfg.hooks.eval_analytic_point(cfg.hooks.user_ctx, p, v, st.anchor_pos,
+            cfg.hooks.eval_analytic_point(cfg.hooks.user_ctx, i, p, v, st.anchor_pos,
                                           st.ptype[i], st.mass[i], t_phys, a_an, &hit);
             if(hit || !std::isfinite(a_an[0]) || !std::isfinite(a_an[1]) || !std::isfinite(a_an[2])) {
                 ex_loc = 1;
@@ -2314,11 +2786,18 @@ static bool advance_bridge_fast_recursive(FullRolloutState &st,
         const int64_t h_mid = std::max<int64_t>(h_finest, dti_span / cap);
         const int64_t M_mid = dti_span / h_mid;
         std::vector<int> sub_fast, sub_slow;
-        for(int i : parent_fs.fast_idx) {
-            const int64_t dti_i = (st.timebin[i] >= 0 && st.timebin[i] < 62) ? (1LL << st.timebin[i]) : dti_span;
-            if(dti_i < h_mid) {sub_fast.push_back(i);}
-            else              {sub_slow.push_back(i);}
+        int br_err_loc = 0, br_err_glb = 0;
+        try {
+            for(int i : parent_fs.fast_idx) {
+                const int64_t dti_i = (st.timebin[i] >= 0 && st.timebin[i] < 62) ? (1LL << st.timebin[i]) : dti_span;
+                if(dti_i < h_mid) {sub_fast.push_back(i);}
+                else              {sub_slow.push_back(i);}
+            }
+        } catch(...) {
+            br_err_loc = 1;
         }
+        MPI_Allreduce(&br_err_loc, &br_err_glb, 1, MPI_INT, MPI_MAX, st.comm);
+        if(br_err_glb != 0) {return false;}
         long long cnt_loc[2] = {static_cast<long long>(sub_fast.size()), static_cast<long long>(sub_slow.size())};
         long long cnt_glb[2] = {0, 0};
         MPI_Allreduce(cnt_loc, cnt_glb, 2, MPI_LONG_LONG, MPI_SUM, st.comm);
@@ -2411,82 +2890,135 @@ static bool advance_bridge_fast_recursive(FullRolloutState &st,
 }
 
 /* ============================================================================
- * 12. SINGLE_STAR_TIMESTEPPING Binary Pair Sub-Cycled Drift Helper
+ * 12. SINGLE_STAR_TIMESTEPPING Adaptive 4th-Order Hermite Binary Super-Stepper
+ *     (Matches src/gravity/binary_functions.h::odeint_super_timestep() exactly)
  * ============================================================================ */
 
-static void subcycle_binary_pair_drift(const GravRolloutConfig &cfg,
-                                       FullRolloutState &st,
-                                       int i, int j, double dd, double dk)
+static bool hermite_binary_superstep_builtin(double G, double m_self, double m_comp,
+                                             double h_soft, double dt_super,
+                                             double comp_dx_io[3], double comp_dv_io[3],
+                                             double drift_dx_out[3], double kick_dv_out[3])
 {
-    /* Advance binary COM with external acceleration (already kicked half-step),
-     * and sub-cycle internal two-body softened attraction over n_sub = 16 symplectic KDK substeps. */
+    drift_dx_out[0] = drift_dx_out[1] = drift_dx_out[2] = 0.0;
+    kick_dv_out[0]  = kick_dv_out[1]  = kick_dv_out[2]  = 0.0;
+    const double total_mass = m_self + m_comp;
+    if(!(total_mass > 0.0) || !(dt_super >= 0.0) || !(h_soft > 0.0)) {return false;}
+    if(dt_super == 0.0) {return true;}
+
+    auto grav_accel_jerk = [&](const double dx[3], const double dv[3], double acc[3], double jerk[3]) {
+        const double r2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+        const double r  = std::sqrt(r2);
+        const double dv_dot_dx = dv[0] * dx[0] + dv[1] * dx[1] + dv[2] * dx[2];
+        const double fac  = total_mass * native_kernel_grav_force(r, h_soft);
+        const double fac2 = total_mass * native_kernel_grav_tidal(r, h_soft);
+        for(int k = 0; k < 3; k++) {
+            acc[k]  = G * (-dx[k] * fac);
+            jerk[k] = G * (-dv[k] * fac + dv_dot_dx * fac2 * dx[k]);
+        }
+    };
+
+    /* Effective 1-body coordinates matching binary_functions.h:213 (dx = -comp_dx, dv = -comp_dv) */
+    double dx[3] = {-comp_dx_io[0], -comp_dx_io[1], -comp_dx_io[2]};
+    double dv[3] = {-comp_dv_io[0], -comp_dv_io[1], -comp_dv_io[2]};
+    const double r_eff = KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER * h_soft;
+    const double r_eff2 = r_eff * r_eff;
+
+    double t = 0.0;
+    constexpr int kMaxHermiteIter = 1000000;
+    int iter = 0;
+    while(t < dt_super) {
+        if(++iter > kMaxHermiteIter) {return false;}
+        const double vSqr = dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2];
+        const double rSqr = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2] + r_eff2;
+        const double rate = std::sqrt(vSqr / rSqr) + std::sqrt((G * total_mass) / std::sqrt(rSqr * rSqr * rSqr));
+        if(!(rate > 0.0) || !std::isfinite(rate)) {return false;}
+        double dt = std::min(0.1 / rate, dt_super - t);
+        if(!(dt > 0.0)) {break;}
+
+        double old_acc[3], old_jerk[3], new_acc[3], new_jerk[3];
+        const double old_dx[3] = {dx[0], dx[1], dx[2]};
+        const double old_dv[3] = {dv[0], dv[1], dv[2]};
+        grav_accel_jerk(old_dx, old_dv, old_acc, old_jerk);
+
+        const double dt2 = dt * dt;
+        const double dt3 = dt2 * dt;
+        for(int k = 0; k < 3; k++) {
+            dx[k] = old_dx[k] + old_dv[k] * dt + 0.5 * dt2 * old_acc[k] + (dt3 / 6.0) * old_jerk[k];
+            dv[k] = old_dv[k] + old_acc[k] * dt + 0.5 * dt2 * old_jerk[k];
+        }
+        grav_accel_jerk(dx, dv, new_acc, new_jerk);
+        for(int k = 0; k < 3; k++) {
+            dv[k] = old_dv[k] + 0.5 * (new_acc[k] + old_acc[k]) * dt + (dt2 / 12.0) * (old_jerk[k] - new_jerk[k]);
+            dx[k] = old_dx[k] + 0.5 * (dv[k] + old_dv[k]) * dt       + (dt2 / 12.0) * (old_acc[k] - new_acc[k]);
+        }
+        t += dt;
+    }
+
+    const double two_body_factor = -m_comp / total_mass;
+    for(int k = 0; k < 3; k++) {
+        drift_dx_out[k] = (-dx[k] - comp_dx_io[k]) * two_body_factor;
+        kick_dv_out[k]  = (-dv[k] - comp_dv_io[k]) * two_body_factor;
+        comp_dx_io[k]   = -dx[k];
+        comp_dv_io[k]   = -dv[k];
+        if(!std::isfinite(comp_dx_io[k]) || !std::isfinite(comp_dv_io[k]) ||
+           !std::isfinite(drift_dx_out[k]) || !std::isfinite(kick_dv_out[k])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool subcycle_binary_pair_drift(const GravRolloutConfig &cfg,
+                                       FullRolloutState &st,
+                                       int i, int j, double dd, double dt_phys)
+{
     const double mi = st.mass[i], mj = st.mass[j];
     const double mtot = mi + mj;
-    if(!(mtot > 0.0) || !(dd > 0.0)) {return;}
-
-    double xcom[3] = {
+    if(!(mtot > 0.0) || !(dd >= 0.0)) {return false;}
+    const double xcom[3] = {
         (mi * st.x[i] + mj * st.x[j]) / mtot,
         (mi * st.y[i] + mj * st.y[j]) / mtot,
         (mi * st.z[i] + mj * st.z[j]) / mtot
     };
-    double vcom[3] = {
+    const double vcom[3] = {
         (mi * st.vx[i] + mj * st.vx[j]) / mtot,
         (mi * st.vy[i] + mj * st.vy[j]) / mtot,
         (mi * st.vz[i] + mj * st.vz[j]) / mtot
     };
-    double rrel[3] = {
+    double comp_dx[3] = {
         periodic_wrap_delta(st.x[j] - st.x[i], cfg.BoxSize, cfg.periodic),
         periodic_wrap_delta(st.y[j] - st.y[i], cfg.BoxSize, cfg.periodic),
         periodic_wrap_delta(st.z[j] - st.z[i], cfg.BoxSize, cfg.periodic)
     };
-    double vrel[3] = {st.vx[j] - st.vx[i], st.vy[j] - st.vy[i], st.vz[j] - st.vz[i]};
-
-    /* Drift COM linearly over dd */
-    for(int k = 0; k < 3; k++) {xcom[k] = periodic_wrap_pos(xcom[k] + dd * vcom[k], cfg.BoxSize, cfg.periodic);}
-
-    /* Internal two-body sub-cycling */
-    constexpr int kBinSub = 16;
-    const double h_d = dd / static_cast<double>(kBinSub);
-    const double h_k = dk / static_cast<double>(kBinSub);
-    const double hg  = std::max(st.soft[i], st.soft[j]);
-
-    auto eval_rel_acc = [&](const double r[3], double a_rel[3]) {
-        const double r2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
-        const double rm = std::sqrt(r2);
-        if(!(rm > 0.0)) {a_rel[0] = a_rel[1] = a_rel[2] = 0.0; return;}
-        double fac = cubic_kernel_grav_force(rm, hg);
-        if(cfg.pm_active && cfg.pm_asmth > 0.0) {
-            double fp, fa, ft;
-            pm_shortrange_factors(rm, cfg.pm_asmth, fp, fa, ft);
-            fac *= fa;
-        }
-        const double s = -cfg.G * mtot * fac;
-        a_rel[0] = s * r[0]; a_rel[1] = s * r[1]; a_rel[2] = s * r[2];
-    };
-
-    double ar[3];
-    eval_rel_acc(rrel, ar);
-    for(int s = 0; s < kBinSub; s++) {
-        for(int k = 0; k < 3; k++) {vrel[k] += 0.5 * h_k * ar[k];}
-        for(int k = 0; k < 3; k++) {rrel[k] += h_d * vrel[k];}
-        eval_rel_acc(rrel, ar);
-        for(int k = 0; k < 3; k++) {vrel[k] += 0.5 * h_k * ar[k];}
+    double comp_dv[3] = {st.vx[j] - st.vx[i], st.vy[j] - st.vy[i], st.vz[j] - st.vz[i]};
+    double drift_dx[3] = {0, 0, 0}, kick_dv[3] = {0, 0, 0};
+    const double hg = std::max(st.soft[i], st.soft[j]);
+    if(!hermite_binary_superstep_builtin(cfg.G, mi, mj, hg, dt_phys, comp_dx, comp_dv, drift_dx, kick_dv)) {
+        return false;
     }
 
+    double xcom1[3];
+    for(int k = 0; k < 3; k++) {xcom1[k] = periodic_wrap_pos(xcom[k] + dd * vcom[k], cfg.BoxSize, cfg.periodic);}
     const double fi = mj / mtot, fj = mi / mtot;
-    st.x[i]  = periodic_wrap_pos(xcom[0] - fi * rrel[0], cfg.BoxSize, cfg.periodic);
-    st.y[i]  = periodic_wrap_pos(xcom[1] - fi * rrel[1], cfg.BoxSize, cfg.periodic);
-    st.z[i]  = periodic_wrap_pos(xcom[2] - fi * rrel[2], cfg.BoxSize, cfg.periodic);
-    st.vx[i] = vcom[0] - fi * vrel[0];
-    st.vy[i] = vcom[1] - fi * vrel[1];
-    st.vz[i] = vcom[2] - fi * vrel[2];
+    st.x[i]  = periodic_wrap_pos(xcom1[0] - fi * comp_dx[0], cfg.BoxSize, cfg.periodic);
+    st.y[i]  = periodic_wrap_pos(xcom1[1] - fi * comp_dx[1], cfg.BoxSize, cfg.periodic);
+    st.z[i]  = periodic_wrap_pos(xcom1[2] - fi * comp_dx[2], cfg.BoxSize, cfg.periodic);
+    st.vx[i] = vcom[0] - fi * comp_dv[0];
+    st.vy[i] = vcom[1] - fi * comp_dv[1];
+    st.vz[i] = vcom[2] - fi * comp_dv[2];
 
-    st.x[j]  = periodic_wrap_pos(xcom[0] + fj * rrel[0], cfg.BoxSize, cfg.periodic);
-    st.y[j]  = periodic_wrap_pos(xcom[1] + fj * rrel[1], cfg.BoxSize, cfg.periodic);
-    st.z[j]  = periodic_wrap_pos(xcom[2] + fj * rrel[2], cfg.BoxSize, cfg.periodic);
-    st.vx[j] = vcom[0] + fj * vrel[0];
-    st.vy[j] = vcom[1] + fj * vrel[1];
-    st.vz[j] = vcom[2] + fj * vrel[2];
+    st.x[j]  = periodic_wrap_pos(xcom1[0] + fj * comp_dx[0], cfg.BoxSize, cfg.periodic);
+    st.y[j]  = periodic_wrap_pos(xcom1[1] + fj * comp_dx[1], cfg.BoxSize, cfg.periodic);
+    st.z[j]  = periodic_wrap_pos(xcom1[2] + fj * comp_dx[2], cfg.BoxSize, cfg.periodic);
+    st.vx[j] = vcom[0] + fj * comp_dv[0];
+    st.vy[j] = vcom[1] + fj * comp_dv[1];
+    st.vz[j] = vcom[2] + fj * comp_dv[2];
+
+    st.comp_dx[i] =  comp_dx[0]; st.comp_dy[i] =  comp_dx[1]; st.comp_dz[i] =  comp_dx[2];
+    st.comp_dvx[i] = comp_dv[0]; st.comp_dvy[i] = comp_dv[1]; st.comp_dvz[i] = comp_dv[2];
+    st.comp_dx[j] = -comp_dx[0]; st.comp_dy[j] = -comp_dx[1]; st.comp_dz[j] = -comp_dx[2];
+    st.comp_dvx[j] = -comp_dv[0]; st.comp_dvy[j] = -comp_dv[1]; st.comp_dvz[j] = -comp_dv[2];
+    return true;
 }
 
 /* ============================================================================
@@ -2497,15 +3029,21 @@ static bool partition_and_merge_clumps_collective(FullRolloutState &st)
 {
     const auto &cfg = *st.cfg;
     const int n = st.n_loc;
-    st.clump_id.assign(static_cast<size_t>(n), 0);
+    int init_err_loc = 0, init_err_glb = 0;
+    try {
+        st.clump_id.assign(static_cast<size_t>(n), 0);
+    } catch(...) {
+        init_err_loc = 1;
+    }
+    MPI_Allreduce(&init_err_loc, &init_err_glb, 1, MPI_INT, MPI_MAX, st.comm);
+    if(init_err_glb != 0) {return false;}
     int K = 1;
 
     const int max_k = std::clamp(cfg.max_clumps, 1, kMaxClumps);
     if(cfg.enable_multiclump && max_k > 1 && cfg.selfgravity_on && st.n_glob >= 4) {
-        /* Up to 4 recursive principal-axis bisection passes (1 -> 2 -> 4 -> 8 -> 16) */
+        /* Up to 4 recursive principal-axis bisection passes (1 -> 2 -> 4 -> 8 -> 16) using stack arrays */
         for(int pass = 0; pass < 4 && K < max_k; pass++) {
-            /* Compute COM and central inertia for each existing clump */
-            std::vector<double> m_loc(static_cast<size_t>(4 * K), 0.0), m_glb(static_cast<size_t>(4 * K), 0.0);
+            double m_loc[4 * kMaxClumps] = {0}, m_glb[4 * kMaxClumps] = {0};
             for(int i = 0; i < n; i++) {
                 const int c = st.clump_id[i];
                 const double mi = st.mass[i];
@@ -2514,7 +3052,7 @@ static bool partition_and_merge_clumps_collective(FullRolloutState &st)
                 m_loc[4 * c + 2] += mi * st.y[i];
                 m_loc[4 * c + 3] += mi * st.z[i];
             }
-            MPI_Allreduce(m_loc.data(), m_glb.data(), 4 * K, MPI_DOUBLE, MPI_SUM, st.comm);
+            MPI_Allreduce(m_loc, m_glb, 4 * K, MPI_DOUBLE, MPI_SUM, st.comm);
 
             double xc[kMaxClumps][3] = {{0}};
             for(int c = 0; c < K; c++) {
@@ -2525,7 +3063,7 @@ static bool partition_and_merge_clumps_collective(FullRolloutState &st)
                 }
             }
 
-            std::vector<double> I_loc(static_cast<size_t>(6 * K), 0.0), I_glb(static_cast<size_t>(6 * K), 0.0);
+            double I_loc[6 * kMaxClumps] = {0}, I_glb[6 * kMaxClumps] = {0};
             for(int i = 0; i < n; i++) {
                 const int c = st.clump_id[i];
                 const double rx = periodic_wrap_delta(st.x[i] - xc[c][0], cfg.BoxSize, cfg.periodic);
@@ -2539,21 +3077,21 @@ static bool partition_and_merge_clumps_collective(FullRolloutState &st)
                 I_loc[6 * c + 4] += mi * ry * rz;
                 I_loc[6 * c + 5] += mi * rz * rz;
             }
-            MPI_Allreduce(I_loc.data(), I_glb.data(), 6 * K, MPI_DOUBLE, MPI_SUM, st.comm);
+            MPI_Allreduce(I_loc, I_glb, 6 * K, MPI_DOUBLE, MPI_SUM, st.comm);
 
             double axis[kMaxClumps][3] = {{0}};
             double spread[kMaxClumps]  = {0};
             for(int c = 0; c < K; c++) {
                 double ev[3], emax[3];
-                sym3_eig(I_glb.data() + 6 * c, ev, emax);
+                sym3_eig(I_glb + 6 * c, ev, emax);
                 axis[c][0] = emax[0]; axis[c][1] = emax[1]; axis[c][2] = emax[2];
                 spread[c]  = (m_glb[4 * c + 0] > 0.0 && ev[2] > 0.0) ? std::sqrt(ev[2] / m_glb[4 * c + 0]) : 0.0;
             }
 
             /* 32-bin 1D projection histogram along principal axis per clump to detect genuine bimodal gaps */
             constexpr int kPBins = 32;
-            std::vector<double> pmin_loc(static_cast<size_t>(K), 1.0e300), pmax_loc(static_cast<size_t>(K), -1.0e300);
-            std::vector<double> pmin_glb(static_cast<size_t>(K), 0.0),     pmax_glb(static_cast<size_t>(K), 0.0);
+            double pmin_loc[kMaxClumps], pmax_loc[kMaxClumps], pmin_glb[kMaxClumps] = {0}, pmax_glb[kMaxClumps] = {0};
+            for(int c = 0; c < K; c++) {pmin_loc[c] = 1.0e300; pmax_loc[c] = -1.0e300;}
             for(int i = 0; i < n; i++) {
                 const int c = st.clump_id[i];
                 const double rx = periodic_wrap_delta(st.x[i] - xc[c][0], cfg.BoxSize, cfg.periodic);
@@ -2563,10 +3101,10 @@ static bool partition_and_merge_clumps_collective(FullRolloutState &st)
                 if(pr < pmin_loc[c]) {pmin_loc[c] = pr;}
                 if(pr > pmax_loc[c]) {pmax_loc[c] = pr;}
             }
-            MPI_Allreduce(pmin_loc.data(), pmin_glb.data(), K, MPI_DOUBLE, MPI_MIN, st.comm);
-            MPI_Allreduce(pmax_loc.data(), pmax_glb.data(), K, MPI_DOUBLE, MPI_MAX, st.comm);
+            MPI_Allreduce(pmin_loc, pmin_glb, K, MPI_DOUBLE, MPI_MIN, st.comm);
+            MPI_Allreduce(pmax_loc, pmax_glb, K, MPI_DOUBLE, MPI_MAX, st.comm);
 
-            std::vector<long long> ph_loc(static_cast<size_t>(K * kPBins), 0LL), ph_glb(static_cast<size_t>(K * kPBins), 0LL);
+            long long ph_loc[kMaxClumps * kPBins] = {0}, ph_glb[kMaxClumps * kPBins] = {0};
             for(int i = 0; i < n; i++) {
                 const int c = st.clump_id[i];
                 const double span = pmax_glb[c] - pmin_glb[c];
@@ -2580,7 +3118,7 @@ static bool partition_and_merge_clumps_collective(FullRolloutState &st)
                 if(b >= kPBins) {b = kPBins - 1;}
                 ph_loc[c * kPBins + b]++;
             }
-            MPI_Allreduce(ph_loc.data(), ph_glb.data(), K * kPBins, MPI_LONG_LONG, MPI_SUM, st.comm);
+            MPI_Allreduce(ph_loc, ph_glb, K * kPBins, MPI_LONG_LONG, MPI_SUM, st.comm);
 
             /* Find widest empty interior gap in each clump */
             int split_new_id[kMaxClumps];
@@ -2630,7 +3168,7 @@ static bool partition_and_merge_clumps_collective(FullRolloutState &st)
 
         /* Iterative fixed-point merge (<= 15 passes) until ALL pairs satisfy d_cc' >= 2*(r_max,c + r_max,c') */
         for(int mp = 0; mp < 15 && K > 1; mp++) {
-            std::vector<double> m_loc(static_cast<size_t>(4 * K), 0.0), m_glb(static_cast<size_t>(4 * K), 0.0);
+            double m_loc[4 * kMaxClumps] = {0}, m_glb[4 * kMaxClumps] = {0};
             for(int i = 0; i < n; i++) {
                 const int c = st.clump_id[i];
                 const double mi = st.mass[i];
@@ -2639,7 +3177,7 @@ static bool partition_and_merge_clumps_collective(FullRolloutState &st)
                 m_loc[4 * c + 2] += mi * st.y[i];
                 m_loc[4 * c + 3] += mi * st.z[i];
             }
-            MPI_Allreduce(m_loc.data(), m_glb.data(), 4 * K, MPI_DOUBLE, MPI_SUM, st.comm);
+            MPI_Allreduce(m_loc, m_glb, 4 * K, MPI_DOUBLE, MPI_SUM, st.comm);
 
             double xc[kMaxClumps][3] = {{0}};
             for(int c = 0; c < K; c++) {
@@ -2650,7 +3188,7 @@ static bool partition_and_merge_clumps_collective(FullRolloutState &st)
                 }
             }
 
-            std::vector<double> rmax_loc(static_cast<size_t>(K), 0.0), rmax_glb(static_cast<size_t>(K), 0.0);
+            double rmax_loc[kMaxClumps] = {0}, rmax_glb[kMaxClumps] = {0};
             for(int i = 0; i < n; i++) {
                 const int c = st.clump_id[i];
                 const double rx = periodic_wrap_delta(st.x[i] - xc[c][0], cfg.BoxSize, cfg.periodic);
@@ -2659,7 +3197,7 @@ static bool partition_and_merge_clumps_collective(FullRolloutState &st)
                 const double r  = std::sqrt(rx * rx + ry * ry + rz * rz);
                 if(r > rmax_loc[c]) {rmax_loc[c] = r;}
             }
-            MPI_Allreduce(rmax_loc.data(), rmax_glb.data(), K, MPI_DOUBLE, MPI_MAX, st.comm);
+            MPI_Allreduce(rmax_loc, rmax_glb, K, MPI_DOUBLE, MPI_MAX, st.comm);
 
             /* Merge closest violating pair (or any empty clump) */
             int parent[kMaxClumps];
@@ -2719,21 +3257,26 @@ static bool partition_and_merge_clumps_collective(FullRolloutState &st)
         }
     }
 
-    /* Final clump counts */
-    std::vector<long long> cnt_loc(static_cast<size_t>(K + 1), 0LL), cnt_glb(static_cast<size_t>(K + 1), 0LL);
-    for(int c = 0; c < kMaxClumps; c++) {st.clump_members[c].clear();}
-    for(int i = 0; i < n; i++) {
-        const int c = st.clump_id[i];
-        cnt_loc[c]++;
-        st.clump_members[c].push_back(i);
+    /* Final clump counts & member index lists (exception-safe with collective error check) */
+    long long cnt_loc[kMaxClumps + 1] = {0}, cnt_glb[kMaxClumps + 1] = {0};
+    try {
+        for(int c = 0; c < kMaxClumps; c++) {st.clump_members[c].clear();}
+        for(int i = 0; i < n; i++) {
+            const int c = st.clump_id[i];
+            cnt_loc[c]++;
+            st.clump_members[c].push_back(i);
+        }
+    } catch(...) {
+        cnt_loc[K] = 1LL;
     }
-    MPI_Allreduce(cnt_loc.data(), cnt_glb.data(), K + 1, MPI_LONG_LONG, MPI_SUM, st.comm);
+    MPI_Allreduce(cnt_loc, cnt_glb, K + 1, MPI_LONG_LONG, MPI_SUM, st.comm);
     if(cnt_glb[K] != 0) {return false;}
 
     st.K_clump = K;
     for(int c = 0; c < K; c++) {
         st.clump_n_glob[c] = cnt_glb[c];
         st.clump_regime[c] = (cnt_glb[c] <= kDirectMaxN) ? GRAV_REGIME_DIRECT : GRAV_REGIME_MULTIPOLE;
+        st.clump_r_scale[c] = 0.0;
     }
     return true;
 }
@@ -3020,6 +3563,22 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
             if(in.binary_partner_local_idx) {st.partner_loc.assign(in.binary_partner_local_idx, in.binary_partner_local_idx + N);}
             else                            {st.partner_loc.assign(N, -1);}
 
+            st.has_comp_input = (in.comp_dx0 && in.comp_dy0 && in.comp_dz0 &&
+                                 in.comp_dvx0 && in.comp_dvy0 && in.comp_dvz0);
+            if(st.has_comp_input) {
+                st.comp_dx.assign(in.comp_dx0, in.comp_dx0 + N);
+                st.comp_dy.assign(in.comp_dy0, in.comp_dy0 + N);
+                st.comp_dz.assign(in.comp_dz0, in.comp_dz0 + N);
+                st.comp_dvx.assign(in.comp_dvx0, in.comp_dvx0 + N);
+                st.comp_dvy.assign(in.comp_dvy0, in.comp_dvy0 + N);
+                st.comp_dvz.assign(in.comp_dvz0, in.comp_dvz0 + N);
+            } else {
+                st.comp_dx.assign(N, 0.0); st.comp_dy.assign(N, 0.0); st.comp_dz.assign(N, 0.0);
+                st.comp_dvx.assign(N, 0.0); st.comp_dvy.assign(N, 0.0); st.comp_dvz.assign(N, 0.0);
+            }
+            if(in.comp_mass) {st.comp_mass.assign(in.comp_mass, in.comp_mass + N);}
+            else             {st.comp_mass.assign(N, 0.0);}
+
             st.anc_x.assign(N, 0.0); st.anc_y.assign(N, 0.0); st.anc_z.assign(N, 0.0);
             st.ax.assign(N, 0.0);    st.ay.assign(N, 0.0);    st.az.assign(N, 0.0);
             st.jx.assign(N, 0.0);    st.jy.assign(N, 0.0);    st.jz.assign(N, 0.0);
@@ -3027,10 +3586,14 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
 
             for(int i = 0; i < in.n_loc; i++) {
                 if(st.timebin[i] < b_min_loc) {b_min_loc = st.timebin[i];}
-                /* SINGLE_STAR_TIMESTEPPING: partner outside cohort -> clean reject at t0 */
+                /* SINGLE_STAR_TIMESTEPPING: require either explicit comp_dx0/hook OR local cohort partner */
                 if(cfg.single_star_binary && st.super_flag[i] >= 2) {
-                    const int p = st.partner_loc[i];
-                    if(p < 0 || p >= in.n_loc || p == i) {s0_loc[1] = 1LL;}
+                    if(!st.has_comp_input && !cfg.hooks.eval_binary_superstep) {
+                        const int p = st.partner_loc[i];
+                        if(p < 0 || p >= in.n_loc || p == i) {s0_loc[1] = 1LL;}
+                    } else if(!cfg.hooks.eval_binary_superstep && !(st.comp_mass[i] > 0.0)) {
+                        s0_loc[1] = 1LL;
+                    }
                 }
             }
         } catch(...) {
@@ -3056,20 +3619,28 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
     /* ---- S0_dir_a/b: Fused single MPI_Allgatherv plan across ALL direct clumps ---- */
     std::vector<int> dir_indices;
     int n_dir_clumps = 0, n_mult_clumps = 0;
-    for(int c = 0; c < st.K_clump; c++) {
-        if(st.clump_regime[c] == GRAV_REGIME_DIRECT) {
-            n_dir_clumps++;
-            for(int i : st.clump_members[c]) {dir_indices.push_back(i);}
-        } else {
-            n_mult_clumps++;
+    int dir_alloc_loc = 0, dir_alloc_glb = 0;
+    try {
+        for(int c = 0; c < st.K_clump; c++) {
+            if(st.clump_regime[c] == GRAV_REGIME_DIRECT) {
+                n_dir_clumps++;
+                for(int i : st.clump_members[c]) {dir_indices.push_back(i);}
+            } else {
+                n_mult_clumps++;
+            }
         }
+    } catch(...) {
+        dir_alloc_loc = 1;
     }
+    MPI_Allreduce(&dir_alloc_loc, &dir_alloc_glb, 1, MPI_INT, MPI_MAX, comm);
+    if(dir_alloc_glb != 0) {return GRAV_REGIME_NATIVE_ABORT;}
     st.has_direct = (n_dir_clumps > 0);
     if(st.has_direct) {
         if(!build_direct_gather_plan(dir_indices, st.dir_plan, comm)) {return GRAV_REGIME_NATIVE_ABORT;}
     }
 
-    /* ---- S1-S3: Pin t0 multipole bases for all N_c > 512 clumps ---- */
+    /* ---- S1-S3: Pin t0 multipole bases & pre-allocate per-window workspaces ONCE ---- */
+    const bool use_hermite = cfg.hermite_active && (cfg.hermite_type_mask != 0);
     const double dt_win_phys = eval_phys_dt(cfg, cfg.ti_start, cfg.ti_end);
     for(int c = 0; c < st.K_clump; c++) {
         auto &cd = diag.clumps[c];
@@ -3082,17 +3653,29 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
                                                  st.clump_basis[c], xc0, Mc, ca, comm)) {
                 return GRAV_REGIME_NATIVE_ABORT;
             }
-            st.clump_M[c] = Mc;
-            cd.l_max      = st.clump_basis[c].l_max;
-            cd.n_modes    = st.clump_basis[c].n_modes;
-            cd.axis_ca    = ca;
-            cd.M_tot      = Mc;
-            cd.x_com0[0]  = xc0[0]; cd.x_com0[1] = xc0[1]; cd.x_com0[2] = xc0[2];
-            cd.r_half_0   = st.clump_basis[c].r_half_0;
-            cd.eps_med    = st.clump_basis[c].eps_med;
-            cd.R_0        = st.clump_basis[c].R_0;
-            cd.R_31       = st.clump_basis[c].R_31;
-            diag.M_tot_all += Mc;
+            if(!init_multipole_workspace_collective(st.clump_basis[c],
+                                                    static_cast<int>(st.clump_members[c].size()),
+                                                    use_hermite, st.clump_ws[c], comm)) {
+                return GRAV_REGIME_NATIVE_ABORT;
+            }
+            if(cfg.pot_lease && cfg.pot_lease->valid) {
+                if(!init_pot_workspace_collective(static_cast<int>(st.clump_members[c].size()),
+                                                  use_hermite, st.clump_pot_ws[c], comm)) {
+                    return GRAV_REGIME_NATIVE_ABORT;
+                }
+            }
+            st.clump_M[c]       = Mc;
+            st.clump_r_scale[c] = st.clump_basis[c].r_half_0;
+            cd.l_max            = st.clump_basis[c].l_max;
+            cd.n_modes          = st.clump_basis[c].n_modes;
+            cd.axis_ca          = ca;
+            cd.M_tot            = Mc;
+            cd.x_com0[0]        = xc0[0]; cd.x_com0[1] = xc0[1]; cd.x_com0[2] = xc0[2];
+            cd.r_half_0         = st.clump_basis[c].r_half_0;
+            cd.eps_med          = st.clump_basis[c].eps_med;
+            cd.R_0              = st.clump_basis[c].R_0;
+            cd.R_31             = st.clump_basis[c].R_31;
+            diag.M_tot_all     += Mc;
         } else {
             double mc_loc = 0.0, mc_glb = 0.0;
             for(int i : st.clump_members[c]) {mc_loc += st.mass[i];}
@@ -3105,8 +3688,7 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
     diag.n_clumps = st.K_clump;
 
     /* ---- S4: Force-only evaluation at t0 -> Delta_a_anchor(t0) ---- */
-    const bool use_hermite = cfg.hermite_active && (cfg.hermite_type_mask != 0);
-    if(!eval_full_system_gravity(st, cfg.t_phys_start, false, use_hermite,
+    if(!eval_full_system_gravity(st, cfg.t_phys_start, false, use_hermite, dt_win_phys,
                                  st.ax, st.ay, st.az,
                                  use_hermite ? &st.jx : nullptr,
                                  use_hermite ? &st.jy : nullptr,
@@ -3172,11 +3754,18 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
     bool use_bridge = false;
     BridgeFastSolver fast_solver;
     if(M_tot > cap && cfg.bridge_max_depth >= 1) {
-        for(int i = 0; i < st.n_loc; i++) {
-            const int64_t dti_i = (st.timebin[i] >= 0 && st.timebin[i] < 62) ? (1LL << st.timebin[i]) : cfg.dti_l1;
-            if(dti_i < h_outer) {fast_idx.push_back(i);}
-            else                {slow_idx.push_back(i);}
+        int bsplit_loc = 0, bsplit_glb = 0;
+        try {
+            for(int i = 0; i < st.n_loc; i++) {
+                const int64_t dti_i = (st.timebin[i] >= 0 && st.timebin[i] < 62) ? (1LL << st.timebin[i]) : cfg.dti_l1;
+                if(dti_i < h_outer) {fast_idx.push_back(i);}
+                else                {slow_idx.push_back(i);}
+            }
+        } catch(...) {
+            bsplit_loc = 1;
         }
+        MPI_Allreduce(&bsplit_loc, &bsplit_glb, 1, MPI_INT, MPI_MAX, comm);
+        if(bsplit_glb != 0) {return GRAV_REGIME_NATIVE_ABORT;}
         long long sc_loc[2] = {static_cast<long long>(fast_idx.size()), static_cast<long long>(slow_idx.size())};
         long long sc_glb[2] = {0, 0};
         MPI_Allreduce(sc_loc, sc_glb, 2, MPI_LONG_LONG, MPI_SUM, comm);
@@ -3264,7 +3853,7 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
 
             /* Re-evaluate full-system gravity and fast-only gravity at tb */
             const double t_b = cfg.t_phys_start + eval_phys_dt(cfg, cfg.ti_start, tb);
-            if(!eval_full_system_gravity(st, t_b, true, use_hermite,
+            if(!eval_full_system_gravity(st, t_b, true, use_hermite, dt_s,
                                          st.ax, st.ay, st.az,
                                          use_hermite ? &st.jx : nullptr,
                                          use_hermite ? &st.jy : nullptr,
@@ -3321,15 +3910,24 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
         } else {
             /* Uniform KDK (with Hermite P(EC) for Hermite-type particles and binary sub-cycling) */
             std::vector<double> hx0, hy0, hz0, hvx0, hvy0, hvz0, hax0, hay0, haz0, hjx0, hjy0, hjz0;
-            if(use_hermite) {
-                hx0 = st.x; hy0 = st.y; hz0 = st.z;
-                hvx0 = st.vx; hvy0 = st.vy; hvz0 = st.vz;
-                hax0 = st.ax; hay0 = st.ay; haz0 = st.az;
-                hjx0 = st.jx; hjy0 = st.jy; hjz0 = st.jz;
+            std::vector<uint8_t> bin_done;
+            int step_alloc_loc = 0, step_alloc_glb = 0;
+            try {
+                if(use_hermite) {
+                    hx0 = st.x; hy0 = st.y; hz0 = st.z;
+                    hvx0 = st.vx; hvy0 = st.vy; hvz0 = st.vz;
+                    hax0 = st.ax; hay0 = st.ay; haz0 = st.az;
+                    hjx0 = st.jx; hjy0 = st.jy; hjz0 = st.jz;
+                }
+                bin_done.assign(static_cast<size_t>(st.n_loc), 0u);
+            } catch(...) {
+                step_alloc_loc = 1;
             }
+            MPI_Allreduce(&step_alloc_loc, &step_alloc_glb, 1, MPI_INT, MPI_MAX, comm);
+            if(step_alloc_glb != 0) {rollout_ok = false; break;}
 
-            /* Opening half-kick + Drift (or Hermite Predictor) */
-            std::vector<uint8_t> bin_done(static_cast<size_t>(st.n_loc), 0u);
+            /* Opening half-kick + Drift (or Hermite Predictor / Adaptive Hermite Binary Super-Step) */
+            int bin_err_loc = 0, bin_err_glb = 0;
             for(int i = 0; i < st.n_loc; i++) {
                 const bool is_herm = use_hermite && (((1 << st.ptype[i]) & cfg.hermite_type_mask) != 0);
                 if(is_herm) {
@@ -3345,22 +3943,63 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
                     st.vz[i] = hvz0[i] + h * haz0[i] + h2 * hjz0[i];
                     continue;
                 }
-                const bool is_bin = cfg.single_star_binary && (st.super_flag[i] >= 2) && (st.partner_loc[i] >= 0);
+                const bool is_bin = cfg.single_star_binary && (st.super_flag[i] >= 2);
                 if(is_bin) {
-                    if(bin_done[i]) {continue;}
-                    const int j = st.partner_loc[i];
-                    bin_done[i] = 1u; bin_done[j] = 1u;
-                    /* External COM half-kick on both binary partners */
-                    const double mf_i = (st.mass_new[i] > 0.0) ? (st.mass_pred[i] / st.mass_new[i]) : 1.0;
-                    const double mf_j = (st.mass_new[j] > 0.0) ? (st.mass_pred[j] / st.mass_new[j]) : 1.0;
-                    st.vx[i] += (mf_i * dk1) * st.com_ax[i];
-                    st.vy[i] += (mf_i * dk1) * st.com_ay[i];
-                    st.vz[i] += (mf_i * dk1) * st.com_az[i];
-                    st.vx[j] += (mf_j * dk1) * st.com_ax[j];
-                    st.vy[j] += (mf_j * dk1) * st.com_ay[j];
-                    st.vz[j] += (mf_j * dk1) * st.com_az[j];
-                    subcycle_binary_pair_drift(cfg, st, i, j, dd, dk1 + dk2);
-                    continue;
+                    if(cfg.hooks.eval_binary_superstep || st.has_comp_input) {
+                        const double mf_i = (st.mass_new[i] > 0.0) ? (st.mass_pred[i] / st.mass_new[i]) : 1.0;
+                        st.vx[i] += (mf_i * dk1) * st.com_ax[i];
+                        st.vy[i] += (mf_i * dk1) * st.com_ay[i];
+                        st.vz[i] += (mf_i * dk1) * st.com_az[i];
+                        double cdx[3] = {st.comp_dx[i], st.comp_dy[i], st.comp_dz[i]};
+                        double cdv[3] = {st.comp_dvx[i], st.comp_dvy[i], st.comp_dvz[i]};
+                        const double cdx_vel_pre_x = cdv[0];
+                        const double cdx_vel_pre_y = cdv[1];
+                        const double cdx_vel_pre_z = cdv[2];
+                        double ddx[3] = {0, 0, 0}, dkv[3] = {0, 0, 0};
+                        bool bok = true;
+                        if(cfg.hooks.eval_binary_superstep) {
+                            cfg.hooks.eval_binary_superstep(cfg.hooks.user_ctx, i, dt_s, cdx, cdv, ddx, dkv);
+                            for(int k = 0; k < 3; k++) {
+                                if(!std::isfinite(cdx[k]) || !std::isfinite(cdv[k]) ||
+                                   !std::isfinite(ddx[k]) || !std::isfinite(dkv[k])) {bok = false;}
+                            }
+                        } else {
+                            bok = hermite_binary_superstep_builtin(cfg.G, st.mass[i], st.comp_mass[i],
+                                                                   st.soft[i], dt_s, cdx, cdv, ddx, dkv);
+                        }
+                        if(!bok) {bin_err_loc = 1; break;}
+                        st.comp_dx[i]  = cdx[0]; st.comp_dy[i]  = cdx[1]; st.comp_dz[i]  = cdx[2];
+                        st.comp_dvx[i] = cdv[0]; st.comp_dvy[i] = cdv[1]; st.comp_dvz[i] = cdv[2];
+                        /* Match native timestep_functions.h:1251-1259: drift COM_Vel = Vel + (m_comp/M_tot)*comp_dv,
+                         * then apply binary drift_dx and kick_dv! */
+                        const double mtot_b = st.mass[i] + st.comp_mass[i];
+                        const double f_comp = (mtot_b > 0.0) ? (st.comp_mass[i] / mtot_b) : 0.0;
+                        const double vcom_x = st.vx[i] + f_comp * cdx_vel_pre_x;
+                        const double vcom_y = st.vy[i] + f_comp * cdx_vel_pre_y;
+                        const double vcom_z = st.vz[i] + f_comp * cdx_vel_pre_z;
+                        st.x[i]  = periodic_wrap_pos(st.x[i] + dd * vcom_x + ddx[0], cfg.BoxSize, cfg.periodic);
+                        st.y[i]  = periodic_wrap_pos(st.y[i] + dd * vcom_y + ddx[1], cfg.BoxSize, cfg.periodic);
+                        st.z[i]  = periodic_wrap_pos(st.z[i] + dd * vcom_z + ddx[2], cfg.BoxSize, cfg.periodic);
+                        st.vx[i] += dkv[0];
+                        st.vy[i] += dkv[1];
+                        st.vz[i] += dkv[2];
+                        continue;
+                    }
+                    if(st.partner_loc[i] >= 0) {
+                        if(bin_done[i]) {continue;}
+                        const int j = st.partner_loc[i];
+                        bin_done[i] = 1u; bin_done[j] = 1u;
+                        const double mf_i = (st.mass_new[i] > 0.0) ? (st.mass_pred[i] / st.mass_new[i]) : 1.0;
+                        const double mf_j = (st.mass_new[j] > 0.0) ? (st.mass_pred[j] / st.mass_new[j]) : 1.0;
+                        st.vx[i] += (mf_i * dk1) * st.com_ax[i];
+                        st.vy[i] += (mf_i * dk1) * st.com_ay[i];
+                        st.vz[i] += (mf_i * dk1) * st.com_az[i];
+                        st.vx[j] += (mf_j * dk1) * st.com_ax[j];
+                        st.vy[j] += (mf_j * dk1) * st.com_ay[j];
+                        st.vz[j] += (mf_j * dk1) * st.com_az[j];
+                        if(!subcycle_binary_pair_drift(cfg, st, i, j, dd, dt_s)) {bin_err_loc = 1; break;}
+                        continue;
+                    }
                 }
                 double a_cor[3] = {0, 0, 0};
                 if(cfg.box_shearing) {
@@ -3381,10 +4020,12 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
                 st.y[i]   = periodic_wrap_pos(st.y[i] + dd * st.vy[i], cfg.BoxSize, cfg.periodic);
                 st.z[i]   = periodic_wrap_pos(st.z[i] + dd * st.vz[i], cfg.BoxSize, cfg.periodic);
             }
+            MPI_Allreduce(&bin_err_loc, &bin_err_glb, 1, MPI_INT, MPI_MAX, comm);
+            if(bin_err_glb != 0) {rollout_ok = false; break;}
 
             /* Force (+ Jerk) evaluation at tb */
             const double t_b = cfg.t_phys_start + eval_phys_dt(cfg, cfg.ti_start, tb);
-            if(!eval_full_system_gravity(st, t_b, true, use_hermite,
+            if(!eval_full_system_gravity(st, t_b, true, use_hermite, dt_s,
                                          st.ax, st.ay, st.az,
                                          use_hermite ? &st.jx : nullptr,
                                          use_hermite ? &st.jy : nullptr,
@@ -3411,7 +4052,8 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
                     st.vx[i] = vx1; st.vy[i] = vy1; st.vz[i] = vz1;
                     continue;
                 }
-                const bool is_bin = cfg.single_star_binary && (st.super_flag[i] >= 2) && (st.partner_loc[i] >= 0);
+                const bool is_bin = cfg.single_star_binary && (st.super_flag[i] >= 2) &&
+                                    (cfg.hooks.eval_binary_superstep || st.has_comp_input || st.partner_loc[i] >= 0);
                 if(is_bin) {
                     const double mf = (st.mass_new[i] > 0.0) ? (st.mass_pred[i] / st.mass_new[i]) : 1.0;
                     st.vx[i] += (mf * dk2) * st.com_ax[i];
@@ -3439,17 +4081,26 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
     }
 
     /* ---- S5: Unconditional Post-Final-Drift Closing-Kick Inversion & Collective Verification ---- */
-    std::vector<double> v_pre_x(static_cast<size_t>(st.n_loc), 0.0);
-    std::vector<double> v_pre_y(static_cast<size_t>(st.n_loc), 0.0);
-    std::vector<double> v_pre_z(static_cast<size_t>(st.n_loc), 0.0);
-    std::vector<double> a_grav_end_x(static_cast<size_t>(st.n_loc), 0.0);
-    std::vector<double> a_grav_end_y(static_cast<size_t>(st.n_loc), 0.0);
-    std::vector<double> a_grav_end_z(static_cast<size_t>(st.n_loc), 0.0);
+    std::vector<double> v_pre_x, v_pre_y, v_pre_z;
+    std::vector<double> a_grav_end_x, a_grav_end_y, a_grav_end_z;
 
     long long err_end_loc = rollout_ok ? 0LL : 1LL;
     uint64_t boris_det_loc = 0;
 
     if(rollout_ok) {
+        try {
+            v_pre_x.assign(static_cast<size_t>(st.n_loc), 0.0);
+            v_pre_y.assign(static_cast<size_t>(st.n_loc), 0.0);
+            v_pre_z.assign(static_cast<size_t>(st.n_loc), 0.0);
+            a_grav_end_x.assign(static_cast<size_t>(st.n_loc), 0.0);
+            a_grav_end_y.assign(static_cast<size_t>(st.n_loc), 0.0);
+            a_grav_end_z.assign(static_cast<size_t>(st.n_loc), 0.0);
+        } catch(...) {
+            err_end_loc = 1LL;
+        }
+    }
+
+    if(rollout_ok && err_end_loc == 0LL) {
         const int64_t ti_macro_mid = cfg.ti_start + cfg.dti_l1 / 2;
         const double  dk_macro_close = eval_gravkick(cfg, ti_macro_mid, cfg.ti_end);
         const double  dt_l1_phys     = eval_phys_dt(cfg, cfg.ti_start, cfg.ti_end);
@@ -3538,6 +4189,12 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
         if(out.com_grav_x) {out.com_grav_x[i] = st.com_ax[i];}
         if(out.com_grav_y) {out.com_grav_y[i] = st.com_ay[i];}
         if(out.com_grav_z) {out.com_grav_z[i] = st.com_az[i];}
+        if(out.comp_dx1)   {out.comp_dx1[i]   = st.comp_dx[i];}
+        if(out.comp_dy1)   {out.comp_dy1[i]   = st.comp_dy[i];}
+        if(out.comp_dz1)   {out.comp_dz1[i]   = st.comp_dz[i];}
+        if(out.comp_dvx1)  {out.comp_dvx1[i]  = st.comp_dvx[i];}
+        if(out.comp_dvy1)  {out.comp_dvy1[i]  = st.comp_dvy[i];}
+        if(out.comp_dvz1)  {out.comp_dvz1[i]  = st.comp_dvz[i];}
     }
 
     if(n_dir_clumps > 0 && n_mult_clumps > 0) {diag.regime = GRAV_REGIME_MIXED_CLUMPS;}
