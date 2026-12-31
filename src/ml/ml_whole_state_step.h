@@ -62,6 +62,7 @@ integertime ml_whole_state_active_dt_step(void);
 bool        ml_whole_state_override_pm_step(integertime *out_ti_step_pm);
 /* Post-opening-kick snapshot & interior PM-kick tracker (preserves mid-window external
  * writes from feedback/sinks/fluxes without erasing them in Item-1). */
+void        ml_whole_state_after_hermite_opening_pass(void);
 void        ml_whole_state_after_opening_kick(void);
 void        ml_whole_state_on_interior_pm_kick(double dt_gravkick);
 

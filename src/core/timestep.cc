@@ -90,6 +90,25 @@ void gizmo_resolve_step_and_bin_for_particle(int ii, integertime raw_step,
     *bin_out = bin;
 }
 
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+static inline void update_sink_gas_search_schedule(int idx)
+{
+    if(P[idx].Type != 5) {return;}
+    if(All.Ti_Current == 0) {
+        P[idx].dt_since_last_gas_search = get_physical_timestep_from_timebin(P[idx].TimeBin, idx, P);
+        P[idx].do_gas_search_this_timestep = 1;
+    } else {
+        P[idx].dt_since_last_gas_search += get_physical_timestep_from_timebin(P[idx].TimeBin, idx, P);
+        if(P[idx].dt_since_last_gas_search > 0.49 * get_physical_timestep_from_timebin(P[idx].Sink_TimeBinGasNeighbor, idx, P)) {
+            P[idx].do_gas_search_this_timestep = 1;
+        } else {P[idx].do_gas_search_this_timestep = 0;}
+    }
+#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+    if(P[idx].ProtoStellarStage == 6) {P[idx].do_gas_search_this_timestep = 1;}
+#endif
+}
+#endif
+
 void assign_particle_timebin_and_step(int i, int bin, integertime ti_step,
                                       int use_ti_beg_override, integertime ti_beg_override,
                                       int freeze_dilation)
@@ -160,26 +179,6 @@ void assign_particle_timebin_and_step(int i, int bin, integertime ti_step,
     update_sink_gas_search_schedule(i);
 #endif
 }
-
-#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
-static inline void update_sink_gas_search_schedule(int idx)
-{
-    if(P[idx].Type != 5) {return;}
-    if(All.Ti_Current == 0) {
-        P[idx].dt_since_last_gas_search = get_physical_timestep_from_timebin(P[idx].TimeBin, idx, P);
-        P[idx].do_gas_search_this_timestep = 1;
-    } else {
-        P[idx].dt_since_last_gas_search += get_physical_timestep_from_timebin(P[idx].TimeBin, idx, P);
-        if(P[idx].dt_since_last_gas_search > 0.49 * get_physical_timestep_from_timebin(P[idx].Sink_TimeBinGasNeighbor, idx, P)) {
-            P[idx].do_gas_search_this_timestep = 1;
-        } else {P[idx].do_gas_search_this_timestep = 0;}
-    }
-#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-    if(P[idx].ProtoStellarStage == 6) {P[idx].do_gas_search_this_timestep = 1;}
-#endif
-}
-#endif
-
 
 /*! This function advances the system in momentum space, i.e. it does apply the 'kick' operation after the
  *  forces have been computed. Additionally, it assigns new timesteps to particles. At start-up, a

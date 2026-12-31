@@ -726,6 +726,34 @@ void gravity_clear_pending_motion_bounds(void)
     if(g_pending_stamp == 0) {g_pending_stamp = 1; if(g_pending_topnode_stamp) {memset(g_pending_topnode_stamp, 0, (size_t)g_pending_topnode_cap * sizeof(int));}}
 }
 
+int gravity_preallocate_motion_bounds(void)
+{
+    int *g_tmp = NULL, *c_tmp = NULL, *o_tmp = NULL;
+    if(!mb_ensure_gather_buffers(&g_tmp, &c_tmp, &o_tmp)) {return 0;}
+    if(g_pending_topnode_cap == NTopnodes &&
+       g_pending_topnode_list && g_pending_topnode_stamp &&
+       g_pending_topnode_cover && g_pending_topnode_placed) {return 1;}
+    const size_t n_alloc = (size_t)(NTopnodes > 0 ? NTopnodes : 1);
+    int *n_list = (int *) calloc(n_alloc, sizeof(int));
+    int *n_stamp = (int *) calloc(n_alloc, sizeof(int));
+    MyFloat *n_cover = (MyFloat *) calloc(n_alloc, sizeof(MyFloat));
+    unsigned char *n_placed = (unsigned char *) calloc(n_alloc, sizeof(unsigned char));
+    if(!n_list || !n_stamp || !n_cover || !n_placed) {
+        free(n_list); free(n_stamp); free(n_cover); free(n_placed);
+        return 0;
+    }
+    free(g_pending_topnode_list); free(g_pending_topnode_stamp);
+    free(g_pending_topnode_cover); free(g_pending_topnode_placed);
+    g_pending_topnode_list   = n_list;
+    g_pending_topnode_stamp  = n_stamp;
+    g_pending_topnode_cover  = n_cover;
+    g_pending_topnode_placed = n_placed;
+    g_pending_topnode_cap    = NTopnodes;
+    g_pending_topnode_n      = 0;
+    g_pending_stamp          = 1;
+    return 1;
+}
+
 /* Raise one node's bound, in the node and in the walk's mirror. */
 static inline void raise_node_motion_bound(int no, MyFloat vmax)
 {

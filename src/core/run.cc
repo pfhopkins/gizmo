@@ -537,6 +537,9 @@ void run(void)
             HermiteOnlyFlag = 1;
             gravity_tree();	/* re-compute gravitational accelerations for synchronous particles */
             HermiteOnlyFlag = 0;
+#ifdef ML_NEURAL_POTENTIAL
+            if(ml_whole_state_has_modeb_staged()) {ml_whole_state_after_hermite_opening_pass();}
+#endif
         }
 #endif
 #ifdef HYDRO_PSEUDOSPECTRAL

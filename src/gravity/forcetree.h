@@ -163,6 +163,9 @@ void gravity_note_retyped(int i);
  * applies them up its own copy of the chain.  Nothing else in the node moves:
  * no momentum, no kick flag, no timestamp. */
 void gravity_flush_pending_motion_bounds(void);
+/* Pre-allocate pending-topnode and motion-bound gather host scratch without triggering controlled stop.
+ * Returns 1 on success, 0 on host allocation failure. */
+int  gravity_preallocate_motion_bounds(void);
 /* A rebuild sets every bound afresh, so whatever was pending is void. */
 void gravity_clear_pending_motion_bounds(void);
 int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y, peano1D z, int *nodecount, int *nextfree);
