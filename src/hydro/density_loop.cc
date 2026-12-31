@@ -821,7 +821,10 @@ void DensitySpec::mode_d_prepare(DeviceContext& ctx, int n_active_total)
         KOKKOS_LAMBDA(int j) {
             density_pack_gas_mirror_slot(dst[j], p_src[j], c_src, j);
         });
-    Kokkos::fence();
+    /* Stream-ordered on the default execution space (exec): single-rank consumers run
+     * on exec; multi-rank Mode-D callers MUST drain exec before reading ctx.gas_mirror
+     * on another stream (satisfied by copy_metadata() on window/stream exchange even
+     * when local N == 0, and by the blocking parallel_reduce in nlr_mode_d_try_local_tail). */
     ctx.gas_mirror   = g_density_hbm_gas;
     ctx.gas_mirror_n = ngas;
 #else
@@ -1550,10 +1553,14 @@ int DensitySpec::apply_active_writeback_iterative_device(
     DensityNvtFailRecord h_fail = {0, -1, 0.0};
     bool launch_ok = false;
     try {
+        const auto dirty_radii = ordered_mark ? gpu_dirty_tracker_device_targets(GPU_DIRTY_FIELD_RADIUS) : GpuDirtyDeviceTargets{};
         Kokkos::parallel_for("density_finalize_mode_d_gpu", Kokkos::RangePolicy<>(exec, 0, n_all),
                              KOKKOS_LAMBDA(const int slot) {
             if (d_still_iterating && d_still_iterating[slot] != 0) { return; }
             const int i = d_index[slot];
+            if (ordered_mark && dirty_radii.size > 0) {
+                gpu_dirty_mark_device(dirty_radii, i);
+            }
             const DensityNvtCache *nvt_opt = d_scratch ? &d_scratch[slot].nvt_cache : nullptr;
             density_finalize_one_slot_device(
                 i, d_accum[slot], d_radius[slot], nvt_opt,
@@ -1570,10 +1577,6 @@ int DensitySpec::apply_active_writeback_iterative_device(
 #endif
                 d_fail);
         });
-        if(ordered_mark) {
-            density_mark_device_radii(exec, gpu_dirty_tracker_device_targets(GPU_DIRTY_FIELD_RADIUS),
-                                      d_index, n_all, d_still_iterating);
-        }
         Kokkos::View<DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_fail_v(&h_fail);
         Kokkos::View<DensityNvtFailRecord, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_fail_v(d_fail);
         Kokkos::deep_copy(exec, h_fail_v, d_fail_v);
