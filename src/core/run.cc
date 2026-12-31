@@ -20,6 +20,7 @@
 #include "../gravity/gpu_gravity_tree.h"   /* gpu_gravity_tree_mark_born_current */
 #include "../mesh/neighbor_list.h"
 #include "../mesh/gpu_neighbor_list.h"
+#include "../mesh/ghost_writeback.h"
 #include "../mesh/source_reach_map.h"
 #include "../cooling/disk_betacool.h"
 #include "../cooling/planet_heating.h"
@@ -330,6 +331,7 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 [[noreturn]] void gizmo_clean_exit(int status)
 {
     flush_step_logs();
+    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
     mg_free_kept_amg_hierarchy(0);
 #ifdef GALSF_RESOLVEDISM_RECORDS
     single_star_records_free_all(); /* Kokkos shared space: before Kokkos is finalised */

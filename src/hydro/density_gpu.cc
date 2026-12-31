@@ -338,38 +338,6 @@ static constexpr size_t GIZMO_SUBSTEP_CSR_RETAIN_CAP_BYTES = 512ULL * 1024ULL * 
 static std::string g_substep_dev_cache_release_lbl;
 static std::string g_substep_release_recover_lbl;
 
-static bool hydro_substep_dev_csr_has_storage(void)
-{
-    return g_substep_dev_offsets || g_substep_dev_neighbors || g_substep_dev_active
-#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
-        || g_substep_dev_long_ids
-#endif
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-        || g_substep_level_stride || g_substep_level_scratch || g_substep_level_stride_scratch
-#endif
-        ;
-}
-
-static size_t hydro_substep_dev_csr_pool_bytes(void)
-{
-    size_t b = 0;
-#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
-    b += g_substep_dev_long_cap * sizeof(int);
-#endif
-    if(g_substep_dev_offsets) {
-        b += ((1u + g_substep_dev_offsets_have_starts) * (size_t)g_substep_dev_csr_rows_cap + 1u) * sizeof(int64_t);
-    }
-    if(g_substep_dev_neighbors) {b += (size_t)((g_substep_dev_csr_pairs_cap > 0) ? g_substep_dev_csr_pairs_cap : 1) * sizeof(int);}
-    if(g_substep_dev_active)    {b += (size_t)g_substep_dev_csr_rows_cap * sizeof(int);}
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    b += (size_t)g_substep_level_stride_cap * sizeof(uint64_t);
-    b += (size_t)g_substep_level_stride_cap * sizeof(uint64_t);
-    b += g_substep_level_scratch_capacity;
-    b += g_substep_level_stride_scratch_cap;
-#endif
-    return b;
-}
-
 #if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE)
 struct TsubGradRowSplitCache {
     uint64_t epoch = 0;
@@ -409,6 +377,55 @@ struct TsubGradRowSplitCache {
     }
 };
 static TsubGradRowSplitCache g_tsub_grad_row_split;
+static int g_tsub_grad_row_split_in_use = 0;
+struct TsubGradRowSplitInUseGuard {
+    int *flag;
+    explicit TsubGradRowSplitInUseGuard(int *f) : flag(f) { ++(*flag); }
+    ~TsubGradRowSplitInUseGuard() { --(*flag); }
+};
+#endif
+
+static bool hydro_substep_dev_csr_has_storage(void)
+{
+    return g_substep_dev_offsets || g_substep_dev_neighbors || g_substep_dev_active
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+        || g_substep_dev_long_ids
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+        || g_substep_level_stride || g_substep_level_scratch || g_substep_level_stride_scratch
+#endif
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE)
+        || (g_tsub_grad_row_split.d_has_ghost != nullptr && g_tsub_grad_row_split_in_use == 0)
+#endif
+        ;
+}
+
+static size_t hydro_substep_dev_csr_pool_bytes(void)
+{
+    size_t b = 0;
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    b += g_substep_dev_long_cap * sizeof(int);
+#endif
+    if(g_substep_dev_offsets) {
+        b += ((1u + g_substep_dev_offsets_have_starts) * (size_t)g_substep_dev_csr_rows_cap + 1u) * sizeof(int64_t);
+    }
+    if(g_substep_dev_neighbors) {b += (size_t)((g_substep_dev_csr_pairs_cap > 0) ? g_substep_dev_csr_pairs_cap : 1) * sizeof(int);}
+    if(g_substep_dev_active)    {b += (size_t)g_substep_dev_csr_rows_cap * sizeof(int);}
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    b += (size_t)g_substep_level_stride_cap * sizeof(uint64_t);
+    b += (size_t)g_substep_level_stride_cap * sizeof(uint64_t);
+    b += g_substep_level_scratch_capacity;
+    b += g_substep_level_stride_scratch_cap;
+#endif
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE)
+    if(g_tsub_grad_row_split.d_has_ghost != nullptr) {
+        b += (size_t)g_tsub_grad_row_split.cap * (sizeof(unsigned char) + 3u * sizeof(int));
+    }
+#endif
+    return b;
+}
+
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE)
 
 [[maybe_unused]] static bool tsub_grad_row_split_prepare(const Kokkos::DefaultExecutionSpace &exec,
                                         int num_active, int n_full_avail,
@@ -428,10 +445,10 @@ static TsubGradRowSplitCache g_tsub_grad_row_split;
 
     auto &sc = g_tsub_grad_row_split;
     const int n_full = (n_full_avail >= num_active) ? n_full_avail : num_active;
-    const bool topo_match = (sc.epoch == cur_epoch && sc.num_local == num_local
-                             && sc.num_ghosts == num_ghosts && sc.n_full >= num_active
-                             && sc.offsets_ptr == offsets && sc.pair_starts_ptr == pair_starts
-                             && sc.neighbors_ptr == neighbors && sc.d_has_ghost != nullptr);
+    bool topo_match = (sc.epoch == cur_epoch && sc.num_local == num_local
+                       && sc.num_ghosts == num_ghosts && sc.n_full >= num_active
+                       && sc.offsets_ptr == offsets && sc.pair_starts_ptr == pair_starts
+                       && sc.neighbors_ptr == neighbors && sc.d_has_ghost != nullptr);
     if(topo_match && sc.cached_prefix == num_active) {
         const bool need_ind = (sc.cached_n_int > 0 && sc.cached_n_bnd > 0);
         *d_int_out = need_ind ? sc.d_int_rows : nullptr; *n_int_out = sc.cached_n_int;
@@ -447,6 +464,7 @@ static TsubGradRowSplitCache g_tsub_grad_row_split;
             exec.fence("tsub_grad_row_split_grow");
             sc.free_unfenced();
         }
+        topo_match = false;
         sc.d_has_ghost = (unsigned char *)gizmo_gpu_alloc_device((size_t)new_cap * sizeof(unsigned char), "tsub_grad_has_gh");
         sc.d_int_scan  = (int *)gizmo_gpu_alloc_device((size_t)new_cap * sizeof(int), "tsub_grad_int_scan");
         sc.d_int_rows  = (int *)gizmo_gpu_alloc_device((size_t)new_cap * sizeof(int), "tsub_grad_int_rows");
@@ -547,7 +565,7 @@ void hydro_substep_dev_cache_clear_uploaded_csr(void)
 static void hydro_substep_dev_csr_free_unfenced(void)
 {
 #if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE)
-    g_tsub_grad_row_split.free_unfenced();
+    if(g_tsub_grad_row_split_in_use == 0) {g_tsub_grad_row_split.free_unfenced();}
 #endif
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     if(g_substep_dev_long_ids)  {gizmo_gpu_free_device_unfenced(g_substep_dev_long_ids);  g_substep_dev_long_ids = nullptr;}
@@ -1772,6 +1790,9 @@ bool hydro_substep_dev_cache_release(void)
         g_substep_borrowed_neighbors = nullptr;
         g_substep_borrowed_active = nullptr;
         g_substep_borrowed_offsets = nullptr;
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE)
+        g_tsub_grad_row_split.invalidate();
+#endif
     }
     return did_fence;
 }
@@ -11902,6 +11923,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                         };
 
                         if(after_geom_cb != nullptr) {
+                            TsubGradRowSplitInUseGuard row_split_guard(&g_tsub_grad_row_split_in_use);
                             const int *d_int_rows = nullptr, *d_bnd_rows = nullptr;
                             int n_int = 0, n_bnd = 0;
                             const int full_rows_avail = use_dev_csr ? g_substep_dev_csr_rows : num_active;
@@ -12169,7 +12191,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                         if(n_flat <= TSUB_CR_TEAM_MAX_LEAGUE) {
                             const HydroSubstepCachedCrBinTeam cr_team_body{
                                 offsets, pair_starts, neighbors, active, kp, kc, kc_write, kout,
-                                kgeom, kgeom_pairs, klevels, 1.0 / All.cf_a3inv, 1.0 / All.cf_atime, kdirect_out
+                                kgeom, kgeom_pairs, klevels, 1.0 / All.cf_a3inv, 1.0 / All.cf_atime, kdirect_out,
+                                nullptr
                             };
                             TsubCrBinTeamPolicy cr_policy(exec, (int)n_flat, TSUB_CR_TEAM_SIZE);
                             cr_policy.set_scratch_size(0, Kokkos::PerTeam(HydroSubstepCachedCrBinTeam::shmem_bytes()));
@@ -12180,7 +12203,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     if(!used_cr_team) {
                         const HydroSubstepCachedCrBin cr_flux_body{
                             offsets, pair_starts, neighbors, active, kp, kc, kc_write, kout,
-                            kgeom, kgeom_pairs, klevels, 1.0 / All.cf_a3inv, 1.0 / All.cf_atime, kdirect_out
+                            kgeom, kgeom_pairs, klevels, 1.0 / All.cf_a3inv, 1.0 / All.cf_atime, kdirect_out,
+                            nullptr
                         };
                         Kokkos::parallel_for("hydro_substep_first_cr_bin",
                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int64_t>>(
