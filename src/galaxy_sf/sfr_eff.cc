@@ -11,6 +11,9 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_whole_state_step.h"
+#endif
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
 #include "single_star_imf.h"
 #include "single_star_sf_event.h"
@@ -508,6 +511,9 @@ void star_formation_parent_routine(void)
                     if(particle_random_number(i, SINK_SEED_CHOICE_RNG_SALT, (uint64_t)All.Ti_Current, 0) < p_sink)
                     {
                         /* make a sink particle */
+#ifdef ML_NEURAL_POTENTIAL
+                        ml_whole_state_note_slot_mutated(i);
+#endif
                         P[i].Mass = CellP[i].Mass; /* sync mass before type conversion */
 #ifdef HYDRO_MULTIFLUID_DM
                         if(P[i].FluidType == FLUID_DM) { P[i].Type = 3; } else /* dark fluid -> inert collisionless Type=3 */
@@ -570,6 +576,9 @@ void star_formation_parent_routine(void)
                     if(number_of_stars_generated == (GALSF_GENERATIONS - 1))
                     {
                         /* here we turn the gas particle itself into a star, so only change attributes, not the number of total particles */
+#ifdef ML_NEURAL_POTENTIAL
+                        ml_whole_state_note_slot_mutated(i);
+#endif
                         Stars_converted++;
                         stars_converted++;
                         TimeBinCountGas[P[i].TimeBin]--;

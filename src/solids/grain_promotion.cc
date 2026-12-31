@@ -6,6 +6,9 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_whole_state_step.h"
+#endif
 #include "../core/wakeup_sidecar.h"
 #include "grain_promotion.h"
 
@@ -46,6 +49,9 @@ void grain_promotion_parent_routine(void)
         cbe_on_gas_cell_destroy(i);
 #endif
 
+#ifdef ML_NEURAL_POTENTIAL
+        ml_whole_state_note_slot_mutated(i);
+#endif
         P[i].Type = 0;
         refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED); /* pressure and sound speed (with the deviatoric stiffness) of the promoted material */
         {   /* its first timestep is chosen before its first hydro force sets this: bound the pair timestep signal speed (2 max(c_i,c_j),

@@ -11,6 +11,9 @@
 #include <inttypes.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_whole_state_step.h"
+#endif
 #include "../core/wakeup_sidecar.h"
 #include "../declarations/gpu_rng.h"
 #include "../mesh/neighbor_list.h"
@@ -1631,6 +1634,9 @@ void fof_make_sink_particles(void)
 #endif
                 { endrun(7772); continue; }	/* imported particle has wrong Type for a FOF sink: soft bad-stop, skip converting it (avoids bad P[] mutation); drains at caller phase poll */
         
+#ifdef ML_NEURAL_POTENTIAL
+        ml_whole_state_note_slot_mutated(import_indices[n]);
+#endif
         int seed_was_gas = (P[import_indices[n]].Type == 0); /* gas seeds carry cell data; star seeds have no CellP entry */
         if(seed_was_gas) {P[import_indices[n]].Mass = CellP[import_indices[n]].Mass;} /* sync mass before type conversion */
         P[import_indices[n]].Type = 5;    /* make it a sink particle particle */

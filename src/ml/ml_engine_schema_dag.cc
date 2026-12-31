@@ -1974,8 +1974,8 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
                     const double active = (g_rms > 1.0e-12) ? 1.0 : 0.0;
                     work_aux[std_off + 0ULL] = phi_mu;
                     work_aux[std_off + 1ULL] = (active > 0.5) ? g_rms : 0.0;
-                    work_aux[std_off + 2ULL] = (active > 0.5) ? g_rms : 0.0;
-                    work_aux[std_off + 3ULL] = active;
+                    work_aux[std_off + 2ULL] = active;
+                    work_aux[std_off + 3ULL] = (active > 0.5) ? g_rms : 0.0;
                 });
         } else {
             const uint64_t D_out = sv.spec.output;
@@ -2473,8 +2473,8 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                 }
                 const double inv_w_denom = batch_scale / w_sum;
                 const double phi_mu    = std_on ? d_aux[std_off + 0ULL] : 0.0;
-                const double g_rms     = std_on ? d_aux[std_off + 2ULL] : 1.0;
-                const bool   g_active  = (!std_on) || (d_aux[std_off + 3ULL] > 0.5 && g_rms > 1.0e-12);
+                const double g_rms     = std_on ? d_aux[std_off + 1ULL] : 1.0;
+                const bool   g_active  = (!std_on) || (d_aux[std_off + 2ULL] > 0.5 && g_rms > 1.0e-12);
                 const double inv_g_rms = (std_on && g_active) ? (1.0 / g_rms) : 1.0;
 
                 for(uint64_t idx = lane; idx < batch_rows; idx += n_lanes) {
@@ -3044,8 +3044,8 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                         }
                     } else {
                         const double phi_mu   = std_on ? d_aux[std_off + 0ULL] : 0.0;
-                        const double g_rms    = std_on ? d_aux[std_off + 2ULL] : 1.0;
-                        const bool   g_active = (!std_on) || (d_aux[std_off + 3ULL] > 0.5);
+                        const double g_rms    = std_on ? d_aux[std_off + 1ULL] : 1.0;
+                        const bool   g_active = (!std_on) || (d_aux[std_off + 2ULL] > 0.5);
                         uint64_t out_k = 0ULL;
                         if(n_v_tgt > 0ULL && out_k < D_out) {
                             const double vp = std_on ? (g_active ? (phi_mu + g_rms * cur[0]) : phi_mu) : cur[0];
@@ -4568,6 +4568,13 @@ static void poll_dev_submit_d2h(SchemaSlotState &sl, const SchemaOpState &op)
             (void)append_to_collecting_train(sl, op, pin_ptr, sl.pending_dev_submit_meta.data(), n_rows);
             maybe_mint_collecting_train(sl, op);
         }
+    } else if(ctx_match && sl.owner_rank == g_my_rank && pin_ptr && n_rows > 0 &&
+              sl.pending_dev_submit_meta.size() == n_rows) {
+        /* Owner-local host_pinned D2H completion routes directly into the filling stage
+         * (owner ranks do not receive self-credits from MPI transport). */
+        (void)enqueue_into_filling_stage(sl, pin_ptr, /*values_on_device=*/false,
+                                         sl.pending_dev_submit_meta.data(), n_rows,
+                                         /*source_kind=*/0, -1, ExecSpace());
     } else if(ctx_match && pin_ptr && n_rows > 0 && sl.pending_dev_submit_meta.size() == n_rows) {
         const uint64_t cap = op.agreed_n_global_target;
         if(sl.pending_send_meta.size() + n_rows > cap) {
@@ -6487,8 +6494,8 @@ bool eval_potential_batch_device(const SchemaModelLease &lease,
             }
             double *buf_b = buf_a + n_ch * mw;
             const double phi_mu   = std_on ? d_aux[std_off + 0ULL] : 0.0;
-            const double g_rms    = std_on ? d_aux[std_off + 2ULL] : 1.0;
-            const bool   g_active = (!std_on) || (d_aux[std_off + 3ULL] > 0.5);
+            const double g_rms    = std_on ? d_aux[std_off + 1ULL] : 1.0;
+            const bool   g_active = (!std_on) || (d_aux[std_off + 2ULL] > 0.5);
 
             for(uint64_t q = lane; q < n_queries; q += n_teams) {
                 const double *xin = d_inputs + q * D_in;

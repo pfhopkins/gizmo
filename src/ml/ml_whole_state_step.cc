@@ -736,6 +736,8 @@ struct WsStepState {
     bool                    rearrange_touched_l1      = false;
     long long               rearrange_clean_survivals = 0;
     std::vector<int>        l1_pos_of_slot;
+    std::vector<uint32_t>   l1_pos_mark;
+    uint32_t                l1_pos_stamp = 0u;
 #ifdef HERMITE_INTEGRATION
     std::vector<WsIdentKey> k1_hermite_ids;
     WsIdentBloom            k1_hermite_bloom{};
@@ -2044,7 +2046,8 @@ static void ws_restore_rollback_ckpt(void)
         g_wss.l1_own_state.clear();
         g_wss.l1_stratum_of.clear();
         g_wss.l1_y_res.clear();
-        g_wss.l1_pos_of_slot.clear();
+        g_wss.l1_pos_stamp++;
+        if(g_wss.l1_pos_stamp == 0u) {std::fill(g_wss.l1_pos_mark.begin(), g_wss.l1_pos_mark.end(), 0u); g_wss.l1_pos_stamp = 1u;}
         g_wss.l1_endpoint_prov.clear();
         ws_sync_coexistence_overrides();
         return;
@@ -2250,7 +2253,8 @@ static void ws_restore_rollback_ckpt(void)
     g_wss.l1_own_state.clear();
     g_wss.l1_stratum_of.clear();
     g_wss.l1_y_res.clear();
-    g_wss.l1_pos_of_slot.clear();
+    g_wss.l1_pos_stamp++;
+    if(g_wss.l1_pos_stamp == 0u) {std::fill(g_wss.l1_pos_mark.begin(), g_wss.l1_pos_mark.end(), 0u); g_wss.l1_pos_stamp = 1u;}
     g_wss.l0_nested_prov.clear();
     g_wss.l1_endpoint_prov.clear();
     g_wss.l0_audit_forced_this_window   = false;
@@ -4296,7 +4300,8 @@ static void ws_l1_release_context_only(void)
     g_wss.l1_own_state.clear();
     g_wss.l1_stratum_of.clear();
     g_wss.l1_y_res.clear();
-    g_wss.l1_pos_of_slot.clear();
+    g_wss.l1_pos_stamp++;
+    if(g_wss.l1_pos_stamp == 0u) {std::fill(g_wss.l1_pos_mark.begin(), g_wss.l1_pos_mark.end(), 0u); g_wss.l1_pos_stamp = 1u;}
     g_wss.l1_endpoint_prov.clear();
 }
 
@@ -5325,10 +5330,20 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, integertime dti_l1, integer
             std::fill(g_wss.l1_assign_mark.begin(), g_wss.l1_assign_mark.end(), 0u);
             g_wss.l1_assign_stamp = 1u;
         }
-        g_wss.l1_pos_of_slot.assign((size_t)std::max(NumPart, All.MaxPart), -1);
+        /* O(N_sub) stamped reverse lookup (never O(NumPart) assign per L1 proposal!) */
+        if((int)g_wss.l1_pos_mark.size() < NumPart) {
+            g_wss.l1_pos_mark.resize((size_t)NumPart, 0u);
+            g_wss.l1_pos_of_slot.resize((size_t)NumPart, -1);
+        }
+        g_wss.l1_pos_stamp++;
+        if(g_wss.l1_pos_stamp == 0u) {
+            std::fill(g_wss.l1_pos_mark.begin(), g_wss.l1_pos_mark.end(), 0u);
+            g_wss.l1_pos_stamp = 1u;
+        }
         for(size_t a = 0; a < g_wss.l1_active_idx.size(); ++a) {
             const int i = g_wss.l1_active_idx[a];
             if(i >= 0 && (size_t)i < g_wss.l1_pos_of_slot.size()) {
+                g_wss.l1_pos_mark[(size_t)i]    = g_wss.l1_pos_stamp;
                 g_wss.l1_pos_of_slot[(size_t)i] = (int)a;
             }
             if(g_wss.l1_own_state[a] == WS_OWN_ACTIVE) {
@@ -6785,6 +6800,28 @@ void ml_whole_state_note_global_discrete_events(long long event_count)
  * is mutated, converted, or eliminated.
  * ============================================================================ */
 
+static inline int ws_l1_pos_get(int idx)
+{
+    if(idx < 0 || (size_t)idx >= g_wss.l1_pos_mark.size() || (size_t)idx >= g_wss.l1_pos_of_slot.size()) {
+        return -1;
+    }
+    return (g_wss.l1_pos_mark[(size_t)idx] == g_wss.l1_pos_stamp) ? g_wss.l1_pos_of_slot[(size_t)idx] : -1;
+}
+
+static inline void ws_l1_pos_set(int idx, int pos)
+{
+    if(idx < 0 || (size_t)idx >= g_wss.l1_pos_mark.size() || (size_t)idx >= g_wss.l1_pos_of_slot.size()) {
+        return;
+    }
+    if(pos < 0) {
+        g_wss.l1_pos_mark[(size_t)idx]    = 0u;
+        g_wss.l1_pos_of_slot[(size_t)idx] = -1;
+    } else {
+        g_wss.l1_pos_mark[(size_t)idx]    = g_wss.l1_pos_stamp;
+        g_wss.l1_pos_of_slot[(size_t)idx] = pos;
+    }
+}
+
 void ml_whole_state_note_slot_mutated(int idx)
 {
     if(!g_wss.macro_active && !g_wss.l1_active) {return;}
@@ -6793,8 +6830,8 @@ void ml_whole_state_note_slot_mutated(int idx)
        g_wss.promoted_mask[(size_t)idx] == WS_OWN_ACTIVE) {
         g_wss.macro_abort_pending = true;
     }
-    if(g_wss.l1_active && (size_t)idx < g_wss.l1_pos_of_slot.size()) {
-        const int pos = g_wss.l1_pos_of_slot[(size_t)idx];
+    if(g_wss.l1_active) {
+        const int pos = ws_l1_pos_get(idx);
         if(pos >= 0 && (size_t)pos < g_wss.l1_own_state.size() &&
            g_wss.l1_own_state[(size_t)pos] == WS_OWN_ACTIVE) {
             g_wss.l1_abort_pending = true;
@@ -6829,7 +6866,8 @@ void ml_whole_state_note_rearrange_begin(int orig_numpart, int new_numpart, bool
         }
     }
     if(g_wss.l1_active && max_n > 0) {
-        if((int)g_wss.l1_pos_of_slot.size() < max_n) {
+        if((int)g_wss.l1_pos_mark.size() < max_n) {
+            g_wss.l1_pos_mark.resize((size_t)max_n, 0u);
             g_wss.l1_pos_of_slot.resize((size_t)max_n, -1);
         }
     }
@@ -6859,9 +6897,9 @@ void ml_whole_state_note_rearrange_swap(int a, int b)
         }
     }
     if(g_wss.l1_active && !g_wss.rearrange_touched_l1) {
-        if((size_t)a < g_wss.l1_pos_of_slot.size() && (size_t)b < g_wss.l1_pos_of_slot.size()) {
-            const int pa = g_wss.l1_pos_of_slot[(size_t)a];
-            const int pb = g_wss.l1_pos_of_slot[(size_t)b];
+        if((size_t)a < g_wss.l1_pos_mark.size() && (size_t)b < g_wss.l1_pos_mark.size()) {
+            const int pa = ws_l1_pos_get(a);
+            const int pb = ws_l1_pos_get(b);
             const bool a_act = (pa >= 0 && (size_t)pa < g_wss.l1_own_state.size() &&
                                 g_wss.l1_own_state[(size_t)pa] == WS_OWN_ACTIVE);
             const bool b_act = (pb >= 0 && (size_t)pb < g_wss.l1_own_state.size() &&
@@ -6869,8 +6907,8 @@ void ml_whole_state_note_rearrange_swap(int a, int b)
             if(g_wss.rearrange_has_conversions && (a_act || b_act)) {
                 g_wss.rearrange_touched_l1 = true;
             } else {
-                g_wss.l1_pos_of_slot[(size_t)a] = pb;
-                g_wss.l1_pos_of_slot[(size_t)b] = pa;
+                ws_l1_pos_set(a, pb);
+                ws_l1_pos_set(b, pa);
                 if(pb >= 0 && (size_t)pb < g_wss.l1_active_idx.size()) {g_wss.l1_active_idx[(size_t)pb] = a;}
                 if(pa >= 0 && (size_t)pa < g_wss.l1_active_idx.size()) {g_wss.l1_active_idx[(size_t)pa] = b;}
             }
@@ -6894,8 +6932,8 @@ void ml_whole_state_note_rearrange_elim_slot(int idx)
         }
     }
     if(g_wss.l1_active) {
-        if((size_t)idx < g_wss.l1_pos_of_slot.size()) {
-            const int p = g_wss.l1_pos_of_slot[(size_t)idx];
+        if((size_t)idx < g_wss.l1_pos_mark.size()) {
+            const int p = ws_l1_pos_get(idx);
             if(p >= 0 && (size_t)p < g_wss.l1_own_state.size()) {
                 if(g_wss.l1_own_state[(size_t)p] == WS_OWN_ACTIVE) {
                     g_wss.rearrange_touched_l1 = true;
@@ -6903,7 +6941,7 @@ void ml_whole_state_note_rearrange_elim_slot(int idx)
                 g_wss.l1_own_state[(size_t)p] = WS_OWN_NONE;
                 g_wss.l1_active_idx[(size_t)p] = -1;
             }
-            g_wss.l1_pos_of_slot[(size_t)idx] = -1;
+            ws_l1_pos_set(idx, -1);
         } else {
             g_wss.rearrange_touched_l1 = true;
         }
@@ -6930,8 +6968,8 @@ void ml_whole_state_note_rearrange_move(int dst, int src)
         }
     }
     if(g_wss.l1_active && !g_wss.rearrange_touched_l1) {
-        if((size_t)dst < g_wss.l1_pos_of_slot.size() && (size_t)src < g_wss.l1_pos_of_slot.size()) {
-            const int pd = g_wss.l1_pos_of_slot[(size_t)dst];
+        if((size_t)dst < g_wss.l1_pos_mark.size() && (size_t)src < g_wss.l1_pos_mark.size()) {
+            const int pd = ws_l1_pos_get(dst);
             if(pd >= 0 && (size_t)pd < g_wss.l1_own_state.size()) {
                 if(g_wss.l1_own_state[(size_t)pd] == WS_OWN_ACTIVE) {
                     g_wss.rearrange_touched_l1 = true;
@@ -6941,9 +6979,9 @@ void ml_whole_state_note_rearrange_move(int dst, int src)
                 }
             }
             if(!g_wss.rearrange_touched_l1) {
-                const int ps = g_wss.l1_pos_of_slot[(size_t)src];
-                g_wss.l1_pos_of_slot[(size_t)dst] = ps;
-                g_wss.l1_pos_of_slot[(size_t)src] = -1;
+                const int ps = ws_l1_pos_get(src);
+                ws_l1_pos_set(dst, ps);
+                ws_l1_pos_set(src, -1);
                 if(ps >= 0 && (size_t)ps < g_wss.l1_active_idx.size()) {
                     g_wss.l1_active_idx[(size_t)ps] = dst;
                 }
@@ -6996,9 +7034,6 @@ void ml_whole_state_note_rearrange_end(int final_numpart, bool overflow_or_err)
         if(glob_abort[1] != 0) {
             g_wss.l1_abort_pending = true;
         } else {
-            if((int)g_wss.l1_pos_of_slot.size() > std::max(0, final_numpart)) {
-                g_wss.l1_pos_of_slot.resize((size_t)std::max(0, final_numpart), -1);
-            }
             g_wss.l1_topo_decomps_t0 = dc;
         }
     }
@@ -8905,6 +8940,8 @@ void ml_whole_state_step_finalize(void)
     g_wss.y_res_host.release();
     g_wss.y_res_valid_n = 0;
     g_wss.l1_pos_of_slot.clear();
+    g_wss.l1_pos_mark.clear();
+    g_wss.l1_pos_stamp = 0u;
     g_wss.l1_ro_idx.clear();
     g_wss.l1_ro_bins.clear();
     g_wss.l1_ro_ti.clear();
