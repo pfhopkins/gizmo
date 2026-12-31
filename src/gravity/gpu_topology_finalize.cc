@@ -756,8 +756,6 @@ static int           *s_mbht_father   = NULL;
 static size_t         s_mbht_nodes_cap = 0;
 static size_t         s_mbht_next_cap  = 0;
 static size_t         s_mbht_fath_cap  = 0;
-static unsigned char *s_mbht_dev_stage = NULL;
-static size_t         s_mbht_dev_stage_cap = 0;
 static constexpr size_t GIZMO_MBHT_DEV_STAGE_MAX = 32ULL << 20;
 
 static void *mbht_alloc_pinned(size_t bytes, const char *label)
@@ -780,13 +778,12 @@ static void mbht_free_pinned(void *ptr)
 
 extern "C" void gpu_mode_b_host_tree_free(void)
 {
-    if(!s_mbht_top_nodes && !s_mbht_nodes && !s_mbht_nextnode && !s_mbht_father && !s_mbht_dev_stage) {return;}
+    if(!s_mbht_top_nodes && !s_mbht_nodes && !s_mbht_nextnode && !s_mbht_father) {return;}
     Kokkos::fence();
     if(s_mbht_top_nodes) {mbht_free_pinned(s_mbht_top_nodes); s_mbht_top_nodes = NULL; s_mbht_top_cap = 0;}
     if(s_mbht_nodes)    {mbht_free_pinned(s_mbht_nodes);    s_mbht_nodes    = NULL; s_mbht_nodes_cap = 0;}
     if(s_mbht_nextnode) {mbht_free_pinned(s_mbht_nextnode); s_mbht_nextnode = NULL; s_mbht_next_cap  = 0;}
     if(s_mbht_father)   {mbht_free_pinned(s_mbht_father);   s_mbht_father   = NULL; s_mbht_fath_cap  = 0;}
-    if(s_mbht_dev_stage) {gizmo_gpu_free_device_unfenced(s_mbht_dev_stage); s_mbht_dev_stage = NULL; s_mbht_dev_stage_cap = 0;}
 }
 
 static KOKKOS_INLINE_FUNCTION void gpu_mode_b_pack_one_node(struct ModeBHostNode &dst,
@@ -883,6 +880,22 @@ extern "C" int gpu_mode_b_pack_top_nodes(struct ModeBHostNode *out, int count)
     return rc ? rc : gizmo_gpu_check_last_error("gpu_mode_b_pack_top_nodes", count);
 }
 
+static void mbht_copy_int_span(const Kokkos::DefaultExecutionSpace &exec_space,
+                               int *h_dst, const int *s_src, int *d_links,
+                               size_t tile_ints, size_t n_elems, const char *lbl)
+{
+    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    for(size_t off = 0; off < n_elems; off += tile_ints) {
+        const size_t cnt = std::min(tile_ints, n_elems - off);
+        Kokkos::parallel_for(lbl,
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<size_t>>(exec_space, 0, cnt),
+                             KOKKOS_LAMBDA(const size_t j) {d_links[j] = s_src[off + j];});
+        Kokkos::deep_copy(exec_space,
+            Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(h_dst + off, cnt),
+            Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_links, cnt));
+    }
+}
+
 extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int **nextnode_out, int **father_out,
                                          int num_nodes, int tree_slots, int ntopleaves, int n_part_copy)
 {
@@ -939,30 +952,25 @@ extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int *
 
     const bool want_dev_stage = !gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent();
     const size_t full_nodes_bytes = need_nodes * sizeof(ModeBHostNode);
-    const size_t want_stage_bytes = (full_nodes_bytes < GIZMO_MBHT_DEV_STAGE_MAX) ? full_nodes_bytes : GIZMO_MBHT_DEV_STAGE_MAX;
+    const size_t link_max_bytes = std::max((size_t) n_copy, (size_t) ntopleaves) * sizeof(int);
+    const size_t full_stage_bytes = std::max(full_nodes_bytes, link_max_bytes);
+    const size_t want_stage_bytes = (full_stage_bytes < GIZMO_MBHT_DEV_STAGE_MAX) ? full_stage_bytes : GIZMO_MBHT_DEV_STAGE_MAX;
+    unsigned char *dev_stage = NULL;
+    size_t dev_stage_cap = 0;
     if(want_dev_stage && want_stage_bytes >= sizeof(ModeBHostNode)
-       && (!s_mbht_dev_stage || s_mbht_dev_stage_cap < want_stage_bytes)) {
-        const size_t extra = s_mbht_dev_stage ? (want_stage_bytes > s_mbht_dev_stage_cap ? want_stage_bytes - s_mbht_dev_stage_cap : 0u) : want_stage_bytes;
-        if(gizmo_device_has_room(extra, 0.5) && gizmo_gpu_let_hbm_fits(extra)) {
-            unsigned char *fresh = static_cast<unsigned char *>(gizmo_gpu_alloc_device(want_stage_bytes, "mode_b_host_tree_dev_stage"));
-            if(fresh) {
-                if(s_mbht_dev_stage) {
-                    Kokkos::DefaultExecutionSpace{}.fence("mode_b_dev_stage_grow");
-                    gizmo_gpu_free_device_unfenced(s_mbht_dev_stage);
-                }
-                s_mbht_dev_stage = fresh;
-                s_mbht_dev_stage_cap = want_stage_bytes;
-            }
-        }
+       && gizmo_gpu_let_hbm_fits(want_stage_bytes)
+       && gizmo_device_has_room(want_stage_bytes, 0.5)) {
+        dev_stage = static_cast<unsigned char *>(gizmo_gpu_alloc_device(want_stage_bytes, "mode_b_host_tree_dev_stage"));
+        if(dev_stage) {dev_stage_cap = want_stage_bytes;}
     }
-    const bool use_dev_stage = want_dev_stage && s_mbht_dev_stage != NULL && s_mbht_dev_stage_cap >= sizeof(ModeBHostNode);
+    const bool use_dev_stage = dev_stage != NULL && dev_stage_cap >= sizeof(ModeBHostNode);
 
     try {
         Kokkos::DefaultExecutionSpace exec_space;
         using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
         if(use_dev_stage) {
-            const int tile_nodes = (int) std::min((size_t) num_nodes, s_mbht_dev_stage_cap / sizeof(ModeBHostNode));
-            ModeBHostNode *d_tile = reinterpret_cast<ModeBHostNode *>(s_mbht_dev_stage);
+            const int tile_nodes = (int) std::min((size_t) num_nodes, dev_stage_cap / sizeof(ModeBHostNode));
+            ModeBHostNode *d_tile = reinterpret_cast<ModeBHostNode *>(dev_stage);
             for(int base = 0; base < num_nodes; base += tile_nodes) {
                 const int cnt = std::min(tile_nodes, num_nodes - base);
                 if(use_soa) {
@@ -987,26 +995,15 @@ extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int *
                     Kokkos::View<const ModeBHostNode *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_tile, (size_t) cnt));
             }
             /* Reuse the same bounded DeviceSpace staging buffer for SDMA link transfers. */
-            const size_t tile_ints = s_mbht_dev_stage_cap / sizeof(int);
-            int *d_links = reinterpret_cast<int *>(s_mbht_dev_stage);
-            auto copy_int_span = [&](int *h_dst, const int *s_src, size_t n_elems, const char *lbl) {
-                for(size_t off = 0; off < n_elems; off += tile_ints) {
-                    const size_t cnt = std::min(tile_ints, n_elems - off);
-                    Kokkos::parallel_for(lbl,
-                                         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<size_t>>(exec_space, 0, cnt),
-                                         KOKKOS_LAMBDA(const size_t j) {d_links[j] = s_src[off + j];});
-                    Kokkos::deep_copy(exec_space,
-                        Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(h_dst + off, cnt),
-                        Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_links, cnt));
-                }
-            };
+            const size_t tile_ints = dev_stage_cap / sizeof(int);
+            int *d_links = reinterpret_cast<int *>(dev_stage);
             if(n_copy > 0) {
-                copy_int_span(dst_next, src_next, (size_t) n_copy, "gpu_mode_b_pack_next_tile");
-                copy_int_span(dst_fath, src_fath, (size_t) n_copy, "gpu_mode_b_pack_fath_tile");
+                mbht_copy_int_span(exec_space, dst_next, src_next, d_links, tile_ints, (size_t) n_copy, "gpu_mode_b_pack_next_tile");
+                mbht_copy_int_span(exec_space, dst_fath, src_fath, d_links, tile_ints, (size_t) n_copy, "gpu_mode_b_pack_fath_tile");
             }
             if(ntopleaves > 0) {
-                copy_int_span(dst_next + (size_t) tree_slots, src_next + (size_t) tree_slots,
-                              (size_t) ntopleaves, "gpu_mode_b_pack_pseudo_tile");
+                mbht_copy_int_span(exec_space, dst_next + (size_t) tree_slots, src_next + (size_t) tree_slots,
+                                   d_links, tile_ints, (size_t) ntopleaves, "gpu_mode_b_pack_pseudo_tile");
             }
         } else {
             if(use_soa) {
@@ -1043,10 +1040,13 @@ extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int *
             });
         }
         exec_space.fence();
+        if(dev_stage) {gizmo_gpu_free_device_unfenced(dev_stage); dev_stage = NULL;}
     } catch(const std::exception &e) {
+        if(dev_stage) {gizmo_gpu_free_device(dev_stage); dev_stage = NULL;}
         (void) topo_finalize_handle_exception("gpu_mode_b_host_tree_pack", e.what());
         return -1;
     } catch(...) {
+        if(dev_stage) {gizmo_gpu_free_device(dev_stage); dev_stage = NULL;}
         (void) topo_finalize_handle_exception("gpu_mode_b_host_tree_pack", "unknown");
         return -1;
     }

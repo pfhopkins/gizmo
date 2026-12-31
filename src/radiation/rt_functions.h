@@ -491,11 +491,9 @@ double gas_dust_heating_coeff_T_Z(int i, double T, struct particle_data *pp, dou
 #endif
 
 struct dust_dEdt_context {
-    double nHcgs;
     double fac_emission;
     double Zfac;
 #ifdef COOLING
-    double gdh_base_T_Z;
     double gdh_prefac;
     double gdh_sputter;
 #if !defined(RT_INFRARED)
@@ -508,16 +506,15 @@ static KOKKOS_INLINE_FUNCTION
 struct dust_dEdt_context dust_dEdt_make_context_vals(double density_code, double Zfac, double T, double column_val = 0.0)
 {
     struct dust_dEdt_context ctx;
-    ctx.nHcgs = HYDROGEN_MASSFRAC * UNIT_DENSITY_IN_CGS * density_code * All.cf_a3inv / PROTONMASS_CGS;
     ctx.fac_emission = 4.*5.67e-5/(UNIT_PRESSURE_IN_CGS*UNIT_VEL_IN_CGS)*density_code*All.cf_a3inv;
     ctx.Zfac = Zfac;
 #ifdef COOLING
-    ctx.gdh_base_T_Z = 0.0;
     ctx.gdh_prefac = 0.0;
     ctx.gdh_sputter = 1.0;
     if(T > 0) {
-        ctx.gdh_base_T_Z = gas_dust_heating_coeff_T_Z_vals(Zfac, T, &ctx.gdh_sputter);
-        ctx.gdh_prefac = (ctx.gdh_base_T_Z * ctx.nHcgs * ctx.nHcgs) / (UNIT_PRESSURE_IN_CGS / UNIT_TIME_IN_CGS);
+        const double nHcgs = HYDROGEN_MASSFRAC * UNIT_DENSITY_IN_CGS * density_code * All.cf_a3inv / PROTONMASS_CGS;
+        const double gdh_base_T_Z = gas_dust_heating_coeff_T_Z_vals(Zfac, T, &ctx.gdh_sputter);
+        ctx.gdh_prefac = (gdh_base_T_Z * nHcgs * nHcgs) / (UNIT_PRESSURE_IN_CGS / UNIT_TIME_IN_CGS);
     }
 #if !defined(RT_INFRARED)
     ctx.column = column_val;

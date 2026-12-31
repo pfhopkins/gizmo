@@ -1759,7 +1759,7 @@ static void cooling_reset_native_counts(const CoolingAbandonQueue &thermal, cons
     for(int bin = 1; bin < COOLING_NATIVE_COUNT_WORDS; ++bin) {counts[bin] = 0;}
 }
 
-static void cooling_native_launch(const StepActiveDeviceView &active, double enter, bool compact_small)
+static void cooling_native_launch(const StepActiveDeviceView &active, long long active_gas_est, double enter, bool compact_small)
 {
     if(!active.count) {return;}
     if(cool_native_pending) {
@@ -1922,7 +1922,7 @@ static void cooling_native_launch(const StepActiveDeviceView &active, double ent
             if(compact_ok && abandon.records != nullptr) {
                 abandon.record_eval_bkt = 1;
             }
-            const int *solve_ids = compact_ok && active.count >= 2048
+            const int *solve_ids = compact_ok && active_gas_est >= 2048
                 ? cooling_bucket_active(exec, packed_ids, active.count, packed_count, kc) : packed_ids;
             if(!compact_ok
                || !launch_cooling_pair_async(exec, active.count, kp, kc, solve_ids, nullptr, eos,
@@ -3056,7 +3056,7 @@ void cooling_parent_routine(void)
         compact_small = active_gas_est < COOLING_NATIVE_SMALL_LIMIT;
 #endif
         if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, active_gas_est)) {
-            cooling_native_launch(active, enter, compact_small);
+            cooling_native_launch(active, active_gas_est, enter, compact_small);
             return;
         }
 #if !defined(COOL_GRACKLE) && !defined(CHIMES)
@@ -8821,28 +8821,28 @@ struct kick_ir_gas_planes {
 
 #ifdef COOLING
 struct kick_dust_planes {
-    double nHcgs[kick_tile_rows];
     double fac_emission[kick_tile_rows];
     double Zfac[kick_tile_rows];
-    double gdh_base_T_Z[kick_tile_rows];
+    double gdh_prefac[kick_tile_rows];
     double gdh_sputter[kick_tile_rows];
 
     KOKKOS_INLINE_FUNCTION dust_dEdt_context load(int lane) const
     {
         dust_dEdt_context value;
-        value.nHcgs = nHcgs[lane];
         value.fac_emission = fac_emission[lane];
         value.Zfac = Zfac[lane];
-        value.gdh_base_T_Z = gdh_base_T_Z[lane];
+        value.gdh_prefac = gdh_prefac[lane];
         value.gdh_sputter = gdh_sputter[lane];
+#if !defined(RT_INFRARED)
+        value.column = 0.0;
+#endif
         return value;
     }
     KOKKOS_INLINE_FUNCTION void store(int lane, const dust_dEdt_context &value)
     {
-        nHcgs[lane] = value.nHcgs;
         fac_emission[lane] = value.fac_emission;
         Zfac[lane] = value.Zfac;
-        gdh_base_T_Z[lane] = value.gdh_base_T_Z;
+        gdh_prefac[lane] = value.gdh_prefac;
         gdh_sputter[lane] = value.gdh_sputter;
     }
 };
