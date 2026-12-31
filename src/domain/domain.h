@@ -11,6 +11,7 @@ int domain_sort_segments(const void *a, const void *b);
 void domain_assign_load_or_work_balanced(int mode, int multipledomains);
 void domain_allocate(void);
 int domain_check_memory_bound(int multipledomains);
+int domain_initial_particle_capacity(void);
 int domain_compare_key(const void *a, const void *b);
 int domain_compare_key(const void *a, const void *b);
 int domain_compare_toplist(const void *a, const void *b);

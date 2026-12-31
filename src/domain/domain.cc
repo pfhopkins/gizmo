@@ -475,6 +475,11 @@ static int domain_target_particle_capacity(void)
     return target;
 }
 
+int domain_initial_particle_capacity(void)
+{
+    return domain_target_particle_capacity();
+}
+
 /*! Compute the domain local-particle assignment caps into DomainMaxPartLocal /
  *  DomainMaxGasLocal, both MaxPartAssignable*REDUC_FAC.  report is retained for the
  *  caller's benefit and prints nothing now that the caps are a plain fraction of the

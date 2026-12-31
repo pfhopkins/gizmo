@@ -7,6 +7,7 @@
 #ifndef STELLA_RADPRESSURE_LOOP_H
 #define STELLA_RADPRESSURE_LOOP_H
 
+#include <vector>
 #include <Kokkos_Core.hpp>
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
@@ -103,7 +104,7 @@ struct StellaRadpSpec {
     using ScatterData = NoScatter;
     using IdentityFields = NoIdentity;
     struct NeighborData {struct particle_data *p; struct gas_cell_data *c; WakeupDirtyDeviceView wakeup_dirty; int j;};
-    struct Aux {int iter_index; const StellaRadpLocalIn *host_locals;};
+    struct Aux {int iter_index; const StellaRadpLocalIn *host_locals; std::vector<int> *recoiled_stars;};
 
     static bool is_active(int i);
     static double search_radius(const neighbor_loop_args& args, int active_slot, int i);

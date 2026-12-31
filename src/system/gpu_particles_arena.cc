@@ -3060,7 +3060,7 @@ extern "C" size_t gizmo_particle_storage_headroom_bytes(void)
 {
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
     if(gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent() ||
-       !gizmo_particle_storage_device_reads_in_place()) {return 0;}
+       (P != NULL && !gizmo_particle_storage_device_reads_in_place())) {return 0;}
     size_t free_b = 0, total_b = 0;
     if(!gizmo_gpu_device_memory(&free_b, &total_b) || total_b == 0) {return 0;}
     /* Leave fixed headroom min(19 GiB, 19/64 * total_b): exact 45 GiB on 64 GiB MI250X, 77 GiB on 96 GiB GH200, 161 GiB on 180 GiB GB200. */

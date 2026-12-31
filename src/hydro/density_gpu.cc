@@ -427,15 +427,19 @@ static size_t hydro_substep_dev_csr_pool_bytes(void)
 
 #if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE)
 
+void transport_substep_async_note_fenced(void);
+
 [[maybe_unused]] static bool tsub_grad_row_split_prepare(const Kokkos::DefaultExecutionSpace &exec,
                                         int num_active, int n_full_avail,
                                         const int64_t *offsets, const int64_t *pair_starts,
                                         const int *neighbors,
                                         const int **d_int_out, int *n_int_out,
-                                        const int **d_bnd_out, int *n_bnd_out)
+                                        const int **d_bnd_out, int *n_bnd_out,
+                                        const unsigned char **d_has_ghost_out)
 {
     *d_int_out = nullptr; *n_int_out = num_active;
     *d_bnd_out = nullptr; *n_bnd_out = 0;
+    *d_has_ghost_out = nullptr;
     if(num_active <= 0) {return true;}
     const int num_ghosts = ghost_get_num_ghosts();
     const int num_local  = ghost_get_num_local();
@@ -449,6 +453,16 @@ static size_t hydro_substep_dev_csr_pool_bytes(void)
                        && sc.num_ghosts == num_ghosts && sc.n_full >= num_active
                        && sc.offsets_ptr == offsets && sc.pair_starts_ptr == pair_starts
                        && sc.neighbors_ptr == neighbors && sc.d_has_ghost != nullptr);
+    /* For small/medium active sets (< 2048 rows), skip the blocking parallel_scan + fence +
+     * scatter completely and return d_has_ghost directly for zero-fence predicated interior/boundary
+     * passes. Classify runs once per topology (0 fences). */
+    constexpr int kPredicatedRowThreshold = 2048;
+    if(topo_match && num_active < kPredicatedRowThreshold) {
+        *d_has_ghost_out = sc.d_has_ghost;
+        *n_int_out = num_active;
+        *n_bnd_out = num_active;
+        return true;
+    }
     if(topo_match && sc.cached_prefix == num_active) {
         const bool need_ind = (sc.cached_n_int > 0 && sc.cached_n_bnd > 0);
         *d_int_out = need_ind ? sc.d_int_rows : nullptr; *n_int_out = sc.cached_n_int;
@@ -462,6 +476,7 @@ static size_t hydro_substep_dev_csr_pool_bytes(void)
         if(!gizmo_device_has_room(bytes + (16ULL << 20), 0.1)) {return false;}
         if(sc.cap > 0) {
             exec.fence("tsub_grad_row_split_grow");
+            transport_substep_async_note_fenced();
             sc.free_unfenced();
         }
         topo_match = false;
@@ -503,6 +518,17 @@ static size_t hydro_substep_dev_csr_pool_bytes(void)
             sc.pair_starts_ptr = pair_starts;
             sc.neighbors_ptr = neighbors;
             sc.cached_prefix = -1;
+        }
+
+        if(num_active < kPredicatedRowThreshold) {
+            if(gizmo_gpu_check_launch_error("tsub_grad_classify_rows", n_full) != 0) {
+                sc.invalidate();
+                return false;
+            }
+            *d_has_ghost_out = d_hg;
+            *n_int_out = num_active;
+            *n_bnd_out = num_active;
+            return true;
         }
 
         int n_int = 0;
@@ -10023,6 +10049,8 @@ struct HydroSubstepCachedCrBin {
     double k_inv_atime;
     bool kdirect_out;
     const int *orig_rows;
+    const unsigned char *d_has_ghost;
+    unsigned char filter_mode;   /* 0=all, 1=interior (has_ghost==0), 2=boundary (has_ghost!=0) */
 
     KOKKOS_INLINE_FUNCTION
     void operator()(int64_t flat_idx) const
@@ -10030,6 +10058,10 @@ struct HydroSubstepCachedCrBin {
         const int row_slot = (int)(flat_idx / N_CR_PARTICLE_BINS);
         const int k  = (int)(flat_idx - (int64_t)row_slot * N_CR_PARTICLE_BINS);
         const int aa = orig_rows ? orig_rows[row_slot] : row_slot;
+        if(filter_mode != 0u && d_has_ghost != nullptr) {
+            const bool hg = (d_has_ghost[aa] != 0u);
+            if((filter_mode == 1u && hg) || (filter_mode == 2u && !hg)) {return;}
+        }
         const int ii = active[aa];
         if(kdirect_out) {
             if(kp[ii].Type != 0) {return;}
@@ -10150,6 +10182,8 @@ struct HydroSubstepCachedCrBinTeam {
     double k_inv_atime;
     bool kdirect_out;
     const int *orig_rows;
+    const unsigned char *d_has_ghost;
+    unsigned char filter_mode;   /* 0=all, 1=interior (has_ghost==0), 2=boundary (has_ghost!=0) */
 
     struct Shared {
         struct cr_pair_bin_i_state si;
@@ -10171,15 +10205,20 @@ struct HydroSubstepCachedCrBinTeam {
     KOKKOS_INLINE_FUNCTION
     void operator()(const TsubCrBinTeamPolicy::member_type &team) const
     {
+        const int64_t flat_idx = (int64_t)team.league_rank();
+        const int row_slot = (int)(flat_idx / N_CR_PARTICLE_BINS);
+        const int aa = orig_rows ? orig_rows[row_slot] : row_slot;
+        /* Team-uniform early return BEFORE any team_barrier (also gates non-gas zeroing). */
+        if(filter_mode != 0u && d_has_ghost != nullptr) {
+            const bool hg = (d_has_ghost[aa] != 0u);
+            if((filter_mode == 1u && hg) || (filter_mode == 2u && !hg)) {return;}
+        }
         auto &sh = *static_cast<Shared *>(
             team.team_scratch(0).get_shmem_aligned(sizeof(Shared), alignof(Shared)));
         const int lane = team.team_rank();
         const int tsz  = team.team_size();
         if(lane == 0) {
-            const int64_t flat_idx = (int64_t)team.league_rank();
-            const int row_slot = (int)(flat_idx / N_CR_PARTICLE_BINS);
             const int k  = (int)(flat_idx - (int64_t)row_slot * N_CR_PARTICLE_BINS);
-            const int aa = orig_rows ? orig_rows[row_slot] : row_slot;
             const int ii = active[aa];
             sh.aa = aa; sh.k = k; sh.ii = ii; sh.valid = 0;
             if(kdirect_out && (kp[ii].Type != 0 || !(kp[ii].Mass > 0))) {
@@ -11892,7 +11931,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 if(num_active > 0) {
                     try {
                         Kokkos::DefaultExecutionSpace exec;
-                        auto launch_cr_pass = [&](const int *orig_rows_ptr, int n_rows_pass) {
+                        auto launch_cr_pass = [&](const int *orig_rows_ptr, int n_rows_pass,
+                                                  const unsigned char *has_ghost_ptr, unsigned char filt_mode) {
                             if(n_rows_pass <= 0) {return;}
                             const int64_t n_flat = (int64_t)n_rows_pass * N_CR_PARTICLE_BINS;
                             bool used_team = false;
@@ -11901,7 +11941,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                                     const HydroSubstepCachedCrBinTeam cr_team_body{
                                         offsets, pair_starts, neighbors, active, kp, kc, kc_write, kout,
                                         kgeom, kgeom_pairs, klevels, k_inv_a3inv, k_inv_atime, kdirect_out,
-                                        orig_rows_ptr
+                                        orig_rows_ptr, has_ghost_ptr, filt_mode
                                     };
                                     TsubCrBinTeamPolicy policy(exec, (int)n_flat, TSUB_CR_TEAM_SIZE);
                                     policy.set_scratch_size(0, Kokkos::PerTeam(HydroSubstepCachedCrBinTeam::shmem_bytes()));
@@ -11913,7 +11953,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                                 const HydroSubstepCachedCrBin cr_cached_body{
                                     offsets, pair_starts, neighbors, active, kp, kc, kc_write, kout,
                                     kgeom, kgeom_pairs, klevels, k_inv_a3inv, k_inv_atime, kdirect_out,
-                                    orig_rows_ptr
+                                    orig_rows_ptr, has_ghost_ptr, filt_mode
                                 };
                                 Kokkos::parallel_for("hydro_substep_cached_cr_bin",
                                     Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int64_t>>(
@@ -11925,29 +11965,44 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                         if(after_geom_cb != nullptr) {
                             TsubGradRowSplitInUseGuard row_split_guard(&g_tsub_grad_row_split_in_use);
                             const int *d_int_rows = nullptr, *d_bnd_rows = nullptr;
+                            const unsigned char *d_has_ghost = nullptr;
                             int n_int = 0, n_bnd = 0;
                             const int full_rows_avail = use_dev_csr ? g_substep_dev_csr_rows : num_active;
                             const bool can_split = (kc == CellP_gpu)
                                 && tsub_grad_row_split_prepare(exec, num_active, full_rows_avail,
                                                                offsets, pair_starts, neighbors,
-                                                               &d_int_rows, &n_int, &d_bnd_rows, &n_bnd);
+                                                               &d_int_rows, &n_int, &d_bnd_rows, &n_bnd,
+                                                               &d_has_ghost);
                             if(can_split) {
-                                if(n_int > 0) {launch_cr_pass(d_int_rows, n_int);}
-                                ghost_refresh_stride_plan_progress_async();
-                                const bool cb_ok = after_geom_cb(after_geom_ctx);
-                                if(!cb_ok) {
-                                    if(n_int > 0) {
+                                if(d_has_ghost != nullptr) {
+                                    launch_cr_pass(nullptr, num_active, d_has_ghost, 1u);
+                                    ghost_refresh_stride_plan_progress_async();
+                                    const bool cb_ok = after_geom_cb(after_geom_ctx);
+                                    if(!cb_ok) {
                                         exec.fence("tsub_grad_int_abort_fence");
                                         transport_substep_async_note_fenced();
+                                        eval_ok = false;
+                                    } else {
+                                        launch_cr_pass(nullptr, num_active, d_has_ghost, 2u);
                                     }
-                                    eval_ok = false;
-                                } else if(n_bnd > 0) {launch_cr_pass(d_bnd_rows, n_bnd);}
+                                } else {
+                                    if(n_int > 0) {launch_cr_pass(d_int_rows, n_int, nullptr, 0u);}
+                                    ghost_refresh_stride_plan_progress_async();
+                                    const bool cb_ok = after_geom_cb(after_geom_ctx);
+                                    if(!cb_ok) {
+                                        if(n_int > 0) {
+                                            exec.fence("tsub_grad_int_abort_fence");
+                                            transport_substep_async_note_fenced();
+                                        }
+                                        eval_ok = false;
+                                    } else if(n_bnd > 0) {launch_cr_pass(d_bnd_rows, n_bnd, nullptr, 0u);}
+                                }
                             } else {
                                 if(!after_geom_cb(after_geom_ctx)) {eval_ok = false;}
-                                else {launch_cr_pass(nullptr, num_active);}
+                                else {launch_cr_pass(nullptr, num_active, nullptr, 0u);}
                             }
                         } else {
-                            launch_cr_pass(nullptr, num_active);
+                            launch_cr_pass(nullptr, num_active, nullptr, 0u);
                         }
                         if(eval_ok) {
                             const bool can_defer_cached_fence = kdirect_out && !wakeup_from_pool

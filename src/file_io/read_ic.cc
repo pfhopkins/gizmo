@@ -295,6 +295,18 @@ void read_ic(char *fname)
             {
                 All.MaxPartExpandable = (int) cap_uniform;
                 All.TreeNodeIndexBase = All.MaxPartExpandable;
+                /* Align initial storage capacity with domain_target_particle_capacity() so the
+                 * first domain_Decomposition() does not immediately trigger a full managed-memory
+                 * resize/prefetch/free barrier. All.MaxPartAssignable stays unchanged. */
+                int init_cap = domain_initial_particle_capacity();
+                MPI_Allreduce(MPI_IN_PLACE, &init_cap, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                if(init_cap < All.MaxPartAssignable) {init_cap = All.MaxPartAssignable;}
+                if(init_cap > All.MaxPartExpandable) {init_cap = All.MaxPartExpandable;}
+                if(init_cap > All.MaxPart)
+                {
+                    All.MaxPart = init_cap;
+                    All.MaxPartGas = (All.TotN_gas > 0) ? All.MaxPart : 0;
+                }
                 if(ThisTask == 0) {printf("Allocating %d particle slots per rank; capacity may rise to %d; tree node indices start at %d.\n", All.MaxPart, All.MaxPartExpandable, All.TreeNodeIndexBase); fflush(stdout);}
             }
         }

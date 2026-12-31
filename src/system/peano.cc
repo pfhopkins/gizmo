@@ -10,6 +10,7 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../domain/gpu_domain_sort.h"
+#include "peano_coincident.h"
 
 
 
@@ -76,53 +77,16 @@ static long scan_block_for_coincident(struct peano_hilbert_data *m, int n, long 
     return ndup;
 }
 
-#define COINCIDENT_RUN_MAX 64
-#define COINCIDENT_NEIGHBOUR_WINDOW 32
-/*! Fraction of a repair displacement below which a separation is treated as coincidence. */
-#define COINCIDENT_DETECT_FRACTION 1.0e-2
-
-/*! Local length scale for a coincident group: the distance to the nearest particle that is NOT at
- *  the same position, searched over a bounded window of the ordering. Peano ordering has locality
- *  but no strict nearest-neighbour guarantee, so this is an estimate and can only be an
- *  overestimate of the true nearest distance -- which is why the caller also caps it by the
- *  particle's own kernel/softening scale when that is available, and why the displacement is a
- *  small fraction of it rather than a fraction of order one.
- */
 /*! Conservative minimum repair displacement scaled by the coordinate magnitude.
  *  Use it also to exclude very close particles when estimating the local separation scale. */
 static double coordinate_resolution_floor(int i)
 {
-    double xmax = fabs(P[i].Pos[0]);
-    if(fabs(P[i].Pos[1]) > xmax) {xmax = fabs(P[i].Pos[1]);}
-    if(fabs(P[i].Pos[2]) > xmax) {xmax = fabs(P[i].Pos[2]);}
-    if(xmax < 1.0) {xmax = 1.0;}
-    return 65536.0 * DBL_EPSILON * xmax;
+    return peano_coordinate_resolution_floor(P, i);
 }
 
 static double local_separation_scale(int i, int blk_lo, int blk_hi)
 {
-    double best = 0; int nsampled = 0;
-    double floor2 = coordinate_resolution_floor(i); floor2 *= floor2;
-    /* The window counts usable partners, not slots. Particles at one position are adjacent in this
-     * ordering, so a group filling the window leaves every slot skipped below and the scale comes
-     * back zero for the one case this exists to handle. Walking outward instead leaves the group and
-     * stops, so the cost is the group size plus the window rather than the block. */
-    for(int step = 1; step < blk_hi - blk_lo && nsampled < COINCIDENT_NEIGHBOUR_WINDOW; step++)
-    {
-        for(int side = 0; side < 2; side++)
-        {
-            int j = (side == 0) ? (i - step) : (i + step);
-            if(j < blk_lo || j >= blk_hi) {continue;}
-            double dx = P[j].Pos[0] - P[i].Pos[0], dy = P[j].Pos[1] - P[i].Pos[1], dz = P[j].Pos[2] - P[i].Pos[2];
-            double r2 = dx*dx + dy*dy + dz*dz;
-            if(r2 <= floor2) {continue;}               /* the coincident partners themselves: a partner
-                                                          a few ulp away is as uninformative as one at
-                                                          exactly zero, and must not become the scale */
-            nsampled++;
-            if(best == 0 || r2 < best) {best = r2;}
-        }
-    }
-    return (best > 0) ? sqrt(best) : 0;
+    return peano_local_separation_scale(P, i, blk_lo, blk_hi);
 }
 
 /*! Length scale that sets what a meaningful separation is here. Order matters: the distance to the
@@ -132,31 +96,13 @@ static double local_separation_scale(int i, int blk_lo, int blk_hi)
  *  inflate it, and the parameter softening is the last resort. */
 static double coincident_local_scale(int i, int blk_lo, int blk_hi, const char **src)
 {
-    double s = local_separation_scale(i, blk_lo, blk_hi); *src = "local separation";
-    double h_kernel = ForceSoftening_KernelRadius(i);     /* zero until the cache is first filled */
-    if(h_kernel > 0 && (s == 0 || h_kernel < s)) {s = h_kernel; *src = "softening";}
-    if(s == 0) {s = All.ForceSoftening[P[i].Type]; *src = "type softening";}
-    return s;
+    return peano_coincident_local_scale(P, i, blk_lo, blk_hi, All.ForceSoftening, src);
 }
 
-/*! Bitwise-identical positions are the invariant the rest of the code actually depends on, but a
- *  pair that merely starts a few ulp apart converges to bitwise-identical on its own: with equal
- *  mass and velocity the two co-move, and roundoff in the force sum erases an offset that small
- *  within a few hundred steps. Validating the input therefore has to use a tolerance, not equality.
- *  The threshold is a small fraction of the displacement a repair would apply, and the code never
- *  places anything closer than EPSILON_FOR_TREERND_SUBNODE_SPLITTING times the local scale, so this
- *  cannot flag a pair the code itself would regard as separated. With no usable scale it degrades
- *  to the exact test. */
+/*! Single source of truth shared with device first-ordering validation via peano_coincident.h. */
 static int positions_are_coincident(int iu, int iv, int blk_lo, int blk_hi)
 {
-    if(P[iu].Pos[0] == P[iv].Pos[0] && P[iu].Pos[1] == P[iv].Pos[1] && P[iu].Pos[2] == P[iv].Pos[2]) {return 1;}
-    const char *src; double s = coincident_local_scale(iu, blk_lo, blk_hi, &src);
-    if(!(s > 0) || !std::isfinite(s)) {return 0;}
-    /* Detect close pairs even when the proposed displacement is too small to repair them.
-     * The repair pass checks that floor and reports failures through the normal startup stop. */
-    const double tol = COINCIDENT_DETECT_FRACTION * EPSILON_FOR_TREERND_SUBNODE_SPLITTING * s;
-    double dx = P[iu].Pos[0] - P[iv].Pos[0], dy = P[iu].Pos[1] - P[iv].Pos[1], dz = P[iu].Pos[2] - P[iv].Pos[2];
-    return (dx*dx + dy*dy + dz*dz) < tol*tol;
+    return peano_positions_are_coincident(P, iu, iv, blk_lo, blk_hi, All.ForceSoftening);
 }
 
 #ifdef IO_REPAIR_COINCIDENT_POSITIONS
@@ -315,16 +261,16 @@ int peano_hilbert_order(int *touched_on_host)
 #endif
 
   /* The reorder where the records live: sort, permutation and record moves all on the device, so P[]/CellP[] never
-   * cross to the host.  It declines (nothing changed) on the first ordering, whose input validation below is a host
-   * pass, and whenever two keys are equal, so the host path below runs its coincident-particle scan on them; the
-   * permutation is the same (key, slot) order either way. */
+   * cross to the host. On the first ordering, same-block and cross-species input validation runs on the device via
+   * the shared SSOT peano_positions_are_coincident() predicate right after the reorder, falling back to host
+   * coincident_pass() if any pair is flagged or any equal-key run exceeds COINCIDENT_RUN_MAX. */
   long long moved_on_device = 0;   /* a -1 below has requested a controlled stop: neither path then touches the records */
-  const int gas_on_device  = (!first_ordering && N_gas > 0) ? gpu_domain_peano_reorder(Key, 0, N_gas, 1, &moved_on_device) : 0;
-  const int part_on_device = (!first_ordering && gas_on_device >= 0 && NumPart - N_gas > 0)
-                             ? gpu_domain_peano_reorder(Key, N_gas, NumPart - N_gas, 0, &moved_on_device) : 0;
+  const int gas_on_device  = (N_gas > 0) ? gpu_domain_peano_reorder_ex(Key, 0, N_gas, 1, first_ordering, &moved_on_device) : 0;
+  const int part_on_device = (gas_on_device >= 0 && NumPart - N_gas > 0)
+                             ? gpu_domain_peano_reorder_ex(Key, N_gas, NumPart - N_gas, 0, first_ordering, &moved_on_device) : 0;
   const int gas_on_host  = (N_gas > 0 && gas_on_device == 0 && part_on_device >= 0);
   const int part_on_host = (NumPart - N_gas > 0 && part_on_device == 0 && gas_on_device >= 0);
-  *touched_on_host = gas_on_host || part_on_host || first_ordering;   /* the first ordering's input check reads P[] on the host */
+  *touched_on_host = gas_on_host || part_on_host;
 
   if(gas_on_host)
     {
@@ -491,14 +437,20 @@ int peano_hilbert_order(int *touched_on_host)
   long nfailed = 0;
   if(first_ordering)
     {
-      ndup_local = coincident_pass(0, 0, &nfailed);
-#ifdef IO_REPAIR_COINCIDENT_POSITIONS
-      if(ndup_local > 0)
+      const int dev_first_clean = (!gas_on_host && !part_on_host && gas_on_device >= 0 && part_on_device >= 0)
+                                  ? gpu_domain_peano_check_first_ordering(N_gas, NumPart) : 0;
+      if(!dev_first_clean)
         {
-          coincident_pass(1, 0, &nfailed);          /* separate them, preserving each pair's centre of mass */
-          ndup_local = coincident_pass(0, 0, &nfailed); /* keep diagnostics for pairs that remain after repair */
-        }
+          *touched_on_host = 1;
+          ndup_local = coincident_pass(0, 0, &nfailed);
+#ifdef IO_REPAIR_COINCIDENT_POSITIONS
+          if(ndup_local > 0)
+            {
+              coincident_pass(1, 0, &nfailed);          /* separate them, preserving each pair's centre of mass */
+              ndup_local = coincident_pass(0, 0, &nfailed); /* keep diagnostics for pairs that remain after repair */
+            }
 #endif
+        }
     }
 
   /* Keep remaining pairs and failed repair attempts separate. Either requires a collective stop. */

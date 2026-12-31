@@ -34,5 +34,10 @@ int gpu_domain_sort_key_slots(const peanokey *keys_host, int n, int keys_on_devi
  *      replay on the host).  Peak device scratch is the larger of the radix sort (~52 B/slot) and the 4 B/slot
  *      permutation plus one record array, admitted only under the 45 GiB/GCD HBM ceiling. */
 int gpu_domain_peano_reorder(const peanokey *keys_host, int lo, int n, int with_cells, long long *moved_out);
+int gpu_domain_peano_reorder_ex(const peanokey *keys_host, int lo, int n, int with_cells, int skip_coinc_check, long long *moved_out);
+/* First-ordering SSOT coincidence check on device after [0, n_gas) and [n_gas, n_tot) have been
+ * reordered into ascending Peano-key order. Returns 1 if provably zero same-species and cross-species
+ * coincident pairs exist under peano_positions_are_coincident(), 0 to fall back to host coincident_pass(). */
+int gpu_domain_peano_check_first_ordering(int n_gas, int n_tot);
 
 #endif

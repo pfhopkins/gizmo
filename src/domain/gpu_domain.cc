@@ -36,6 +36,11 @@
 #include <Kokkos_Core.hpp>
 #include <Kokkos_BitManipulation.hpp>
 #include <Kokkos_Sort.hpp>
+#if defined(KOKKOS_ENABLE_HIP)
+#include <rocprim/device/device_radix_sort.hpp>
+#elif defined(KOKKOS_ENABLE_CUDA)
+#include <cub/device/device_radix_sort.cuh>
+#endif
 
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
@@ -43,6 +48,7 @@
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../system/gpu_particles_arena.h"
+#include "../system/peano_coincident.h"
 #include "../core/wakeup_sidecar.h"
 #include "../core/timestep_functions.h"
 #if defined(GALSF) && !defined(CHIMES) && defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
@@ -3465,6 +3471,7 @@ KOKKOS_INLINE_FUNCTION void dd_key_split(const peanokey k, uint64_t &hi, uint64_
 #endif
 }
 
+#if !defined(KOKKOS_ENABLE_HIP) && !defined(KOKKOS_ENABLE_CUDA)
 /* Bits on which two keys differ: (OR k) & (OR ~k), per half. */
 struct DdKeyVary
 {
@@ -3478,15 +3485,148 @@ struct DdKeyVary
     KOKKOS_INLINE_FUNCTION void join(value_type dst, const value_type src) const {for(int k = 0; k < 4; k++) {dst[k] |= src[k];}}
     KOKKOS_INLINE_FUNCTION void init(value_type v) const {for(int k = 0; k < 4; k++) {v[k] = 0;}}
 };
+#endif
 
 static size_t dd_align256(size_t b) {return (b + 255) & ~(size_t) 255;}
 
-/* Sort slots [slot0, slot0 + n) by (key, slot).  keys_dev: n device keys, or NULL to stage keys_host into the spare
- * record buffer.  extra_bytes: room the caller wants after the sort scratch (returned in *extra).  Returns the
- * sorted records (one of the two buffers; *spare is the other), or NULL with nothing written outside g_sort. */
+/* Sort slots [slot0, slot0 + n) by (key, slot).  keys_dev: n device keys, or NULL to stage keys_host into a
+ * dedicated non-aliasing region of g_sort.  extra_bytes: room the caller wants after the sort scratch
+ * (256-byte aligned, returned in *extra).  Returns the sorted records, or NULL with nothing written outside g_sort. */
 static DdKeySlot *dd_sort_key_slots(const peanokey *keys_dev, const peanokey *keys_host, int slot0, int n,
                                     size_t extra_bytes, DdKeySlot **spare, void **extra)
 {
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    if(n <= 0 || (!keys_dev && !keys_host)) {return nullptr;}
+    DdExec exec;
+#if defined(KOKKOS_ENABLE_HIP)
+    hipStream_t stream = exec.hip_stream();
+    size_t temp_bytes = 0;
+    {
+        rocprim::double_buffer<uint64_t> qk(nullptr, nullptr);
+        rocprim::double_buffer<uint32_t> qv(nullptr, nullptr);
+        if(rocprim::radix_sort_pairs(nullptr, temp_bytes, qk, qv, (unsigned int) n, 0, 64, stream) != hipSuccess) {
+            dd_recover();
+            return nullptr;
+        }
+    }
+#else
+    cudaStream_t stream = exec.cuda_stream();
+    size_t temp_bytes = 0;
+    {
+        cub::DoubleBuffer<uint64_t> qk(nullptr, nullptr);
+        cub::DoubleBuffer<uint32_t> qv(nullptr, nullptr);
+        if(cub::DeviceRadixSort::SortPairs(nullptr, temp_bytes, qk, qv, n, 0, 64, stream) != cudaSuccess) {
+            dd_recover();
+            return nullptr;
+        }
+    }
+#endif
+    const size_t rec_b    = dd_align256((size_t) n * sizeof(DdKeySlot));
+    const size_t staged_b = keys_dev ? 0 : dd_align256((size_t) n * sizeof(peanokey));
+    const size_t k64_b    = dd_align256((size_t) n * sizeof(uint64_t));
+    const size_t v32_b    = dd_align256((size_t) n * sizeof(uint32_t));
+    const size_t tmp_b    = dd_align256(temp_bytes > 0 ? temp_bytes : 256u);
+    const size_t total_b  = rec_b + staged_b + 2u * k64_b + 2u * v32_b + tmp_b + extra_bytes;
+    char *base = (char *) dd_buf_reserve(g_sort, total_b, "gpu_domain_sort");
+    if(!base) {return nullptr;}
+
+    size_t off = 0;
+    DdKeySlot *out = (DdKeySlot *) (base + off); off += rec_b;
+    peanokey *staged = staged_b ? (peanokey *) (base + off) : nullptr; off += staged_b;
+    uint64_t *k0 = (uint64_t *) (base + off); off += k64_b;
+    uint64_t *k1 = (uint64_t *) (base + off); off += k64_b;
+    uint32_t *v0 = (uint32_t *) (base + off); off += v32_b;
+    uint32_t *v1 = (uint32_t *) (base + off); off += v32_b;
+    void *d_temp = (void *) (base + off); off += tmp_b;
+    *extra = (void *) (base + off);
+    *spare = nullptr;
+
+    if(!keys_dev) {
+        if(!gizmo_gpu_copy_to_device_staged(staged, keys_host + slot0, (size_t) n * sizeof(peanokey))) {return nullptr;}
+        keys_dev = staged;
+    }
+    const peanokey *kd = keys_dev;
+
+    auto run_radix64 = [&](uint64_t *ki, uint64_t *ko, uint32_t *vi, uint32_t *vo,
+                           uint64_t *&k_cur, uint32_t *&v_cur) -> bool {
+#if defined(KOKKOS_ENABLE_HIP)
+        rocprim::double_buffer<uint64_t> dk(ki, ko);
+        rocprim::double_buffer<uint32_t> dv(vi, vo);
+        size_t tb = temp_bytes;
+        if(rocprim::radix_sort_pairs(d_temp, tb, dk, dv, (unsigned int) n, 0, 64, stream) != hipSuccess) {
+            dd_recover();
+            return false;
+        }
+        k_cur = dk.current();
+        v_cur = dv.current();
+        return true;
+#else
+        cub::DoubleBuffer<uint64_t> dk(ki, ko);
+        cub::DoubleBuffer<uint32_t> dv(vi, vo);
+        size_t tb = temp_bytes;
+        if(cub::DeviceRadixSort::SortPairs(d_temp, tb, dk, dv, n, 0, 64, stream) != cudaSuccess) {
+            dd_recover();
+            return false;
+        }
+        k_cur = dk.Current();
+        v_cur = dv.Current();
+        return true;
+#endif
+    };
+
+#if (BITS_PER_DIMENSION <= 21)
+    if(!dd_for_async("gpu_domain_sort_fill64", Kokkos::RangePolicy<DdExec>(exec, 0, n), KOKKOS_LAMBDA(const int j) {
+        uint64_t hi = 0, lo = 0;
+        dd_key_split(kd[j], hi, lo);
+        k0[j] = lo;
+        v0[j] = (uint32_t) (slot0 + j);
+    })) {return nullptr;}
+    uint64_t *k_res = nullptr;
+    uint32_t *v_res = nullptr;
+    if(!run_radix64(k0, k1, v0, v1, k_res, v_res)) {return nullptr;}
+    const uint64_t *kr = k_res;
+    const uint32_t *vr = v_res;
+    if(!dd_for_async("gpu_domain_sort_pack64", Kokkos::RangePolicy<DdExec>(exec, 0, n), KOKKOS_LAMBDA(const int j) {
+        DdKeySlot r;
+        r.hi = 0; r.lo = kr[j]; r.slot = vr[j]; r.pad = 0;
+        out[j] = r;
+    })) {return nullptr;}
+#else
+    /* 128-bit keys: two stable LSD 64-bit radix passes (lo then hi) preserve ascending (hi, lo, slot). */
+    if(!dd_for_async("gpu_domain_sort_fill_lo", Kokkos::RangePolicy<DdExec>(exec, 0, n), KOKKOS_LAMBDA(const int j) {
+        uint64_t hi = 0, lo = 0;
+        dd_key_split(kd[j], hi, lo);
+        k0[j] = lo;
+        v0[j] = (uint32_t) j;
+    })) {return nullptr;}
+    uint64_t *k_mid = nullptr;
+    uint32_t *v_mid = nullptr;
+    if(!run_radix64(k0, k1, v0, v1, k_mid, v_mid)) {return nullptr;}
+    uint64_t *k_hi_in  = (k_mid == k0) ? k1 : k0;
+    uint64_t *k_hi_alt = (k_hi_in == k0) ? k1 : k0;
+    uint32_t *v_hi_alt = (v_mid == v0) ? v1 : v0;
+    const uint32_t *vm = v_mid;
+    if(!dd_for_async("gpu_domain_sort_gather_hi", Kokkos::RangePolicy<DdExec>(exec, 0, n), KOKKOS_LAMBDA(const int j) {
+        uint64_t hi = 0, lo = 0;
+        dd_key_split(kd[vm[j]], hi, lo);
+        k_hi_in[j] = hi;
+    })) {return nullptr;}
+    uint64_t *k_hi_res = nullptr;
+    uint32_t *v_hi_res = nullptr;
+    if(!run_radix64(k_hi_in, k_hi_alt, v_mid, v_hi_alt, k_hi_res, v_hi_res)) {return nullptr;}
+    const uint64_t *khr = k_hi_res;
+    const uint32_t *vhr = v_hi_res;
+    if(!dd_for_async("gpu_domain_sort_pack128", Kokkos::RangePolicy<DdExec>(exec, 0, n), KOKKOS_LAMBDA(const int j) {
+        const uint32_t idx = vhr[j];
+        uint64_t hi = 0, lo = 0;
+        dd_key_split(kd[idx], hi, lo);
+        DdKeySlot r;
+        r.hi = khr[j]; r.lo = lo; r.slot = (uint32_t) (slot0 + (int) idx); r.pad = 0;
+        out[j] = r;
+    })) {return nullptr;}
+#endif
+    return out;
+#else
     const int tile = (n >= 65536) ? 256 : 64;
     const int n_tiles = 1 + (n - 1) / tile;
     if(n_tiles > INT_MAX / 16) {return nullptr;}
@@ -3551,6 +3691,7 @@ static DdKeySlot *dd_sort_key_slots(const peanokey *keys_dev, const peanokey *ke
     } catch(...) {dd_recover(); return nullptr;}
     *spare = b;
     return a;
+#endif
 }
 
 /* Every exit releases the sort scratch: it is O(N) and only lives for one call.  keep_perm frees only the radix
@@ -3620,8 +3761,13 @@ int gpu_domain_sort_key_slots(const peanokey *keys_host, int n, int keys_on_devi
 
 int gpu_domain_peano_reorder(const peanokey *keys_host, int lo, int n, int with_cells, long long *moved_out)
 {
+    return gpu_domain_peano_reorder_ex(keys_host, lo, n, with_cells, 0, moved_out);
+}
+
+int gpu_domain_peano_reorder_ex(const peanokey *keys_host, int lo, int n, int with_cells, int skip_coinc_check, long long *moved_out)
+{
 #ifdef CHIMES
-    (void) keys_host; (void) lo; (void) n; (void) with_cells; (void) moved_out;
+    (void) keys_host; (void) lo; (void) n; (void) with_cells; (void) skip_coinc_check; (void) moved_out;
     return 0;   /* ChimesGasVars moves with the cells and holds host pointers: the host reorder carries it */
 #else
     if(!moved_out || lo < 0 || n < 2 || !gpu_domain_takes(n) || !P || (with_cells && !CellP)) {return 0;}
@@ -3651,7 +3797,7 @@ int gpu_domain_peano_reorder(const peanokey *keys_host, int lo, int n, int with_
         if(j > 0 && srt[j].hi == srt[j - 1].hi && srt[j].lo == srt[j - 1].lo) {acc += (1ull << 32);}
     }, Kokkos::Sum<uint64_t>(packed))) {return decline(0);}
     const long long moved = (long long) (packed & 0xFFFFFFFFull), n_equal = (long long) (packed >> 32);
-    if(n_equal > 0) {
+    if(!skip_coinc_check && n_equal > 0) {
         /* Equal 63-bit Peano keys are routine in collapsed cores without particle coincidence.
          * Scan every contiguous equal-key run on device using a conservative 2x upper bound on
          * peano.cc's positions_are_coincident() threshold (COINCIDENT_DETECT_FRACTION = 1e-2);
@@ -3725,6 +3871,88 @@ int gpu_domain_peano_reorder(const peanokey *keys_host, int lo, int n, int with_
     if(!ok || !dd_sort_release()) {return dd_reorder_fail("gpu_domain_peano_reorder failed after the records began to move");}
     *moved_out = moved;
     return 1;
+#endif
+}
+
+
+int gpu_domain_peano_check_first_ordering(int n_gas, int n_tot)
+{
+#ifdef CHIMES
+    (void) n_gas; (void) n_tot;
+    return 0;
+#else
+    if(n_tot < 2) {return 1;}
+    if(n_gas < 0 || n_gas > n_tot || !P || !gpu_domain_takes(n_tot)) {return 0;}
+    peanokey *keys = (peanokey *) dd_buf_reserve(g_sort, (size_t) n_tot * sizeof(peanokey), "gpu_domain_first_ord_keys");
+    if(!keys) {return 0;}
+    auto done = [](int r) {return dd_sort_release() ? r : 0;};
+    const struct particle_data *pp = P;
+    const double c0 = DomainCorner[0], c1 = DomainCorner[1], c2 = DomainCorner[2], len = DomainLen;
+    if(!dd_for_async("gpu_domain_first_ord_keys", Kokkos::RangePolicy<DdExec>(0, n_tot), KOKKOS_LAMBDA(const int i) {
+        uint64_t c[3];
+        domain_key_integer_coordinates(pp[i].Pos[0], pp[i].Pos[1], pp[i].Pos[2], c0, c1, c2, len, BITS_PER_DIMENSION, c);
+        Morton128 m;
+        keys[i] = gpu_peano_and_morton_key(c[0], c[1], c[2], BITS_PER_DIMENSION, &m);
+    })) {return done(0);}
+
+    Kokkos::Array<double, 6> type_soft;
+    for(int t = 0; t < 6; ++t) {type_soft[t] = (double) All.ForceSoftening[t];}
+    int flagged = 0;
+    if(!dd_reduce("gpu_domain_first_ord_coinc", n_tot, KOKKOS_LAMBDA(const int i, int &flag) {
+        if(flag) {return;}
+        const int is_gas = (i < n_gas) ? 1 : 0;
+        const int blo = is_gas ? 0 : n_gas;
+        const int bhi = is_gas ? n_gas : n_tot;
+        if(i > blo && keys[i] < keys[i - 1]) {flag |= 1; return;}
+        if(i > blo && keys[i] == keys[i - 1]) {return;}   /* handled by run head */
+
+        const peanokey k = keys[i];
+        int run_end = i + 1;
+        while(run_end < bhi && keys[run_end] == k) {
+            ++run_end;
+            if(run_end - i > COINCIDENT_RUN_MAX) {flag |= 1; return;}
+        }
+
+        int members[COINCIDENT_RUN_MAX];
+        int nm = 0;
+        if(is_gas) {
+            for(int u = i; u < run_end; ++u) {members[nm++] = u;}
+            if(n_gas < n_tot) {
+                int lo = n_gas, hi = n_tot;
+                while(lo < hi) {
+                    const int mid = lo + (hi - lo) / 2;
+                    if(keys[mid] < k) {lo = mid + 1;} else {hi = mid;}
+                }
+                while(lo < n_tot && keys[lo] == k) {
+                    if(nm >= COINCIDENT_RUN_MAX) {flag |= 1; return;}
+                    members[nm++] = lo++;
+                }
+            }
+        } else {
+            if(n_gas > 0) {
+                int lo = 0, hi = n_gas;
+                while(lo < hi) {
+                    const int mid = lo + (hi - lo) / 2;
+                    if(keys[mid] < k) {lo = mid + 1;} else {hi = mid;}
+                }
+                if(lo < n_gas && keys[lo] == k) {return;}   /* merged run already checked by gas head */
+            }
+            for(int u = i; u < run_end; ++u) {members[nm++] = u;}
+        }
+        if(nm < 2) {return;}
+        for(int u = 0; u < nm; ++u) {
+            const int iu = members[u];
+            const int u_lo = (iu < n_gas) ? 0 : n_gas;
+            const int u_hi = (iu < n_gas) ? n_gas : n_tot;
+            for(int v = u + 1; v < nm; ++v) {
+                if(peano_positions_are_coincident(pp, iu, members[v], u_lo, u_hi, type_soft.data())) {
+                    flag |= 1;
+                    return;
+                }
+            }
+        }
+    }, Kokkos::BOr<int>(flagged))) {return done(0);}
+    return done(flagged ? 0 : 1);
 #endif
 }
 

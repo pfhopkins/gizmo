@@ -3770,10 +3770,11 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
                         });
                     }
                     scatter_bin_members(output, moved_count, size);
-                    OTH_CONTROL_SITE(WakeMembershipFence);
-                    Kokkos::DefaultExecutionSpace().fence("step_wake_membership");
-                    if(gizmo_gpu_check_last_error("step_wake_membership", moved_count)) {
-                        gizmo_fatal_fast_exit(7726, "device wakeup membership failed");
+                    /* All membership/bin_free_pages/bin_rebuild_ids operations run on DefaultExecutionSpace
+                     * and gizmo_gpu_free_device fences before releasing grown buffers; keep stream-ordered
+                     * and check only synchronous launch failure here. */
+                    if(gizmo_gpu_check_launch_error("step_wake_membership", moved_count)) {
+                        gizmo_fatal_fast_exit(7726, "device wakeup membership launch failed");
                     }
                 } catch(...) {
                     gizmo_fatal_fast_exit(7726, "device wakeup membership failed");
