@@ -32,6 +32,7 @@ void ml_whole_state_note_global_discrete_events(long long event_count);
  * across routine unpromoted spawns/compactions while forcing collective rollback whenever
  * any promoted (WS_OWN_ACTIVE) particle is mutated, converted, or eliminated. */
 void ml_whole_state_note_slot_mutated(int idx);
+void ml_whole_state_note_numpart_grown(int new_numpart);
 void ml_whole_state_note_rearrange_begin(int orig_numpart, int new_numpart, bool has_conversions);
 void ml_whole_state_note_rearrange_swap(int a, int b);
 void ml_whole_state_note_rearrange_elim_slot(int idx);

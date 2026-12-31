@@ -15,7 +15,6 @@
  *    and aggregate + local-particle-sample audit comparison against pure-native replay
  */
 #include <mpi.h>
-#include <mpi.h>
 #include <Kokkos_Core.hpp>
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
@@ -6863,6 +6862,38 @@ void ml_whole_state_note_slot_mutated(int idx)
            g_wss.l1_own_state[(size_t)pos] == WS_OWN_ACTIVE) {
             g_wss.l1_local_mut_abort = true;
         }
+    }
+}
+
+void ml_whole_state_note_numpart_grown(int new_numpart)
+{
+    if(!g_wss.macro_active && !g_wss.l1_active) {return;}
+    if(new_numpart <= 0) {return;}
+    const bool need_l0 = (g_wss.macro_active && new_numpart > (int)g_wss.promoted_mask.size());
+    const bool need_l1 = (g_wss.l1_active && new_numpart > (int)g_wss.l1_pos_mark.size());
+    if(!need_l0 && !need_l1) {return;}
+    if(kWsExecIsDevice) {
+        Kokkos::DefaultExecutionSpace().fence("ws_numpart_grown");
+    }
+    if(need_l0) {
+        const int old_sz = (int)g_wss.promoted_mask.size();
+        if(!g_wss.promoted_mask.resize_preserve((size_t)new_numpart, (uint8_t)WS_OWN_NONE,
+                                                g_wss.promoted_mask.is_shared())) {
+            g_wss.macro_local_mut_abort = true;
+        }
+        if(g_wss.y_res_valid_n > 0) {
+            const WsResidual r_zero{};
+            if(!g_wss.y_res_host.resize_preserve((size_t)new_numpart, r_zero,
+                                                 g_wss.y_res_host.is_shared())) {
+                g_wss.macro_local_mut_abort = true;
+            } else if(g_wss.y_res_valid_n == old_sz) {
+                g_wss.y_res_valid_n = new_numpart;
+            }
+        }
+    }
+    if(need_l1) {
+        g_wss.l1_pos_mark.resize((size_t)new_numpart, 0u);
+        g_wss.l1_pos_of_slot.resize((size_t)new_numpart, -1);
     }
 }
 

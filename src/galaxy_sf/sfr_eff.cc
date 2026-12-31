@@ -590,6 +590,9 @@ void star_formation_parent_routine(void)
                         /* here we spawn a new star particle, so have to do some extra work to note that the total number of particles in the code is modified, and create the new particle */
                         i_star = spawn_star_from_gas(i, mass_of_star, stars_spawned);
                         if(i_star < 0) {return false;}
+#ifdef ML_NEURAL_POTENTIAL
+                        ml_whole_state_note_slot_mutated(i);
+#endif
                         stars_spawned++;
                     }
 
@@ -1004,6 +1007,9 @@ void star_formation_parent_routine(void)
         /* The insertion and type-change hooks already refreshed existing slots. */
         if(stars_spawned) {host_walk_shadow_update_or_grow_indices(nullptr, 0, NumPart + stars_spawned);}
         NumPart += stars_spawned;
+#ifdef ML_NEURAL_POTENTIAL
+        if(stars_spawned > 0) {ml_whole_state_note_numpart_grown(NumPart);}
+#endif
         /* Note: N_gas is only reduced once rearrange_particle_sequence is called */
         /* Note: New tree construction can be avoided because of  `force_add_element_to_tree()' */
     } //(tot_spawned > 0 || tot_converted > 0)

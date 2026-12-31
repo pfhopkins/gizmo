@@ -4175,6 +4175,7 @@ bool init_runtime_collective(MPI_Comm world_comm, int legacy_n_ops,
         g_v3_manifest_verified = false;
     }
     g_transport_init = (all_ok == 1);
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
     if(g_transport_init && g_my_rank == 0) {
         for(size_t oi = 0; oi < g_ops.size(); oi++) {
             const auto &op = g_ops[oi];
@@ -4202,6 +4203,7 @@ bool init_runtime_collective(MPI_Comm world_comm, int legacy_n_ops,
         }
         fflush(stdout);
     }
+#endif
     return g_transport_init;
 }
 
