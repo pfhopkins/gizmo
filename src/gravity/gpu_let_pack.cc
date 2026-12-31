@@ -1038,7 +1038,7 @@ struct LetNativeProjection {
                 bool all_type4 = true;
 #endif
                 for(int q = p; q != boundary; q = source.tree.nextnode_aux[q]) {
-                    if(!source.is_particle(q) || q >= source.tree.nextnode_aux_size || ++n > TREE_LEAF_BUCKET_SIZE)
+                    if(!source.is_particle(q) || q >= source.tree.nextnode_aux_size || ++n > LET_BUCKET_MAX_REFIT_MEMBERS)
                         {return false;}
                     if(!parent_cube) {parent_cube = source.bucket_member_outside(sel.aux, slot, q);}
                     moment_particle_src<MyFloat> input;
@@ -3027,6 +3027,10 @@ extern "C" int gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, con
         const GpuLetSelection *d_sel = let_direct_refresh.selections;
         const int *d_tree_next = tree->nextnode;
         const int *d_tree_sib = tree->sibling;
+        const int *d_tree_next_aux = tree->nextnode_aux;
+        const int  d_tree_next_aux_size = tree->nextnode_aux_size;
+        const int *d_tree_suns = tree->suns_backup;
+        const int  d_tree_suns_cap = tree->suns_backup_cap;
         const int node_base = All.TreeNodeIndexBase;
         const int live_nodes = Numnodestree;
         const int cur_npart = NumPart;
@@ -3072,19 +3076,43 @@ extern "C" int gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, con
                     }
                 } else {
                     /* Multi-particle bucket aggregate: suns_backup was remapped in place, so
-                     * moved heads remap to ~fv and eliminated heads resolve via exact per-octant
-                     * (elim_head_keys -> elim_head_vals) to the surviving octant head or -1 tombstone.
-                     * Reject only if parent had a split (new daughter) or an eliminated head has no
-                     * recorded octant resolution. */
-                    if(bsearch_set(d_spn, n_split_parent_nodes, s.aux)
-                       || bsearch_set(d_sp, n_split_parents, p)) {
-                        any_dirty = 1; return;
-                    }
+                     * moved heads remap to ~fv, eliminated heads resolve via exact per-octant
+                     * (elim_head_keys -> elim_head_vals) to the surviving octant head or -1 tombstone,
+                     * and splits spliced inside the bucket are accepted whenever the post-compaction
+                     * bucket chain still closes on its octant boundary within LET_BUCKET_MAX_REFIT_MEMBERS. */
+                    int cur_head = p;
                     int fv = -1;
-                    if(bsearch_map(d_ok, d_fv, n_map, p, fv) && fv < 0) {
-                        int nh = -2;
-                        if(!bsearch_map(d_ehk, d_ehv, n_elim_heads, p, nh)) {
+                    if(bsearch_map(d_ok, d_fv, n_map, p, fv)) {
+                        if(fv >= 0) {
+                            cur_head = fv;
+                        } else {
+                            int nh = -2;
+                            if(!bsearch_map(d_ehk, d_ehv, n_elim_heads, p, nh)) {
+                                any_dirty = 1; return;
+                            }
+                            cur_head = nh;
+                        }
+                    }
+                    if(cur_head >= 0 && (bsearch_set(d_spn, n_split_parent_nodes, s.aux)
+                                         || bsearch_set(d_sp, n_split_parents, p))) {
+                        const int pk = s.aux - node_base;
+                        if(pk < 0 || pk >= live_nodes || !d_tree_suns || pk >= d_tree_suns_cap || !d_tree_next_aux) {
                             any_dirty = 1; return;
+                        }
+                        const int *suns = d_tree_suns + (long)pk * 8;
+                        int slot = 0;
+                        while(slot < 8 && suns[slot] != cur_head) {++slot;}
+                        if(slot == 8) {any_dirty = 1; return;}
+                        int boundary = d_tree_sib[pk];
+                        for(int k = slot + 1; k < 8; ++k) {
+                            if(suns[k] >= 0) {boundary = suns[k]; break;}
+                        }
+                        int n_mem = 0;
+                        for(int q = cur_head; q != boundary; q = d_tree_next_aux[q]) {
+                            if(q < 0 || q >= cur_npart || q >= d_tree_next_aux_size
+                               || ++n_mem > LET_BUCKET_MAX_REFIT_MEMBERS) {
+                                any_dirty = 1; return;
+                            }
                         }
                     }
                 }

@@ -657,6 +657,9 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
 #else
     constexpr int    kTreeRefitMaxConsec   = 6;
     constexpr double kTreeRefitMaxLenBloat = 1.5;
+    static long long refit_diag_calls = 0, refit_diag_ok_direct = 0, refit_diag_ok_fresh = 0;
+    static long long refit_diag_fail_elig = 0, refit_diag_fail_bloat = 0, refit_diag_fail_let = 0;
+    static double    refit_diag_max_bloat = 1.0;
     uint64_t active_bin_mask = 0ULL;
     for(int b = 0; b < TIMEBINS && b < 64; b++) {
         if(TimeBinActive[b]) {active_bin_mask |= (1ULL << b);}
@@ -669,14 +672,37 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
                       && gizmo_full_drift_ti() == All.Ti_Current
                       && g_consecutive_tree_refits < kTreeRefitMaxConsec
                       && gpu_topology_has_nominal_lens(npart, Numnodestree, g_force_treebuild_generation)) ? 1 : 0;
+    int need_fresh_let_loc = 0;
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
-    if(elig_local && NTask > 1 && !let_can_refresh_direct(npart, Numnodestree, g_force_treebuild_generation, active_bin_mask)) {
-        elig_local = 0;
+    if(elig_local && NTask > 1) {
+        int horizon_only = 0;
+        if(!let_can_refresh_direct_ex(npart, Numnodestree, g_force_treebuild_generation, active_bin_mask, &horizon_only)) {
+            if(horizon_only && MaxForeignNodes > 0) {
+                need_fresh_let_loc = 1;
+            } else {
+                elig_local = 0;
+            }
+        }
     }
 #endif
-    int elig_all = 0;
-    MPI_Allreduce(&elig_local, &elig_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(!elig_all) {return 0;}
+    int red_elig_in[2]  = {elig_local, need_fresh_let_loc ? 0 : 1};
+    int red_elig_out[2] = {0, 0};
+    MPI_Allreduce(red_elig_in, red_elig_out, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    const int elig_all = red_elig_out[0];
+    const int need_fresh_let = (red_elig_out[1] == 0) ? 1 : 0;
+    auto log_refit_diag = [&](bool force_print) {
+        if(ThisTask == 0 && (force_print || (refit_diag_calls > 0 && (refit_diag_calls % 20 == 0)))) {
+            printf(" ..refit_diag (rank0, cum=%lld): ok[direct=%lld fresh_let=%lld] fail[elig=%lld bloat=%lld let=%lld] max_bloat=%.2f\n",
+                   refit_diag_calls, refit_diag_ok_direct, refit_diag_ok_fresh,
+                   refit_diag_fail_elig, refit_diag_fail_bloat, refit_diag_fail_let, refit_diag_max_bloat);
+            fflush(stdout);
+        }
+    };
+    if(skipped_migration) {refit_diag_calls++;}
+    if(!elig_all) {
+        if(skipped_migration) {refit_diag_fail_elig++; log_refit_diag(false);}
+        return 0;
+    }
 
     const double t_ref_total = my_second();
     double max_bloat = 999.0;
@@ -685,7 +711,12 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     double bloat_max[2] = {999.0, 1.0};
     MPI_Allreduce(bloat_loc, bloat_max, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     const double len_s = timediff(t_ref_total, my_second());
-    if(bloat_max[1] > 0.5 || bloat_max[0] >= kTreeRefitMaxLenBloat) {return 0;}
+    if(bloat_max[1] < 0.5 && bloat_max[0] > refit_diag_max_bloat) {refit_diag_max_bloat = bloat_max[0];}
+    if(bloat_max[1] > 0.5 || bloat_max[0] >= kTreeRefitMaxLenBloat) {
+        refit_diag_fail_bloat++;
+        log_refit_diag(false);
+        return 0;
+    }
 
     const double t_mom = my_second();
     if(gpu_moment_refresh_ex(-1, 0, /*complete=*/0) != 0) {endrun(90000068);}
@@ -699,12 +730,34 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     const double mom_s = timediff(t_mom, my_second());
 
     const double t_let = my_second();
-    force_exchange_pseudodata_issue();
     long long foreign_needed = 0;
     int let_ref_rc = 1;
+    let_exchange_status_t fresh_let_status = LET_OK;
+    if(need_fresh_let) {
+        tree_lifetime_compute();
+        const int prep_ptl_rc = gpu_topology_refresh_particle_topleaf_from_tree(npart);
+        const int prep_rst_rc = (prep_ptl_rc == 0) ? gpu_topology_reset_foreign_topleaves_for_fresh_let() : 1;
+        int prep_loc = (prep_ptl_rc == 0 && prep_rst_rc == 0 && !gizmo_controlled_stop_local_reason()) ? 1 : 0;
+        int prep_all = 0;
+        MPI_Allreduce(&prep_loc, &prep_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(!prep_all) {
+            refit_diag_fail_let++;
+            log_refit_diag(false);
+            return 0;
+        }
+        force_exchange_pseudodata_issue();
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
-    if(NTask > 1) {let_ref_rc = let_try_refresh_direct(&foreign_needed);}
+        if(NTask > 1) {fresh_let_status = let_run_exchange(&foreign_needed, /*native_eligible=*/1);}
 #endif
+        if(fresh_let_status == LET_OVERFLOW_RETRYABLE) {let_ref_rc = 0;}
+        else if(fresh_let_status != LET_OK) {let_ref_rc = -1;}
+        else {let_ref_rc = 1;}
+    } else {
+        force_exchange_pseudodata_issue();
+#ifdef TREE_IMPORTS_FOREIGN_SUBTREES
+        if(NTask > 1) {let_ref_rc = let_try_refresh_direct(&foreign_needed);}
+#endif
+    }
     const double let_s = timediff(t_let, my_second());
 
     const double t_pub = my_second();
@@ -720,7 +773,9 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
         return 0;
     }
     if(fail_any[1]) {
-        /* LET direct refresh declined cleanly; fall back to full force_treebuild. */
+        /* LET direct refresh or fresh LET overflow declined cleanly; fall back to full force_treebuild. */
+        refit_diag_fail_let++;
+        log_refit_diag(false);
         return 0;
     }
 
@@ -761,9 +816,15 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
         }
     }
     if(pseudo_ok && !gizmo_controlled_stop_local_reason()) {
-        force_kick_top_shadow_on_refit();
+        if(need_fresh_let) {force_kick_top_shadow_on_treebuild();}
+        else {force_kick_top_shadow_on_refit();}
     }
     gizmo_exit_bad_stop_if_requested("tree_refit:before_publish");
+    if(need_fresh_let) {
+        const long prev_gen = g_force_treebuild_generation;
+        g_force_treebuild_generation++;
+        (void) gpu_topology_retag_nominal_len_generation(prev_gen, g_force_treebuild_generation);
+    }
     force_bump_hmax_refresh_generation();
     gpu_tree_note_local_static_mutation();
     gpu_tree_note_foreign_mutation();
@@ -780,6 +841,7 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     g_gpu_publication_generation = g_force_treebuild_generation;
     g_gpu_publication_membership_valid = true;
     g_consecutive_tree_refits++;
+    if(need_fresh_let) {refit_diag_ok_fresh++;} else {refit_diag_ok_direct++;}
     const double pub_s = timediff(t_pub, my_second());
     const double tot_s = timediff(t_ref_total, my_second());
     if(ThisTask == 0) {
@@ -787,10 +849,12 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
         static double refit_cum_s = 0.0;
         refit_count++;
         refit_cum_s += tot_s;
-        printf(" ..Tree refit (rank0, s): len %.3f mom_hmax %.3f let %.3f pub %.3f total %.3f (cum %lld=%.2fs) | max_bloat=%.2f consec=%d\n",
-               len_s, mom_s, let_s, pub_s, tot_s, refit_count, refit_cum_s, bloat_max[0], g_consecutive_tree_refits);
+        printf(" ..Tree refit (rank0, s): len %.3f mom_hmax %.3f let %.3f pub %.3f total %.3f (cum %lld=%.2fs) | mode=%s max_bloat=%.2f consec=%d\n",
+               len_s, mom_s, let_s, pub_s, tot_s, refit_count, refit_cum_s,
+               need_fresh_let ? "fresh_let" : "direct", bloat_max[0], g_consecutive_tree_refits);
         fflush(stdout);
     }
+    log_refit_diag(false);
     return Numnodestree;
 #endif
 }

@@ -159,6 +159,8 @@ int gpu_topology_check_retained_attachment(int npart, int topology_valid,
 int gpu_topology_snapshot_nominal_lens(int npart, int numnodes, long gen);
 int gpu_topology_has_nominal_lens(int npart, int numnodes, long gen);
 int gpu_topology_note_nominal_len_rearrange(int new_npart, long expected_gen);
+int gpu_topology_retag_nominal_len_generation(long expected_gen, long new_gen);
+int gpu_topology_refresh_particle_topleaf_from_tree(int npart);
 void gpu_topology_forget_nominal_lens(void);
 int gpu_topology_refit_node_lens(int npart, int numnodes, long expected_gen, double *max_bloat_out);
 

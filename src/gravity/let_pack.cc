@@ -1982,15 +1982,15 @@ static struct LETBucketCache g_let_bucket_cache = {NULL, NULL, 0, 0, 0};
  * which case the caller simply ships the members one at a time as before. */
 static int let_bucket_scratch_ready(struct LETPackContext *pk)
 {
-    if(pk->member_cap >= TREE_LEAF_BUCKET_SIZE) {return 1;}
+    if(pk->member_cap >= LET_BUCKET_MAX_REFIT_MEMBERS) {return 1;}
     moment_particle_src<MyFloat> *ns = (moment_particle_src<MyFloat> *) realloc(
-        pk->member_src, (size_t) TREE_LEAF_BUCKET_SIZE * sizeof(moment_particle_src<MyFloat>));
+        pk->member_src, (size_t) LET_BUCKET_MAX_REFIT_MEMBERS * sizeof(moment_particle_src<MyFloat>));
     if(!ns) {return 0;}
     pk->member_src = ns;
-    int *ni = (int *) realloc(pk->member_idx, (size_t) TREE_LEAF_BUCKET_SIZE * sizeof(int));
+    int *ni = (int *) realloc(pk->member_idx, (size_t) LET_BUCKET_MAX_REFIT_MEMBERS * sizeof(int));
     if(!ni) {return 0;}
     pk->member_idx = ni;
-    pk->member_cap = TREE_LEAF_BUCKET_SIZE;
+    pk->member_cap = LET_BUCKET_MAX_REFIT_MEMBERS;
     return 1;
 }
 
@@ -2016,7 +2016,7 @@ static int let_bucket_members_from_suns(const int suns[8], int head, int sib_ter
     while(p != boundary)
     {
         if(p < 0 || p >= All.TreeParticleSlots) {return -1;}  /* a member has to be a particle */
-        if(n >= TREE_LEAF_BUCKET_SIZE) {return -1;}           /* longer than a leaf can be */
+        if(n >= LET_BUCKET_MAX_REFIT_MEMBERS) {return -1;}    /* longer than a leaf can be */
         members_out[n++] = p;
         p = Nextnode[p];
     }
@@ -10525,17 +10525,27 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out,
     return let_run_exchange_impl(foreign_needed_out, native_eligible, LetWindowAttempt::Preferred, refreshed);
 }
 
-int let_can_refresh_direct(int npart, int live_nodes, long expected_gen, uint64_t active_bin_mask)
+int let_can_refresh_direct_ex(int npart, int live_nodes, long expected_gen, uint64_t active_bin_mask,
+                              int *horizon_only_out)
 {
+    if(horizon_only_out) {*horizon_only_out = 0;}
     if(NTask <= 1) {return 0;}
     if(!g_let_recv_refresh.valid || g_let_recv_refresh.generation != expected_gen) {return 0;}
-    if((active_bin_mask & ~g_let_recv_refresh.horizon_bin_mask) != 0ULL) {return 0;}
     if(g_let_rearrange_overflow || g_let_unverified_rearrange_epoch != 0ULL) {return 0;}
     if(Numforeignnodes != (int) g_let_recv_refresh.foreign_needed) {return 0;}
     if(!gpu_let_refresh_direct_available(npart, live_nodes)) {return 0;}
     GizmoLetMpiWindows direct_windows = {};
     if(!gizmo_gpu_let_mpi_windows(&direct_windows)) {return 0;}
+    if((active_bin_mask & ~g_let_recv_refresh.horizon_bin_mask) != 0ULL) {
+        if(horizon_only_out) {*horizon_only_out = 1;}
+        return 0;
+    }
     return 1;
+}
+
+int let_can_refresh_direct(int npart, int live_nodes, long expected_gen, uint64_t active_bin_mask)
+{
+    return let_can_refresh_direct_ex(npart, live_nodes, expected_gen, active_bin_mask, NULL);
 }
 
 int let_try_refresh_direct(long long *foreign_needed_out)
@@ -11274,7 +11284,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                         sender_ok = 0; decline_mask |= (1u << 5); break;
                     }
                     int slot = -1, boundary = -1;
-                    int member_idx[TREE_LEAF_BUCKET_SIZE];
+                    int member_idx[LET_BUCKET_MAX_REFIT_MEMBERS];
                     int nm = 0;
                     if(sender_soa)
                     {
@@ -11336,7 +11346,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                             }
 #if TREE_LEAF_BUCKET_SIZE > 1
                             int slot = -1, boundary = -1;
-                            int member_idx[TREE_LEAF_BUCKET_SIZE];
+                            int member_idx[LET_BUCKET_MAX_REFIT_MEMBERS];
                             const int nm = sender_soa
                                 ? let_bucket_members_from_suns(pinfo_ptr->suns, child, sib_term, &slot, &boundary, member_idx)
                                 : let_bucket_members(no, child, sib_term, &slot, &boundary, member_idx);

@@ -65,6 +65,10 @@
  * targeted shortfall repair). Sized for Active-Horizon LET wakeup bursts without 0x3 overflow. */
 #define GRAVITY_SHORTFALL_NODE_CAP 4096
 
+/* Single source of truth for maximum members in a multi-particle leaf bucket across in-place
+ * refit + split insertion (shared across gpu_let_source.h, gpu_let_pack.cc, and let_pack.cc). */
+#define LET_BUCKET_MAX_REFIT_MEMBERS ((TREE_LEAF_BUCKET_SIZE) + 64)
+
 typedef enum {
     GRAV_NODE_LOCAL = 0,        /* not imported: ordinary local tree node */
     GRAV_NODE_FOREIGN_OPENABLE, /* imported with its children -> may be descended */

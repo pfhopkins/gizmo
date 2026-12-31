@@ -119,7 +119,7 @@ struct GpuLetSource {
         if(slot < 0) {return 0;}
         int n = 0;
         for(int p = head; p != boundary; p = tree.nextnode_aux[p]) {
-            if(!is_particle(p) || p >= tree.nextnode_aux_size || n == TREE_LEAF_BUCKET_SIZE) {return -1;}
+            if(!is_particle(p) || p >= tree.nextnode_aux_size || n == LET_BUCKET_MAX_REFIT_MEMBERS) {return -1;}
             if(members) {members[n] = p;}
             ++n;
         }
@@ -210,7 +210,7 @@ struct GpuLetSource {
         bool all_type4 = true;
 #endif
         for(int p = head; p != boundary; p = tree.nextnode_aux[p]) {
-            if(!is_particle(p) || p >= tree.nextnode_aux_size || ++n > TREE_LEAF_BUCKET_SIZE) {return false;}
+            if(!is_particle(p) || p >= tree.nextnode_aux_size || ++n > LET_BUCKET_MAX_REFIT_MEMBERS) {return false;}
             if(!parent_cube) {parent_cube = bucket_member_outside(parent, slot, p);}
             moment_particle_src<MyFloat> source;
             let_fill_particle_src(p, particles, cells, &source);
@@ -327,7 +327,7 @@ struct GpuLetSource {
             if(slot < 0) {return LET_WIRE_KIND_FULL;}
             int n = 0;
             for(int p = head; p != boundary; p = tree.nextnode_aux[p]) {
-                if(!is_particle(p) || p >= tree.nextnode_aux_size || ++n > TREE_LEAF_BUCKET_SIZE) {return LET_WIRE_KIND_FULL;}
+                if(!is_particle(p) || p >= tree.nextnode_aux_size || ++n > LET_BUCKET_MAX_REFIT_MEMBERS) {return LET_WIRE_KIND_FULL;}
                 if(particles[p].Type == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) {return LET_WIRE_KIND_FULL;}
             }
 #endif

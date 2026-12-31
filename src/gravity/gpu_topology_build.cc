@@ -1172,6 +1172,7 @@ static int      g_nominal_len_n   = 0;
 static int      g_nominal_len_npart = -1;
 static long     g_nominal_len_gen = -1;
 static uint64_t g_nominal_len_layout_gen = 0;
+static bool     g_particle_topleaf_stale_from_rearrange = false;
 
 extern "C" void gpu_topology_forget_nominal_lens(void)
 {
@@ -1195,12 +1196,99 @@ extern "C" int gpu_topology_note_nominal_len_rearrange(int new_npart, long expec
     }
     g_nominal_len_npart      = new_npart;
     g_nominal_len_layout_gen = particle_arena::layout_stamp().generation;
+    g_particle_topleaf_stale_from_rearrange = true;
     return 1;
+}
+
+extern "C" int gpu_topology_retag_nominal_len_generation(long expected_gen, long new_gen)
+{
+    if(!g_nominal_len_dev || g_nominal_len_n <= 0 || g_nominal_len_gen != expected_gen) {
+        return 0;
+    }
+    g_nominal_len_gen = new_gen;
+    return 1;
+}
+
+extern "C" int gpu_topology_refresh_particle_topleaf_from_tree(int npart)
+{
+    if(npart < 0) {return 1;}
+    if(!g_particle_topleaf_stale_from_rearrange
+       && gpu_topology_build_particle_topleaf_full_npart() == npart && !g_slot_map_active) {
+        return 0;
+    }
+    if(npart == 0) {
+        g_topleaf_data_full_npart = 0;
+        g_slot_map_active = 0;
+        g_particle_topleaf_stale_from_rearrange = false;
+        return 0;
+    }
+    if(gizmo_gpu_default_space_is_host()) {return 1;}
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(!soa || !soa->father || !Father || Numnodestree <= 0 || NTopleaves <= 0
+       || !gpu_gravity_tree_valid() || gpu_gravity_tree_capacity() < Numnodestree) {return 1;}
+    if(gpu_peano_walk_acquire() != 0) {return 1;}
+    const int *dni = gpu_peano_walk_domain_node_index();
+    if(!dni) {return 1;}
+
+    const int npart_cap_needed = (npart > 1) ? npart : 1;
+    if(g_npart_cap < npart_cap_needed) {
+        g_sorted_idx       = grow_int_buffer(g_sorted_idx,       g_npart_cap, npart_cap_needed, "treescratch_build_sorted_idx");
+        g_particle_topleaf = grow_int_buffer(g_particle_topleaf, g_npart_cap, npart_cap_needed, "treescratch_build_particle_topleaf");
+        if(!g_sorted_idx || !g_particle_topleaf) {g_npart_cap = 0; return 1;}
+        g_npart_cap = npart_cap_needed;
+    }
+
+    const int numnodes = Numnodestree;
+    const int ntl = NTopleaves;
+    const int tbase = All.TreeNodeIndexBase;
+    const int *father = Father;
+    const int *soa_father = soa->father;
+    int *pt = g_particle_topleaf;
+
+    Kokkos::DefaultExecutionSpace ex;
+    try {
+        Kokkos::View<int *, Kokkos::DefaultExecutionSpace::memory_space> d_node_to_tl(
+            Kokkos::view_alloc(ex, Kokkos::WithoutInitializing, "topo_refresh_node_to_tl"), (size_t)numnodes);
+        int *node_to_tl = d_node_to_tl.data();
+        Kokkos::parallel_for("topo_refresh_ntl_init", Kokkos::RangePolicy<>(ex, 0, numnodes),
+            KOKKOS_LAMBDA(int k) { node_to_tl[k] = -1; });
+        Kokkos::parallel_for("topo_refresh_ntl_scatter", Kokkos::RangePolicy<>(ex, 0, ntl),
+            KOKKOS_LAMBDA(int t) {
+                const int k = dni[t] - tbase;
+                if(k >= 0 && k < numnodes) {node_to_tl[k] = t;}
+            });
+        int missing = 0;
+        Kokkos::parallel_reduce("topo_refresh_part_topleaf", Kokkos::RangePolicy<>(ex, 0, npart),
+            KOKKOS_LAMBDA(int i, int &miss) {
+                int no = father[i];
+                int tl = -1;
+                for(int guard = 0; guard < GIZMO_GPU_MORTON_MAX_DEPTH + 16; ++guard) {
+                    if(no < tbase || no >= tbase + numnodes) {break;}
+                    const int k = no - tbase;
+                    const int cand = node_to_tl[k];
+                    if(cand >= 0) {tl = cand; break;}
+                    no = soa_father[k];
+                }
+                pt[i] = tl;
+                if(tl < 0) {miss = 1;}
+            }, Kokkos::Max<int>(missing));
+        ex.fence("topo_refresh_part_topleaf");
+        if(missing > 0 || gizmo_gpu_check_last_error("topo_refresh_part_topleaf", npart) != 0) {return 1;}
+        g_topleaf_data_full_npart = npart;
+        g_slot_map_active = 0;
+        g_particle_topleaf_stale_from_rearrange = false;
+        return 0;
+    } catch(...) {
+        topo_drain_or_abort(ex, g_lbl_topo_retained_grow_recover, "topo_refresh_part_topleaf");
+        (void) gizmo_gpu_check_last_error("topo_refresh_part_topleaf", npart);
+        return 1;
+    }
 }
 
 extern "C" int gpu_topology_snapshot_nominal_lens(int npart, int numnodes, long gen)
 {
     gpu_topology_forget_nominal_lens();
+    g_particle_topleaf_stale_from_rearrange = false;
     if(npart < 0 || numnodes <= 0 || gizmo_gpu_default_space_is_host()) {return 0;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !soa->len || !gpu_gravity_tree_valid() || gpu_gravity_tree_capacity() < numnodes) {return 0;}

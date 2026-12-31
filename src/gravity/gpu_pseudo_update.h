@@ -33,16 +33,32 @@ int gpu_tree_remap_walk_pointers(const int *keys, const int *vals, int npairs,
                                 int n_local, int n_foreign, int max_nodes,
                                 const int *slot_indices, const int *slot_next_vals, int nslots);
 
-/* Device-parallel whole-tree walk-link compaction for preserve-tree rearrange:
- * resolves Nextnode[], node nextnode/sibling, and suns_backup[] in O(1) GPU launches
- * from immutable device snapshots using old_to_new[0..orig_npart) and new_to_old[0..new_npart).
- * When elim_head_keys_out/vals_out are provided (cap >= n_dead), records exact (old_head, new_head)
- * pairs for every eliminated suns_backup[] octant head (-1 if the octant emptied).
+/* Reset every foreign topleaf's nextnode back to its pseudo-particle index and clear
+ * BITFLAG_SUBTREE_NOT_IMPORTED on GPU so a fresh let_run_exchange() can run cleanly
+ * on a refitted standing local tree. Returns 0 on success, 1 on decline/error. */
+int gpu_topology_reset_foreign_topleaves_for_fresh_let(void);
+
+/* Validate Father[] for split parents and merge survivors on GPU (do_insert == 0), or
+ * validate, gather parent nodes (<4 KB D2H), and splice split daughters into Nextnode[]/Father[]
+ * on GPU (do_insert != 0) with zero host XNACK touches.
+ * Returns 1 on success, 0 on pre-launch decline/invalid Father[], -1 after a failed mutating launch. */
+int gpu_tree_check_and_insert_splits(const int *split_parents, const int *split_daughters, int n_splits,
+                                     const int *merge_survivors, int n_merges,
+                                     int *split_parent_nodes_out, int *merge_parent_nodes_out,
+                                     int do_insert);
+
+/* Device-parallel whole-tree walk-link & Father[] compaction for preserve-tree rearrange:
+ * reconstructs dense d_o2n[0..orig_npart) and d_n2o[0..new_npart) on GPU from sparse O(K)
+ * moved pairs, resolves Nextnode[], Father[], node nextnode/sibling, and suns_backup[] in
+ * O(1) GPU launches, gathers moved_old_father_out[0..n_sparse_o2n) (<8 KB D2H), and records
+ * exact (old_head, new_head) pairs for eliminated suns_backup[] octant heads.
  * Returns 1 on success, 0 on pre-launch decline, -1 after a failed mutating launch. */
-int gpu_tree_remap_compaction(const int *old_to_new, const int *new_to_old,
+int gpu_tree_remap_compaction(const int *sparse_o2n_idx, const int *sparse_o2n_val, int n_sparse_o2n,
+                              const int *sparse_n2o_idx, const int *sparse_n2o_val, int n_sparse_n2o,
                               int orig_npart, int new_npart,
                               int part_scan_end, int pseudo_base, int n_pseudo,
                               int n_local, int n_foreign, int max_nodes,
+                              int *moved_old_father_out,
                               int *elim_head_keys_out, int *elim_head_vals_out,
                               int elim_head_cap, int *n_elim_heads_out);
 

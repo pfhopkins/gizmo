@@ -2396,18 +2396,17 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     int zc_summary_ok = 0;
     ZcRearrangeSummary zc_summary;
     zc_summary.pre_ms_npart = pre_ms_numpart;
+    constexpr int    kZeroChurnMaxConsec      = 6;
+    constexpr double kZeroChurnIncumbentImbal = 1.07;
+    constexpr double kZeroChurnMaxImbal       = 1.10;
     {
-        constexpr int kZeroChurnMaxConsecPre = 6;
-        /* Keep zero-churn rearrange gated to 0 merge/split ops until the exact CAAR
-         * zero-churn gate predicate (reported by ..zc_diag below) is unblocked and
-         * rearrange host-vector/drift overhead (+37 ms/step) is eliminated. */
-        const int kZeroChurnMaxMergeSplitOps = 0;
+        const int kZeroChurnMaxMergeSplitOps = gpu_domain_device_storage_active() ? 65536 : 0;
         int zc_maint_loc = (UseAllTimeBins == 0 && !preserve_work_history
                             && force_tree_global_topology_valid()
                             && pre_ms_rearrange_epoch == 0ULL
                             && pre_ms_has_nominal_lens
                             && DomainCallsSincePeanoOrder < MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS
-                            && g_consecutive_zero_churn_light < kZeroChurnMaxConsecPre
+                            && g_consecutive_zero_churn_light < kZeroChurnMaxConsec
                             && merge_split_last_zc_eligible(kZeroChurnMaxMergeSplitOps)) ? 1 : 0;
 #ifdef GALSF
         if(Stars_converted != 0) {zc_maint_loc = 0;}
@@ -2947,6 +2946,21 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 const int has_cool_fast = 0;
 #endif
                 const int n_q_fast = 4 + has_sub_fast + has_cool_fast;
+                static int g_consecutive_incumbent_bypass = 0;
+                int fast_cand1_from_incumbent = 0;
+                int zc_incumbent_elig_all = 0;
+#if !(defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS))
+                {
+                    int zc_inc_loc = (UseAllTimeBins == 0 && !preserve_work_history
+                                      && force_tree_global_topology_valid()
+                                      && !any_wrapped_global
+                                      && DomainCallsSincePeanoOrder < MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS
+                                      && g_consecutive_zero_churn_light < kZeroChurnMaxConsec
+                                      && g_consecutive_incumbent_bypass < kZeroChurnMaxConsec
+                                      && (!rearrange_changed || (zc_maintain_tree_all && zc_summary_ok))) ? 1 : 0;
+                    MPI_Allreduce(&zc_inc_loc, &zc_incumbent_elig_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                }
+#endif
                 int fast_solve_ok = 1;
                 std::vector<double> fast_seg_tbl, fast_bound, fast_roundoff, fast_prev_bytes;
                 std::vector<int> fast_cand1_owner, per_task_inst;
@@ -2989,6 +3003,36 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                     const double seg_share_limit = 0.99 * (LIGHT_REPARTITION_LEAF_SHARE_LIMIT / (double) NTask);
                     if(max_seg_share <= seg_share_limit)
                     {
+                        if(zc_incumbent_elig_all)
+                        {
+                            double inc_max_imbal = 1.0;
+                            std::vector<double> inc_th((size_t) NTask, 0.0);
+                            for(int q = 0; q < n_q_fast; q++)
+                            {
+                                if(tot_q[(size_t) q] <= 0.0) {continue;}
+                                std::fill(inc_th.begin(), inc_th.end(), 0.0);
+                                for(int s = 0; s < n_segments_light; s++)
+                                {
+                                    inc_th[(size_t) fast_prev_owner[(size_t) s]] +=
+                                        fast_seg_tbl[(size_t) s * (size_t) n_q_fast + (size_t) q];
+                                }
+                                double mx = 0.0;
+                                for(int t = 0; t < NTask; t++) {if(inc_th[(size_t) t] > mx) {mx = inc_th[(size_t) t];}}
+                                const double ratio = mx / (tot_q[(size_t) q] / (double) NTask);
+                                if(ratio > inc_max_imbal) {inc_max_imbal = ratio;}
+                            }
+                            if(inc_max_imbal <= kZeroChurnIncumbentImbal
+                               && domain_candidate_fits_memory(multipledomains, fast_seg_tbl, n_q_fast, fast_prev_owner))
+                            {
+                                fast_cand1_owner = fast_prev_owner;
+                                fast_cand1_accepted = 1;
+                                fast_cand1_from_incumbent = 1;
+                                fast_moved_segments = 0;
+                                fast_max_qty_imbal = inc_max_imbal;
+                            }
+                        }
+                        if(!fast_cand1_accepted)
+                        {
                         fast_bound.resize((size_t) n_q_fast, 0.0);
                         fast_roundoff.resize((size_t) n_q_fast, 0.0);
                         for(int q = 0; q < n_q_fast; q++)
@@ -3053,6 +3097,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                                 }
                             }
                         }
+                        }
                     }
                 }
                 catch(const std::bad_alloc &)
@@ -3064,6 +3109,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 int fast_accept_all = 0;
                 MPI_Allreduce(&fast_accept_loc, &fast_accept_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
                 fast_cand1_accepted = fast_accept_all;
+                if(fast_cand1_accepted && fast_cand1_from_incumbent) {g_consecutive_incumbent_bypass++;}
+                else {g_consecutive_incumbent_bypass = 0;}
 
                 if(fast_cand1_accepted)
                 {
@@ -3472,8 +3519,6 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
      * domain_exchange + tree retirement so gravity_tree() can run an exact in-place
      * device tree refit + foreign LET moment refresh on the intact topology. */
     {
-        constexpr int    kZeroChurnMaxConsec      = 6;
-        constexpr double kZeroChurnMaxImbal       = 1.10;
         constexpr double kZeroChurnMaxCrossedFrac = 0.01;
         int zc_pre_fail = 0;
         if(!fast_cand1_accepted || fast_moved_segments != 0)                                     {zc_pre_fail |= (1 << 0);}
@@ -3487,6 +3532,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         int zc_pre_fail_glob = 0;
         MPI_Allreduce(&zc_pre_fail, &zc_pre_fail_glob, 1, MPI_INT, MPI_BOR, MPI_COMM_WORLD);
         static int zc_diag_calls = 0, zc_diag_accepts = 0, zc_diag_pre_bits[8] = {0}, zc_diag_post_fail = 0;
+        static int zc_diag_post_bits[5] = {0};
         zc_diag_calls++;
         for(int b = 0; b < 8; ++b) {if(zc_pre_fail_glob & (1 << b)) {zc_diag_pre_bits[b]++;}}
         const int zc_pre_all = (zc_pre_fail_glob == 0) ? 1 : 0;
@@ -3515,10 +3561,15 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                     &leaf_dirty);
                 if(!ver_ok || leaf_dirty != 0) {let_remap_ok = 0;}
             }
-            const int zc_loc_ok = (chk_rc == 0 && n_unrec == 0 && n_out == 0 && let_remap_ok
-                                   && (NumPart <= 0 || (double) n_crossed < kZeroChurnMaxCrossedFrac * (double) NumPart)) ? 1 : 0;
-            int zc_all_ok = 0;
-            MPI_Allreduce(&zc_loc_ok, &zc_all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            int zc_post_fail_loc = 0;
+            if(chk_rc != 0)                                                                      {zc_post_fail_loc |= (1 << 0);}
+            if(n_unrec != 0)                                                                     {zc_post_fail_loc |= (1 << 1);}
+            if(n_out != 0)                                                                       {zc_post_fail_loc |= (1 << 2);}
+            if(!let_remap_ok)                                                                    {zc_post_fail_loc |= (1 << 3);}
+            if(NumPart > 0 && !((double) n_crossed < kZeroChurnMaxCrossedFrac * (double) NumPart)) {zc_post_fail_loc |= (1 << 4);}
+            int zc_post_fail_glob = 0;
+            MPI_Allreduce(&zc_post_fail_loc, &zc_post_fail_glob, 1, MPI_INT, MPI_BOR, MPI_COMM_WORLD);
+            const int zc_all_ok = (zc_post_fail_glob == 0) ? 1 : 0;
             if(zc_all_ok)
             {
                 if(rearrange_changed && zc_maintain_tree_all)
@@ -3573,14 +3624,25 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 PRINT_STATUS(" ..lightweight domain zero-churn skip (took %g sec; keys=%.3f costs=%.3f sum=%.3f split=%.3f crossed0=%ld/%d imbal=%.3f consec=%d)",
                              timediff(t0, t1), t_dl_keys, t_dl_costs, t_dl_sum, t_dl_split,
                              n_crossed, NumPart, fast_max_qty_imbal, g_consecutive_zero_churn_light);
+                if(ThisTask == 0 && (zc_diag_calls % 40 == 0)) {
+                    printf("..zc_diag (cum=%d, acc=%d, post_fail=%d [chk=%d unrec=%d out=%d let=%d crossed=%d]): pre_fail[fast_c1=%d alltb=%d rearr=%d wrap=%d topo=%d peano=%d consec=%d imbal=%d]\n",
+                           zc_diag_calls, zc_diag_accepts, zc_diag_post_fail,
+                           zc_diag_post_bits[0], zc_diag_post_bits[1], zc_diag_post_bits[2],
+                           zc_diag_post_bits[3], zc_diag_post_bits[4],
+                           zc_diag_pre_bits[0], zc_diag_pre_bits[1], zc_diag_pre_bits[2], zc_diag_pre_bits[3],
+                           zc_diag_pre_bits[4], zc_diag_pre_bits[5], zc_diag_pre_bits[6], zc_diag_pre_bits[7]);
+                }
                 cpu_charge(CPU_DOMAIN, measure_time());
                 return;
             }
             zc_diag_post_fail++;
+            for(int b = 0; b < 5; ++b) {if(zc_post_fail_glob & (1 << b)) {zc_diag_post_bits[b]++;}}
         }
         if(ThisTask == 0 && (zc_diag_calls % 40 == 0)) {
-            printf("..zc_diag (cum=%d, acc=%d, post_fail=%d): pre_fail[fast_c1=%d alltb=%d rearr=%d wrap=%d topo=%d peano=%d consec=%d imbal=%d]\n",
+            printf("..zc_diag (cum=%d, acc=%d, post_fail=%d [chk=%d unrec=%d out=%d let=%d crossed=%d]): pre_fail[fast_c1=%d alltb=%d rearr=%d wrap=%d topo=%d peano=%d consec=%d imbal=%d]\n",
                    zc_diag_calls, zc_diag_accepts, zc_diag_post_fail,
+                   zc_diag_post_bits[0], zc_diag_post_bits[1], zc_diag_post_bits[2],
+                   zc_diag_post_bits[3], zc_diag_post_bits[4],
                    zc_diag_pre_bits[0], zc_diag_pre_bits[1], zc_diag_pre_bits[2], zc_diag_pre_bits[3],
                    zc_diag_pre_bits[4], zc_diag_pre_bits[5], zc_diag_pre_bits[6], zc_diag_pre_bits[7]);
         }

@@ -190,6 +190,24 @@ int merge_split_last_zc_eligible(int max_ops)
     if(g_ms_last_merged_count + g_ms_last_split_count > max_ops) {return 0;}
     if(!g_ms_last_splits.empty() || !g_ms_last_merge_survivors.empty()) {
         if(!Father || !force_tree_is_allocated()) {return 0;}
+        if(gpu_domain_device_storage_active()) {
+            try {
+                std::vector<int> sp_parents;
+                sp_parents.reserve(g_ms_last_splits.size());
+                for(const auto &sp : g_ms_last_splits) {
+                    if(sp.first < 0 || sp.first >= All.TreeParticleSlots
+                       || sp.second < 0 || sp.second >= All.TreeParticleSlots) {return 0;}
+                    sp_parents.push_back(sp.first);
+                }
+                const int rc = gpu_tree_check_and_insert_splits(
+                    sp_parents.empty() ? NULL : sp_parents.data(), NULL, (int)sp_parents.size(),
+                    g_ms_last_merge_survivors.empty() ? NULL : g_ms_last_merge_survivors.data(),
+                    (int)g_ms_last_merge_survivors.size(), NULL, NULL, /*do_insert=*/0);
+                return (rc == 1) ? 1 : 0;
+            } catch(const std::bad_alloc &) {
+                return 0;
+            }
+        }
         const int tbase = All.TreeNodeIndexBase;
         for(const auto &sp : g_ms_last_splits) {
             const int pi = sp.first, dj = sp.second;
@@ -211,8 +229,50 @@ int merge_split_insert_splits_into_tree(std::vector<int> *split_parents_out,
                                         std::vector<int> *split_parent_nodes_out,
                                         std::vector<int> *dirty_parents_out)
 {
-    if(!Father || !Nextnode || !force_tree_is_allocated()) {
-        return (g_ms_last_splits.empty() && g_ms_last_merge_survivors.empty()) ? 1 : 0;
+    if(g_ms_last_splits.empty() && g_ms_last_merge_survivors.empty()) {return 1;}
+    if(!Father || !Nextnode || !force_tree_is_allocated()) {return 0;}
+    if(gpu_domain_device_storage_active()) {
+        try {
+            const size_t ns = g_ms_last_splits.size();
+            const size_t nm = g_ms_last_merge_survivors.size();
+            std::vector<int> sp_parents, sp_daughters, sp_nodes(ns, -1), ms_nodes(nm, -1);
+            sp_parents.reserve(ns);
+            sp_daughters.reserve(ns);
+            for(const auto &sp : g_ms_last_splits) {
+                sp_parents.push_back(sp.first);
+                sp_daughters.push_back(sp.second);
+            }
+            const int rc = gpu_tree_check_and_insert_splits(
+                ns > 0 ? sp_parents.data() : NULL,
+                ns > 0 ? sp_daughters.data() : NULL,
+                (int)ns,
+                nm > 0 ? g_ms_last_merge_survivors.data() : NULL,
+                (int)nm,
+                ns > 0 ? sp_nodes.data() : NULL,
+                nm > 0 ? ms_nodes.data() : NULL,
+                /*do_insert=*/1);
+            if(rc != 1) {
+                if(rc < 0) {
+                    TreeReconstructFlag = 1;
+                    gpu_topology_forget_nominal_lens();
+                    let_invalidate_direct_refresh();
+                }
+                return 0;
+            }
+            for(size_t i = 0; i < nm; ++i) {
+                if(dirty_parents_out) {dirty_parents_out->push_back(ms_nodes[i]);}
+            }
+            for(size_t i = 0; i < ns; ++i) {
+                if(split_parents_out) {split_parents_out->push_back(sp_parents[i]);}
+                if(split_daughters_out) {split_daughters_out->push_back(sp_daughters[i]);}
+                if(split_parent_nodes_out) {split_parent_nodes_out->push_back(sp_nodes[i]);}
+                if(dirty_parents_out) {dirty_parents_out->push_back(sp_nodes[i]);}
+                let_note_particle_slot_rearranged(sp_daughters[i], sp_nodes[i]);
+            }
+            return 1;
+        } catch(const std::bad_alloc &) {
+            return 0;
+        }
     }
     const int tbase = All.TreeNodeIndexBase;
     try {
@@ -2829,6 +2889,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     };
 
     int used_parallel_elim = post_launch_gpu_err ? 1 : 0;
+    bool elim_on_device = false;
     bool gpu_compacted_zc_exported = false;
 #ifndef CHIMES
     if(!used_parallel_elim && gpu_scanned_dead && repair_walk_links && gpu_domain_device_storage_active()
@@ -2836,10 +2897,10 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
        && gizmo_controlled_stop_local_reason() == NULL
        && ((first_bad < numpart_local && (gpu_n_dead_gas + gpu_n_dead_nongas) > 0) || !gpu_type_swap_a.empty()))
     {
-        /* Stage 157 Pillar B (OTH-05+04): GPU-parallel preserve-tree rearrange.
-         * Unifies repair_walk_links == 1 onto 1-call gpu_domain_move_records_two_phase() +
-         * O(1)-launch gpu_tree_remap_compaction() with exact per-octant eliminated bucket-head
-         * resolution for zero-churn device tree refit + direct LET refresh. */
+        /* Zero-XNACK O(K) GPU-parallel preserve-tree rearrange:
+         * builds Phase-1/2 moves and sparse (o2n, n2o) maps in O(K) on host with full bijection
+         * verification, executes P[]/CellP[] moves + Nextnode[]/Father[]/suns_backup[] compaction
+         * on GPU, and D2H gathers only moved_old_father (<8 KB) and eliminated bucket heads. */
         const long long n_dead_gas = (first_bad < numpart_local) ? gpu_n_dead_gas : 0;
         const long long n_dead_nongas = (first_bad < numpart_local) ? gpu_n_dead_nongas : 0;
         const long long n_dead_tot = n_dead_gas + n_dead_nongas;
@@ -2847,12 +2908,15 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         const int new_ngas = ngas_local - (int)n_dead_gas;
         const int new_numpart = numpart_local - (int)n_dead_tot;
         const int p_scan_end = (pre_elim_npart <= All.TreeParticleSlots) ? pre_elim_npart : All.TreeParticleSlots;
-        const size_t remap_dev_bytes = ((size_t)pre_elim_npart * 2ULL + (size_t)new_numpart + 1ULL
+        const size_t est_sparse_ints = 5ULL * (2ULL * (gpu_type_swap_a.size() + (size_t)n_dead_tot) + 8ULL);
+        const size_t remap_dev_bytes = ((size_t)pre_elim_npart * (Father ? 3ULL : 2ULL) + (size_t)new_numpart + 1ULL
+                                        + est_sparse_ints
                                         + (zc_out ? (2ULL * (size_t)(n_dead_tot > 0 ? n_dead_tot : 1)) : 0ULL)) * sizeof(int);
         std::vector<GpuDeadMeta> dead_meta;
-        std::vector<unsigned char> is_dead;
+        std::vector<int> dead_idx;
         std::vector<int> gas_dst, gas_src, ng_dst, ng_src;
-        std::vector<int> cur_orig, new_to_old, old_to_new, old_father;
+        std::vector<int> sparse_o2n_idx, sparse_o2n_val, sparse_n2o_idx, sparse_n2o_val, moved_old_father;
+        std::unordered_map<int, int> cur_orig_map, o2n_map;
         std::vector<int> elim_head_keys, elim_head_vals;
         bool prep_ok = (pre_elim_npart <= All.TreeParticleSlots)
                     && force_tree_global_topology_valid()
@@ -2862,16 +2926,12 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
             try {
                 if(n_dead_tot > 0) {
                     dead_meta.resize((size_t)n_dead_tot);
-                    is_dead.assign((size_t)(pre_elim_npart - first_bad), 0);
+                    dead_idx.reserve((size_t)n_dead_tot);
                     gas_dst.reserve((size_t)n_dead_gas);
                     gas_src.reserve((size_t)n_dead_gas);
                     ng_dst.reserve((size_t)n_dead_tot);
                     ng_src.reserve((size_t)n_dead_tot);
                 }
-                cur_orig.resize((size_t)pre_elim_npart);
-                new_to_old.resize((size_t)new_numpart);
-                old_to_new.assign((size_t)pre_elim_npart, -1);
-                if(Father) {old_father.resize((size_t)pre_elim_npart);}
                 if(zc_out && n_dead_tot > 0) {
                     elim_head_keys.resize((size_t)n_dead_tot);
                     elim_head_vals.resize((size_t)n_dead_tot);
@@ -2888,76 +2948,123 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
             }
         }
         if(prep_ok) {
-            for(int q = 0; q < n_meta; q++) {
-                const int idx = dead_meta[(size_t)q].idx;
-                if(idx >= first_bad && idx < pre_elim_npart) {is_dead[(size_t)(idx - first_bad)] = 1;}
-            }
-            auto host_is_dead = [&](int idx) -> bool {
-                return (n_dead_tot > 0) && (idx >= first_bad) && (is_dead[(size_t)(idx - first_bad)] != 0);
-            };
-            if(n_dead_gas > 0) {
-                int lo = (first_bad < new_ngas) ? first_bad : new_ngas;
-                int hi = ngas_local - 1;
-                while(lo < new_ngas) {
-                    if(!host_is_dead(lo)) {lo++; continue;}
-                    while(hi >= new_ngas && host_is_dead(hi)) {hi--;}
-                    if(hi < new_ngas) {break;}
-                    gas_dst.push_back(lo);
-                    gas_src.push_back(hi);
-                    lo++; hi--;
-                }
-            }
-            if(n_dead_tot > 0) {
-                const int ng_src_min = (new_numpart > ngas_local) ? new_numpart : ngas_local;
-                int hi = pre_elim_npart - 1;
-                for(int lo = new_ngas; lo < new_numpart; lo++) {
-                    if(lo >= ngas_local && !host_is_dead(lo)) {continue;}
-                    while(hi >= ng_src_min && host_is_dead(hi)) {hi--;}
-                    if(hi < ng_src_min) {break;}
-                    ng_dst.push_back(lo);
-                    ng_src.push_back(hi);
-                    hi--;
-                }
-            }
-            for(int p = 0; p < pre_elim_npart; p++) {cur_orig[(size_t)p] = p;}
-            for(size_t q = 0; q < gpu_type_swap_a.size(); q++) {
-                std::swap(cur_orig[(size_t)gpu_type_swap_a[q]], cur_orig[(size_t)gpu_type_swap_b[q]]);
-            }
-            const int n_gas_mv = (int)gas_dst.size();
-            const int n_ng_mv  = (int)ng_dst.size();
-            for(int q = 0; q < n_gas_mv; q++) {cur_orig[(size_t)gas_dst[(size_t)q]] = cur_orig[(size_t)gas_src[(size_t)q]];}
-            for(int q = 0; q < n_ng_mv;  q++) {cur_orig[(size_t)ng_dst[(size_t)q]]  = cur_orig[(size_t)ng_src[(size_t)q]];}
-            for(int q = 0; q < new_numpart; q++) {
-                const int orig_p = cur_orig[(size_t)q];
-                if(orig_p < 0 || orig_p >= pre_elim_npart || old_to_new[(size_t)orig_p] != -1) {
-                    prep_ok = false; break;
-                }
-                new_to_old[(size_t)q] = orig_p;
-                old_to_new[(size_t)orig_p] = q;
-            }
-            if(prep_ok && n_dead_tot > 0) {
-                /* Verify exact bijection: every dead slot must have old_to_new == -1. */
+            try {
                 for(int q = 0; q < n_meta; q++) {
                     const int idx = dead_meta[(size_t)q].idx;
-                    /* Dead slots were identified AFTER type_swaps on P[], so cur_orig[idx]
-                     * before Phase-1/2 moves was the original slot holding that dead particle. */
-                    if(idx < 0 || idx >= pre_elim_npart) {prep_ok = false; break;}
+                    if(idx < first_bad || idx >= pre_elim_npart) {prep_ok = false; break;}
+                    dead_idx.push_back(idx);
+                }
+                std::sort(dead_idx.begin(), dead_idx.end());
+                for(size_t q = 1; q < dead_idx.size(); ++q) {
+                    if(dead_idx[q] == dead_idx[q - 1]) {prep_ok = false; break;}
+                }
+                auto host_is_dead = [&](int idx) -> bool {
+                    return !dead_idx.empty() && idx >= first_bad
+                        && std::binary_search(dead_idx.begin(), dead_idx.end(), idx);
+                };
+                if(prep_ok && n_dead_gas > 0) {
+                    int hi = ngas_local - 1;
+                    for(int d_idx : dead_idx) {
+                        if(d_idx >= new_ngas) {break;}
+                        while(hi >= new_ngas && host_is_dead(hi)) {hi--;}
+                        if(hi < new_ngas) {break;}
+                        gas_dst.push_back(d_idx);
+                        gas_src.push_back(hi);
+                        hi--;
+                    }
+                }
+                if(prep_ok && n_dead_tot > 0) {
+                    const int ng_src_min = (new_numpart > ngas_local) ? new_numpart : ngas_local;
+                    const int gas_gap_end = (ngas_local < new_numpart) ? ngas_local : new_numpart;
+                    int hi = pre_elim_npart - 1;
+                    for(int lo = new_ngas; lo < gas_gap_end; lo++) {
+                        while(hi >= ng_src_min && host_is_dead(hi)) {hi--;}
+                        if(hi < ng_src_min) {break;}
+                        ng_dst.push_back(lo);
+                        ng_src.push_back(hi);
+                        hi--;
+                    }
+                    auto it_ng = std::lower_bound(dead_idx.begin(), dead_idx.end(), ngas_local);
+                    for(; it_ng != dead_idx.end() && *it_ng < new_numpart; ++it_ng) {
+                        while(hi >= ng_src_min && host_is_dead(hi)) {hi--;}
+                        if(hi < ng_src_min) {break;}
+                        ng_dst.push_back(*it_ng);
+                        ng_src.push_back(hi);
+                        hi--;
+                    }
+                }
+                const int n_gas_mv = (int)gas_dst.size();
+                const int n_ng_mv  = (int)ng_dst.size();
+                const size_t est_touched = 2ULL * (gpu_type_swap_a.size() + (size_t)n_gas_mv + (size_t)n_ng_mv) + (size_t)n_dead_tot + 8ULL;
+                cur_orig_map.reserve(est_touched);
+                o2n_map.reserve(est_touched);
+                auto get_cur_orig = [&](int slot) -> int {
+                    auto it = cur_orig_map.find(slot);
+                    return (it != cur_orig_map.end()) ? it->second : slot;
+                };
+                for(size_t q = 0; q < gpu_type_swap_a.size(); q++) {
+                    const int a = gpu_type_swap_a[q], b = gpu_type_swap_b[q];
+                    const int oa = get_cur_orig(a), ob = get_cur_orig(b);
+                    cur_orig_map[a] = ob;
+                    cur_orig_map[b] = oa;
+                }
+                for(int q = 0; q < n_gas_mv; q++) {cur_orig_map[gas_dst[(size_t)q]] = get_cur_orig(gas_src[(size_t)q]);}
+                for(int q = 0; q < n_ng_mv;  q++) {cur_orig_map[ng_dst[(size_t)q]]  = get_cur_orig(ng_src[(size_t)q]);}
+
+                /* Build exact O(K) touched set and verify global bijection + dead count over [0, pre_elim_npart). */
+                std::vector<int> touched_slots;
+                touched_slots.reserve(est_touched);
+                for(const auto &kv : cur_orig_map) {
+                    touched_slots.push_back(kv.first);
+                    touched_slots.push_back(kv.second);
+                }
+                for(int p = new_numpart; p < pre_elim_npart; ++p) {touched_slots.push_back(p);}
+                std::sort(touched_slots.begin(), touched_slots.end());
+                touched_slots.erase(std::unique(touched_slots.begin(), touched_slots.end()), touched_slots.end());
+
+                for(int p : touched_slots) {
+                    if(p < 0 || p >= pre_elim_npart) {prep_ok = false; break;}
+                    o2n_map[p] = -1;
+                }
+                sparse_n2o_idx.reserve(touched_slots.size());
+                sparse_n2o_val.reserve(touched_slots.size());
+                for(int q : touched_slots) {
+                    if(q >= new_numpart) {continue;}
+                    const int orig_p = get_cur_orig(q);
+                    if(orig_p < 0 || orig_p >= pre_elim_npart) {prep_ok = false; break;}
+                    auto oit = o2n_map.find(orig_p);
+                    if(oit == o2n_map.end() || oit->second != -1) {prep_ok = false; break;}
+                    oit->second = q;
+                    if(orig_p != q) {
+                        sparse_n2o_idx.push_back(q);
+                        sparse_n2o_val.push_back(orig_p);
+                    }
                 }
                 if(prep_ok) {
                     int n_unmapped = 0;
-                    for(int p = 0; p < pre_elim_npart; p++) {
-                        if(old_to_new[(size_t)p] < 0) {n_unmapped++;}
+                    sparse_o2n_idx.reserve(touched_slots.size());
+                    sparse_o2n_val.reserve(touched_slots.size());
+                    for(int p : touched_slots) {
+                        const int np = o2n_map[p];
+                        if(np < 0) {n_unmapped++;}
+                        if(np != p) {
+                            sparse_o2n_idx.push_back(p);
+                            sparse_o2n_val.push_back(np);
+                        }
                     }
                     if((long long)n_unmapped != n_dead_tot) {prep_ok = false;}
                 }
+                if(prep_ok && Father && !sparse_o2n_idx.empty()) {
+                    moved_old_father.resize(sparse_o2n_idx.size(), -1);
+                }
+            } catch(const std::bad_alloc &) {
+                prep_ok = false;
             }
             if(!prep_ok) {
                 /* Pre-launch decline: P[]/CellP[] untouched; fall back cleanly. */
             } else {
-            if(Father) {
-                for(int p = 0; p < pre_elim_npart; p++) {old_father[(size_t)p] = Father[p];}
-            }
-
+            const int n_gas_mv = (int)gas_dst.size();
+            const int n_ng_mv  = (int)ng_dst.size();
             const int rc_mv = (n_gas_mv > 0 || n_ng_mv > 0)
                 ? gpu_domain_move_records_two_phase(
                     n_gas_mv > 0 ? gas_dst.data() : NULL, n_gas_mv > 0 ? gas_src.data() : NULL, n_gas_mv,
@@ -2967,15 +3074,21 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 int n_elim_heads = 0;
                 const int elim_cap = (zc_out && !elim_head_keys.empty()) ? (int)elim_head_keys.size() : 0;
                 const int rc_remap = gpu_tree_remap_compaction(
-                    pre_elim_npart > 0 ? old_to_new.data() : NULL,
-                    new_numpart > 0 ? new_to_old.data() : NULL,
+                    sparse_o2n_idx.empty() ? NULL : sparse_o2n_idx.data(),
+                    sparse_o2n_val.empty() ? NULL : sparse_o2n_val.data(),
+                    (int)sparse_o2n_idx.size(),
+                    sparse_n2o_idx.empty() ? NULL : sparse_n2o_idx.data(),
+                    sparse_n2o_val.empty() ? NULL : sparse_n2o_val.data(),
+                    (int)sparse_n2o_idx.size(),
                     pre_elim_npart, new_numpart, p_scan_end,
                     All.TreeParticleSlots, NTopleaves, Numnodestree, Numforeignnodes, MaxNodes,
+                    moved_old_father.empty() ? NULL : moved_old_father.data(),
                     elim_cap > 0 ? elim_head_keys.data() : NULL,
                     elim_cap > 0 ? elim_head_vals.data() : NULL,
                     elim_cap, &n_elim_heads);
 
-                /* Always apply particle metadata/Father/Wakeup updates once P[]/CellP[] moved. */
+                /* Always apply particle metadata/Wakeup updates once P[]/CellP[] moved.
+                 * Father[] was already permuted on GPU inside gpu_tree_remap_compaction(). */
                 for(size_t q = 0; q < gpu_type_swap_a.size(); q++) {
                     source_reach_map_swap_slots(gpu_type_swap_a[q], gpu_type_swap_b[q]);
                 }
@@ -3020,13 +3133,13 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 if(has_wakeup) {
                     for(int k = new_numpart; k < pre_elim_npart; k++) {WakeupDirty[k] = 0;}
                 }
-                if(Father) {
-                    for(int q = 0; q < new_numpart; q++) {Father[q] = old_father[(size_t)new_to_old[(size_t)q]];}
-                }
                 force_tree_invalidate_gpu_membership();
                 mode_b_host_tree_invalidate();
 
                 if(rc_remap == 1) {
+                    /* All P[]/CellP[]/Father[]/Nextnode[] moves ran on GPU; host updates above only
+                     * touched metadata/WakeupDirty/source_reach_map (zero host P[]/CellP[] writes). */
+                    elim_on_device = true;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                     if(n_dead_tot > 0) {let_note_particle_slots_rearranged();}
 #endif
@@ -3034,10 +3147,10 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     if(!Father) {
                         let_note_particle_slots_rearranged();
                     } else {
-                        for(int p = 0; p < pre_elim_npart; p++) {
-                            const int np = old_to_new[(size_t)p];
-                            if(np == p) {continue;}
-                            const int f = old_father[(size_t)p];
+                        for(size_t k = 0; k < sparse_o2n_idx.size(); ++k) {
+                            const int p = sparse_o2n_idx[k];
+                            const int np = sparse_o2n_val[k];
+                            const int f = moved_old_father[k];
                             let_note_particle_slot_rearranged(p, f);
                             if(np >= 0) {let_note_particle_slot_rearranged(np, f);}
                         }
@@ -3050,18 +3163,22 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                                 const int n0 = zc_out->pre_ms_npart;
                                 zc_out->orig_keys.clear();
                                 zc_out->final_vals.clear();
-                                for(int p = 0; p < pre_elim_npart; p++) {
-                                    const int np = old_to_new[(size_t)p];
-                                    if(np == p) {continue;}
+                                for(size_t k = 0; k < sparse_o2n_idx.size(); ++k) {
+                                    const int p = sparse_o2n_idx[k];
+                                    const int np = sparse_o2n_val[k];
                                     if(p < n0) {
                                         zc_out->orig_keys.push_back(p);
                                         zc_out->final_vals.push_back(np);
                                     }
-                                    const int f = old_father[(size_t)p];
+                                    const int f = moved_old_father[k];
                                     if(f >= tbase && f < tbase + MaxNodes) {
                                         zc_out->dirty_parents.push_back(f);
                                     }
                                 }
+                                auto lookup_o2n = [&](int orig_slot) -> int {
+                                    auto it = o2n_map.find(orig_slot);
+                                    return (it != o2n_map.end()) ? it->second : orig_slot;
+                                };
                                 if(zc_out->split_parents.size() != zc_out->split_daughters.size()) {
                                     zc_ok = false;
                                 } else if(!zc_out->split_parents.empty()) {
@@ -3070,11 +3187,13 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                                     for(size_t s = 0; s < zc_out->split_parents.size(); ++s) {
                                         const int orig_p = zc_out->split_parents[s];
                                         const int orig_d = zc_out->split_daughters[s];
-                                        if(orig_p < 0 || orig_p >= pre_elim_npart || orig_d < 0 || orig_d >= pre_elim_npart
-                                           || old_to_new[(size_t)orig_p] < 0 || old_to_new[(size_t)orig_d] < 0) {
+                                        if(orig_p < 0 || orig_p >= pre_elim_npart || orig_d < 0 || orig_d >= pre_elim_npart) {
                                             zc_ok = false; break;
                                         }
-                                        sp_pairs.emplace_back(orig_p, old_to_new[(size_t)orig_d]);
+                                        const int fp = lookup_o2n(orig_p);
+                                        const int fd = lookup_o2n(orig_d);
+                                        if(fp < 0 || fd < 0) {zc_ok = false; break;}
+                                        sp_pairs.emplace_back(orig_p, fd);
                                     }
                                     if(zc_ok) {
                                         std::sort(sp_pairs.begin(), sp_pairs.end(),
@@ -3122,6 +3241,17 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                         zc_out->ok = zc_ok ? 1 : 0;
                     }
                 } else {
+                    if(Father && !sparse_n2o_idx.empty()) {
+                        try {
+                            std::vector<int> snap_f(sparse_n2o_idx.size());
+                            for(size_t k = 0; k < sparse_n2o_idx.size(); ++k) {
+                                snap_f[k] = Father[sparse_n2o_val[k]];
+                            }
+                            for(size_t k = 0; k < sparse_n2o_idx.size(); ++k) {
+                                Father[sparse_n2o_idx[k]] = snap_f[k];
+                            }
+                        } catch(const std::bad_alloc &) {}
+                    }
                     tree_batch.failed = true;
                     shadow_overflow = true;
                     let_note_particle_slots_rearranged();
@@ -3369,6 +3499,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 ngas_local = new_ngas;
                 numpart_local = new_numpart;
                 used_parallel_elim = 1;
+                elim_on_device = true;
             }
             else if(rc_mv < 0)
             {
@@ -3630,8 +3761,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         mg_free_kept_amg_hierarchy(1);
     }
     if(changed_out) {*changed_out = global_mutated;}
-    int skip_particle_prefetch = gpu_loop_handled && gpu_scanned_dead && count_elim == 0 &&
-                                 !had_grains_promoted && !post_launch_gpu_err && !tree_batch.failed;
+    int skip_particle_prefetch = gpu_loop_handled && gpu_scanned_dead
+                                 && (count_elim == 0 || elim_on_device)
+                                 && !had_grains_promoted && !post_launch_gpu_err && !tree_batch.failed;
     if(flag_sum) {reconstruct_timebins();
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
         if(repair_walk_links) {
