@@ -209,6 +209,13 @@ int sink_swallow_and_kick_evaluate(int target, int mode, int *exportflag, int *e
                 double Mass_j, Vel_j[3], InternalEnergy_j; // velocity kicks to apply to 'j's, accumulate here to apply at bottom of code
                 #pragma omp atomic read
                 Mass_j = P[j].Mass; // this can get modified -a lot- below, so we need to read it carefully right now
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+                if(P[j].Type == 0 && P[j].SwallowID == local.ID && Mass_j > 0) /* a swallowed finite-volume cell hands over its conserved mass, including the exchanges its neighbours have already booked against it (dMass), not the drift-predicted P.Mass */
+                {
+                    CellP[j].MassTrue += CellP[j].dMass; CellP[j].dMass = 0;
+                    Mass_j = CellP[j].MassTrue;
+                }
+#endif
                 if(P[j].Type==0)
                 {
                     #pragma omp atomic read
