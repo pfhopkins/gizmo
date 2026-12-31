@@ -1403,7 +1403,12 @@ void transport_subcycle_finish_topology(void)
 {
     const double finish_start = my_second();
     transport_substep_async_drain("transport_subcycle_finish_topology");
-    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
+    /* Stage 157 Pillar C1 (OTH-07): Async wakeup writeback owns all its MPI/pinned buffers by
+     * value and writes only local CellP[].Wakeup/WakeupDirty (unread by cooling & RT injection).
+     * Deferring ghost_writeback_finish_wakeup_prezeroed_gpu_async() past cooling_parent_routine()
+     * overlaps the ~3.5 s collective wakeup tail behind local cooling; fail-closed drains run
+     * before grain_promotion/SF, at the end of calculate_non_standard_physics(), and at the top
+     * of rearrange_particle_sequence(), domain_Decomposition(), and transport_substep_rebuild_topology(). */
 #ifdef TRANSPORT_SUBSTEP_KICK_INPLACE_GPU
     transport_substep_kick_inplace_gpu_invalidate();
 #endif
@@ -4116,9 +4121,9 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
             const int skip_local_scan = (g_transport_substep_flush_failed || n_rows_now <= 0 || !hydro_evaluate_gpu_last_call_had_wakeup()) ? 1 : 0;
             if(tsub_prezeroed_gpu_wb) {
-                /* Post async wakeup writeback strictly on rank-uniform round 0 when subsequent
-                 * substeps exist to overlap; single-substep or post-rebuild FIRST uses stock sync. */
-                if(transport_sub == 0 && All.Transport_Subcycle_N > 1) {
+                /* Post async wakeup writeback on rank-uniform round 0; drained unconditionally by
+                 * transport_subcycle_finish_topology() and transport_substep_rebuild_topology(). */
+                if(transport_sub == 0) {
                     ghost_writeback_begin_wakeup_prezeroed_gpu_async("transport_substep", skip_local_scan, g_substep_run_on_host);
                 } else {
                     ghost_writeback_end_wakeup_prezeroed_gpu("transport_substep", skip_local_scan, g_substep_run_on_host);
@@ -4285,6 +4290,11 @@ void transport_subcycle_kick(int transport_sub)
             /* Single fence drains deferred flux+kick kernels, checks GPU errors, and releases CSR/borrowed pointer. */
             transport_substep_cache_release();
             transport_level_clear_strides();
+#if defined(SINK_CR_INJECTION_AT_TERMINATION)
+            if(Flag_FullStep && gizmo_controlled_stop_local_reason() == NULL) {
+                transport_substep_set_sink_cr_injection_pending(0);
+            }
+#endif
         }
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
         else {
@@ -4554,3 +4564,20 @@ void transport_subcycle_kick(int transport_sub)
 extern "C" int transport_substep_geom_pool_trim_if_idle(void) {return 0;}
 void transport_substep_geom_pool_release_all(void) {}
 #endif // TRANSPORT_SUBCYCLE
+
+static int g_sink_cr_injection_maybe_nonzero = 1;
+
+void transport_substep_note_sink_cr_injection_pending(void)
+{
+    g_sink_cr_injection_maybe_nonzero = 1;
+}
+
+void transport_substep_set_sink_cr_injection_pending(int pending)
+{
+    g_sink_cr_injection_maybe_nonzero = pending ? 1 : 0;
+}
+
+int transport_substep_get_sink_cr_injection_pending(void)
+{
+    return g_sink_cr_injection_maybe_nonzero;
+}

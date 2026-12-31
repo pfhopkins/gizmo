@@ -3082,18 +3082,26 @@ static int           *g_sfr_filt_out_dev   = NULL;
 static unsigned char *g_sfr_filt_flags_dev = NULL;
 static int           *g_sfr_filt_cnt_dev   = NULL;
 static int            g_sfr_filt_cap       = 0;
-static double                 *g_sfr_eval_stats_dev = NULL;
-static struct GpuSfrFormCand  *g_sfr_eval_cands_dev = NULL;
-static int                     g_sfr_eval_cands_cap = 0;
+struct GpuSfrEvalPacket {
+    double stats[1 + TIMEBINS];
+    int count;
+};
+static GpuSfrEvalPacket       *g_sfr_eval_pkt_dev      = NULL;
+static GpuSfrEvalPacket       *g_sfr_eval_pkt_pin      = NULL;
+static GpuSfrEvalPacket       *g_sfr_eval_pkt_zero_pin = NULL;
+static struct GpuSfrFormCand  *g_sfr_eval_cands_dev    = NULL;
+static int                     g_sfr_eval_cands_cap    = 0;
 
 static void gpu_sfr_filter_release_(void)
 {
-    if(g_sfr_eval_cands_dev) {gizmo_gpu_free_device(g_sfr_eval_cands_dev); g_sfr_eval_cands_dev = NULL; g_sfr_eval_cands_cap = 0;}
-    if(g_sfr_eval_stats_dev) {gizmo_gpu_free_device(g_sfr_eval_stats_dev); g_sfr_eval_stats_dev = NULL;}
-    if(g_sfr_filt_cnt_dev)   {gizmo_gpu_free_device(g_sfr_filt_cnt_dev);   g_sfr_filt_cnt_dev   = NULL;}
-    if(g_sfr_filt_flags_dev) {gizmo_gpu_free_device(g_sfr_filt_flags_dev); g_sfr_filt_flags_dev = NULL;}
-    if(g_sfr_filt_out_dev)   {gizmo_gpu_free_device(g_sfr_filt_out_dev);   g_sfr_filt_out_dev   = NULL;}
-    if(g_sfr_filt_in_dev)    {gizmo_gpu_free_device(g_sfr_filt_in_dev);    g_sfr_filt_in_dev    = NULL;}
+    if(g_sfr_eval_cands_dev)    {gizmo_gpu_free_device(g_sfr_eval_cands_dev);       g_sfr_eval_cands_dev    = NULL; g_sfr_eval_cands_cap = 0;}
+    if(g_sfr_eval_pkt_dev)      {gizmo_gpu_free_device(g_sfr_eval_pkt_dev);         g_sfr_eval_pkt_dev      = NULL;}
+    if(g_sfr_eval_pkt_pin)      {gizmo_gpu_free_pinned_host(g_sfr_eval_pkt_pin);    g_sfr_eval_pkt_pin      = NULL;}
+    if(g_sfr_eval_pkt_zero_pin) {gizmo_gpu_free_pinned_host(g_sfr_eval_pkt_zero_pin); g_sfr_eval_pkt_zero_pin = NULL;}
+    if(g_sfr_filt_cnt_dev)      {gizmo_gpu_free_device(g_sfr_filt_cnt_dev);         g_sfr_filt_cnt_dev      = NULL;}
+    if(g_sfr_filt_flags_dev)    {gizmo_gpu_free_device(g_sfr_filt_flags_dev);       g_sfr_filt_flags_dev    = NULL;}
+    if(g_sfr_filt_out_dev)      {gizmo_gpu_free_device(g_sfr_filt_out_dev);         g_sfr_filt_out_dev      = NULL;}
+    if(g_sfr_filt_in_dev)       {gizmo_gpu_free_device(g_sfr_filt_in_dev);          g_sfr_filt_in_dev       = NULL;}
     g_sfr_filt_cap = 0;
 }
 
@@ -3697,10 +3705,30 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
     summary = wake_summary_pin;
     int moved_count = 0;
     for(int b = 0; b < TIMEBINS; ++b) {moved_count += summary->incoming[b];}
-    const bool receipt_valid = summary->appended_pages != wake_append_invalid && summary->moved_count == moved_count;
+    bool receipt_valid = summary->appended_pages != wake_append_invalid && summary->moved_count == moved_count;
+    char wake_stop_msg[256] = "device wakeup membership receipt disagrees with moved rows";
+    if(receipt_valid && moved_count && !host_bins && summary->appended_pages < 0) {
+        /* Mirror append_woken_bins's live-count guard before compaction so a corrupted
+         * count never passes negative survivors into timebin_pack_wake_survivors. */
+        for(int b = 0; b < TIMEBINS; ++b) {
+            const int lv = summary->bins.count[b] - summary->incoming[b];
+            if(lv < 0 || lv > bin_sizes[b]) {
+                receipt_valid = false;
+                snprintf(wake_stop_msg, sizeof(wake_stop_msg),
+                         "device wakeup compaction live count invalid (bin=%d live=%d size=%d count=%d inc=%d moved=%d)",
+                         b, lv, bin_sizes[b], summary->bins.count[b], summary->incoming[b], moved_count);
+                break;
+            }
+        }
+    }
     if(!receipt_valid) {
-        // Particle writes completed. Advertise no usable membership and still publish
-        // the wake phase totals and its extent/STOP results before the collective poll.
+        // Particle writes completed. Advertise no usable membership and trigger controlled
+        // stop 7726 below without publishing invalid host bin totals.
+        if(summary->appended_pages == wake_append_invalid || summary->moved_count != moved_count) {
+            snprintf(wake_stop_msg, sizeof(wake_stop_msg),
+                     "device wakeup membership receipt invalid (summary_moved=%d sum_incoming=%d appended_pages=%d)",
+                     summary->moved_count, moved_count, summary->appended_pages);
+        }
         invalidate_wake_membership();
         gizmo_note_device_geometry_write();
     } else if(moved_count) {
@@ -3762,14 +3790,14 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
             host_walk_shadow_update_device_indices(output, moved_count);
         }
     }
-    summary->bins.store_totals();
+    if(receipt_valid) {summary->bins.store_totals();}
     wake_count = *moved_out = receipt_valid ? moved_count : 0;
     if(summary->outside) {DomainExtentOutgrownLocal = 1;}
     if(summary->bad_timestep) {
         gizmo_request_controlled_stop(889, "wakeup timestep below MinSizeTimestep", __FILE__, __LINE__, __FUNCTION__);
     }
     if(!receipt_valid) {
-        gizmo_request_controlled_stop(7726, "device wakeup membership receipt disagrees with moved rows",
+        gizmo_request_controlled_stop(7726, wake_stop_msg,
                                       __FILE__, __LINE__, __FUNCTION__);
     }
     return true;
@@ -4274,15 +4302,22 @@ int gizmo_gpu_sfr_evaluate_active(const int *active_list, int n_active, unsigned
             return 0;
         }
     }
-    if(!g_sfr_eval_stats_dev) {
-        g_sfr_eval_stats_dev = (double *) gizmo_gpu_alloc_device((size_t)(1 + TIMEBINS) * sizeof(double), "sfr_eval_stats");
+    if(!g_sfr_eval_pkt_dev) {
+        g_sfr_eval_pkt_dev = (GpuSfrEvalPacket *) gizmo_gpu_alloc_device(sizeof(GpuSfrEvalPacket), "sfr_eval_pkt");
+    }
+    if(!g_sfr_eval_pkt_pin) {
+        g_sfr_eval_pkt_pin = (GpuSfrEvalPacket *) gizmo_gpu_alloc_pinned_host(sizeof(GpuSfrEvalPacket), "sfr_eval_pkt_pin");
+    }
+    if(!g_sfr_eval_pkt_zero_pin) {
+        g_sfr_eval_pkt_zero_pin = (GpuSfrEvalPacket *) gizmo_gpu_alloc_pinned_host(sizeof(GpuSfrEvalPacket), "sfr_eval_pkt_zero_pin");
+        if(g_sfr_eval_pkt_zero_pin) {memset(g_sfr_eval_pkt_zero_pin, 0, sizeof(GpuSfrEvalPacket));}
     }
     if(!g_sfr_eval_cands_dev || g_sfr_eval_cands_cap < SFR_EVAL_INIT_CAND_CAP) {
         if(g_sfr_eval_cands_dev) {gizmo_gpu_free_device(g_sfr_eval_cands_dev); g_sfr_eval_cands_dev = NULL; g_sfr_eval_cands_cap = 0;}
         g_sfr_eval_cands_dev = (struct GpuSfrFormCand *) gizmo_gpu_alloc_device((size_t) SFR_EVAL_INIT_CAND_CAP * sizeof(struct GpuSfrFormCand), "sfr_eval_cands");
         if(g_sfr_eval_cands_dev) {g_sfr_eval_cands_cap = SFR_EVAL_INIT_CAND_CAP;}
     }
-    if(!g_sfr_eval_stats_dev || !g_sfr_eval_cands_dev) {
+    if(!g_sfr_eval_pkt_dev || !g_sfr_eval_pkt_pin || !g_sfr_eval_pkt_zero_pin || !g_sfr_eval_cands_dev) {
         if(transient) {
             gizmo_gpu_free_device(d_count);
             gizmo_gpu_free_device(d_flags);
@@ -4303,32 +4338,26 @@ int gizmo_gpu_sfr_evaluate_active(const int *active_list, int n_active, unsigned
     const Kokkos::DefaultExecutionSpace exec;
     struct particle_data *kp = P;
     struct gas_cell_data *kc = CellP;
-    double *d_stats = g_sfr_eval_stats_dev;
+    GpuSfrEvalPacket *d_pkt = g_sfr_eval_pkt_dev;
     struct GpuSfrFormCand *d_cands = g_sfr_eval_cands_dev;
     const int cand_cap = g_sfr_eval_cands_cap;
     const uint64_t ti_cur = (uint64_t) gizmo_host_all_ptr()->Ti_Current;
     static constexpr uint64_t STAR_FORMATION_RNG_SALT = gizmo_loop_rng_salt("star_formation");
 
-    double h_stats[1 + TIMEBINS];
-    for(int q = 0; q < 1 + TIMEBINS; q++) {h_stats[q] = 0.0;}
     int h_count = 0;
     struct GpuSfrFormCand *h_cands = NULL;
     bool ok = false;
     bool mutated = false;
     const int *ids = borrowed_sfr_eval ? sfr_eval_active.ids : d_in;
+    using DevPkt = Kokkos::View<GpuSfrEvalPacket, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    using PinPkt = Kokkos::View<GpuSfrEvalPacket, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    using ConstPinPkt = Kokkos::View<const GpuSfrEvalPacket, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     try {
         if(!borrowed_sfr_eval) { Kokkos::deep_copy(exec,
                           Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_in, (size_t) n_active),
                           Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, (size_t) n_active)); }
-        Kokkos::deep_copy(exec,
-                          Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_stats, (size_t)(1 + TIMEBINS)),
-                          0.0);
-        Kokkos::deep_copy(exec,
-                          Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_count, 1),
-                          0);
         mutated = true;
-        Kokkos::parallel_for("gpu_sfr_evaluate_active", Kokkos::RangePolicy<>(exec, 0, n_active),
-                             KOKKOS_LAMBDA(const int k) {
+        auto eval_row = KOKKOS_LAMBDA(const int k) {
             const int idx = ids[k];
             unsigned char form = 0;
             if((kp[idx].Type == 0) && (kp[idx].Mass > 0)) {
@@ -4349,16 +4378,16 @@ int gizmo_gpu_sfr_evaluate_active(const int *active_list, int n_active, unsigned
                     const double mass_of_star = (n_gen >= GALSF_GENERATIONS - 1) ? kp[idx].Mass : (kp[idx].Mass / (GALSF_GENERATIONS - n_gen));
                     const double sfr_val = sm / dtime * UNIT_MASS_IN_SOLAR / UNIT_TIME_IN_YR;
                     kc[idx].Sfr = sfr_val;
-                    if(sm_added != 0.0) {Kokkos::atomic_add(&d_stats[0], sm_added);}
+                    if(sm_added != 0.0) {Kokkos::atomic_add(&d_pkt->stats[0], sm_added);}
                     const int tb = kp[idx].TimeBin;
-                    if(sfr_val != 0.0 && tb >= 0 && tb < TIMEBINS) {Kokkos::atomic_add(&d_stats[1 + tb], sfr_val);}
+                    if(sfr_val != 0.0 && tb >= 0 && tb < TIMEBINS) {Kokkos::atomic_add(&d_pkt->stats[1 + tb], sfr_val);}
                     const double prob_i = kp[idx].Mass / mass_of_star * pfac;
                     if(prob_i > 0.0) {
                         const double u = gizmo_gpu_rand_double(gizmo_rng_particle_event_key(kp[idx]),
                                                                gizmo_rng_event_counter(STAR_FORMATION_RNG_SALT, ti_cur, 0));
                         if(u < prob_i) {
                             form = 1;
-                            const int pos = Kokkos::atomic_fetch_add(d_count, 1);
+                            const int pos = Kokkos::atomic_fetch_add(&d_pkt->count, 1);
                             if(pos < cand_cap) {
                                 d_cands[pos].order        = k;
                                 d_cands[pos].i            = idx;
@@ -4370,14 +4399,41 @@ int gizmo_gpu_sfr_evaluate_active(const int *active_list, int n_active, unsigned
                 }
             }
             d_flags[k] = form;
-        });
-        Kokkos::deep_copy(exec,
-                          Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_stats, (size_t)(1 + TIMEBINS)),
-                          Kokkos::View<const double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_stats, (size_t)(1 + TIMEBINS)));
-        Kokkos::deep_copy(exec,
-                          Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_count),
-                          Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_count));
+        };
+        static constexpr int SFR_EVAL_SINGLE_TEAM_MAX = 1024;
+        if(n_active <= SFR_EVAL_SINGLE_TEAM_MAX) {
+            /* Single fused 1-team launch to avoid separate zero-fill launch overhead on
+             * tiny-N active steps: zeroes stats+count, barriers, then evaluates all rows. */
+            using SfrTeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+            using SfrMember = SfrTeamPolicy::member_type;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+            const SfrTeamPolicy policy(exec, 1, 64);
+#else
+            const SfrTeamPolicy policy(exec, 1, Kokkos::AUTO);
+#endif
+            Kokkos::parallel_for("gpu_sfr_evaluate_active_small", policy,
+                                 KOKKOS_LAMBDA(const SfrMember &team) {
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 1 + TIMEBINS), [&](const int q) {
+                    d_pkt->stats[q] = 0.0;
+                });
+                Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                    d_pkt->count = 0;
+                });
+                team.team_barrier();
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_active), [&](const int k) {
+                    eval_row(k);
+                });
+            });
+        } else {
+            Kokkos::deep_copy(exec, DevPkt(d_pkt), ConstPinPkt(g_sfr_eval_pkt_zero_pin));
+            Kokkos::parallel_for("gpu_sfr_evaluate_active", Kokkos::RangePolicy<>(exec, 0, n_active),
+                                 KOKKOS_LAMBDA(const int k) {
+                eval_row(k);
+            });
+        }
+        Kokkos::deep_copy(exec, PinPkt(g_sfr_eval_pkt_pin), DevPkt(d_pkt));
         exec.fence("gpu_sfr_eval_count");
+        h_count = g_sfr_eval_pkt_pin->count;
         if(!gizmo_gpu_check_last_error("gpu_sfr_evaluate_active", n_active, 0)
            && h_count >= 0 && h_count <= n_active)
         {
@@ -4444,8 +4500,8 @@ int gizmo_gpu_sfr_evaluate_active(const int *active_list, int n_active, unsigned
         }
         return 0;
     }
-    *sum_sm_out = h_stats[0];
-    for(int b = 0; b < TIMEBINS; b++) {tb_sfr_out[b] += h_stats[1 + b];}
+    *sum_sm_out = g_sfr_eval_pkt_pin->stats[0];
+    for(int b = 0; b < TIMEBINS; b++) {tb_sfr_out[b] += g_sfr_eval_pkt_pin->stats[1 + b];}
     *cands_out   = h_cands;
     *n_cands_out = h_count;
     return 1;

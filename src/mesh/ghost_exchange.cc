@@ -6617,6 +6617,15 @@ double ghost_refresh_subcycle_work_scale(void)
     return ghost_refresh_subcycle_work_scale_impl();
 }
 
+static bool ghost_plan_device_recv_any_in_use(void)
+{
+    for(const auto *wire : {&g_stride_bufs, &g_corridor_bufs}) {
+        for(const auto &slot : wire->recv) {if(slot.in_use) {return true;}}
+        if(wire->stage_recv.in_use) {return true;}
+    }
+    return false;
+}
+
 void ghost_plan_device_recv_fenced(void)
 {
     for(auto *wire : {&g_stride_bufs, &g_corridor_bufs}) {
@@ -11856,7 +11865,12 @@ static int gx_plan_async_pack_stage_fence_impl(GhostStridePlan &plan, GhostPlanB
                 }
             }
             Kokkos::DefaultExecutionSpace exec;
-            exec.fence("gx_plan_async_pack");
+            const bool need_fence = (tot_send > 0) || pack_aborted
+                || (rec->on_pack_fenced != nullptr) || (g_gx_deferred_pack_fn != nullptr)
+                || ghost_plan_device_recv_any_in_use();
+            if(need_fence) {
+                exec.fence("gx_plan_async_pack");
+            }
             if(pack_aborted) {
                 (void)gx_pack_finish_deferred_after_fence();
             } else {

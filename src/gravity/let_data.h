@@ -496,6 +496,7 @@ let_exchange_status_t let_run_exchange(long long *foreign_needed_out, int native
  *  is required (e.g. shortfall list overflow, insufficient foreign headroom, or
  *  unpatchable target). */
 int let_patch_shortfalls(long long *nodes_added_global_out, long long *roots_patched_global_out);
+void let_fold_deferred_patch_kicks(integertime ti_now);
 
 /*! Notify the LET patch provenance tracker that local particle slots in the standing
  *  tree were swapped, removed, or participated in a discrete mass-transfer event:

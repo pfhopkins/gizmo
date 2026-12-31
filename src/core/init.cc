@@ -1160,6 +1160,9 @@ void init(void)
 #ifdef GALSF
     Stars_converted = 0;
 #endif
+#if defined(SINK_CR_INJECTION_AT_TERMINATION)
+    if(RestartFlag != 1) {transport_substep_set_sink_cr_injection_pending(0);}
+#endif
     domain_Decomposition(0, 0, 0, 0, /*prefer_host_rearrange=*/true);	/* do initial domain decomposition (gives equal numbers of particles) */
 
     set_softenings();

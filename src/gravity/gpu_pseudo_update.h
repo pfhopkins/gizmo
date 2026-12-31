@@ -33,6 +33,19 @@ int gpu_tree_remap_walk_pointers(const int *keys, const int *vals, int npairs,
                                 int n_local, int n_foreign, int max_nodes,
                                 const int *slot_indices, const int *slot_next_vals, int nslots);
 
+/* Device-parallel whole-tree walk-link compaction for preserve-tree rearrange:
+ * resolves Nextnode[], node nextnode/sibling, and suns_backup[] in O(1) GPU launches
+ * from immutable device snapshots using old_to_new[0..orig_npart) and new_to_old[0..new_npart).
+ * When elim_head_keys_out/vals_out are provided (cap >= n_dead), records exact (old_head, new_head)
+ * pairs for every eliminated suns_backup[] octant head (-1 if the octant emptied).
+ * Returns 1 on success, 0 on pre-launch decline, -1 after a failed mutating launch. */
+int gpu_tree_remap_compaction(const int *old_to_new, const int *new_to_old,
+                              int orig_npart, int new_npart,
+                              int part_scan_end, int pseudo_base, int n_pseudo,
+                              int n_local, int n_foreign, int max_nodes,
+                              int *elim_head_keys_out, int *elim_head_vals_out,
+                              int elim_head_cap, int *n_elim_heads_out);
+
 /* Bitflag pass.  Three GPU parallel_for waves up father_soa:
  *   1. BITFLAG_TOPLEVEL              from each DomainNodeIndex[i]
  *   2. BITFLAG_INTERNAL_TOPLEVEL     from parent of each DomainNodeIndex[i]
@@ -326,6 +339,23 @@ struct GpuLetPatchParentOp {
     int new_nextnode;
     int is_topleaf;
 };
+
+struct GpuLetPatchDeferredKick {
+    int abs_idx;
+    integertime ti_kick;
+    MyDouble dp[3];
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    MyDouble rt_dp[3];
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    MyDouble dp_dm[3];
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+    MyDouble sink_dp[3];
+#endif
+};
+
+int  gpu_let_patch_fold_kicks_soa(const struct GpuLetPatchDeferredKick *kicks, int n_kicks);
 
 int  gpu_let_patch_inspect_shortfalls(const int *local_nodes, int n_local, int remote_ids_on_host,
                                       struct GpuLetPatchShortfallInfo *out_info);

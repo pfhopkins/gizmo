@@ -2446,6 +2446,198 @@ extern "C" int gpu_tree_remap_walk_pointers(const int *keys, const int *vals, in
     return error ? -1 : 1;
 }
 
+extern "C" int gpu_tree_remap_compaction(const int *old_to_new, const int *new_to_old,
+                                         int orig_npart, int new_npart,
+                                         int part_scan_end, int pseudo_base, int n_pseudo,
+                                         int n_local, int n_foreign, int max_nodes,
+                                         int *elim_head_keys_out, int *elim_head_vals_out,
+                                         int elim_head_cap, int *n_elim_heads_out)
+{
+    if(n_elim_heads_out) {*n_elim_heads_out = 0;}
+    auto *soa = gpu_gravity_tree_soa();
+    const int cap = gpu_gravity_tree_capacity();
+    if(!gpu_domain_device_storage_active() || !force_tree_global_topology_valid()
+       || !soa || !Nextnode || soa->nextnode_aux != Nextnode || !soa->nextnode || !soa->sibling
+       || orig_npart < 0 || new_npart < 0 || new_npart > orig_npart
+       || orig_npart > part_scan_end || part_scan_end > pseudo_base
+       || n_pseudo < 0 || n_pseudo > soa->nextnode_aux_size - pseudo_base
+       || n_local < 0 || n_local > cap
+       || n_foreign < 0 || (n_foreign > 0 && n_foreign > cap - max_nodes)
+       || (orig_npart > 0 && !old_to_new)
+       || (new_npart > 0 && !new_to_old)) {return 0;}
+
+    const int *owners = nullptr;
+    if(n_pseudo > 0) {
+        if(!DomainTask || gpu_peano_walk_acquire() != 0) {return 0;}
+        owners = gpu_peano_walk_domain_task();
+        if(!owners) {return 0;}
+    }
+
+    const bool want_elim = (elim_head_keys_out && elim_head_vals_out && elim_head_cap > 0 && n_elim_heads_out);
+    const size_t n_o2n = (orig_npart > 0) ? (size_t)orig_npart : 1ULL;
+    const size_t n_n2o = (new_npart > 0) ? (size_t)new_npart : 1ULL;
+    const size_t n_old = (part_scan_end > 0) ? (size_t)part_scan_end : 1ULL;
+    const size_t n_eh  = want_elim ? (size_t)elim_head_cap : 0ULL;
+    const size_t total_ints = n_o2n + n_n2o + n_old + (want_elim ? (1ULL + 2ULL * n_eh) : 0ULL);
+    const size_t total_bytes = total_ints * sizeof(int);
+    if(!gizmo_device_has_room(total_bytes, 0.5)) {return 0;}
+
+    int *buf = static_cast<int *>(gizmo_gpu_alloc_device(total_bytes, "tree_remap_compaction"));
+    if(!buf) {return 0;}
+    int *d_o2n = buf;
+    int *d_n2o = d_o2n + n_o2n;
+    int *d_next_old = d_n2o + n_n2o;
+    int *d_elim_cnt  = want_elim ? (d_next_old + n_old) : nullptr;
+    int *d_elim_keys = want_elim ? (d_elim_cnt + 1) : nullptr;
+    int *d_elim_vals = want_elim ? (d_elim_keys + n_eh) : nullptr;
+
+    struct gizmo_gpu_copy_region regs[3];
+    int n_regs = 0;
+    const int zero_cnt = 0;
+    if(orig_npart > 0) {regs[n_regs++] = {d_o2n, old_to_new, (size_t)orig_npart * sizeof(int)};}
+    if(new_npart > 0)  {regs[n_regs++] = {d_n2o, new_to_old, (size_t)new_npart * sizeof(int)};}
+    if(want_elim)      {regs[n_regs++] = {d_elim_cnt, &zero_cnt, sizeof(int)};}
+    if(n_regs > 0 && !gizmo_gpu_copy_to_device_staged_batch(regs, n_regs)) {
+        gizmo_gpu_free_device(buf);
+        return 0;
+    }
+
+    int *const next = Nextnode;
+    int *const node_next = soa->nextnode;
+    int *const node_sibling = soa->sibling;
+    int *const suns_backup = soa->suns_backup;
+    const int suns_cap = soa->suns_backup_cap;
+    NODE *const local_aos = gpu_gravity_tree_host_aos_stale() ? nullptr : Nodes_base;
+    NODE *const foreign_aos = let_foreign_aos_is_lazy() ? nullptr : Nodes_base;
+    const int me = ThisTask;
+    using Exec = Kokkos::DefaultExecutionSpace;
+    const Exec exec;
+
+    /* Snapshot Nextnode[0..part_scan_end) BEFORE any mutating launch. */
+    try {
+        if(part_scan_end > 0) {
+            Kokkos::parallel_for("tree_remap_compact_snap",
+                Kokkos::RangePolicy<Exec>(exec, 0, part_scan_end),
+                KOKKOS_LAMBDA(int i) { d_next_old[i] = next[i]; });
+        }
+    } catch(...) {
+        exec.fence("tree_remap_compact_snap_err");
+        gizmo_gpu_free_device(buf);
+        return 0;
+    }
+
+    /* Invalidate cache generations BEFORE mutating device launches (fail-closed). */
+    if(n_foreign > 0) {gpu_tree_note_foreign_mutation();}
+    gpu_tree_note_local_static_mutation();
+    gpu_tree_note_nextnode_mutation();
+
+    auto resolve = [=] KOKKOS_FUNCTION (int v) -> int {
+        int guard = 0;
+        while(v >= 0 && v < orig_npart) {
+            const int nv = d_o2n[v];
+            if(nv >= 0) {return nv;}
+            v = d_next_old[v];
+            if(++guard > orig_npart) {return -1;}
+        }
+        return v;
+    };
+
+    try {
+        if(new_npart > 0) {
+            Kokkos::parallel_for("tree_remap_compact_particles",
+                Kokkos::RangePolicy<Exec>(exec, 0, new_npart),
+                KOKKOS_LAMBDA(int q) {
+                    const int orig = d_n2o[q];
+                    next[q] = resolve(d_next_old[orig]);
+                });
+        }
+        const int64_t total_np = (int64_t)n_pseudo + (int64_t)n_local + (int64_t)n_foreign;
+        if(total_np > 0) {
+            Kokkos::parallel_for("tree_remap_compact_nodes",
+                Kokkos::RangePolicy<Exec, Kokkos::IndexType<int64_t>>(exec, 0, total_np),
+                KOKKOS_LAMBDA(int64_t i) {
+                    if(i < n_pseudo) {
+                        const int leaf = (int)i;
+                        if(owners[leaf] == me) {return;}
+                        const int k = pseudo_base + leaf;
+                        const int old_v = next[k];
+                        const int nv = resolve(old_v);
+                        if(nv != old_v) {next[k] = nv;}
+                    } else {
+                        const int j = (int)(i - n_pseudo);
+                        const bool local = (j < n_local);
+                        const int k = local ? j : (max_nodes + (j - n_local));
+                        auto *aos = local ? local_aos : foreign_aos;
+                        const int old_next = node_next[k], old_sibling = node_sibling[k];
+                        const int new_next = resolve(old_next);
+                        const int new_sibling = resolve(old_sibling);
+                        if(new_next != old_next) {
+                            node_next[k] = new_next;
+                            if(aos) {aos[k].u.d.nextnode = new_next;}
+                        }
+                        if(new_sibling != old_sibling) {
+                            node_sibling[k] = new_sibling;
+                            if(aos) {aos[k].u.d.sibling = new_sibling;}
+                        }
+                        if(local && suns_backup && k < suns_cap) {
+                            int *const sb = suns_backup + (size_t)k * 8ULL;
+                            int cur_boundary = new_sibling;
+                            for(int s = 7; s >= 0; --s) {
+                                const int old_sun = sb[s];
+                                if(old_sun < 0) {continue;}
+                                int new_sun = resolve(old_sun);
+                                if(new_sun == cur_boundary) {
+                                    new_sun = -1;
+                                } else {
+                                    cur_boundary = new_sun;
+                                }
+                                if(new_sun != old_sun) {sb[s] = new_sun;}
+                                if(want_elim && old_sun < orig_npart && d_o2n[old_sun] < 0) {
+                                    const int slot = Kokkos::atomic_fetch_add(d_elim_cnt, 1);
+                                    if(slot < elim_head_cap) {
+                                        d_elim_keys[slot] = old_sun;
+                                        d_elim_vals[slot] = new_sun;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+        exec.fence("tree_remap_compaction");
+    } catch(...) {
+        exec.fence("tree_remap_compaction_err");
+        gizmo_request_controlled_stop(7713, "tree compaction remap failed after mutating launch", __FILE__, __LINE__, __FUNCTION__);
+        gizmo_gpu_free_device(buf);
+        return -1;
+    }
+
+    const int error = gizmo_gpu_check_last_error("tree_remap_compaction", new_npart + n_local);
+    if(error) {
+        gizmo_gpu_free_device_unfenced(buf);
+        return -1;
+    }
+    if(want_elim) {
+        int n_elim = 0;
+        if(!gizmo_gpu_copy_from_device_staged(&n_elim, d_elim_cnt, sizeof(int))) {
+            *n_elim_heads_out = -1;
+        } else if(n_elim > elim_head_cap) {
+            *n_elim_heads_out = -1;
+        } else if(n_elim > 0) {
+            if(!gizmo_gpu_copy_from_device_staged(elim_head_keys_out, d_elim_keys, (size_t)n_elim * sizeof(int))
+               || !gizmo_gpu_copy_from_device_staged(elim_head_vals_out, d_elim_vals, (size_t)n_elim * sizeof(int))) {
+                *n_elim_heads_out = -1;
+            } else {
+                *n_elim_heads_out = n_elim;
+            }
+        } else {
+            *n_elim_heads_out = 0;
+        }
+    }
+    gizmo_gpu_free_device_unfenced(buf);
+    return 1;
+}
+
 extern "C" int gpu_set_soa_nextnode(int abs_idx, int new_nextnode)
 {
     grav_host_tree_set_nextnode(abs_idx, new_nextnode);
@@ -3593,6 +3785,73 @@ extern "C" int gpu_let_patch_install_soa(const int *wire_abs_idx, const struct L
         return fail;
     } catch(...) {
         try {Kokkos::fence("let_patch_install_soa_recover");} catch(...) {}
+        return 1;
+    }
+}
+
+extern "C" int gpu_let_patch_fold_kicks_soa(const struct GpuLetPatchDeferredKick *kicks, int n_kicks)
+{
+    if(n_kicks <= 0) {return 0;}
+    if(!kicks || !gpu_let_patch_install_supported()) {return 1;}
+    const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    const int soa_cap = gpu_gravity_tree_capacity();
+    const int tree_base = gizmo_host_all_ptr()->TreeNodeIndexBase;
+    const int max_nodes = MaxNodes;
+    for(int i = 0; i < n_kicks; ++i) {
+        const int k = kicks[i].abs_idx - tree_base;
+        if(k < max_nodes || k >= soa_cap) {return 1;}
+    }
+    const size_t bytes = (size_t)n_kicks * sizeof(GpuLetPatchDeferredKick);
+    GpuLetPatchDeferredKick *d_kicks = static_cast<GpuLetPatchDeferredKick *>(
+        gizmo_gpu_alloc_device(bytes, "let_patch_fold_kicks"));
+    if(!d_kicks) {return 1;}
+    if(!gizmo_gpu_copy_to_device_staged(d_kicks, kicks, bytes)) {
+        gizmo_gpu_free_device(d_kicks);
+        return 1;
+    }
+    gpu_tree_note_foreign_mutation();
+    const auto m = *soa;
+    try {
+        Kokkos::DefaultExecutionSpace ex;
+        Kokkos::parallel_for("let_patch_fold_kicks_soa", Kokkos::RangePolicy<>(ex, 0, n_kicks),
+                             KOKKOS_LAMBDA(int i) {
+            const GpuLetPatchDeferredKick &dk = d_kicks[i];
+            const int k = dk.abs_idx - tree_base;
+            const double mass = (double)m.mass[k];
+            const double fac = (mass > 0) ? (1.0 / mass) : 0.0;
+            for(int j = 0; j < 3; ++j) {
+                m.node_vs[k][j] = (MyFloat)((double)m.node_vs[k][j] + fac * (double)dk.dp[j]);
+            }
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+            double l_tot = 0.0;
+            for(int b = 0; b < N_RT_FREQ_BINS; ++b) {l_tot += (double)m.stellar_lum[(long)k * N_RT_FREQ_BINS + b];}
+            const double fac_lum = (l_tot > 0) ? (1.0 / l_tot) : 0.0;
+            for(int j = 0; j < 3; ++j) {
+                m.rt_source_lum_vs[k][j] = (MyFloat)((double)m.rt_source_lum_vs[k][j] + fac_lum * (double)dk.rt_dp[j]);
+            }
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+            const double mass_dm = (double)m.mass_dm[k];
+            const double fac_dm = (mass_dm > 0) ? (1.0 / mass_dm) : 0.0;
+            for(int j = 0; j < 3; ++j) {
+                m.vs_dm[k][j] = (MyFloat)((double)m.vs_dm[k][j] + fac_dm * (double)dk.dp_dm[j]);
+            }
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+            const double sink_mass = (double)m.sink_mass[k];
+            const double fac_sink = (sink_mass > 0) ? (1.0 / sink_mass) : 0.0;
+            for(int j = 0; j < 3; ++j) {
+                m.sink_vel[k][j] = (MyFloat)((double)m.sink_vel[k][j] + fac_sink * (double)dk.sink_dp[j]);
+            }
+#endif
+        });
+        ex.fence("let_patch_fold_kicks_soa");
+        const int fail = gizmo_gpu_check_last_error("let_patch_fold_kicks_soa", n_kicks) != 0;
+        gizmo_gpu_free_device_unfenced(d_kicks);
+        return fail;
+    } catch(...) {
+        try {Kokkos::fence("let_patch_fold_kicks_recover");} catch(...) {}
+        gizmo_gpu_free_device(d_kicks);
         return 1;
     }
 }

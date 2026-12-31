@@ -583,6 +583,15 @@ void restart(int modus)
 		}
 	      /* fluid-cell data  */
 	      if(!restart_records(particle_arena::Record::Cell, N_gas, modus)) {restart_status = 7881; goto finish_turn;}
+#if defined(SINK_CR_INJECTION_AT_TERMINATION)
+	      if(modus) {
+		  int has_sink_cr = 0;
+		  for(int ii = 0; ii < N_gas; ++ii) {
+		      if(CellP[ii].Sink_CR_Energy_Available_For_Injection > 0) {has_sink_cr = 1; break;}
+		  }
+		  transport_substep_set_sink_cr_injection_pending(has_sink_cr);
+	      }
+#endif
 
 #ifdef CHIMES 
 	      gasAbundancesBuf = (ChimesFloat *) malloc(N_gas * ChimesGlobalVars.totalNumberOfSpecies * sizeof(ChimesFloat));
@@ -772,6 +781,7 @@ void restart(int modus)
 
 	      if(modus)		/* read */
 		{
+		  gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_NEXTNODE);
 		  gpu_peano_walk_mark_all_dirty();
 		  /* Extnodes[].Flag is serialized just above; GlobFlag, the counter it is compared
 		     against, is a plain global and is not. A resume restarts the counter at 0 while the

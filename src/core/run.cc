@@ -21,6 +21,7 @@
 #include "../mesh/neighbor_list.h"
 #include "../mesh/gpu_neighbor_list.h"
 #include "../mesh/ghost_writeback.h"
+#include "../gravity/let_data.h"
 #include "../mesh/source_reach_map.h"
 #include "../cooling/disk_betacool.h"
 #include "../cooling/planet_heating.h"
@@ -1643,9 +1644,17 @@ void calculate_non_standard_physics(void)
 
 
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
+#ifdef TRANSPORT_SUBCYCLE
+    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
+#endif
     grain_promotion_parent_routine();
 #endif
 #ifdef GALSF /* star/sink particle formation */
+#ifdef TRANSPORT_SUBCYCLE
+    /* Drain deferred transport-subcycle async wakeup writeback after cooling/RT injection
+     * (which never read CellP[].Wakeup/WakeupDirty) and before SF/rearrange mutate slots. */
+    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
+#endif
     LEDGER_STEP("pre_star_formation");
     star_formation_parent_routine(); // keep particle conversions last; its count vote also checks for a stop and charges CPU_COOLINGSFR //
     LEDGER_STEP("post_star_formation");
@@ -1657,7 +1666,11 @@ void calculate_non_standard_physics(void)
         for (int i : ActiveParticleList){if(P[i].Type == 5 && P[i].do_gas_search_this_timestep){P[i].dt_since_last_gas_search = 0;}}
     }
 #endif
-    /* Fail-closed backstop: no path may leave calculate_non_standard_physics() with an unchecked second kick. */
+    /* Fail-closed backstop: no path may leave calculate_non_standard_physics() with an unchecked second kick
+     * or an undrained async transport wakeup writeback. */
+#ifdef TRANSPORT_SUBCYCLE
+    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
+#endif
     gpu_finish_second_halfstep_kick();
 }
 
@@ -1756,6 +1769,7 @@ void find_next_sync_point_and_drift(integertime ti_next_kick_global)
 
   All.Previous_Ti_Current = All.Ti_Current;
   All.Ti_Current = ti_next_kick_global;
+  let_fold_deferred_patch_kicks(All.Ti_Current);
 
   if(All.ComovingIntegrationOn) {All.Time = All.TimeBegin * exp(All.Ti_Current * All.Timebase_interval);}
     else {All.Time = All.TimeBegin + All.Ti_Current * All.Timebase_interval;}

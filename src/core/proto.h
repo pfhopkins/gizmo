@@ -80,7 +80,12 @@ struct ZcRearrangeSummary {
     std::vector<int> split_daughters;
     std::vector<int> split_parent_nodes;
     std::vector<int> dirty_parents;
+    std::vector<int> elim_head_keys;
+    std::vector<int> elim_head_vals;
 };
+void transport_substep_note_sink_cr_injection_pending(void);
+void transport_substep_set_sink_cr_injection_pending(int pending);
+int  transport_substep_get_sink_cr_injection_pending(void);
 int merge_split_last_zc_eligible(int max_ops);
 int merge_split_insert_splits_into_tree(std::vector<int> *split_parents_out,
                                         std::vector<int> *split_daughters_out,

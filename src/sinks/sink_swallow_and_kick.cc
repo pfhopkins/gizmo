@@ -1523,6 +1523,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         if(P[i].Type==4) {dEcr=0;} /* stellar ejecta are not powered by accretion: their CRs are injected below */
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
         CellP[j].Sink_CR_Energy_Available_For_Injection = dEcr;     /* store energy for later injection */
+        if(dEcr > 0) {transport_substep_note_sink_cr_injection_pending();}
 #else
         inject_cosmic_rays(dEcr, v_magnitude_physical, 5, j, veldir.data, P, CellP, -1); /* inject directly */
 #endif

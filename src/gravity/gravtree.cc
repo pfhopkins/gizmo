@@ -586,6 +586,8 @@ void gravity_tree(bool allow_active_horizon)
             TypePresenceMaskTrusted = 1;   /* the refresh recomputed the per-node type bits exactly */
         }
     }
+    /* Fold any deferred foreign shortfall-patch kicks once All.Ti_Current advances past their kick tick. */
+    let_fold_deferred_patch_kicks(All.Ti_Current);
 
     cpu_charge(CPU_TREEMISC, measure_time()); t0 = my_second(); double child0_span = CPU_ChildCharged;
 #ifndef SELFGRAVITY_OFF

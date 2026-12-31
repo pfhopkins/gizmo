@@ -36,6 +36,7 @@
 #include "../gravity/gpu_peano_walk.h"
 #include "../mesh/source_reach_map.h"   /* off from here to the next tree build */
 #include "../mesh/mode_b_local_walker.h" /* invalidate host-DRAM Mode-B mirror before repartition */
+#include "../mesh/ghost_writeback.h"
 
 struct DomainExchangePrefetchInfo
 {
@@ -1891,6 +1892,10 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     const double startup_begin = time_startup ? my_second() : 0;
     const DomainPhaseDiag startup_phases = time_startup ? g_domain_phase_diag : DomainPhaseDiag{};
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition");
+#ifdef TRANSPORT_SUBCYCLE
+    /* Fail-closed backstop: drain any deferred async wakeup writeback before domain layout changes. */
+    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
+#endif
     particle_arena::layout_drain("domain_Decomposition");
     gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
@@ -2393,10 +2398,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     zc_summary.pre_ms_npart = pre_ms_numpart;
     {
         constexpr int kZeroChurnMaxConsecPre = 6;
-        /* Keep zero-churn rearrange gated to 0 merge/split ops until GPU-parallel
-         * walk-link rearrange + bucket-head remap lands (serial repair_walk_links=1
-         * adds +6.4s / +51k launches on CAAR res8 steps with 30k-70k merges). */
-        constexpr int kZeroChurnMaxMergeSplitOps = 0;
+        /* GPU-parallel walk-link compaction + per-octant bucket-head remap (Stage 157 Pillar B)
+         * runs in O(1) GPU launches regardless of merge/split op count. */
+        constexpr int kZeroChurnMaxMergeSplitOps = 65536;
         int zc_maint_loc = (UseAllTimeBins == 0 && !preserve_work_history
                             && force_tree_global_topology_valid()
                             && pre_ms_rearrange_epoch == 0ULL
@@ -3499,6 +3503,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                     (int) zc_summary.split_parent_nodes.size(),
                     zc_summary.dirty_parents.empty() ? NULL : zc_summary.dirty_parents.data(),
                     (int) zc_summary.dirty_parents.size(),
+                    zc_summary.elim_head_keys.empty() ? NULL : zc_summary.elim_head_keys.data(),
+                    zc_summary.elim_head_vals.empty() ? NULL : zc_summary.elim_head_vals.data(),
+                    (int) zc_summary.elim_head_keys.size(),
                     &leaf_dirty);
                 if(!ver_ok || leaf_dirty != 0) {let_remap_ok = 0;}
             }
@@ -3520,6 +3527,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                             zc_summary.split_parents.empty() ? NULL : zc_summary.split_parents.data(),
                             zc_summary.split_daughters.empty() ? NULL : zc_summary.split_daughters.data(),
                             (int) zc_summary.split_parents.size(),
+                            zc_summary.elim_head_keys.empty() ? NULL : zc_summary.elim_head_keys.data(),
+                            zc_summary.elim_head_vals.empty() ? NULL : zc_summary.elim_head_vals.data(),
+                            (int) zc_summary.elim_head_keys.size(),
                             NumPart);
                     }
                     if(commit_ok) {let_note_zc_rearrange_verified();}
@@ -3629,6 +3639,13 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         gizmo_exit_bad_stop_if_requested("domain:exchange_capacity");
         DomainExchangePrefetchInfo pass_info = {0, 0, 0, 0, 0, 0, 0};
         domain_exchange_with_prefetch(&pass_info);
+#if defined(SINK_CR_INJECTION_AT_TERMINATION)
+        {
+            int loc_sc = transport_substep_get_sink_cr_injection_pending(), glob_sc = 0;
+            MPI_Allreduce(&loc_sc, &glob_sc, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            if(glob_sc) {transport_substep_note_sink_cr_injection_pending();}
+        }
+#endif
         light_host_touched_particles |= domain_keys_host_read;
         /* Prefetch host-written ranges per pass immediately so a subsequent zero-traffic pass
          * cannot overwrite the range bounds before post-exchange prefetch runs. */
@@ -7520,6 +7537,13 @@ int domain_decompose(void)
         gizmo_exit_bad_stop_if_requested("domain:exchange_capacity");
 
         domain_exchange();
+#if defined(SINK_CR_INJECTION_AT_TERMINATION)
+        {
+            int loc_sc = transport_substep_get_sink_cr_injection_pending(), glob_sc = 0;
+            MPI_Allreduce(&loc_sc, &glob_sc, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            if(glob_sc) {transport_substep_note_sink_cr_injection_pending();}
+        }
+#endif
         gizmo_exit_bad_stop_if_requested("domain:exchange");
 
         iter++;

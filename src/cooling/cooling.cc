@@ -4962,10 +4962,10 @@ double DoCooling_inline(double u_old, double rho, double dt, double ne_guess, do
                 bracket_iter++;
             }
         } else if(phase == kCoolBrent) {
-            if(!brent.check_finite(f_eval)) {
-                phase = kCoolBrentDone;
-            } else if(over_budget()) {
+            if(over_budget()) {
                 return abandon_solve();
+            } else if(!brent.check_finite(f_eval)) {
+                phase = kCoolBrentDone;
             } else {
                 brent.consume(f_eval);
                 if(brent.done) {phase = kCoolBrentDone;}
@@ -8650,11 +8650,11 @@ int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct trans
             Kokkos::parallel_for(bin_lbl, CrKickBinPolicy(exec, 0, (int64_t)count * N_CR_PARTICLE_BINS), cr_kick_body);
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
             const bool run_sink_epilogue =
+                (transport_substep_get_sink_cr_injection_pending() != 0)
 #ifdef TSUB_CR_INPLACE_ASYNC_OVERLAP
-                (!g_tsub_inplace_part_valid || g_tsub_inplace_has_sink_cr != 0);
-#else
-                true;
+                && (!g_tsub_inplace_part_valid || g_tsub_inplace_has_sink_cr != 0)
 #endif
+                ;
             if(run_sink_epilogue) {
                 const TransportSubstepCrKickSinkEpilogue sink_epilogue{P_d, C_d, active_d, orig_rows_d, sub_frac, levels_now, use_levels_d};
                 Kokkos::parallel_for(sink_lbl, CrKickSinkPolicy(exec, 0, count), sink_epilogue);
@@ -12755,6 +12755,9 @@ static void transport_substep_kick_launch_slice(
                 double ir_ktot, ir_kd_abs, ir_kgas_abs, ir_tdust_eval, ir_trad_eval;
                 double a0_abs;
                 bool ir_used_warm_cache = false;
+#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED)
+                uint32_t ir_kappa_misses = 0u;
+#endif
                 if(isnan(Tdust_cur)) {Tdust_cur = 1.e4;}
                 if(Tdust_cur <= T_min) {Tdust_cur = T_min;}
                 if(Trad_cur  <= T_min) {Trad_cur  = T_min;}
@@ -12768,6 +12771,9 @@ static void transport_substep_kick_launch_slice(
                     ir_kgas_abs = kir.cached_ir_kg_abs[lane];
                     ir_used_warm_cache = true;
                 } else {
+#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED)
+                    if(k_record_stiff) {++ir_kappa_misses;}
+#endif
                     const double fd0 = eval_fdust_cached(ir_tdust_eval);
                     double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
                     rt_kappa_adaptive_IR_from_cache(ir_tdust_eval, ir_trad_eval, fd0, 1, 1,
@@ -12795,6 +12801,9 @@ static void transport_substep_kick_launch_slice(
                     Trad_cur = DMAX(Trad_cur, DMAX(T_min, MIN_REAL_NUMBER));
                     if(Trad_cur != ir_trad_eval || Tdust_cur != ir_tdust_eval) {
                         ir_used_warm_cache = false;
+#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED)
+                        if(k_record_stiff) {++ir_kappa_misses;}
+#endif
                         if(isnan(Tdust_cur)) {Tdust_cur = 1.e4;}
                         if(Tdust_cur <= T_min) {Tdust_cur = T_min;}
                         if(Trad_cur  <= T_min) {Trad_cur  = T_min;}
@@ -12811,6 +12820,12 @@ static void transport_substep_kick_launch_slice(
                         a0_abs = -((C_LIGHT_CODE_REDUCED) * (k_abs / (MIN_REAL_NUMBER + ir_ktot)) * (ir_ktot * ks.rho_phys[lane]));
                     }
                 }
+#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED)
+                if(k_record_stiff && ir_kappa_misses > 0u) {
+                    const uint32_t next_ex = (uint32_t)kd.kick_excess_evals[lane] + 2u * ir_kappa_misses;
+                    kd.kick_excess_evals[lane] = (uint16_t)((next_ex < 65535u) ? next_ex : 65535u);
+                }
+#endif
                 state.dust_temp = Tdust_cur;
                 state.radiation_temp = Trad_cur;
                 state.a0_abs = a0_abs;
@@ -12860,9 +12875,11 @@ static void transport_substep_kick_launch_slice(
                 const double dust_temp = rt_eqm_dust_temp_from_context_pure(ks.cell_idx[lane], ks.T_gas[lane],
                     dust_absorption_rate, old_dust_temp, ks.dedt_ctx.load(lane), &dust_evals);
                 if(k_record_stiff) {
-                    const uint32_t excess = (dust_evals > 4) ? (uint32_t)(dust_evals - 4) : 0u;
-                    const uint32_t next_ex = (uint32_t)kd.kick_excess_evals[lane] + excess;
-                    kd.kick_excess_evals[lane] = (uint16_t)((next_ex < 65535u) ? next_ex : 65535u);
+                    const uint32_t excess = (dust_evals > 1) ? (uint32_t)(dust_evals - 1) : 0u;
+                    if(excess > 0u) {
+                        const uint32_t next_ex = (uint32_t)kd.kick_excess_evals[lane] + excess;
+                        kd.kick_excess_evals[lane] = (uint16_t)((next_ex < 65535u) ? next_ex : 65535u);
+                    }
                     if(kd.kick_sub_count[lane] < 255u) {kd.kick_sub_count[lane] = (uint8_t)(kd.kick_sub_count[lane] + 1u);}
                 }
 #else

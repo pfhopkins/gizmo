@@ -2962,14 +2962,17 @@ extern "C" int gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, con
                                                        const int *split_parents, int n_split_parents,
                                                        const int *split_parent_nodes, int n_split_parent_nodes,
                                                        const int *dirty_parents, int n_dirty_parents,
+                                                       const int *elim_head_keys, const int *elim_head_vals, int n_elim_heads,
                                                        int *leaf_dirty_out)
 {
     if(leaf_dirty_out) {*leaf_dirty_out = 1;}
 #if GIZMO_GPU_LET_NATIVE_ENABLED
     if(!let_direct_refresh.valid || let_send_lease || gizmo_gpu_default_space_is_host()) {return 0;}
     if(let_direct_refresh.nranks != NTask || let_direct_refresh.live_nodes != Numnodestree) {return 0;}
+    const auto *tree = gpu_gravity_tree_soa();
+    if(!tree || !tree->nextnode || !tree->sibling || Numnodestree > gpu_gravity_tree_capacity()) {return 0;}
     const int records = let_direct_refresh.total_records;
-    if(records == 0 || (n_map <= 0 && n_split_parents <= 0 && n_split_parent_nodes <= 0 && n_dirty_parents <= 0)) {
+    if(records == 0 || (n_map <= 0 && n_split_parents <= 0 && n_split_parent_nodes <= 0 && n_dirty_parents <= 0 && n_elim_heads <= 0)) {
         if(leaf_dirty_out) {*leaf_dirty_out = 0;}
         return 1;
     }
@@ -2985,7 +2988,8 @@ extern "C" int gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, con
     const size_t total_ints = (size_t)(n_map > 0 ? 2 * n_map : 0)
                             + (size_t)(n_split_parents > 0 ? n_split_parents : 0)
                             + (size_t)(n_split_parent_nodes > 0 ? n_split_parent_nodes : 0)
-                            + (size_t)(n_dirty_parents > 0 ? n_dirty_parents : 0);
+                            + (size_t)(n_dirty_parents > 0 ? n_dirty_parents : 0)
+                            + (size_t)(n_elim_heads > 0 ? 2 * n_elim_heads : 0);
     LetExSpace ex;
     try {
         Kokkos::View<int *, LetDevSpace> v_buf(
@@ -2993,6 +2997,7 @@ extern "C" int gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, con
             total_ints > 0 ? total_ints : 1);
         int *d_base = v_buf.data();
         const int *d_ok = nullptr, *d_fv = nullptr, *d_sp = nullptr, *d_spn = nullptr, *d_dp = nullptr;
+        const int *d_ehk = nullptr, *d_ehv = nullptr;
         size_t off = 0;
         if(n_map > 0) {
             let_native_upload(ex, d_base + off, orig_keys, (size_t)n_map);
@@ -3012,7 +3017,19 @@ extern "C" int gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, con
             let_native_upload(ex, d_base + off, dirty_parents, (size_t)n_dirty_parents);
             d_dp = d_base + off; off += (size_t)n_dirty_parents;
         }
+        if(n_elim_heads > 0) {
+            let_native_upload(ex, d_base + off, elim_head_keys, (size_t)n_elim_heads);
+            d_ehk = d_base + off; off += (size_t)n_elim_heads;
+            let_native_upload(ex, d_base + off, elim_head_vals, (size_t)n_elim_heads);
+            d_ehv = d_base + off; off += (size_t)n_elim_heads;
+        }
+        (void)d_dp;
         const GpuLetSelection *d_sel = let_direct_refresh.selections;
+        const int *d_tree_next = tree->nextnode;
+        const int *d_tree_sib = tree->sibling;
+        const int node_base = All.TreeNodeIndexBase;
+        const int live_nodes = Numnodestree;
+        const int cur_npart = NumPart;
         int dirty = 0;
         Kokkos::parallel_reduce("gpu_let_refresh_verify_rearrange", LetNativeRange(ex, 0, records),
             KOKKOS_LAMBDA(int i, int &any_dirty) {
@@ -3055,20 +3072,31 @@ extern "C" int gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, con
                     }
                 } else {
                     /* Multi-particle bucket aggregate: suns_backup was remapped in place, so
-                     * moved heads remap to ~fv and shrunk buckets (n >= 1) materialize cleanly.
-                     * Reject only if parent had a split (new daughter) or bucket head eliminated. */
+                     * moved heads remap to ~fv and eliminated heads resolve via exact per-octant
+                     * (elim_head_keys -> elim_head_vals) to the surviving octant head or -1 tombstone.
+                     * Reject only if parent had a split (new daughter) or an eliminated head has no
+                     * recorded octant resolution. */
                     if(bsearch_set(d_spn, n_split_parent_nodes, s.aux)
                        || bsearch_set(d_sp, n_split_parents, p)) {
                         any_dirty = 1; return;
                     }
                     int fv = -1;
                     if(bsearch_map(d_ok, d_fv, n_map, p, fv) && fv < 0) {
-                        any_dirty = 1; return;
+                        int nh = -2;
+                        if(!bsearch_map(d_ehk, d_ehv, n_elim_heads, p, nh)) {
+                            any_dirty = 1; return;
+                        }
                     }
                 }
             } else if(s.aux == LET_LEAF_TAG_REAL_LEAF) {
-                /* Single-particle internal node exported as real leaf: reject if parent touched. */
-                if(bsearch_set(d_dp, n_dirty_parents, s.source)) {any_dirty = 1; return;}
+                /* Single-particle internal node exported as real leaf: reject if parent received
+                 * a split or its post-compaction link is neither a valid live particle nor emptied. */
+                if(bsearch_set(d_spn, n_split_parent_nodes, s.source)) {any_dirty = 1; return;}
+                const int k = s.source - node_base;
+                if(k < 0 || k >= live_nodes) {any_dirty = 1; return;}
+                const int nn = d_tree_next[k];
+                const int sb = d_tree_sib[k];
+                if(nn != sb && (nn < 0 || nn >= cur_npart)) {any_dirty = 1; return;}
             }
         }, Kokkos::Max<int>(dirty));
         let_device_wait(ex);
@@ -3085,19 +3113,24 @@ extern "C" int gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, con
     (void)split_parents; (void)n_split_parents;
     (void)split_parent_nodes; (void)n_split_parent_nodes;
     (void)dirty_parents; (void)n_dirty_parents;
+    (void)elim_head_keys; (void)elim_head_vals; (void)n_elim_heads;
     return 0;
 #endif
 }
 
 extern "C" int gpu_let_refresh_direct_apply_remap(const int *orig_keys, const int *final_vals, int n_map,
                                                   const int *split_parents, const int *split_daughters,
-                                                  int n_split_parents, int new_npart)
+                                                  int n_split_parents,
+                                                  const int *elim_head_keys, const int *elim_head_vals,
+                                                  int n_elim_heads, int new_npart)
 {
 #if GIZMO_GPU_LET_NATIVE_ENABLED
     if(!let_direct_refresh.valid || let_send_lease || gizmo_gpu_default_space_is_host()) {return 0;}
     if(let_direct_refresh.nranks != NTask || let_direct_refresh.live_nodes != Numnodestree || new_npart < 0) {return 0;}
+    const auto *tree = gpu_gravity_tree_soa();
+    if(!tree || !tree->nextnode || !tree->sibling || Numnodestree > gpu_gravity_tree_capacity()) {return 0;}
     const int records = let_direct_refresh.total_records;
-    if(records > 0 && (n_map > 0 || n_split_parents > 0)) {
+    if(records > 0 && (n_map > 0 || n_split_parents > 0 || n_elim_heads > 0)) {
         auto has_slot = [](const void *p) {
             if(!p) {return false;}
             for(const auto &s : let_native_device.slots) {if(s.ptr == p) {return true;}}
@@ -3108,7 +3141,8 @@ extern "C" int gpu_let_refresh_direct_apply_remap(const int *orig_keys, const in
             return 0;
         }
         const size_t total_ints = (size_t)(n_map > 0 ? 2 * n_map : 0)
-                                + (size_t)(n_split_parents > 0 ? 2 * n_split_parents : 0);
+                                + (size_t)(n_split_parents > 0 ? 2 * n_split_parents : 0)
+                                + (size_t)(n_elim_heads > 0 ? 2 * n_elim_heads : 0);
         LetExSpace ex;
         try {
             Kokkos::View<int *, LetDevSpace> v_buf(
@@ -3116,6 +3150,7 @@ extern "C" int gpu_let_refresh_direct_apply_remap(const int *orig_keys, const in
                 total_ints > 0 ? total_ints : 1);
             int *d_base = v_buf.data();
             const int *d_ok = nullptr, *d_fv = nullptr, *d_sp = nullptr, *d_sd = nullptr;
+            const int *d_ehk = nullptr, *d_ehv = nullptr;
             size_t off = 0;
             if(n_map > 0) {
                 let_native_upload(ex, d_base + off, orig_keys, (size_t)n_map);
@@ -3129,7 +3164,17 @@ extern "C" int gpu_let_refresh_direct_apply_remap(const int *orig_keys, const in
                 let_native_upload(ex, d_base + off, split_daughters, (size_t)n_split_parents);
                 d_sd = d_base + off; off += (size_t)n_split_parents;
             }
+            if(n_elim_heads > 0) {
+                let_native_upload(ex, d_base + off, elim_head_keys, (size_t)n_elim_heads);
+                d_ehk = d_base + off; off += (size_t)n_elim_heads;
+                let_native_upload(ex, d_base + off, elim_head_vals, (size_t)n_elim_heads);
+                d_ehv = d_base + off; off += (size_t)n_elim_heads;
+            }
             GpuLetSelection *d_sel = let_direct_refresh.selections;
+            const int *d_tree_next = tree->nextnode;
+            const int *d_tree_sib = tree->sibling;
+            const int node_base = All.TreeNodeIndexBase;
+            const int live_nodes = Numnodestree;
             Kokkos::parallel_for("gpu_let_refresh_apply_remap", LetNativeRange(ex, 0, records),
                 KOKKOS_LAMBDA(int i) {
                 auto lookup_map = [](const int *keys, const int *vals, int n, int key, int def_val) -> int {
@@ -3175,7 +3220,23 @@ extern "C" int gpu_let_refresh_direct_apply_remap(const int *orig_keys, const in
                             d_sel[i].aux = -1;
                         }
                     } else {
-                        if(fp >= 0 && fp != p) {d_sel[i].source = ~fp;}
+                        if(fp >= 0) {
+                            if(fp != p) {d_sel[i].source = ~fp;}
+                        } else {
+                            const int nh = lookup_map(d_ehk, d_ehv, n_elim_heads, p, -1);
+                            if(nh >= 0) {
+                                d_sel[i].source = ~nh;
+                            } else {
+                                d_sel[i].source = INT_MIN;
+                                d_sel[i].aux = -1;
+                            }
+                        }
+                    }
+                } else if(s.aux == LET_LEAF_TAG_REAL_LEAF) {
+                    const int k = s.source - node_base;
+                    if(k >= 0 && k < live_nodes && d_tree_next[k] == d_tree_sib[k]) {
+                        d_sel[i].source = INT_MIN;
+                        d_sel[i].aux = -1;
                     }
                 }
             });
@@ -3196,7 +3257,8 @@ extern "C" int gpu_let_refresh_direct_apply_remap(const int *orig_keys, const in
     return 1;
 #else
     (void)orig_keys; (void)final_vals; (void)n_map;
-    (void)split_parents; (void)split_daughters; (void)n_split_parents; (void)new_npart;
+    (void)split_parents; (void)split_daughters; (void)n_split_parents;
+    (void)elim_head_keys; (void)elim_head_vals; (void)n_elim_heads; (void)new_npart;
     return 0;
 #endif
 }

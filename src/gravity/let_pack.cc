@@ -5302,6 +5302,9 @@ int let_w3_mpi_buffers_trim_if_idle(void)
 static constexpr size_t LET_REARRANGE_DIRTY_CAP = 65536;
 static std::unordered_set<int> g_let_rearranged_slots;
 static std::unordered_set<int> g_let_rearranged_parents;
+static std::unordered_set<int> g_let_mass_dirty_slots;
+static std::unordered_set<int> g_let_mass_dirty_ancestors;
+static std::vector<struct GpuLetPatchDeferredKick> g_let_patch_deferred_kicks;
 static bool g_let_rearrange_overflow = false;
 static bool g_let_moments_refreshed_since_export = false;
 static bool g_let_moments_refreshed_untracked = false;
@@ -5382,6 +5385,26 @@ extern "C" void let_note_particle_slot_dirty_from_father(int slot)
     let_note_particle_slot_rearranged(slot, pno);
 }
 
+static void let_note_mass_dirty_entry(int slot, int ancestor_node)
+{
+    if(g_let_rearrange_overflow) {return;}
+    if(g_let_mass_dirty_slots.size() >= LET_REARRANGE_DIRTY_CAP
+       || g_let_mass_dirty_ancestors.size() >= LET_REARRANGE_DIRTY_CAP)
+    {
+        g_let_rearrange_overflow = true;
+        return;
+    }
+    try
+    {
+        if(slot >= 0) {g_let_mass_dirty_slots.insert(slot);}
+        if(ancestor_node >= 0) {g_let_mass_dirty_ancestors.insert(ancestor_node);}
+    }
+    catch(const std::bad_alloc &)
+    {
+        g_let_rearrange_overflow = true;
+    }
+}
+
 extern "C" void let_note_particle_chain_dirty_from_father(int slot)
 {
     ++g_let_unverified_rearrange_epoch;
@@ -5399,7 +5422,7 @@ extern "C" void let_note_particle_chain_dirty_from_father(int slot)
         g_let_rearrange_overflow = true;
         return;
     }
-    let_note_particle_slot_rearranged(slot, pno);
+    let_note_mass_dirty_entry(slot, pno);
     if(g_let_rearrange_overflow) {return;}
     const bool use_dev = (gpu_gravity_tree_slabs_are_raw_ipc() != 0)
                       || (gpu_gravity_tree_host_aos_stale() != 0 && gpu_gravity_tree_mirror_canonical() != 0);
@@ -5414,7 +5437,7 @@ extern "C" void let_note_particle_chain_dirty_from_father(int slot)
         }
         for(int k = 0; k < n_chain; k++)
         {
-            let_note_particle_slot_rearranged(-1, chain[k].no);
+            let_note_mass_dirty_entry(-1, chain[k].no);
             if(g_let_rearrange_overflow) {return;}
         }
         return;
@@ -5427,7 +5450,7 @@ extern "C" void let_note_particle_chain_dirty_from_father(int slot)
     int cur = Nodes[pno].u.d.father;
     for(int guard = 0; guard < 128 && cur >= tbase && cur < tbase + MaxNodes; guard++)
     {
-        let_note_particle_slot_rearranged(-1, cur);
+        let_note_mass_dirty_entry(-1, cur);
         if(g_let_rearrange_overflow) {return;}
         const int next = Nodes[cur].u.d.father;
         if(next == cur) {break;}
@@ -9521,6 +9544,15 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
         if(g_let_rearranged_parents.bucket_count() > 2048) {std::unordered_set<int>().swap(g_let_rearranged_parents);}
         else {g_let_rearranged_parents.clear();}
     }
+    if(!g_let_mass_dirty_slots.empty()) {
+        if(g_let_mass_dirty_slots.bucket_count() > 2048) {std::unordered_set<int>().swap(g_let_mass_dirty_slots);}
+        else {g_let_mass_dirty_slots.clear();}
+    }
+    if(!g_let_mass_dirty_ancestors.empty()) {
+        if(g_let_mass_dirty_ancestors.bucket_count() > 2048) {std::unordered_set<int>().swap(g_let_mass_dirty_ancestors);}
+        else {g_let_mass_dirty_ancestors.clear();}
+    }
+    g_let_patch_deferred_kicks.clear();
     g_let_rearrange_overflow = false;
     g_let_moments_refreshed_since_export = false;
     g_let_moments_refreshed_untracked = false;
@@ -10758,14 +10790,17 @@ static int let_patch_emit_internal_child_from_record(int c, const struct NODE &n
 {
     if(c < All.TreeNodeIndexBase || c >= All.TreeNodeIndexBase + MaxNodes) {return 0;}
     if(g_let_moments_refreshed_since_export
-       && (g_let_moments_refreshed_untracked || g_let_rearrange_overflow || g_let_rearranged_parents.count(c) != 0))
+       && (g_let_moments_refreshed_untracked || g_let_rearrange_overflow
+           || g_let_rearranged_parents.count(c) != 0 || g_let_mass_dirty_ancestors.count(c) != 0))
     {
         if(decline_mask_out) {*decline_mask_out |= (1u << 5);}
         return 0;
     }
     if(!(nd.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)))
     {
-        if(g_let_rearrange_overflow || g_let_moments_refreshed_untracked || g_let_rearranged_parents.count(c) != 0)
+        if(g_let_rearrange_overflow || g_let_moments_refreshed_untracked
+           || g_let_rearranged_parents.count(c) != 0
+           || (g_let_moments_refreshed_since_export && g_let_mass_dirty_ancestors.count(c) != 0))
         {
             if(decline_mask_out) {*decline_mask_out |= (1u << 5);}
             return 0;
@@ -10773,7 +10808,7 @@ static int let_patch_emit_internal_child_from_record(int c, const struct NODE &n
         const int p = nd.u.d.nextnode;
         if(p >= 0 && p < All.TreeParticleSlots && p != nd.u.d.sibling && Father[p] == c)
         {
-            if(g_let_rearranged_slots.count(p) != 0)
+            if(g_let_rearranged_slots.count(p) != 0 || g_let_mass_dirty_slots.count(p) != 0)
             {
                 if(decline_mask_out) {*decline_mask_out |= (1u << 5);}
                 return 0;
@@ -10795,12 +10830,9 @@ static int let_patch_emit_internal_child_from_record(int c, const struct NODE &n
 #endif
     w.node.u.d.bitflags &= ~BITFLAG_TYPEPRESENT_MASK;
     w.extnode = ex;
+    bool defer_kick_on_wire = false;
     if(w.node.u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED))
     {
-        /* Fold a pending kick whenever Ti_lastkicked == Ti_current. At dt_drift == 0
-         * (Ti_current == All.Ti_Current), only reject when a walk actually reads a
-         * velocity field whose pending dp is non-zero; otherwise folding is exact and
-         * bit-identical at All.Ti_Current and exact for all future drift ticks. */
         if(w.extnode.Ti_lastkicked != w.node.Ti_current) {
             if(decline_mask_out) {*decline_mask_out |= (1u << 9);}
             return 0;
@@ -10818,15 +10850,21 @@ static int let_patch_emit_internal_child_from_record(int c, const struct NODE &n
             if(w.extnode.dp[0] != 0 || w.extnode.dp[1] != 0 || w.extnode.dp[2] != 0) {kick_conflicts_dt0 = 1;}
 #endif
             if(kick_conflicts_dt0) {
-                if(decline_mask_out) {*decline_mask_out |= (1u << 9);}
-                return 0;
+                /* Preserve pre-kick vs/sink_vel on the wire for bit-identical dt_drift==0
+                 * walks at All.Ti_Current; receiver strips BITFLAG_NODEHASBEENKICKED before
+                 * install and folds dp/sink_dp on the first future tick ti > Ti_current. */
+                defer_kick_on_wire = true;
             }
         }
-        const node_motion_in_arrays mnode = {&w.node, &w.extnode, 0};
-        node_motion_fold_kick(mnode);
-        w.node.u.d.bitflags &= ~(1u << BITFLAG_NODEHASBEENKICKED);
+        if(!defer_kick_on_wire) {
+            const node_motion_in_arrays mnode = {&w.node, &w.extnode, 0};
+            node_motion_fold_kick(mnode);
+            w.node.u.d.bitflags &= ~(1u << BITFLAG_NODEHASBEENKICKED);
+        }
     }
-    w.extnode.dp = Vec3<MyFloat>{0, 0, 0};
+    if(!defer_kick_on_wire) {
+        w.extnode.dp = Vec3<MyFloat>{0, 0, 0};
+    }
     w.extnode.Flag = 0;
     w.node.u.d.sibling = LET_WIRE_EXIT;
     w.node.u.d.nextnode = LET_WIRE_EXIT;
@@ -11150,7 +11188,8 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                 {
                     sender_ok = 0; decline_mask |= (1u << 6); break;
                 }
-                if(g_let_moments_refreshed_since_export && g_let_rearranged_parents.count(pno) != 0)
+                if(g_let_moments_refreshed_since_export
+                   && (g_let_rearranged_parents.count(pno) != 0 || g_let_mass_dirty_ancestors.count(pno) != 0))
                 {
                     sender_ok = 0; decline_mask |= (1u << 5); break;
                 }
@@ -11248,7 +11287,13 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                         nm = let_bucket_members(parent, head, Nodes[parent].u.d.sibling, &slot, &boundary, member_idx);
                     }
                     if(nm < 1 || sender_total_wires + nm > max_wires_per_sender) {sender_ok = 0; decline_mask |= (1u << 8); break;}
-                    for(int m = 0; m < nm; m++) {if(!let_patch_emit_particle_wire(member_idx[m], patch_tables, sub)) {sender_ok = 0; decline_mask |= (1u << 6); break;}}
+                    for(int m = 0; m < nm; m++) {
+                        const int mp = member_idx[m];
+                        if(g_let_rearranged_slots.count(mp) != 0 || g_let_mass_dirty_slots.count(mp) != 0) {
+                            sender_ok = 0; decline_mask |= (1u << 5); break;
+                        }
+                        if(!let_patch_emit_particle_wire(mp, patch_tables, sub)) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                    }
 #else
                     sender_ok = 0; decline_mask |= (1u << 6); break;
 #endif
@@ -11259,7 +11304,8 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                         ? ((req.remote_id >= 0 && req.remote_id < NTopleaves) ? DomainNodeIndex[req.remote_id] : -1)
                         : req.remote_id;
                     if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) {sender_ok = 0; decline_mask |= (1u << 6); break;}
-                    if(g_let_moments_refreshed_since_export && g_let_rearranged_parents.count(no) != 0)
+                    if(g_let_moments_refreshed_since_export
+                       && (g_let_rearranged_parents.count(no) != 0 || g_let_mass_dirty_ancestors.count(no) != 0))
                     {
                         sender_ok = 0; decline_mask |= (1u << 5); break;
                     }
@@ -11298,12 +11344,21 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                             if(nm >= 2)
                             {
                                 if(sender_total_wires + (int) sub.size() + nm > max_wires_per_sender) {sender_ok = 0; decline_mask |= (1u << 8); break;}
-                                for(int m = 0; m < nm; m++) {if(!let_patch_emit_particle_wire(member_idx[m], patch_tables, sub)) {sender_ok = 0; decline_mask |= (1u << 6); break;}}
+                                for(int m = 0; m < nm; m++) {
+                                    const int mp = member_idx[m];
+                                    if(g_let_rearranged_slots.count(mp) != 0 || g_let_mass_dirty_slots.count(mp) != 0) {
+                                        sender_ok = 0; decline_mask |= (1u << 5); break;
+                                    }
+                                    if(!let_patch_emit_particle_wire(mp, patch_tables, sub)) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                                }
                                 if(!sender_ok) {break;}
                                 child = boundary;
                                 continue;
                             }
 #endif
+                            if(g_let_rearranged_slots.count(child) != 0 || g_let_mass_dirty_slots.count(child) != 0) {
+                                sender_ok = 0; decline_mask |= (1u << 5); break;
+                            }
                             if(!let_patch_emit_particle_wire(child, patch_tables, sub)) {sender_ok = 0; decline_mask |= (1u << 6); break;}
                             child = Nextnode[child];
                         }
@@ -11477,6 +11532,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                 h_rbuf.resize((size_t)(h_rtot > 0 ? h_rtot : 1));
                 reply_p2p_reqs.resize((size_t) max_nreqs);
                 g_patch_slot_ranges.reserve(g_patch_slot_ranges.size() + (size_t) recv_nonempty_senders);
+                g_let_patch_deferred_kicks.reserve(g_let_patch_deferred_kicks.size() + (size_t) w_rtot);
                 const size_t needed_ids = size_t(Numforeignnodes) + (size_t) w_rtot;
                 if(g_foreign_remote_id.size() < needed_ids) {g_foreign_remote_id.resize(needed_ids, INT_MIN);}
                 if(use_gpu_install)
@@ -11548,6 +11604,29 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                 rec.node.u.d.nextnode = (rec.node.u.d.nextnode == LET_WIRE_EXIT) ? exit_to : (sub_base + rec.node.u.d.nextnode);
                 const int abs_idx = sub_base + k;
                 const int fslot = abs_idx - foreign_base;
+                if(rec.node.u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED))
+                {
+                    struct GpuLetPatchDeferredKick dk;
+                    memset(&dk, 0, sizeof(dk));
+                    dk.abs_idx = abs_idx;
+                    dk.ti_kick = rec.node.Ti_current;
+                    for(int j = 0; j < 3; ++j) {dk.dp[j] = rec.extnode.dp[j];}
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+                    for(int j = 0; j < 3; ++j) {dk.rt_dp[j] = rec.extnode.rt_source_lum_dp[j];}
+                    rec.extnode.rt_source_lum_dp = Vec3<MyDouble>{0, 0, 0};
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+                    for(int j = 0; j < 3; ++j) {dk.dp_dm[j] = rec.extnode.dp_dm[j];}
+                    rec.extnode.dp_dm = Vec3<MyDouble>{0, 0, 0};
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+                    for(int j = 0; j < 3; ++j) {dk.sink_dp[j] = rec.extnode.sink_dp[j];}
+                    rec.extnode.sink_dp = Vec3<MyDouble>{0, 0, 0};
+#endif
+                    g_let_patch_deferred_kicks.push_back(dk);
+                    rec.node.u.d.bitflags &= ~(1u << BITFLAG_NODEHASBEENKICKED);
+                    rec.extnode.dp = Vec3<MyFloat>{0, 0, 0};
+                }
                 if(use_gpu_install)
                 {
                     gpu_wire_abs_idx.push_back(abs_idx);
@@ -11688,3 +11767,54 @@ void let_ketju_refresh_foreign_leaf(MyIDType id, MyIDType child, const double po
     grav_host_tree_sync_node(no);
 }
 #endif
+
+extern "C" void let_fold_deferred_patch_kicks(integertime ti_now)
+{
+    if(g_let_patch_deferred_kicks.empty()) {return;}
+    const int foreign_base = All.TreeNodeIndexBase + MaxNodes;
+    const int foreign_end  = foreign_base + Numforeignnodes;
+    std::vector<struct GpuLetPatchDeferredKick> due;
+    size_t keep = 0;
+    for(size_t i = 0; i < g_let_patch_deferred_kicks.size(); ++i)
+    {
+        const struct GpuLetPatchDeferredKick &dk = g_let_patch_deferred_kicks[i];
+        if(dk.abs_idx < foreign_base || dk.abs_idx >= foreign_end) {continue;}
+        if(dk.ti_kick < ti_now) {
+            due.push_back(dk);
+        } else {
+            if(keep != i) {g_let_patch_deferred_kicks[keep] = dk;}
+            ++keep;
+        }
+    }
+    g_let_patch_deferred_kicks.resize(keep);
+    if(due.empty()) {return;}
+    if(!gizmo_gpu_is_host_backend() && gpu_let_patch_install_supported())
+    {
+        if(gpu_let_patch_fold_kicks_soa(due.data(), (int)due.size()) != 0)
+        {
+            gizmo_request_controlled_stop(7713, "let_fold_deferred_patch_kicks: device fold failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+    }
+    if(!let_foreign_aos_is_lazy() && Nodes && Extnodes)
+    {
+        for(const auto &dk : due)
+        {
+            const int no = dk.abs_idx;
+            for(int j = 0; j < 3; ++j) {Extnodes[no].dp[j] = dk.dp[j];}
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+            for(int j = 0; j < 3; ++j) {Extnodes[no].rt_source_lum_dp[j] = dk.rt_dp[j];}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+            for(int j = 0; j < 3; ++j) {Extnodes[no].dp_dm[j] = dk.dp_dm[j];}
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+            for(int j = 0; j < 3; ++j) {Extnodes[no].sink_dp[j] = dk.sink_dp[j];}
+#endif
+            const node_motion_in_arrays mnode = {Nodes, Extnodes, no};
+            node_motion_fold_kick(mnode);
+            Nodes[no].u.d.bitflags &= ~(1u << BITFLAG_NODEHASBEENKICKED);
+        }
+    }
+}
