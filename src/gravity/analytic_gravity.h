@@ -28,9 +28,6 @@ void GravAccel_PaczynskiWiita(void);
 void GravAccel_RDITestProblem(void);
 void GravAccel_SpecialCustomNuclearZoomBoundaryConditions(void);
 void GravAccel_GMCTurbInit(void);
-#if defined(ML_NEURAL_POTENTIAL) && defined(BOX_SHEARING)
-#include "../ml/ml_whole_state_step.h"
-#endif
 void GravAccel_FilamentTurbInit(void);
 void GravAccel_Harmonic1D(void);
 void GravAccel_Kepler3D(void);
@@ -314,9 +311,6 @@ void GravAccel_ShearingSheet()
            acceleration, for the corrector */
         if(HermiteOnlyFlag && eligible_for_hermite(i, P))
         {
-#ifdef ML_NEURAL_POTENTIAL
-            ml_whole_state_record_pre_coriolis_grav_particle(i);
-#endif
             const int ph = BOX_SHEARING_PHI_COORDINATE; const double omega = BOX_SHEARING_OMEGA_BOX_CENTER;
             P[i].GravAccel[0] += 2.*omega * P[i].Vel[ph];
             P[i].GravAccel[ph] -= 2.*omega * P[i].Vel[0];
