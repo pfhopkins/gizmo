@@ -311,17 +311,8 @@ void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
 #endif
 }
 
-void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
-                                             DeviceContext& ctx)
+static void hf_finish_context_wakeup(HydroForceSpec::DeviceContext &ctx, bool allow_defer)
 {
-#if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
-    /* Allocated by populate_device_context on this same ctx; freed here. */
-    if(ctx.ismdc_uvm) {
-        if(ctx.host_only) { delete[] ctx.ismdc_uvm; }
-        else              { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.ismdc_uvm); }
-        ctx.ismdc_uvm = nullptr;
-    }
-#endif
     if(ctx.need_wakeup_dev) {
         int nw_val = 0;
         const bool clean_finish = !ctx.populate_failed && !gizmo_controlled_stop_local_reason();
@@ -329,21 +320,13 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
             nw_val = *ctx.need_wakeup_dev;
             delete[] ctx.need_wakeup_dev;
         } else if(g_hf_nw_pin && ctx.need_wakeup_dev == g_hf_nw_dev) {
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-            /* Under MFV (mass_callback == true), hydro_reverse_extract_small runs
-             * unconditionally on every NTask > 1 step, so folding the 4-byte
-             * g_hf_nw_dev readback into pin_meta[4] eliminates one full GPU fence
-             * with zero extra kernel launches. On non-MFV builds (mass_callback == false),
-             * nw == 0 steps skip hydro_reverse_extract_small completely, so keep the
-             * cheap 4-byte deep_copy directly here. */
-            if(gizmo_mpi_gpu_direct_enabled() != 0 && clean_finish && NTask > 1
+            if(allow_defer && gizmo_mpi_gpu_direct_enabled() != 0 && clean_finish
                && ghost_writeback_hydro_device_is_active()) {
                 g_hf_nw_readback_deferred = true;
                 g_hf_nw_deferred_clean_finish = clean_finish;
                 ctx.need_wakeup_dev = nullptr;
                 return;
             }
-#endif
             try {
                 Kokkos::deep_copy(
                     Kokkos::View<int, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_hf_nw_pin),
@@ -367,6 +350,32 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
         }
         ctx.need_wakeup_dev = nullptr;
     }
+}
+
+void HydroForceSpec::prepare_device_context_end(const neighbor_loop_args& /*args*/,
+                                               DeviceContext& ctx)
+{
+    // Join the wakeup word to reverse completion, retaining context storage.
+    // MFM can require an additional small-extract launch on zero-wakeup calls.
+    hf_finish_context_wakeup(ctx, true);
+}
+
+void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
+                                            DeviceContext& ctx)
+{
+#if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
+    /* Allocated by populate_device_context on this same ctx; freed here. */
+    if(ctx.ismdc_uvm) {
+        if(ctx.host_only) { delete[] ctx.ismdc_uvm; }
+        else              { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.ismdc_uvm); }
+        ctx.ismdc_uvm = nullptr;
+    }
+#endif
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    hf_finish_context_wakeup(ctx, NTask > 1);
+#else
+    hf_finish_context_wakeup(ctx, false);
+#endif
 }
 
 /* ============================================================================
@@ -501,7 +510,7 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
 
 static void hf_overlap_final_r1_callback(void *);
 
-void HydroForceSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
+void HydroForceSpec::ghost_writeback_end(const neighbor_loop_args& args,
                                           const NeighborLoopPlan& /*plan*/)
 {
     if(hf_uses_native_reverse()) {
@@ -511,11 +520,15 @@ void HydroForceSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
         if(g_hf_overlap_armed) {
             ghost_writeback_hydro_device_end(g_hf_last_call_had_wakeup != 0,
                                              hf_overlap_final_r1_callback, nullptr,
-                                             d_nw, d_nw ? &nw_out : nullptr);
+                                             d_nw, d_nw ? &nw_out : nullptr,
+                                             args.mode_a_completion.after_ready,
+                                             args.mode_a_completion.context);
         } else {
             ghost_writeback_hydro_device_end(g_hf_last_call_had_wakeup != 0,
                                              nullptr, nullptr,
-                                             d_nw, d_nw ? &nw_out : nullptr);
+                                             d_nw, d_nw ? &nw_out : nullptr,
+                                             args.mode_a_completion.after_ready,
+                                             args.mode_a_completion.context);
         }
         if(d_nw) {
             hf_settle_need_wakeup(nw_out, clean_finish && !gizmo_controlled_stop_local_reason());
@@ -2468,6 +2481,14 @@ void hydro_force(bool allow_defer_hf_final)
         neighbor_loop_args args = nlr_default_args();
         if(corridor_csr != nullptr) {
             gizmo_hydro_corridor_bind_rows(args, *corridor_csr);
+#ifndef EOS_ELASTIC
+            if(hf_uses_native_reverse() && !gizmo_gpu_memory_is_host_coherent()
+               && corridor_csr->device && gpu_ngb_resident_count_valid(corridor_csr->device)) {
+                args.mode_a_stack_tail_enabled = true;
+                args.mode_a_tail_dependencies = {corridor_csr->device,
+                                                 corridor_csr->layout, corridor_csr->row_order};
+            }
+#endif
         } else {
             /* Mode B (request-driven, no corridor CSR): corridor-built
              * active list. Mode A always publishes a view when there is

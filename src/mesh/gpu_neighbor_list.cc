@@ -12109,6 +12109,18 @@ static gpu_ngb_completion_t ngl_settle_owner(gpu_ngb_pending_owner_t &owner, boo
     }
 }
 
+bool gpu_ngb_completed_outcome(gpu_ngb_pending_token_t token, gpu_ngb_completion_t *out) noexcept
+{
+    if(!out || g_ngl_scratch_pool.closed || !token.owner || !token.generation
+       || token.owner != ngl_pending_owner_live) {return false;}
+    const auto &owner = *ngl_pending_owner_live;
+    using State = gpu_ngb_pending_owner_t::State;
+    if(token.generation != owner.generation
+       || (owner.state != State::Idle && owner.state != State::CompletedUnbound)) {return false;}
+    *out = owner.outcome;
+    return true;
+}
+
 gpu_ngb_completion_t gpu_ngb_settle_pending(gpu_neighbor_list_t *list, bool already_completed)
 {
     if(!list || !list->pending_token.owner) {
@@ -13359,6 +13371,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                         }
                         NglPoolBorrowGuard receipt_guard(pool.pending_receipt_in_use);
                         bool queue_admitted = queued_request && queued_request->enable && queued_request->consumer_retention_certified
+                            && (!queued_request->consumer_retained_bytes || queued_request->consumer_retention_valid)
                             && queued_request->stable_destination == &gizmo_sym_neighbor_list_device
                             && cached_idx == &g_step_sidx && idx == &g_step_sidx
                             && query_lease.borrowed && pending.status_pinned
@@ -13405,6 +13418,11 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
 #else
                         queue_admitted = false;
 #endif
+                        if(queue_admitted && queued_request->consumer_retention_valid
+                           && !queued_request->consumer_retention_valid(queued_request->consumer_retention_context,
+                                                                        queued_request->consumer_retained_bytes)) {
+                            queue_admitted = false;
+                        }
                         if(!queue_admitted && receipt_guard.active) {
                             receipt_guard.release();
                             (void)ngl_pending_receipt_trim_if_idle();

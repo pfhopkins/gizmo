@@ -28,6 +28,7 @@
 #include <cstring>
 #include <cmath>
 #include <vector>
+#include <optional>
 #include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"  /* MUST precede allvars.h: installs device-pass `#define All AllDeviceMirror` redirect before cell_data.h is parsed */
@@ -2352,9 +2353,173 @@ struct GradNonfinalCgKernel : GradNonfinalCgArgs {
 };
 #endif
 
+#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED && defined(MHD_CONSTRAINED_GRADIENT)
+/* The enclosing invocation owns the lease and closes this frame before refresh mutates ghosts. */
+struct GradFirstSegment {
+    GradSmallInitArgs init;
+    GradNonfinalCgArgs cg{};
+    GradDevPoolLease &lease;
+    const nlr_external_csr *csr;
+    const Kokkos::DefaultExecutionSpace exec;
+    gpu_ngb_pending_token_t token;
+    uint64_t layout, row_order;
+    unsigned long long ghost_epoch;
+    integertime ti;
+    int64_t step;
+    int num_total;
+    bool cg_captured = false, closed = false, replay_queued = false;
+
+    GradFirstSegment(const GradSmallInitArgs &a, GradDevPoolLease &l,
+                     const nlr_external_csr *c, const Kokkos::DefaultExecutionSpace &e)
+        : init(a), lease(l), csr(c), exec(e), token(c->device->pending_token),
+          layout(c->layout.generation), row_order(c->row_order),
+          ghost_epoch(ghost_provenance_epoch()), ti(All.Ti_Current),
+          step(All.NumCurrentTiStep), num_total(NumPart) {}
+    GradFirstSegment(const GradFirstSegment &) = delete;
+    GradFirstSegment &operator=(const GradFirstSegment &) = delete;
+
+    bool live() const {
+        GradPoolRequired required;
+        const auto *now = gizmo_hydro_corridor_external_csr(false);
+        return lease.held && g_grad_dev_pool.in_use > 0 && now == csr && now && now->device
+            && now->device == &gizmo_sym_neighbor_list_device && now->num_active == init.row_count
+            && now->row_order == row_order && row_order != 0 && now->layout.generation == layout
+            && layout == particle_arena::layout_stamp().generation
+            && ghost_epoch == ghost_provenance_epoch() && ti == All.Ti_Current
+            && step == All.NumCurrentTiStep && num_total == NumPart && num_total > 0
+            && init.row_count > 0 && init.row_count < GIZMO_GRAD_SMALL_FUSED_MAX_ROWS
+            && init.row_count <= INT_MAX / num_total && gizmo_sym_all_active_gas_eligible
+            && gizmo_particle_storage_device_reads_in_place() && !gizmo_gpu_memory_is_host_coherent()
+            && !gizmo_gpu_default_space_is_host() && grad_csr_small_ok(now, init.row_count)
+            && grad_pool_required(init.row_count, true, required) && grad_pool_covers(required, true)
+            && init.d_act == now->device->d_active
+            && init.d_passer == g_grad_dev_pool.d_passer
+            && init.d_small_in == g_grad_dev_pool.d_small_in && init.d_small_out == g_grad_dev_pool.d_small_out
+            && !gizmo_controlled_stop_local_reason();
+    }
+    bool token_live() const {
+        const auto &list = gizmo_sym_neighbor_list_device;
+        return list.pending_token.owner == token.owner && list.pending_token.generation == token.generation
+            && gpu_ngb_queued_metadata_valid(&list);
+    }
+    void clear_dependencies() {
+        init.producer_dependency = {};
+        cg.producer_dependency = {};
+    }
+    void stop_and_drain(const char *reason) noexcept {
+        closed = true;
+        if(!gizmo_controlled_stop_local_reason()) {
+            gizmo_request_controlled_stop(7712, reason, __FILE__, __LINE__, __FUNCTION__);
+        }
+        try {
+            exec.fence("grad_first_segment_stop");
+            gpu_ngb_drain_pending();
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003, "first gradient segment drain failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        clear_dependencies();
+        replay_queued = false;
+    }
+    bool capture_cg(const GradNonfinalCgArgs &a) {
+        if(closed || !live() || !token_live() || a.row_count != init.row_count
+           || a.d_act != init.d_act || a.d_passer != init.d_passer || a.ip != 1 || a.need_cg_sync
+           || !a.producer_dependency.queued || a.producer_dependency.generation != token.generation
+           || a.producer_dependency.ready != init.producer_dependency.ready
+           || a.producer_dependency.count != init.producer_dependency.count
+           || a.producer_dependency.error != init.producer_dependency.error
+           || a.producer_dependency.drift_error != init.producer_dependency.drift_error) {
+            stop_and_drain("first gradient segment changed before CG submission");
+            return false;
+        }
+        cg = a;
+        cg_captured = true;
+        return true;
+    }
+    void replay() {
+        const auto *list = csr->device;
+        init.d_offsets = list->offsets;
+        init.d_neighbors = list->neighbors;
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        auto phase = device_begin(gradient_reads, gradient_writes, "grad_gpu_small_init_pairs_wb");
+        init.phase_p = phase.p; init.phase_cell = phase.cell;
+        init.dctx.P = phase.p; init.dctx.P_write = phase.p; init.dctx.CellP = phase.cell;
+        init.dctx.num_total = NumPart;
+        try {
+            replay_queued = true;
+#if defined(KOKKOS_ENABLE_HIP)
+            const GradSmallTeamPolicy policy(exec, init.row_count, kSmallTeamWidth);
+            Kokkos::parallel_for("grad_gpu_small_init_pairs_wb", policy,
+                GradSmallInitTeamKernel<GradSmallTeamPolicy::member_type, kSmallTeamWidth>{init});
+#else
+            Kokkos::parallel_for("grad_gpu_small_init_pairs_wb",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, init.row_count), GradSmallInitRangeKernel{init});
+#endif
+        } catch(...) {device_end(phase); throw;}
+        device_end(phase);
+        phase = device_begin(gradient_reads, gradient_writes, "grad_gpu_mhd_cg");
+        cg.phase_p = phase.p; cg.phase_cell = phase.cell;
+        try {
+            Kokkos::parallel_for("grad_gpu_mhd_cg",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, cg.row_count), GradNonfinalCgKernel{cg});
+        } catch(...) {device_end(phase); throw;}
+        device_end(phase);
+    }
+    static ghost_pack_completion_t pack_fenced(void *ctx, const int *slots, char *buffer, int n, size_t rb) {
+        auto &frame = *static_cast<GradFirstSegment *>(ctx);
+        if(frame.closed) {
+            frame.replay_queued = false; // this invocation also certifies the preceding queue has completed
+            return gizmo_controlled_stop_local_reason() ? ghost_pack_completion_t::Stopped : ghost_pack_completion_t::Ready;
+        }
+        if(gizmo_controlled_stop_local_reason()) {
+            frame.stop_and_drain("first gradient segment stopped before pack");
+            return ghost_pack_completion_t::Stopped;
+        }
+        try {
+            gpu_ngb_completion_t outcome;
+            auto &list = gizmo_sym_neighbor_list_device;
+            if(frame.token_live()) {outcome = gpu_ngb_settle_pending(&list, true);}
+            else if(!gpu_ngb_completed_outcome(frame.token, &outcome)) {
+                frame.stop_and_drain("first gradient segment lost producer outcome");
+                return ghost_pack_completion_t::Stopped;
+            }
+            frame.clear_dependencies();
+            if(outcome == gpu_ngb_completion_t::Stopped || !frame.cg_captured || !frame.live()) {
+                frame.stop_and_drain("first gradient segment completion is invalid");
+                return ghost_pack_completion_t::Stopped;
+            }
+            frame.closed = true;
+            if(outcome == gpu_ngb_completion_t::Ready) {return ghost_pack_completion_t::Ready;}
+            if(n < 0 || rb != sizeof(mhd_cg_iter_ghost_payload) || (n > 0 && (!slots || !buffer))) {
+                frame.stop_and_drain("first gradient segment pack target is invalid");
+                return ghost_pack_completion_t::Stopped;
+            }
+            frame.replay();
+            if(gizmo_gpu_check_launch_error("grad_first_segment_replay", frame.init.row_count)
+               || (n > 0 && mhd_cg_iter_ghost_pack_device(slots, buffer, n, rb) <= 0)) {
+                frame.stop_and_drain("first gradient segment replay pack failed");
+                return ghost_pack_completion_t::Stopped;
+            }
+            return ghost_pack_completion_t::RepackQueued;
+        } catch(...) {
+            frame.stop_and_drain("first gradient segment replay failed");
+            return ghost_pack_completion_t::Stopped;
+        }
+    }
+    void after_refresh() {
+        if(!closed) {stop_and_drain("first gradient segment completion hook was skipped");}
+        else if(gizmo_controlled_stop_local_reason() && replay_queued) {stop_and_drain("first gradient segment refresh stopped");}
+        else {replay_queued = false;}
+    }
+    ~GradFirstSegment() {
+        if(!closed || replay_queued) {stop_and_drain("first gradient segment left scope before completion");}
+    }
+};
+#endif
+
 static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_csr_init,
                                              int n_act, bool in_place,
-                                             GradDevPoolLease & /*lease*/,
+                                             GradDevPoolLease &lease,
                                              const std::vector<int> &zero_mass_gas,
                                              bool skip_initial_stop_poll,
                                              bool all_ordered_rows,
@@ -2362,6 +2527,22 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                                              bool *shadow_updated_inline_out)
 {
     if(shadow_updated_inline_out) { *shadow_updated_inline_out = false; }
+#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED && defined(MHD_CONSTRAINED_GRADIENT)
+    std::optional<GradFirstSegment> first_segment;
+    auto capture_first = [&](const GradSmallInitArgs &first, const nlr_external_csr *csr,
+                             const Kokkos::DefaultExecutionSpace &exec) -> bool {
+        if(!first.producer_dependency.queued) {return true;}
+        if(!first_segment) {first_segment.emplace(first, lease, csr, exec);}
+        if(!all_small_fused || !in_place || !zero_mass_gas.empty() || NTask <= 1
+           || NUMBER_OF_GRADIENT_ITERATIONS <= 1 || !first_segment->live() || !first_segment->token_live()) {
+            first_segment->stop_and_drain("first gradient segment admission changed");
+            return false;
+        }
+        return true;
+    };
+#else
+    (void)lease;
+#endif
     struct temporary_data_topass *d_passer = (n_act > 0) ? g_grad_dev_pool.d_passer : nullptr;
     GradCompactIn                *d_in     = (n_act > 0) ? g_grad_dev_pool.d_in     : nullptr;
     GradCompactOut               *d_out    = (n_act > 0) ? g_grad_dev_pool.d_out    : nullptr;
@@ -2629,6 +2810,15 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                                                   __FILE__, __LINE__, __FUNCTION__);
                 } else {
                     iteration_dependency = corridor_csr->device->pending_device;
+#ifndef MHD_CONSTRAINED_GRADIENT
+                    if(iteration_dependency.queued) {
+                        if(gpu_ngb_settle_pending(&gizmo_sym_neighbor_list_device, false) == gpu_ngb_completion_t::Stopped) {
+                            gizmo_request_controlled_stop(7712, "hydro_gradient_calc_gpu_pipeline: queued CSR settle failed",
+                                                          __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        iteration_dependency = {};
+                    }
+#endif
                     const int64_t *d_offsets   = corridor_csr->device->offsets;
                     const int     *d_neighbors = corridor_csr->device->neighbors;
                     GradientsSpec::ActiveData *d_small_in  = g_grad_dev_pool.d_small_in;
@@ -2652,8 +2842,15 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                         if(grad_iter == 0) {
                             const GradSmallInitArgs first = {d_act, d_passer, phase_p, phase_cell, d_small_in, d_small_out,
                                                              dctx, cs, d_offsets, d_neighbors, n_act, iteration_dependency};
-                            Kokkos::parallel_for("grad_gpu_small_init_pairs_wb", small_policy,
-                                                 GradSmallInitTeamKernel<GradSmallTeamPolicy::member_type, kSmallTeamWidth>{first});
+#ifdef MHD_CONSTRAINED_GRADIENT
+                            const bool submit_first = capture_first(first, corridor_csr, exec);
+#else
+                            const bool submit_first = true;
+#endif
+                            if(submit_first) {
+                                Kokkos::parallel_for("grad_gpu_small_init_pairs_wb", small_policy,
+                                                     GradSmallInitTeamKernel<GradSmallTeamPolicy::member_type, kSmallTeamWidth>{first});
+                            }
                             cg_fence_deferred = true;
                             if(gizmo_gpu_check_launch_error("grad_gpu_small_init_pairs_wb", n_act)) {
                                 gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: small fused kernel launch failed",
@@ -2718,8 +2915,15 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                         if(grad_iter == 0) {
                             const GradSmallInitArgs first = {d_act, d_passer, phase_p, phase_cell, d_small_in, d_small_out,
                                                              dctx, cs, d_offsets, d_neighbors, n_act, iteration_dependency};
-                            Kokkos::parallel_for("grad_gpu_small_init_pairs_wb", GradSmallPolicy(exec, 0, n_act),
-                                                 GradSmallInitRangeKernel{first});
+#ifdef MHD_CONSTRAINED_GRADIENT
+                            const bool submit_first = capture_first(first, corridor_csr, exec);
+#else
+                            const bool submit_first = true;
+#endif
+                            if(submit_first) {
+                                Kokkos::parallel_for("grad_gpu_small_init_pairs_wb", GradSmallPolicy(exec, 0, n_act),
+                                                     GradSmallInitRangeKernel{first});
+                            }
                             cg_fence_deferred = true;
                             if(gizmo_gpu_check_launch_error("grad_gpu_small_init_pairs_wb", n_act)) {
                                 gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: small fused kernel launch failed",
@@ -2836,7 +3040,14 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
             try {
                 const GradNonfinalCgArgs first_cg = {d_act, d_passer, d_in, d_out, d_cg_sync,
                                                      phase_p, phase_cell, ip, need_cg_sync, n_act, iteration_dependency};
-                Kokkos::parallel_for("grad_gpu_mhd_cg", n_act, GradNonfinalCgKernel{first_cg});
+#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
+                const bool submit_cg = !first_segment || grad_iter != 0 || first_segment->capture_cg(first_cg);
+#else
+                const bool submit_cg = true;
+#endif
+                if(submit_cg) {
+                    Kokkos::parallel_for("grad_gpu_mhd_cg", n_act, GradNonfinalCgKernel{first_cg});
+                }
 #ifndef GIZMO_GPU_ARENA_DEBUG
                 const bool skip_cg_fence = in_place && !need_cg_sync && zero_mass_gas.empty()
                     && (NTask > 1)
@@ -2899,8 +3110,20 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 mhd_cg_iter_ghost_unpack_device_async, true
             };
             const bool cg_async = in_place && zero_mass_gas.empty() && !gizmo_gpu_memory_is_host_coherent();
-            gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas(
-                "mhd_cg_iter", cg_async ? &mhd_cg_rec_async : &mhd_cg_rec_sync);
+            const ghost_compact_record *cg_record = cg_async ? &mhd_cg_rec_async : &mhd_cg_rec_sync;
+#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
+            std::optional<ghost_compact_record> first_record;
+            if(grad_iter == 0 && first_segment && !first_segment->closed) {
+                first_record.emplace(*cg_record);
+                first_record->on_pack_fenced = &GradFirstSegment::pack_fenced;
+                first_record->on_pack_fenced_ctx = &*first_segment;
+                cg_record = &*first_record;
+            }
+#endif
+            gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas("mhd_cg_iter", cg_record);
+#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
+            if(grad_iter == 0 && first_segment) {first_segment->after_refresh();}
+#endif
             cg_fence_deferred = false;
             if(in_place) {
                 d_act = select_device_rows(gizmo_hydro_corridor_external_csr(false));

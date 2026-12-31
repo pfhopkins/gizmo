@@ -87,6 +87,8 @@ bool gpu_ngb_has_pending(const gpu_neighbor_list_t *list);
 /* Metadata only: device readiness/count/error words remain unobserved. */
 bool gpu_ngb_queued_metadata_valid(const gpu_neighbor_list_t *list);
 gpu_ngb_completion_t gpu_ngb_settle_pending(gpu_neighbor_list_t *list, bool already_completed = false);
+/* Terminal history only: the token does not retain CSR or device-ready storage. */
+bool gpu_ngb_completed_outcome(gpu_ngb_pending_token_t token, gpu_ngb_completion_t *out) noexcept;
 void gpu_ngb_drain_pending(void);
 /* Host-only request-byte allowance; recompute after allocations and before submission. */
 bool gpu_ngb_queued_consumer_budget(int num_active, size_t *consumer_bytes);
@@ -97,6 +99,9 @@ struct gpu_ngb_queued_request_t {
     bool enable = false;
     size_t consumer_retained_bytes = 0;
     bool consumer_retention_certified = false;
+    /* Nonzero retention requires a live, non-allocating check before submission. */
+    bool (*consumer_retention_valid)(const void *, size_t) = nullptr;
+    const void *consumer_retention_context = nullptr;
 };
 
 

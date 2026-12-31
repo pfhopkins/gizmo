@@ -9573,6 +9573,15 @@ static bool nlr_try_prepared_import(const ghost_exchange_spec_t &spec, void *con
 }
 #endif
 
+// Preparation leaves the context valid for cleanup even if it throws.
+template <typename Spec, typename = void>
+struct NlrHasPrepareDeviceContextEnd : std::false_type {};
+template <typename Spec>
+struct NlrHasPrepareDeviceContextEnd<Spec,
+    std::void_t<decltype(Spec::prepare_device_context_end(
+        std::declval<const neighbor_loop_args &>(),
+        std::declval<typename Spec::DeviceContext &>()))>> : std::true_type {};
+
 /* One invocation owns this tail; a reverse-ready callback only marks/checks
  * completion. Retirement stays outside the reverse hook, whose later branches
  * can still use Spec context resources. */
@@ -9586,6 +9595,7 @@ struct NlrModeAStackTail {
     const gpu_neighbor_list_t *borrowed_csr = nullptr;
     bool radii_owned = false, radii_pooled = false;
     bool armed = false, completed = false, checked = false;
+    bool owns_context = false;
     int count = 0;
 
     explicit NlrModeAStackTail(const neighbor_loop_args &a) : args(a) {}
@@ -9621,6 +9631,19 @@ struct NlrModeAStackTail {
         armed = false;
         try {
             check_once();
+            if constexpr (nlr_spec_has_cleanup_device_context_v<Spec>) {
+                if(owns_context) {
+                    owns_context = false;
+                    try {Spec::cleanup_device_context(args, ctx);}
+                    catch(...) {
+                        // A context allocator may have failed: do not issue more
+                        // backend operations or lose the remaining staging owners.
+                        gizmo_fatal_hard_exit_reviewed(7711,
+                            "run_mode_a: completed context retirement failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                }
+            }
             gizmo_gpu_free_device_unfenced(accums);
             nlr_active_stage_free_unfenced(actives);
             if(radii_owned) {nlr_modea_release_radii_uvm(radii, radii_pooled);}
@@ -10197,7 +10220,25 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
         }
     }
 
-    bool whole_batch_wb_checked = false;
+    const auto &dep = args.mode_a_tail_dependencies;
+    const bool native_resident_rows = external && gnl_borrowed
+        && external->device && gpu_ngb_resident_count_valid(external->device)
+        && args.active_row_order && args.active_row_order == external->row_order
+        && args.device_active_list == d_active_idx
+        && external->layout.generation == particle_arena::layout_stamp().generation
+        && args.active_layout.generation == external->layout.generation;
+    const bool resident_row_assignment = native_resident_rows && use_device_writeback
+        && nlr_spec_mode_a_stage_pair_inputs_stable_v<Spec>
+        && ctx.P == P_gpu && ctx.P_write == P_gpu && ctx.CellP == CellP_gpu
+        && !_nlr_hbm_mirror_guard.owns_alloc && !_nlr_hbm_mirror_guard.pinned_use
+        && !gizmo_gpu_memory_is_host_coherent();
+    // Retained resident rows use the row evaluator without edge partial buffers.
+    const bool can_retain_writeback = NlrHasPrepareDeviceContextEnd<Spec>::value
+        && std::is_copy_assignable_v<DeviceCtx> && stack_tail && args.mode_a_stack_tail_enabled
+        && resident_row_assignment && K == N && !batch_host_result
+        && dep.borrowed_csr == external->device && dep.row_order == external->row_order
+        && dep.layout.generation == external->layout.generation;
+    bool whole_batch_wb_pending = false;
     for(int c0 = 0; !probe_exc && c0 < N; c0 += K) {
         const int n = (N - c0 < K) ? (N - c0) : K;
         bool fuse_stage_pair = nlr_spec_mode_a_stage_pair_inputs_stable_v<Spec>
@@ -10208,7 +10249,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
              * route whenever the existing edge admission could succeed, without
              * adding a host count/offset projection merely to select fusion. */
             if(Kokkos::HIP::hip_device_prop().warpSize == nlr_edge_wave
-               && gnl.host_count_ready
+               && gnl.host_count_ready && !can_retain_writeback
                && (c0 != 0 || n != N || gnl.total_pairs >= nlr_edge_min_edges)) {
                 fuse_stage_pair = false;
             }
@@ -10340,7 +10381,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                 if constexpr (nlr_mode_a_edge_pack_v<Spec>) {
                     /* Optional host-sized edge packing never requests a
                      * device-count projection just to choose its assignment. */
-                    if(!pair_dispatched && gnl.host_count_ready && n >= 1 && Kokkos::HIP::hip_device_prop().warpSize == nlr_edge_wave) {
+                    if(!pair_dispatched && !can_retain_writeback && gnl.host_count_ready && n >= 1 && Kokkos::HIP::hip_device_prop().warpSize == nlr_edge_wave) {
                         int64_t chunk_base_edge = 0;
                         int64_t chunk_edges = gnl.total_pairs;
                         bool bounds_ok = true;
@@ -10488,6 +10529,17 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                     if(!batch_writeback) {
                         Spec::apply_active_writeback_device(args, d_active_idx + c0, c0, n, d_accums, P_gpu, CellP_gpu);
                     }
+                    if constexpr (NlrHasPrepareDeviceContextEnd<Spec>::value) {
+                        if(can_retain_writeback && c0 == 0 && n == N) {
+                            if(gizmo_gpu_check_launch_error(Spec::loop_name, n)) {
+                                dwb_err = 1;
+                            } else if(!gizmo_controlled_stop_local_reason()) {
+                                Spec::prepare_device_context_end(args, ctx);
+                                whole_batch_wb_pending = true;
+                                continue;
+                            }
+                        }
+                    }
                     Kokkos::fence("modea_dev_wb");
                     pair_fence_pending = false;
                     if(gizmo_gpu_check_last_error(Spec::loop_name, n, c0)) {
@@ -10516,7 +10568,6 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                                                   __FILE__, __LINE__, __FUNCTION__);
                 }
                 if(dwb_err) {break;}
-                if(c0 == 0 && n == N) {whole_batch_wb_checked = true;}
                 continue;
             }
         }
@@ -10629,34 +10680,10 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
     }
 
 
-    /* Retain completed staging until the reverse hook returns. Admission requires
-     * guarded dependencies and context cleanup that preserves their storage. */
-    const auto &dep = args.mode_a_tail_dependencies;
+    /* The outer invocation owns every queued-read dependency through reverse
+     * completion. Context preparation above did not retire any of its storage. */
     if constexpr (std::is_copy_assignable_v<DeviceCtx>) {
-        if(stack_tail && args.mode_a_stack_tail_enabled && whole_batch_wb_checked
-           && K == N && gnl_borrowed && use_device_writeback
-           && ctx.P == P_gpu && ctx.P_write == P_gpu && ctx.CellP == CellP_gpu
-           && !_nlr_hbm_mirror_guard.owns_alloc && !_nlr_hbm_mirror_guard.pinned_use
-           && dep.writers_guarded && dep.context_cleanup_preserves_dependencies
-           && dep.device_valid && dep.device_error && dep.generation && dep.row_order
-           && args.external_csr && dep.borrowed_csr == args.external_csr->device
-           && dep.row_order == args.external_csr->row_order
-           && dep.row_order == args.active_row_order
-           && dep.layout.generation == args.external_csr->layout.generation
-           && dep.layout.generation == particle_arena::layout_stamp().generation
-           && gizmo_controlled_stop_local_reason() == nullptr) {
-            // Context cleanup can publish host state needed by the reverse hook.
-            // Admission promises it does not release a queued-read dependency.
-            // Keep this before reverse, not in tail retirement after reverse.
-            _nlr_dctx_cleanup_guard.dismiss();
-            try {
-                if constexpr (nlr_spec_has_cleanup_device_context_v<Spec>) {
-                    Spec::cleanup_device_context(args, ctx);
-                }
-            } catch(...) {
-                gizmo_request_controlled_stop(7711, "run_mode_a: tail context preparation failed",
-                                              __FILE__, __LINE__, __FUNCTION__);
-            }
+        if(whole_batch_wb_pending) {
             stack_tail->ctx = ctx;
             stack_tail->actives = d_actives;
             stack_tail->accums = d_accums;
@@ -10665,8 +10692,10 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
             stack_tail->radii_pooled = radii_uvm_pooled;
             stack_tail->borrowed_csr = dep.borrowed_csr;
             stack_tail->count = N;
-            stack_tail->completed = stack_tail->checked = true;
+            stack_tail->completed = stack_tail->checked = false;
+            stack_tail->owns_context = true;
             stack_tail->armed = true;
+            _nlr_dctx_cleanup_guard.dismiss();
             return;
         }
     }

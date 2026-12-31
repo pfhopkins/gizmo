@@ -1756,19 +1756,12 @@ void nlr_note_tiny_resident_gradients(bool below_cutoff, bool zero_mass_host, in
 void nlr_corridor_print_read_sites();
 #endif
 
-/* Explicit per-call promises for an optional Mode-A tail. Device pointers are
- * NEVER host-read here. Enabling this does not supply the numerical guards:
- * the caller must have integrated them and retain the CSR through call exit. */
+/* Completed resident rows borrowed through the reverse hook and call exit.
+ * The runner validates the typed count receipt without reading device memory. */
 struct NlrModeATailDependencies {
     const gpu_neighbor_list_t *borrowed_csr = nullptr;
-    const int *device_valid = nullptr;
-    const int *device_error = nullptr;
     particle_arena::LayoutStamp layout{};
-    uint64_t generation = 0, row_order = 0;
-    bool writers_guarded = false;
-    // Exact context cleanup prepares reverse host effects without retiring any
-    // queued-read dependency. Nonqualifying cleanup stays on the original path.
-    bool context_cleanup_preserves_dependencies = false;
+    uint64_t row_order = 0;
 };
 
 struct NlrModeACompletionBoundary {
