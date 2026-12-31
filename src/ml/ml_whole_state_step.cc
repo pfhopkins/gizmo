@@ -6743,7 +6743,7 @@ void ml_whole_state_step_register(void)
             {ml_schema::LayerKind::Residual, ml_schema::Activation::Silu,   (uint64_t)WS_H_DIM,  (uint64_t)WS_H_DIM,  0},
             {ml_schema::LayerKind::Dense,    ml_schema::Activation::Linear, (uint64_t)WS_H_DIM,  (uint64_t)d_out,     0}
         };
-        spec.n_global_target       = is_top ? 16384 : 8192;
+        spec.n_global_target       = is_top ? 16384 : (is_l1 ? 2048 : 8192);
         spec.n_slots               = n_sl;
         spec.n_strata              = is_top ? 1 : (is_l1 ? WS_N_STRATA_L1 : (WS_N_STRATA_CLASS - 1));
         spec.topology_invariant    = 1;

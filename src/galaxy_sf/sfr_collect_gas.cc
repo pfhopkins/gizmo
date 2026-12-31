@@ -27,6 +27,9 @@
 #include "single_star_record.h"
 #include "sfr_collect_gas_loop.h"
 #include "../declarations/gpu_rng.h"
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_whole_state_step.h"
+#endif
 
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
 
@@ -105,6 +108,9 @@ static ssc_scratch *ssc_now = nullptr; /* the collection running, for the Specs'
    stored times the cell's mass, so the stored value follows the mass */
 static void ssc_take_from_donor(int j, long long G, double mu)
 {
+#ifdef ML_NEURAL_POTENTIAL
+    ml_whole_state_note_slot_mutated(j);
+#endif
     const double m_old = (double)P[j].Mass, dm = (double)G * mu, m_new = m_old - dm; /* exact */
     P[j].Mass = m_new; CellP[j].Mass = m_new; host_walk_shadow_update_particle(j);
     CellP[j].Density *= m_new / m_old;
@@ -322,8 +328,18 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
     }
 
 #ifdef GALSF_RESOLVEDISM_SF_CRITERION /* before the mass leaves: the density follows it. The parent, whether or not its draw got the gas; and every donor (the records are on its rank), also those of a failed draw */
-    for(const ssc_star& t : S) {single_star_start_cooldown(t.parent);}
-    for(const SscGrantRecord& r : records) {single_star_start_cooldown(r.j);}
+    for(const ssc_star& t : S) {
+#ifdef ML_NEURAL_POTENTIAL
+        ml_whole_state_note_slot_mutated(t.parent);
+#endif
+        single_star_start_cooldown(t.parent);
+    }
+    for(const SscGrantRecord& r : records) {
+#ifdef ML_NEURAL_POTENTIAL
+        ml_whole_state_note_slot_mutated(r.j);
+#endif
+        single_star_start_cooldown(r.j);
+    }
 #endif
 
     /* each donor loses its granted quanta once */
