@@ -397,7 +397,7 @@ void init(void)
 #endif
 #endif
 #endif
-#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) || defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION)
             P[i].Time_Of_Last_MergeSplit = All.TimeBegin;
 #endif
 #ifdef SPECIAL_POINT_WEIGHTED_MOTION

@@ -408,7 +408,7 @@ extern ALIGN(32) struct particle_data
     
     integertime dt_step;
     
-#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) || defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION)
     MyFloat Time_Of_Last_MergeSplit;
 #endif
 

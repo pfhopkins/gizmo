@@ -535,9 +535,7 @@ static GIZMO_GPU_FUNCTION void Riemann_solver_exact(struct Input_vec_Riemann Rie
     {
         /* we're in a Vaccuum! */
         Riemann_out->P_M = Riemann_out->S_M = 0;
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-        Riemann_out->Fluxes.rho = Riemann_out->Fluxes.p = Riemann_out->Fluxes.v[0] = Riemann_out->Fluxes.v[1] = Riemann_out->Fluxes.v[2] = 0;
-#endif
+        Riemann_out->Fluxes.rho = Riemann_out->Fluxes.p = Riemann_out->Fluxes.v[0] = Riemann_out->Fluxes.v[1] = Riemann_out->Fluxes.v[2] = 0; /* no flux across a vacuum, for MFM as for MFV: never return the previous solve's fluxes */
         return;
     }
     /* the usual situation is here:: */
@@ -565,6 +563,13 @@ static GIZMO_GPU_FUNCTION void Riemann_solver_exact(struct Input_vec_Riemann Rie
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     /* if we got a valid solution, this solver returns face states: need to convert these to fluxes */
     convert_face_to_flux(Riemann_out, n_unit);
+#else
+    /* MFM: the samplers above set only P_M and S_M (the contact), so the fluxes must be built from them here, for a face moving at the contact speed,
+       exactly as HLLC_Riemann_solver does. Otherwise the caller keeps the fluxes of the HLLC (or KT) solve this replaces, which was
+       rejected (pressure above the limiter, negative or NaN), and applies that momentum and energy flux with this P_M/S_M. */
+    Riemann_out->Fluxes.rho = 0;
+    Riemann_out->Fluxes.v = Riemann_out->P_M * n_unit;
+    Riemann_out->Fluxes.p = Riemann_out->P_M * Riemann_out->S_M;
 #endif
 }
 
@@ -934,7 +939,7 @@ static GIZMO_GPU_FUNCTION double guess_for_pressure(struct Input_vec_Riemann Rie
 {
     double pmin, pmax;
     /* start with the usual lowest-order guess for the contact wave pressure */
-    double pv = 0.5*(Riemann_vec.L.p+Riemann_vec.R.p) - 0.125*(v_line_R-v_line_L)*(Riemann_vec.L.p+Riemann_vec.R.p)*(cs_L+cs_R);
+    double pv = 0.5*(Riemann_vec.L.p+Riemann_vec.R.p) - 0.125*(v_line_R-v_line_L)*(Riemann_vec.L.rho+Riemann_vec.R.rho)*(cs_L+cs_R); /* primitive-variable (PVRS) estimate, Toro eq. 9.20: the velocity jump times the acoustic impedance rho*c, a pressure */
     pmin = DMIN(Riemann_vec.L.p,Riemann_vec.R.p);
     pmax = DMAX(Riemann_vec.L.p,Riemann_vec.R.p);
     
