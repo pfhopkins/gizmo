@@ -413,7 +413,7 @@ static TsubGradRowSplitCache g_tsub_grad_row_split;
 [[maybe_unused]] static bool tsub_grad_row_split_prepare(const Kokkos::DefaultExecutionSpace &exec,
                                         int num_active, int n_full_avail,
                                         const int64_t *offsets, const int64_t *pair_starts,
-                                        const int *neighbors, int64_t kgeom_pairs,
+                                        const int *neighbors,
                                         const int **d_int_out, int *n_int_out,
                                         const int **d_bnd_out, int *n_bnd_out)
 {
@@ -470,10 +470,9 @@ static TsubGradRowSplitCache g_tsub_grad_row_split;
                 KOKKOS_LAMBDA(const int aa) {
                     const int64_t row_beg = offsets[aa];
                     const int64_t row_end = offsets[aa + 1];
-                    const int64_t end_lim = (row_end < kgeom_pairs) ? row_end : kgeom_pairs;
                     const int64_t pair_shift = pair_starts ? (pair_starts[aa] - row_beg) : 0;
                     unsigned char has_g = 0u;
-                    for(int64_t idx = row_beg; idx < end_lim; idx++) {
+                    for(int64_t idx = row_beg; idx < row_end; idx++) {
                         if(neighbors[idx + pair_shift] >= num_local) {has_g = 1u; break;}
                     }
                     d_hg[aa] = has_g;
@@ -11908,14 +11907,19 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                             const int full_rows_avail = use_dev_csr ? g_substep_dev_csr_rows : num_active;
                             const bool can_split = (kc == CellP_gpu)
                                 && tsub_grad_row_split_prepare(exec, num_active, full_rows_avail,
-                                                               offsets, pair_starts, neighbors, kgeom_pairs,
+                                                               offsets, pair_starts, neighbors,
                                                                &d_int_rows, &n_int, &d_bnd_rows, &n_bnd);
                             if(can_split) {
                                 if(n_int > 0) {launch_cr_pass(d_int_rows, n_int);}
                                 ghost_refresh_stride_plan_progress_async();
                                 const bool cb_ok = after_geom_cb(after_geom_ctx);
-                                if(!cb_ok) {eval_ok = false;}
-                                else if(n_bnd > 0) {launch_cr_pass(d_bnd_rows, n_bnd);}
+                                if(!cb_ok) {
+                                    if(n_int > 0) {
+                                        exec.fence("tsub_grad_int_abort_fence");
+                                        transport_substep_async_note_fenced();
+                                    }
+                                    eval_ok = false;
+                                } else if(n_bnd > 0) {launch_cr_pass(d_bnd_rows, n_bnd);}
                             } else {
                                 if(!after_geom_cb(after_geom_ctx)) {eval_ok = false;}
                                 else {launch_cr_pass(nullptr, num_active);}

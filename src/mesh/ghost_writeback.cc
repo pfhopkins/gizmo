@@ -1805,6 +1805,7 @@ struct AsyncWakeupState {
     int  tag_dat = 0;
     int  n_wb_peers = 0;
     int  n_req_r1 = 0;
+    int  n_req_ovf_send = 0;
     long long local_records_sent = 0;
     long long global_records = 0;
     const char *loop_name = nullptr;
@@ -1824,6 +1825,8 @@ struct AsyncWakeupState {
     std::vector<int> rval;
     std::vector<MPI_Request> reqs;
     std::vector<MPI_Status> statuses;
+    std::vector<MPI_Request> reqs_ovf_send;
+    std::vector<MPI_Status> statuses_ovf_send;
 
     void trim_if_idle() {
         if (active) return;
@@ -1841,6 +1844,8 @@ struct AsyncWakeupState {
         std::vector<int>().swap(rval);
         std::vector<MPI_Request>().swap(reqs);
         std::vector<MPI_Status>().swap(statuses);
+        std::vector<MPI_Request>().swap(reqs_ovf_send);
+        std::vector<MPI_Status>().swap(statuses_ovf_send);
     }
 };
 AsyncWakeupState g_async_wakeup_state;
@@ -2265,21 +2270,20 @@ void ghost_writeback_finish_wakeup_prezeroed_gpu_async(void)
                                       __FILE__, __LINE__, __FUNCTION__);
     }
 
-    if (total_ovf_send > 0 || total_ovf_recv > 0) {
+    if (total_ovf_recv > 0) {
         int n_req = 0;
         for (int p = 0; p < as.n_wb_peers; p++) {
             const int rc = as.p_recv_cnt[(size_t)p];
-            const int sc = as.p_send_cnt[(size_t)p];
             if (rc > kWakeupInlineCap) {
                 MPI_Irecv(&as.rbuf[(size_t)as.rdisp[(size_t)p]], (rc - kWakeupInlineCap) * (int)sizeof(WakeupWire),
                           MPI_BYTE, as.wb_peers[(size_t)p], as.tag_dat, MPI_COMM_WORLD, &as.reqs[(size_t)n_req++]);
             }
-            if (sc > kWakeupInlineCap) {
-                MPI_Isend(&as.sbuf[(size_t)as.sdisp[(size_t)p]], (sc - kWakeupInlineCap) * (int)sizeof(WakeupWire),
-                          MPI_BYTE, as.wb_peers[(size_t)p], as.tag_dat, MPI_COMM_WORLD, &as.reqs[(size_t)n_req++]);
-            }
         }
         if (n_req > 0) { MPI_Waitall(n_req, as.reqs.data(), as.statuses.data()); }
+    }
+    if (as.n_req_ovf_send > 0) {
+        MPI_Waitall(as.n_req_ovf_send, as.reqs_ovf_send.data(), as.statuses_ovf_send.data());
+        as.n_req_ovf_send = 0;
     }
 
     if (total_recv > 0) {
@@ -2304,7 +2308,7 @@ void ghost_writeback_finish_wakeup_prezeroed_gpu_async(void)
             }
         }
         wakeup_apply_received_scoped(as.ridx.data(), as.rval.data(), total_recv,
-                                     as.scan_on_host, as.motion_armed);
+                                     as.scan_on_host, as.motion_armed || gx_motion_target_armed());
     }
 
     if (as.status_req_pending) {
@@ -2336,10 +2340,11 @@ void ghost_writeback_begin_wakeup_prezeroed_gpu_async(const char *loop_name, int
     }
 
     ghost_write_detector_register_writeback();
-    static unsigned int wb_async_seq = 0;
-    const int tag_cnt = 27700 + (int)((wb_async_seq & 31u) * 2u);
-    const int tag_dat = tag_cnt + 1;
-    wb_async_seq++;
+    /* Only one async wakeup exchange can ever be in flight (begin drains any prior one) and
+     * MPI point-to-point between any (src, dst) is non-overtaking, so a fixed dedicated tag
+     * pair cannot drift across ranks. */
+    static constexpr int tag_cnt = 27700;
+    static constexpr int tag_dat = 27701;
 
     auto &as = g_async_wakeup_state;
     as.active = false;
@@ -2351,6 +2356,7 @@ void ghost_writeback_begin_wakeup_prezeroed_gpu_async(const char *loop_name, int
     as.tag_dat = tag_dat;
     as.n_wb_peers = n_wb_peers;
     as.n_req_r1 = 0;
+    as.n_req_ovf_send = 0;
     as.local_records_sent = 0;
     as.global_records = 0;
     as.loop_name = loop_name;
@@ -2514,11 +2520,15 @@ void ghost_writeback_begin_wakeup_prezeroed_gpu_async(const char *loop_name, int
     }
     as.local_records_sent = (long long) total_send;
 
-    /* Pre-pack overflow send payload now while nz_g/nz_home/home_index are live. */
+    /* Pre-pack overflow send payload now while nz_g/nz_home/home_index are live, and post
+     * overflow MPI_Isends immediately in begin so finish() never depends on peers calling finish(). */
+    int n_ovf_send = 0;
     if (total_ovf_send > 0) {
         try {
             as.sbuf.resize((size_t)total_ovf_send);
             as.cur.assign(as.sdisp.begin(), as.sdisp.end());
+            as.reqs_ovf_send.resize((size_t)n_wb_peers);
+            as.statuses_ovf_send.resize((size_t)n_wb_peers);
         } catch (const std::bad_alloc &) {
             gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup async begin: overflow send alloc failed",
                                           __FILE__, __LINE__, __FUNCTION__);
@@ -2530,7 +2540,16 @@ void ghost_writeback_begin_wakeup_prezeroed_gpu_async(const char *loop_name, int
             const int owner_idx = nz_home ? nz_home[k] : home_index[nz_g[k]];
             as.sbuf[(size_t)dst] = {owner_idx, nz_w[k]};
         }
+        for (int p = 0; p < n_wb_peers; p++) {
+            const int sc = as.p_send_cnt[(size_t)p];
+            if (sc > kWakeupInlineCap) {
+                MPI_Isend(&as.sbuf[(size_t)as.sdisp[(size_t)p]], (sc - kWakeupInlineCap) * (int)sizeof(WakeupWire),
+                          MPI_BYTE, as.wb_peers[(size_t)p], tag_dat, MPI_COMM_WORLD,
+                          &as.reqs_ovf_send[(size_t)n_ovf_send++]);
+            }
+        }
     }
+    as.n_req_ovf_send = n_ovf_send;
 
     /* Post non-blocking Round-1 P2P and optional non-blocking status MPI_Ireduce
      * after all buffers are in their final storage. */

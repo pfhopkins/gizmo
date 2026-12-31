@@ -756,8 +756,8 @@ static integertime process_wake_ups()
         if(step_commit_wakeups(max_time_bin_active, lowest_occupied_active_bin, wakeup_bin_offset, &n)) {
             NumForceUpdate += n;
         } else {
-        particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_TIMEBIN), "process_wake_ups_host");
-        OTH_HOST_ACQ_SITE(WakeupHost, WakeupDirtyBlockQueue && (WakeupDirtyBlockQueue[0] > 0 || WakeupDirtyBlockQueue[1]));
+            particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_TIMEBIN), "process_wake_ups_host");
+            OTH_HOST_ACQ_SITE(WakeupHost, WakeupDirtyBlockQueue && (WakeupDirtyBlockQueue[0] > 0 || WakeupDirtyBlockQueue[1]));
 	/* Dirty-sidecar scan: 2-level coarse block bitmap (WakeupDirtyBlock, ~9 KB in L1)
 	 * + contiguous WakeupDirty byte array. Tiny-N steps with 0 or few dirty blocks
 	 * run in O(N_dirty_blocks) without touching clean particles; large-N steps with

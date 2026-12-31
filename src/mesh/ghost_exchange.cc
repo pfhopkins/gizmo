@@ -5254,6 +5254,8 @@ static void ghost_active_peers_rebuild_from_counts(void)
     } catch(const std::bad_alloc &) {
         g_active_peers.clear();
         g_active_peers_valid = 0;
+        gizmo_fatal_hard_exit_reviewed(90009004, "ghost active peers rebuild: allocation failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
     }
 }
 

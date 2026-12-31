@@ -1402,8 +1402,8 @@ void transport_subcycle_prepare_topology(void)
 void transport_subcycle_finish_topology(void)
 {
     const double finish_start = my_second();
-    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
     transport_substep_async_drain("transport_subcycle_finish_topology");
+    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
 #ifdef TRANSPORT_SUBSTEP_KICK_INPLACE_GPU
     transport_substep_kick_inplace_gpu_invalidate();
 #endif
@@ -2326,8 +2326,8 @@ static void transport_substep_cache_acquire(void)
    order (the list is rebuilt from gizmo_sym_active_indices), so per-cell levels stay valid. */
 static void transport_substep_rebuild_topology(void)
 {
-    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
     transport_substep_async_drain("transport_substep_rebuild_topology");
+    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
     tsub_hbm_mirror_invalidate();
     g_substep_ghosts_compact_only = 0;
     g_tsub_inactive_grads_certified = false;
@@ -3774,7 +3774,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                && transport_subcycle_prefix_pairs(n_rows_now) <= g_substep_geom_pairs
                /* First-compact pack snapshots ghost gradients ahead of hydro_evaluate_gpu(),
                 * so keep that regime synchronous until the gradient refresh has unpacked. */
-               && (transport_sub > 0 || !hydro_substep_dev_cache_can_run_first_compact(n_rows_now, transport_subcycle_prefix_pairs(n_rows_now)))
+               && (later_ok || !hydro_substep_dev_cache_can_run_first_compact(n_rows_now, transport_subcycle_prefix_pairs(n_rows_now)))
                && gradient_record.pack_device(nullptr, nullptr, 0, gradient_record.bytes) != 0
                && gradient_record.unpack_device(nullptr, nullptr, 0, gradient_record.bytes, nullptr, -1) != 0) {
                 const bool use_stride = (g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch);
@@ -4059,11 +4059,13 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
             /* Ensure any in-flight async gradient refresh unpacks before queuing a kick-pipelined
              * flux consumer that bypasses hydro_evaluate_gpu()'s interior/boundary split. */
-            if(async_grad.active) {(void)async_grad.finish();}
+            if(async_grad.active && !async_grad.finish()) {g_transport_substep_flush_failed = 1;}
 #endif
-            queued_with_kick = transport_substep_kick_prepare_round(n_rows_now,
-                transport_level_overlap_class(transport_sub), transport_subcycle_last_round(transport_sub),
-                g_substep_geom, g_substep_geom_pairs);
+            if(!g_transport_substep_flush_failed) {
+                queued_with_kick = transport_substep_kick_prepare_round(n_rows_now,
+                    transport_level_overlap_class(transport_sub), transport_subcycle_last_round(transport_sub),
+                    g_substep_geom, g_substep_geom_pairs);
+            }
         }
 #endif
         if(!g_transport_substep_flush_failed && !queued_with_kick && n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
@@ -4104,7 +4106,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         }
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
         /* Guarantee completion on every path (e.g. n_rows_now==0, early return, skip, or error). */
-        if(async_grad.active) {(void)async_grad.finish();}
+        if(async_grad.active && !async_grad.finish()) {g_transport_substep_flush_failed = 1;}
 #endif
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
             hydro_substep_wakeup_zero_drain_if_pending();
