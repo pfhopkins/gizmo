@@ -513,6 +513,9 @@ class ModeBCapacityExchange {
             return *this;
         }
         ~RawBytes() {::operator delete(data);}
+        void release() noexcept {
+            ::operator delete(data); data = nullptr; capacity = 0;
+        }
         bool reserve(size_t bytes) noexcept {
             if(bytes <= capacity) {return true;}
             auto *p = static_cast<unsigned char *>(::operator new(bytes, std::nothrow));
@@ -686,6 +689,10 @@ public:
     }
 
     bool has_payload() const {return active_ && core_.has_payload();}
+    bool live() const noexcept {return active_;}
+    void assert_not_live(const char *what) const {
+        if(active_) {fault(what, -1, 1, 0);}
+    }
     const std::vector<int> &sent_counts() const {return core_.sent_counts;}
     const std::vector<int> &recv_counts() const {return core_.recv_counts;}
     const std::vector<int> &group_peers() const {return group_peers_;}
@@ -788,6 +795,29 @@ public:
         add(owner_ready_.capacity);
         for(const auto &b : recv_wire_) {add(b.capacity);}
         return total; // core/vector metadata is charged separately by caller admission
+    }
+    void release_storage() {
+        if(active_) {return;}
+        query_window_.release();
+        owner_ready_.release();
+        std::vector<RawBytes>().swap(recv_wire_);
+        std::vector<int>().swap(counts_);
+        std::vector<int>().swap(group_peers_);
+        std::vector<int>().swap(tickets_);
+        std::vector<size_t>().swap(recv_caps_);
+        std::vector<size_t>().swap(actual_);
+        std::vector<size_t>().swap(group_caps_);
+        std::vector<size_t>().swap(group_offsets_);
+        std::vector<const void *>().swap(send_ptrs_);
+        std::vector<const void *>().swap(group_src_);
+        std::vector<void *>().swap(recv_ptrs_);
+        std::vector<void *>().swap(group_dst_);
+        std::vector<QuerySpan>().swap(group_queries_);
+        core_.release_storage();
+        reserved_nt_ = base_reserved_nt_ = groups_sent_ = 0;
+        max_peer_queries_ = query_window_bytes_ = scalar_wire_per_query_ = 0;
+        owner_limit_ = arena_used_ = 0;
+        have_group_ = prepared_ = no_payload_ready_ = false;
     }
 private:
     static void fault(const char *what, int peer, size_t have, size_t bound) {

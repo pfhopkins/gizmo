@@ -1594,6 +1594,19 @@ public:
         entries_.clear(); owner_indices_.clear(); scalars_.clear(); runs_.clear();
     }
 
+    void release() {
+        prepared_ = published_ = false;
+        entry_capacity_ = 0;
+        auto drop = [](auto &v) { std::decay_t<decltype(v)>().swap(v); };
+        drop(peers_); drop(input_); drop(refs_); drop(decoded_);
+        drop(prefix_); drop(by_row_); drop(row_cursor_);
+        drop(any_entry_); drop(all_entry_); drop(local_epoch_);
+        drop(owner_indices_); drop(entries_); drop(scalars_);
+        drop(runs_); drop(rows_);
+    }
+
+    size_t retained_bytes() const {return owned_bytes();}
+
     /* Before posting queries. Budget charges this plan's actual host capacity;
      * the transport's receive/send storage is charged separately by its owner. */
     bool prepare(const RowInput *rows, size_t count, const PeerInput *peers, size_t npeer,
@@ -1643,17 +1656,24 @@ public:
                !(rows[row].current_h > 0.0) || !(std::isfinite)(rows[row].current_h)) {return false;}
             for(int d = 0; d < 3; ++d) {if(!(std::isfinite)(rows[row].pos[d])) {return false;}}
         }
-        size_t growth = 0;
-        auto grow = [&](const auto &v, size_t wanted) {
-            using T = typename std::decay_t<decltype(v)>::value_type;
-            return wanted <= v.capacity() || add_bytes(growth, wanted, sizeof(T));
+        auto fits_budget = [&]() {
+            const size_t held = owned_bytes();
+            size_t growth = 0;
+            auto grow = [&](const auto &v, size_t wanted) {
+                using T = typename std::decay_t<decltype(v)>::value_type;
+                return wanted <= v.capacity() || add_bytes(growth, wanted, sizeof(T));
+            };
+            return grow(peers_, npeer) && grow(input_, count) && grow(refs_, nq) && grow(decoded_, nq) &&
+                grow(prefix_, count + 1) && grow(by_row_, nq) && grow(row_cursor_, count) &&
+                grow(any_entry_, count) && grow(all_entry_, count) && grow(local_epoch_, count) &&
+                grow(owner_indices_, ne) && grow(entries_, ne) && grow(scalars_, nq) &&
+                grow(runs_, nq) && grow(rows_, count) && held <= host_budget && growth <= host_budget - held;
         };
-        const size_t held = owned_bytes();
-        if(!grow(peers_, npeer) || !grow(input_, count) || !grow(refs_, nq) || !grow(decoded_, nq) ||
-           !grow(prefix_, count + 1) || !grow(by_row_, nq) || !grow(row_cursor_, count) ||
-           !grow(any_entry_, count) || !grow(all_entry_, count) || !grow(local_epoch_, count) ||
-           !grow(owner_indices_, ne) || !grow(entries_, ne) || !grow(scalars_, nq) ||
-           !grow(runs_, nq) || !grow(rows_, count) || held > host_budget || growth > host_budget - held) {return false;}
+        if(!fits_budget()) {
+            if(owned_bytes() == 0) {return false;}
+            release();
+            if(!fits_budget()) {return false;}
+        }
         try {
             peers_.resize(npeer); input_.resize(count); refs_.resize(nq); decoded_.resize(nq);
             prefix_.assign(count + 1, 0); by_row_.resize(nq); row_cursor_.resize(count);
@@ -2824,6 +2844,7 @@ struct ModeBNativeBatchRole {
     size_t edge_count = 0;
     ModeBFusedLocalEpochKernelIO<Spec> *epoch_io = nullptr;
     bool run_epoch = false;
+    mutable bool shadow_enqueued = false;
     size_t epoch_pidx = 0, epoch_cslot = 0, epoch_interior = 0;
     size_t epoch_cached_r = 0, epoch_cached_pos = 0;
     size_t epoch_radii = 0, epoch_scratch = 0, epoch_next = 0, epoch_done = 0, epoch_stop = 0;
@@ -3132,6 +3153,7 @@ struct ModeBNativeBatchRole {
     void enqueue(const typename Spec::DeviceContext &ctx, const typename Spec::CallScalars &cs,
                   unsigned int type_mask, mode_b_radius_policy_t radius_policy, double jscale,
                   ModeBNativeBatchArena &arena) const {
+        shadow_enqueued = false;
         if(!has_numerical_work()) {return;}
         if(!arena.queued) {
             gizmo_fatal_hard_exit_reviewed(7791, "native Mode B evaluation preceded input submission",
@@ -3141,13 +3163,16 @@ struct ModeBNativeBatchRole {
         auto *status = reinterpret_cast<ModeBNativeBatchStatus*>(base + status_offset);
         try {
             if(!drift_ids->empty()) {
+                const auto *d_drift_ids = reinterpret_cast<const int*>(base + drift_offset);
+                const int n_drift = (int)drift_ids->size();
                 const int result = drift_particles_device_unique_async(
-                    reinterpret_cast<const int*>(base + drift_offset), (int)drift_ids->size(),
+                    d_drift_ids, n_drift,
                     arena.owner.ti_current, &status->outside, true, nullptr, true, 0, &status->advanced);
                 if(result != 0) {
                     gizmo_fatal_hard_exit_reviewed(7791, "native Mode B canonical drift was refused after submission",
                                                    __FILE__, __LINE__, __FUNCTION__);
                 }
+                shadow_enqueued = host_walk_shadow_enqueue_device_indices(d_drift_ids, n_drift);
             }
             ModeBNativePairRows native;
             native.rows = reinterpret_cast<const ModeBNativePairRow*>(base + row_offset);
@@ -3228,7 +3253,16 @@ struct ModeBNativeBatchRole {
 #if BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
             gizmo_note_device_geometry_write();
 #endif
-            host_walk_shadow_mark_dirty_epoch();
+            const int n_drift = drift_ids ? (int)drift_ids->size() : 0;
+            if(shadow_enqueued) {
+                host_walk_shadow_finish_enqueued(n_drift);
+            } else if(n_drift > 0 && arena.device) {
+                const auto *d_drift_ids = reinterpret_cast<const int*>(
+                    static_cast<const unsigned char*>(arena.device) + drift_offset);
+                host_walk_shadow_update_device_indices(d_drift_ids, n_drift);
+            } else {
+                host_walk_shadow_mark_dirty_epoch();
+            }
         }
         bool dense_owner = false;
         if constexpr (ModeBForeignDensityEligible<Spec>::value) {
@@ -5882,6 +5916,12 @@ struct ModeBRemoteWorkspaceLease {
 
 static NlrModeBSymStepCache g_nlr_mode_b_sym_step_cache;
 static NlrModeBSymPeerCache g_nlr_mode_b_sym_peer_cache;
+static std::vector<void (*)(void)> g_nlr_mode_b_foreign_ws_releasers;
+
+static void nlr_register_foreign_ws_releaser(void (*fn)(void))
+{
+    g_nlr_mode_b_foreign_ws_releasers.push_back(fn);
+}
 
 void nlr_mode_b_sym_step_cache_invalidate(void)
 {
@@ -5894,6 +5934,9 @@ void nlr_mode_b_sym_step_cache_release(void)
     g_nlr_mode_b_sym_step_cache.release();
     g_nlr_mode_b_sym_peer_cache.release();
     if(!g_nlr_mode_b_remote_ws.in_use) {g_nlr_mode_b_remote_ws.release();}
+    for(auto fn : g_nlr_mode_b_foreign_ws_releasers) {
+        if(fn) {fn();}
+    }
 }
 
 /* Keep the stock true-h chunks intact. Full-envelope-only nodes fill spare
@@ -5993,8 +6036,34 @@ struct ModeBEntryOwnerGroupScratch {
         if(peers > (SIZE_MAX - query_bytes) / per_peer) {return SIZE_MAX;}
         return query_bytes + peers * per_peer;
     }
+    void release() {
+        std::vector<Query>().swap(queries);
+        std::vector<Active>().swap(true_actives);
+        std::vector<Active>().swap(discovery);
+        std::vector<Active>().swap(fallback_actives);
+        std::vector<Accum>().swap(replies);
+        std::vector<Accum>().swap(fallback_replies);
+        std::vector<double>().swap(coverage);
+        std::vector<int>().swap(nodes);
+        std::vector<int>().swap(nnodes);
+        std::vector<int>().swap(fallback_nodes);
+        std::vector<int>().swap(fallback_nnodes);
+        std::vector<int>().swap(fallback_slots);
+        std::vector<NlrModeBPeerIterCache::Key>().swap(keys);
+        std::vector<ModeBForeignOwnerPackRow>().swap(pack_rows);
+        std::vector<Packed>().swap(packed);
+        std::vector<size_t>().swap(starts);
+        std::vector<size_t>().swap(capacities);
+        std::vector<size_t>().swap(used);
+        std::vector<Builder>().swap(builders);
+        limit = 0;
+    }
     bool reserve(size_t count, size_t peers, size_t budget) {
         if(count > (size_t)INT_MAX || count > SIZE_MAX / NODELISTLENGTH || peers == SIZE_MAX) {return false;}
+        if(capacity_bytes() > budget) {
+            std::vector<Packed>().swap(packed);
+            if(capacity_bytes() > budget) {release();}
+        }
         try {
             queries.reserve(count); true_actives.reserve(count); discovery.reserve(count);
             fallback_actives.reserve(count); replies.reserve(count); fallback_replies.reserve(count);
@@ -6004,6 +6073,9 @@ struct ModeBEntryOwnerGroupScratch {
             fallback_slots.reserve(count); keys.reserve(count); pack_rows.reserve(count);
             starts.reserve(peers + 1); capacities.reserve(peers); used.reserve(peers); builders.reserve(peers);
         } catch(const std::bad_alloc &) {return false;}
+        if(capacity_bytes() > budget && packed.capacity() > 0) {
+            std::vector<Packed>().swap(packed);
+        }
         limit = budget;
         return capacity_bytes() <= budget;
     }
@@ -6286,7 +6358,144 @@ struct ModeBEntryCallState<Spec, true> {
     bool native_sums = false;
     bool first_round = true;
     size_t max_peer_queries = 0, query_window_queries = 0, owner_wire_bytes = 0;
+
+    void reset_for_call() {
+        plan.reset_after_completion();
+        rows.clear(); peers.clear(); replies.clear();
+        reply_caps.clear(); record_offsets.clear(); scalar_records.clear();
+        call_token = 0;
+        metadata_ready = payload_ready = origin_ready = native_sums = false;
+        first_round = true;
+        max_peer_queries = query_window_queries = owner_wire_bytes = 0;
+    }
+
+    size_t retained_bytes() const {
+        size_t total = plan.retained_bytes();
+        const auto add = [&](size_t n) {
+            total = (n > SIZE_MAX - total) ? SIZE_MAX : (total + n);
+        };
+        add(owner.capacity_bytes());
+        add(rows.capacity() * sizeof(typename Plan::RowInput));
+        add(peers.capacity() * sizeof(typename Plan::PeerInput));
+        add(replies.capacity() * sizeof(typename Plan::ReplySpan));
+        add(reply_caps.capacity() * sizeof(size_t));
+        add(record_offsets.capacity() * sizeof(size_t));
+        add(scalar_records.capacity() * sizeof(NlrModeBEntryReplyRecord));
+        return total;
+    }
+
+    void release() {
+        reset_for_call();
+        plan.release();
+        owner.release();
+        std::vector<typename Plan::RowInput>().swap(rows);
+        std::vector<typename Plan::PeerInput>().swap(peers);
+        std::vector<typename Plan::ReplySpan>().swap(replies);
+        std::vector<size_t>().swap(reply_caps);
+        std::vector<size_t>().swap(record_offsets);
+        std::vector<NlrModeBEntryReplyRecord>().swap(scalar_records);
+    }
 };
+
+/* Persistent Mode-B ForeignWire transport + owner/origin scratch workspace.
+ * Avoids per-call mmap/munmap and MPI_Irecv memory-registration thrash on tiny
+ * iter>=1 density dispatches while capping retained host DRAM at 64 MiB. */
+template <typename Spec, bool ForeignWire>
+struct ModeBForeignExchangeLease {
+    using ActiveData = typename Spec::ActiveData;
+    using AccumData = typename Spec::AccumData;
+    using Envelope = NlrQueryEnvelope<ActiveData>;
+    using Exchange = ModeBBoundedExchange<Envelope, NlrReplyEnvelope<AccumData>>;
+    Exchange xch;
+    ModeBEntryCallState<Spec, false> entry_call;
+};
+
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+template <typename Spec>
+struct ModeBForeignPersistentStorage {
+    static constexpr size_t kMaxRetainedBytes = 64u << 20;
+    using Envelope = NlrModeBEntryQueryEnvelope<typename Spec::ActiveData>;
+    using Exchange = ModeBCapacityExchange<Envelope>;
+    bool in_use = false;
+    bool registered = false;
+    Exchange xch;
+    ModeBEntryCallState<Spec, true> entry_call;
+
+    size_t retained_bytes() const {
+        const size_t a = xch.retained_payload_bytes();
+        const size_t b = entry_call.retained_bytes();
+        return (a > SIZE_MAX - b) ? SIZE_MAX : (a + b);
+    }
+
+    void release() {
+        if(in_use) {return;}
+        entry_call.release();
+        xch.release_storage();
+    }
+
+    void trim_if_over_cap() {
+        if(retained_bytes() > kMaxRetainedBytes) {
+            entry_call.release();
+            xch.release_storage();
+        }
+    }
+};
+
+template <typename Spec>
+static ModeBForeignPersistentStorage<Spec> g_nlr_mode_b_foreign_ws;
+
+template <typename Spec>
+static void nlr_mode_b_foreign_ws_release_spec(void)
+{
+    g_nlr_mode_b_foreign_ws<Spec>.release();
+}
+
+template <typename Spec>
+struct ModeBForeignExchangeLease<Spec, true> {
+    using Storage = ModeBForeignPersistentStorage<Spec>;
+    Storage *storage = nullptr;
+    bool owns_heap = false;
+    typename Storage::Exchange &xch;
+    ModeBEntryCallState<Spec, true> &entry_call;
+
+    static Storage *acquire() {
+        auto &g = g_nlr_mode_b_foreign_ws<Spec>;
+#ifdef _OPENMP
+        if(!omp_in_parallel() && !g.in_use) {
+#else
+        if(!g.in_use) {
+#endif
+            if(!g.registered) {
+                g.registered = true;
+                nlr_register_foreign_ws_releaser(&nlr_mode_b_foreign_ws_release_spec<Spec>);
+            }
+            g.in_use = true;
+            g.entry_call.reset_for_call();
+            return &g;
+        }
+        return new Storage();
+    }
+
+    ModeBForeignExchangeLease()
+        : storage(acquire()),
+          owns_heap(storage != &g_nlr_mode_b_foreign_ws<Spec>),
+          xch(storage->xch),
+          entry_call(storage->entry_call) {}
+    ModeBForeignExchangeLease(const ModeBForeignExchangeLease&) = delete;
+    ModeBForeignExchangeLease& operator=(const ModeBForeignExchangeLease&) = delete;
+    ~ModeBForeignExchangeLease() {
+        if(!storage) {return;}
+        if(owns_heap) {
+            delete storage;
+        } else {
+            storage->xch.assert_not_live("persistent capacity lease released before owner replies/finish");
+            storage->entry_call.reset_for_call();
+            storage->trim_if_over_cap();
+            storage->in_use = false;
+        }
+    }
+};
+#endif
 
 template <typename Spec, bool ForeignWire>
 static void mode_b_remote_evaluate_into_buffer_impl(
@@ -6634,8 +6843,9 @@ static void mode_b_remote_evaluate_into_buffer_impl(
     using XReply = ReplyEnvelope;
     using Exchange = std::conditional_t<ForeignWire, ModeBCapacityExchange<Envelope>,
                                          ModeBBoundedExchange<Envelope, XReply>>;
-    Exchange xch;
-    ModeBEntryCallState<Spec, ForeignWire> entry_call;
+    ModeBForeignExchangeLease<Spec, ForeignWire> foreign_lease;
+    Exchange &xch = foreign_lease.xch;
+    ModeBEntryCallState<Spec, ForeignWire> &entry_call = foreign_lease.entry_call;
     if constexpr (ForeignWire) {
         static uint64_t call_serial = 0;
         if(++call_serial == 0) {++call_serial;}
@@ -7263,7 +7473,11 @@ static void mode_b_remote_evaluate_into_buffer_impl(
         + sizeof(NlrModeBEntryReplyRecord) + sizeof(AccumData) + alignof(AccumData) - 1;
     constexpr size_t kReplyBytes = ForeignWire ? kScalarWirePerQuery : sizeof(ReplyEnvelope);
     const long long kEnvPairBytes = (long long)sizeof(Envelope) + (long long)kReplyBytes;
-    long long bunch = (long long) comm_chunk_bytes() /
+    constexpr size_t kModeBForeignRoundChunkBytes = (size_t)(4u << 20);
+    const size_t round_chunk_bytes = ForeignWire
+        ? std::min(comm_chunk_bytes(), kModeBForeignRoundChunkBytes)
+        : comm_chunk_bytes();
+    long long bunch = (long long) round_chunk_bytes /
                       (kEnvPairBytes > 0 ? kEnvPairBytes : 1);
     if(bunch < 1) bunch = 1;
 
@@ -7279,9 +7493,9 @@ static void mode_b_remote_evaluate_into_buffer_impl(
         entry_call.max_peer_queries = std::max((size_t)bunch + 1,
             (top_leaves + NODELISTLENGTH - 1) / NODELISTLENGTH + 1);
         entry_call.query_window_queries = std::max(entry_call.max_peer_queries,
-            comm_chunk_bytes() / sizeof(Envelope));
+            round_chunk_bytes / sizeof(Envelope));
         if(entry_call.max_peer_queries <= SIZE_MAX / kScalarWirePerQuery) {
-            entry_call.owner_wire_bytes = std::max(comm_chunk_bytes(),
+            entry_call.owner_wire_bytes = std::max(round_chunk_bytes,
                 entry_call.max_peer_queries * kScalarWirePerQuery);
             entry_call.payload_ready = entry_call.metadata_ready && xch.reserve_payloads(
                 entry_call.max_peer_queries, entry_call.query_window_queries,
@@ -7512,8 +7726,14 @@ static void mode_b_remote_evaluate_into_buffer_impl(
             }
             const size_t headers = peer_total * sizeof(NlrModeBEntryReplyHeader);
             size_t desired_credit = scalar_credit;
-            if(offer_entries && query_total && comm_chunk_bytes() > headers) {
-                desired_credit = std::max(scalar_credit, (comm_chunk_bytes() - headers) / query_total);
+            constexpr size_t kMaxEntriesPerQuery = 256u;
+            using ForeignWireEntry = NlrModeBForeignEntry<typename Spec::ModeBCacheEntry>;
+            constexpr size_t kMaxEntryCreditPerQuery = sizeof(NlrModeBEntryReplyRecord)
+                + alignof(ForeignWireEntry) - 1u
+                + kMaxEntriesPerQuery * sizeof(ForeignWireEntry);
+            if(offer_entries && query_total && round_chunk_bytes > headers) {
+                desired_credit = std::max(scalar_credit,
+                    std::min(kMaxEntryCreditPerQuery, (round_chunk_bytes - headers) / query_total));
             }
             try {
                 entry_call.scalar_records.resize(query_total); // BEFORE posting any query
@@ -7562,12 +7782,15 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                 }
                 return;
             }
-            const size_t held_wire = xch.retained_payload_bytes();
-            entry_call.origin_ready = offer_entries && held_wire <= SIZE_MAX - entry_call.owner_wire_bytes
+            size_t admitted_reply_wire = 0;
+            for(const size_t cap : entry_call.reply_caps) {
+                admitted_reply_wire = (cap > SIZE_MAX - admitted_reply_wire) ? SIZE_MAX : (admitted_reply_wire + cap);
+            }
+            entry_call.origin_ready = offer_entries && admitted_reply_wire <= SIZE_MAX - entry_call.owner_wire_bytes
                 && entry_call.plan.prepare(entry_call.rows.data(), entry_call.rows.size(),
                     entry_call.peers.data(), entry_call.peers.size(), rank, nt,
                     entry_call.call_token, particle_arena::layout_stamp().generation, All.Ti_Current,
-                    held_wire + entry_call.owner_wire_bytes);
+                    admitted_reply_wire + entry_call.owner_wire_bytes);
             if(!entry_call.origin_ready) {
                 /* Optional retained/decoded capacity refused: keep this exact
                  * query schema and already-admitted Scalar receive minimum. */
