@@ -426,7 +426,7 @@ struct SchemaSlotState {
     bool           active_warm_start   = true;
     int            train_steps_total   = 0;
     int            train_steps_done    = 0;
-    int            freeze_batch_size   = 8; /* dynamically sized for <= 0.15 ms host launch */
+    int            freeze_batch_size   = 32; /* dynamically sized for <= 0.50 ms host launch */
     int            freeze_wait_remote_polls = 0;
     bool           owner_changed_on_restart = false;
     uint64_t       pending_restart_cert_mask = 0;
@@ -1791,9 +1791,10 @@ static bool freeze_enqueue_batch_device(SchemaSlotState &sl, const ExecSpace &bg
         g_stats.freeze_passes_run++;
     }
     const double ms = (MPI_Wtime() - t0) * 1000.0;
-    /* Dynamic host-launch pricing targeting <= 0.15 ms per quantum */
-    if(ms > 0.15 && sl.freeze_batch_size > 1) {sl.freeze_batch_size /= 2;}
-    else if(ms < 0.05 && sl.freeze_batch_size < 32) {sl.freeze_batch_size *= 2;}
+    /* Dynamic host-launch pricing targeting <= 0.50 ms per quantum so large freezes finish in
+     * ~5-10 dispatches instead of starving TRAIN across 100+ idle windows on multi-op runs. */
+    if(ms > 0.50 && sl.freeze_batch_size > 1) {sl.freeze_batch_size /= 2;}
+    else if(ms < 0.20 && sl.freeze_batch_size < 128) {sl.freeze_batch_size *= 2;}
 
     out_finished = (sl.freeze_cursor.next == ml_freeze::Primitive::Finished);
     return true;
@@ -5648,7 +5649,18 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
         const SchemaOpState &op = g_ops[static_cast<size_t>(sl.op_id)];
         if(op.deferred) {continue;}
         const int stg = (sl.dag_stage >= 0 && sl.dag_stage < 4) ? sl.dag_stage : 0;
-        const double score = op.spec.priority + 0.25 * static_cast<double>(sl.age_dispatches);
+        /* Completion-first priority scheduling on the shared Engine 1 priority scale: finish
+         * PUBLISH -> VALIDATE -> in-flight TRAIN on highest-priority operators (Neural Potential,
+         * Cooling/RT, L1) before starting or round-robining lower-priority slots, while preserving
+         * fair priority comparison with legacy DAG operators (e.g., pm_longrange). */
+        const double prog_bonus = (stg == ML_DAG_PUBLISH) ? 3.0
+                                : (stg == ML_DAG_VALIDATE) ? 2.0
+                                : (stg == ML_DAG_TRAIN_QUANTUM && sl.train_steps_total > 0)
+                                    ? (0.8 + 0.5 * static_cast<double>(sl.train_steps_done) /
+                                                   static_cast<double>(sl.train_steps_total))
+                                    : 0.0;
+        const double age_bonus = std::min(0.25, 0.01 * static_cast<double>(sl.age_dispatches));
+        const double score     = op.spec.priority + prog_bonus + age_bonus;
         double est = sl.est_stage_ms[stg];
         int q_steps = 1;
         bool can = true;
