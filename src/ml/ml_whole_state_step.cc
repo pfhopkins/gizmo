@@ -6892,8 +6892,15 @@ void ml_whole_state_note_numpart_grown(int new_numpart)
         }
     }
     if(need_l1) {
-        g_wss.l1_pos_mark.resize((size_t)new_numpart, 0u);
-        g_wss.l1_pos_of_slot.resize((size_t)new_numpart, -1);
+        const size_t old_l1_sz = std::min(g_wss.l1_pos_mark.size(), g_wss.l1_pos_of_slot.size());
+        try {
+            g_wss.l1_pos_mark.resize((size_t)new_numpart, 0u);
+            g_wss.l1_pos_of_slot.resize((size_t)new_numpart, -1);
+        } catch(...) {
+            if(g_wss.l1_pos_mark.size() > old_l1_sz) {g_wss.l1_pos_mark.resize(old_l1_sz);}
+            if(g_wss.l1_pos_of_slot.size() > old_l1_sz) {g_wss.l1_pos_of_slot.resize(old_l1_sz);}
+            g_wss.l1_local_mut_abort = true;
+        }
     }
 }
 
@@ -6926,9 +6933,16 @@ void ml_whole_state_note_rearrange_begin(int orig_numpart, int new_numpart, bool
         }
     }
     if(g_wss.l1_active && max_n > 0) {
-        if((int)g_wss.l1_pos_mark.size() < max_n) {
-            g_wss.l1_pos_mark.resize((size_t)max_n, 0u);
-            g_wss.l1_pos_of_slot.resize((size_t)max_n, -1);
+        const size_t old_l1_sz = std::min(g_wss.l1_pos_mark.size(), g_wss.l1_pos_of_slot.size());
+        if((int)old_l1_sz < max_n) {
+            try {
+                g_wss.l1_pos_mark.resize((size_t)max_n, 0u);
+                g_wss.l1_pos_of_slot.resize((size_t)max_n, -1);
+            } catch(...) {
+                if(g_wss.l1_pos_mark.size() > old_l1_sz) {g_wss.l1_pos_mark.resize(old_l1_sz);}
+                if(g_wss.l1_pos_of_slot.size() > old_l1_sz) {g_wss.l1_pos_of_slot.resize(old_l1_sz);}
+                g_wss.rearrange_touched_l1 = true;
+            }
         }
     }
 }
