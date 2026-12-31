@@ -4887,7 +4887,7 @@ bool submit_samples_device(int op_id, int slot_id,
                     fm.route           = fm.route % n_strata;
                     fm.rule_generation = rule_gen;
                     fm.flags           = fm.flags & ml_freeze::Eligible;
-                    const double rw    = (fm.weight > 0.0 && fm.weight < 1.0e300) ? fm.weight : 1.0;
+                    const double rw    = (Kokkos::isfinite(fm.weight) && fm.weight > 0.0) ? fm.weight : 1.0;
                     fm.weight          = rw * ht_w;
                     dst_meta[ur]       = fm;
                 });

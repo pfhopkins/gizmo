@@ -5434,6 +5434,9 @@ static bool ws_run_neural_pot_rollout_collective(
     }
 
     int sr_ok_loc = 1;
+#ifdef HERMITE_INTEGRATION
+    if(herm_elig_in.size() != (size_t)n_loc) {sr_ok_loc = 0;}
+#endif
     for(int a = 0; a < n_loc; ++a) {
         const particle_data &p = P_t0[(size_t)a];
         x0[(size_t)a]  = (double)p.Pos[0];
@@ -9715,12 +9718,22 @@ void ml_whole_state_after_hermite_opening_pass(void)
     for(size_t a = 0; a < n_l1 && a < g_wss.modeb.cohort_t0_P.size(); ++a) {
         if(g_wss.l1_own_state[a] != WS_OWN_ACTIVE) {continue;}
         const int i = g_wss.l1_active_idx[a];
-        if(i < 0 || i >= NumPart || !eligible_for_hermite(i, P)) {continue;}
+        const bool elig = (i >= 0 && i < NumPart && eligible_for_hermite(i, P));
+        if(a < g_wss.modeb.cohort_hermite_elig.size()) {
+            g_wss.modeb.cohort_hermite_elig[a] = elig ? 1u : 0u;
+        }
+        if(!elig) {continue;}
         particle_data &pt0 = g_wss.modeb.cohort_t0_P[a];
+        const bool grav_changed = (P[i].GravAccel[0] != pt0.GravAccel[0] ||
+                                   P[i].GravAccel[1] != pt0.GravAccel[1] ||
+                                   P[i].GravAccel[2] != pt0.GravAccel[2]);
         pt0.GravAccel = P[i].GravAccel;
         pt0.GravJerk  = P[i].GravJerk;
 #ifdef BOX_SHEARING
-        if(g_wss.pre_coriolis_ti == All.Ti_Current && !g_wss.pre_coriolis_grav.empty()) {
+        /* GravAccel_ShearingSheet() adds explicit Coriolis (+2*omega*Vel[ph], -2*omega*Vel[0])
+         * to particles re-evaluated during the HermiteOnlyFlag pass (analytic_gravity.h:312-316);
+         * strip it when updating pre_coriolis_grav, and preserve the cached value for retained walks. */
+        if(grav_changed && g_wss.pre_coriolis_ti == All.Ti_Current && !g_wss.pre_coriolis_grav.empty()) {
             const WsIdentKey key{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
                                  (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
             auto it = std::lower_bound(g_wss.pre_coriolis_grav.begin(), g_wss.pre_coriolis_grav.end(), key,
@@ -9728,9 +9741,16 @@ void ml_whole_state_after_hermite_opening_pass(void)
                                            return ws_ident_less(e.first, k);
                                        });
             if(it != g_wss.pre_coriolis_grav.end() && ws_ident_eq(it->first, key)) {
-                it->second = Vec3<double>{(double)P[i].GravAccel[0], (double)P[i].GravAccel[1], (double)P[i].GravAccel[2]};
+                const int ph = BOX_SHEARING_PHI_COORDINATE;
+                const double omega = BOX_SHEARING_OMEGA_BOX_CENTER;
+                Vec3<double> ag_nocor{(double)P[i].GravAccel[0], (double)P[i].GravAccel[1], (double)P[i].GravAccel[2]};
+                ag_nocor[0]  -= 2.0 * omega * (double)P[i].Vel[ph];
+                ag_nocor[ph] += 2.0 * omega * (double)P[i].Vel[0];
+                it->second = ag_nocor;
             }
         }
+#else
+        (void)grav_changed;
 #endif
 #if defined(EVALPOTENTIAL) || defined(COMPUTE_POTENTIAL_ENERGY) || defined(OUTPUT_POTENTIAL)
         pt0.Potential = P[i].Potential;
