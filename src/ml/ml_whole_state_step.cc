@@ -1998,8 +1998,8 @@ static void ws_open_capture_slots(double dt_disp)
         }
         const int n_cls_active = (cls_pop[0] > 0 ? 1 : 0) + (cls_pop[1] > 0 ? 1 : 0);
         if(n_cls_active > 0) {
-            /* Allocate 50% of each populated class's quota to its top-bin stratum (jb==0, >99% of box)
-             * and split the remaining 50% across populated sub-bins (jb=1..7) so deep multi-orbit
+            /* Allocate 75% of each populated class's quota to its top-bin stratum (jb==0, >99% of box)
+             * and split the remaining 25% across populated sub-bins (jb=1..7) so deep multi-orbit
              * outliers cannot drown bulk certification while learnable sub-bins still certify cleanly. */
             size_t q_st[WS_N_STRATA]{};
             size_t rem = (size_t)loc_quota;
@@ -2437,7 +2437,7 @@ static void ws_harvest_due_capture_slots(void)
                 uint64_t pgen = 0, pcm = 0, ptok = 0;
                 (void)ml_schema_dag::get_slot_published_info(g_wss.op_id[op], k, pgen, pcm, ptok);
                 const bool need_train = (req_op != 0ULL) &&
-                                        ((pgen == 0) || (is_top && ((pcm & 1ULL) != 1ULL)) || ws_slot_is_retired(op, k, pgen));
+                                        ((pgen == 0) || ((pcm & req_op) != req_op) || ws_slot_is_retired(op, k, pgen));
                 if(is_top && need_train) {any_still_needs = true;}
                 const long long min_rows = is_top ? 2048LL : 512LL;
                 const int n_steps_train  = is_top ? 192 : 256;
