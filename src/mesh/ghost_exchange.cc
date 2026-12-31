@@ -5197,11 +5197,16 @@ bool ghost_exchange_hydro_compact_preflight(double safety_factor, const ghost_co
     }
 
     /* If any rank had valid==0 (max[2]==2), synchronize invalidation across all ranks and try one-pass
-     * inflated S2 halo build (which ALSO serves as this step's live ghosts). */
+     * inflated S2 halo build (which ALSO serves as this step's live ghosts). Drain any locally certified
+     * send-drift outside_extent flag BEFORE snapshot/s2_init_bins can reset d_flags. */
     if(readiness.max[2] == 2 && readiness.stop == 0) {
+        if(s2_certified_send) {
+            try { Kokkos::DefaultExecutionSpace().fence("s2_vetoed_send_drift"); } catch(...) {}
+            gpu_s2_propagate_outside_extent_after_fence();
+            s2_certified_send = 0;
+        }
         ghost_s2_invalidate("peer_sync");
         if(ghost_s2_try_build_and_import(safety_factor, import_rec, backing_ready, defer_forward_stop_poll)) {
-            if(s2_certified_send) {gpu_s2_propagate_outside_extent_after_fence();}
             return true;
         }
     } else if(readiness.max[2] == 1) {
@@ -9066,6 +9071,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
 /* ============================================================================
  * Cross-Step Persistent Boundary Halo (Independent Metadata + 1-Round P2P)
  * ============================================================================ */
+#if GIZMO_S2_HALO_ELIGIBLE
 namespace {
 struct GhostS2Halo {
     static constexpr double kAlpha = 0.35;
@@ -9252,8 +9258,10 @@ struct GhostS2Halo {
                                           __FILE__, __LINE__, __FUNCTION__);
         }
         int *comm_runs = (int *)malloc((size_t)(4 * NTask) * sizeof(int));
-        int *s_idx = (send_home_count > 0) ? (int *)malloc((size_t)send_home_count * sizeof(int)) : nullptr;
-        if(!comm_runs || (send_home_count > 0 && !s_idx)) {
+        /* Always allocate non-NULL >=1 slot (matching ghost_exchange_impl) so 0-send ranks
+         * still satisfy downstream corridor_plan_build / stride_plan_build provenance checks. */
+        int *s_idx = (int *)malloc((size_t)(send_home_count > 0 ? send_home_count : 1) * sizeof(int));
+        if(!comm_runs || !s_idx) {
             free(comm_runs); free(s_idx);
             gizmo_fatal_hard_exit_reviewed(90009004, "persistent halo hit: provenance allocation failed",
                                           __FILE__, __LINE__, __FUNCTION__);
@@ -9329,10 +9337,10 @@ struct GhostS2Halo {
                                           __FILE__, __LINE__, __FUNCTION__);
         }
         if(defer_forward_stop_poll) {
-            g_ghost_forward_stop_poll_deferred = true;
             if(gizmo_controlled_stop_local_reason() != NULL) {
                 ghost_exchange_cleanup();
             }
+            g_ghost_forward_stop_poll_deferred = true;
         } else {
             gizmo_exit_bad_stop_if_requested("ghost_exchange:s2_hit");
         }
@@ -9352,6 +9360,7 @@ struct GhostS2Halo {
 };
 static GhostS2Halo g_s2_halo;
 } // namespace
+#endif /* GIZMO_S2_HALO_ELIGIBLE */
 
 static int ghost_s2_preflight_vote_state(double safety_factor, int local_eligible_gas,
                                          const int *device_gas_ids, bool live_pool,
@@ -9374,9 +9383,11 @@ static int ghost_s2_preflight_vote_state(double safety_factor, int local_eligibl
         h.invalidate_local("metadata_mismatch");
         return 2;
     }
+    const bool hibin_bypass = (All.HighestActiveTimeBin > h.b_halo);
     int violated = 1, all_contained = 0, drift_ok = 0;
     if(!gpu_s2_check_active_and_certify_send(device_gas_ids, local_eligible_gas, All.Ti_Current,
-                                             &violated, &all_contained, &drift_ok)) {
+                                             &violated, &all_contained,
+                                             hibin_bypass ? nullptr : &drift_ok)) {
         h.invalidate_local("check_failed");
         return 2;
     }
@@ -9385,7 +9396,7 @@ static int ghost_s2_preflight_vote_state(double safety_factor, int local_eligibl
         h.invalidate_local("skin_violated");
         return 2;
     }
-    if(!all_contained) {
+    if(hibin_bypass || !all_contained) {
         /* Valid bypass-without-destroy (e.g. hibin > B_halo). */
         return 1;
     }
@@ -9544,7 +9555,9 @@ void ghost_s2_note_kicked_device(const int *ids_dev, int count)
 void ghost_s2_note_kicked_host(const int *ids_host, int count)
 {
 #if GIZMO_S2_HALO_ELIGIBLE
-    if(g_s2_halo.valid) {gpu_s2_cert_note_kicked_host(ids_host, count);}
+    if(!g_s2_halo.valid || !ids_host || count <= 0) {return;}
+    gpu_s2_cert_note_kicked_host(ids_host, count);
+    g_s2_halo.valid = 0;
 #else
     (void)ids_host; (void)count;
 #endif

@@ -279,6 +279,9 @@ void rt_source_injection(bool poll_deferred_stop)
     }
     if (global_flags[0]) {
         rt_source_injection_run_loop(active_src.data(), host_locals.data(), num_active, global_flags[1]);
+#if !defined(RT_DISABLE_RAD_PRESSURE) && defined(RT_INJECT_PHOTONS_DISCRETELY_ADD_MOMENTUM_FOR_LOCAL_EXTINCTION)
+        ghost_s2_invalidate("rt_source_injection");
+#endif
     }
 
 #if defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) && defined(RT_EVOLVE_FLUX)
