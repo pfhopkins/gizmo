@@ -925,7 +925,6 @@ gravity_walk_attempt:
             }
             if(NextParticle < GravPrimaryLoopLen) {
                 used_host_walk_this_pass = true;
-                gpu_finish_second_halfstep_kick();
                 gpu_gravtree_flush_pending_fence("grav_softening_host_loop");
                 /* Both host walks can read the coherent shadow and compact host-DRAM gravity mirror before any leaf is drifted. */
                 host_walk_shadow_ensure_built();

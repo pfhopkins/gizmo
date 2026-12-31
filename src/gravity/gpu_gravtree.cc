@@ -6266,13 +6266,18 @@ struct GravS3State {
     int            active_did_prefetch;
     int            active_forced_lp;
     int            active_forced_lp_npart;
+    int            active_dev_sliced;
     size_t         active_off_io_results;
     size_t         active_copied_bytes;
     long long      active_kept_work;
+    long long      last_dev_est_work;
+    int            last_dev_est_act;
+    const int     *last_dev_est_d_idx;
     double         active_prep_s;
     double         active_alloc_s;
     double         active_prefetch_s;
     double         active_copy_s;
+    double         active_copy_t0;
     double         active_forced_lp_t0;
     double         active_ready_at;
     double         prep_work;
@@ -6840,7 +6845,12 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
     g_s3.planned_total_lease_work = 0;
     g_s3.active_forced_lp = 0;
     g_s3.active_forced_lp_npart = 0;
+    g_s3.active_dev_sliced = 0;
+    g_s3.active_copy_t0 = 0.0;
     g_s3.active_forced_lp_t0 = 0.0;
+    g_s3.last_dev_est_work = 0LL;
+    g_s3.last_dev_est_act = 0;
+    g_s3.last_dev_est_d_idx = nullptr;
 
     if(GizmoNodeComm == MPI_COMM_NULL || GizmoRanksThisNode <= 1
        || GizmoRanksThisNode > GRAV_S3_MAX_NODE_RANKS) {return;}
@@ -6865,7 +6875,14 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
         if(idx != nullptr) {
             my_work = gravity_walk_estimate_work(idx, act, nullptr);
         } else if(d_idx != nullptr && P_dev != nullptr && elig && act >= GRAV_S3_MIN_DONOR_ACT) {
-            my_work = gravity_walk_estimate_work_device(d_idx, act, P_dev, nullptr);
+            try {
+                my_work = gravity_walk_estimate_work_device(d_idx, act, P_dev, nullptr);
+                g_s3.last_dev_est_work = my_work;
+                g_s3.last_dev_est_act = act;
+                g_s3.last_dev_est_d_idx = d_idx;
+            } catch(...) {
+                my_work = 0LL;
+            }
         }
         if(my_work <= 0LL) {
             const long long fallback_ia = (g_last_max_known_mean_ia > 0) ? g_last_max_known_mean_ia : 100LL;
@@ -6881,7 +6898,8 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
                                 && (((long long) act * 64LL >= (long long) NumPart)
                                     || (my_work >= lp_work_mult * (long long) NumPart)));
     const bool will_host = (idx != nullptr && act > 0 && gravity_walk_route_to_host_ex(idx, act) != 0);
-    const bool need_s3_prefetch = (gpu_gravity_tree_slabs_need_s3_prefetch() != 0);
+    const bool need_s3_prefetch = (gpu_gravity_tree_slabs_need_s3_prefetch() != 0)
+                               || (gpu_tree_storage_on_device() == 0);
     struct gpu_gravity_tree_slab_desc_t offer_desc{};
     GravS3CacheMatch cm_pred{false, false, false};
     bool will_prefetch = false;
@@ -7195,6 +7213,7 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
     int kept_n = num_active;
     int assigned = 0;
     long long kept_work = 0;
+    bool dev_sliced_ok = false;
     if(idx_host != nullptr) {
         static std::vector<long long> w_pref;
         try {
@@ -7382,6 +7401,7 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
                             g_s3.helpers[h].slice_len    = res.slice_len[h];
                         }
                         dev_sliced = true;
+                        dev_sliced_ok = true;
                     }
                 } catch(...) {
                     try {Kokkos::DefaultExecutionSpace{}.fence("grav_s3_slice_plan_recover");} catch(...) {}
@@ -7468,6 +7488,7 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
     double alloc_dt = 0.0;
     double prefetch_dt = 0.0;
     double copy_dt = 0.0;
+    double copy_t0_recorded = 0.0;
     int n_local_live = 0, n_foreign_live = 0;
     grav_s3_compute_live_node_counts(desc, ctx.maxNodes, &n_local_live, &n_foreign_live);
     try {
@@ -7502,22 +7523,34 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
              * aborted/thrown copy can never leave a valid stamp over a half-written slab. */
             if(!cm.foreign_warm || !cm.nextnode_warm) {grav_s3_invalidate_tree_cache();}
             /* Once per treebuild generation, bulk-prefetch SharedSpace tree slabs to device HBM
-             * ONLY when the slabs may hold host-written pages (skip when all three slabs are already
-             * GPU-placed and GPU-built with AoS retired, avoiding ~9.5 ms ROCm KFD SVM overhead). */
-            if(gpu_gravity_tree_slabs_need_s3_prefetch()
-               && (cur_tree_gen != g_s3.last_prefetched_tree_gen || desc.walk_slab != g_s3.last_prefetched_walk_slab)) {
-                const double t_pf0 = my_second();
-                void *pf_ptrs[3]  = {const_cast<void *>(desc.walk_slab),
-                                     const_cast<void *>(desc.foreign_slab),
-                                     const_cast<void *>((const void *) ctx.tree_soa.nextnode_aux)};
-                size_t pf_lens[3] = {desc.walk_hot_bytes, desc.foreign_bytes, nextnode_bytes};
-                gizmo_gpu_prefetch_shared_to_device(3, pf_ptrs, pf_lens, "grav_s3_tree_slabs");
-                prefetch_dt = timediff(t_pf0, my_second());
-                did_prefetch = 1;
+             * ONLY when the slabs may hold host-written pages. When walk_slab/foreign_slab are
+             * already GPU-placed and GPU-built with AoS retired, skip them (~200 MB, ~9.5 ms ROCm
+             * KFD SVM overhead); prefetch nextnode_aux (~4 MB) only if not device-placed. */
+            if(cur_tree_gen != g_s3.last_prefetched_tree_gen || desc.walk_slab != g_s3.last_prefetched_walk_slab) {
+                const bool slabs_need_pf = (gpu_gravity_tree_slabs_need_s3_prefetch() != 0);
+                const bool nextnode_need_pf = slabs_need_pf || (gpu_tree_storage_on_device() == 0);
+                if(slabs_need_pf || nextnode_need_pf) {
+                    const double t_pf0 = my_second();
+                    void *pf_ptrs[3];
+                    size_t pf_lens[3];
+                    int npf = 0;
+                    if(slabs_need_pf) {
+                        pf_ptrs[npf] = const_cast<void *>(desc.walk_slab);    pf_lens[npf++] = desc.walk_hot_bytes;
+                        pf_ptrs[npf] = const_cast<void *>(desc.foreign_slab); pf_lens[npf++] = desc.foreign_bytes;
+                    }
+                    if(nextnode_need_pf) {
+                        pf_ptrs[npf] = const_cast<void *>((const void *) ctx.tree_soa.nextnode_aux);
+                        pf_lens[npf++] = nextnode_bytes;
+                    }
+                    gizmo_gpu_prefetch_shared_to_device(npf, pf_ptrs, pf_lens, "grav_s3_tree_slabs");
+                    prefetch_dt = timediff(t_pf0, my_second());
+                    did_prefetch = 1;
+                }
                 g_s3.last_prefetched_tree_gen  = cur_tree_gen;
                 g_s3.last_prefetched_walk_slab = desc.walk_slab;
             }
             const double t_copy0 = my_second();
+            copy_t0_recorded = t_copy0;
             /* Split local_warm / foreign_warm / nextnode_warm batched segmented copy:
              * - Always skips dead slack [n_local_live, maxNodes) and unused foreign capacity.
              * - On local_warm, copies ONLY drift-mutable local fields [0, n_local_live), plus
@@ -7709,9 +7742,11 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
     }
     g_s3.active_copied_bytes = copied_bytes;
     g_s3.active_did_prefetch = did_prefetch;
+    g_s3.active_dev_sliced = dev_sliced_ok ? 1 : 0;
     g_s3.active_alloc_s = alloc_dt;
     g_s3.active_prefetch_s = prefetch_dt;
     g_s3.active_copy_s = copy_dt;
+    g_s3.active_copy_t0 = copy_t0_recorded;
 
     /* Post READY(ok=1) to all assigned helpers and pre-post DONE receives. */
     g_s3.active_n_recv = 0;
@@ -7944,35 +7979,48 @@ static void gpu_gravtree_s3_donor_collect(const gpu_grav_walk_ctx_t &ctx, const 
             const double rate = g_s3.active_kept_work / kept_s;
             const double prep_work = rate * g_s3.active_prep_s;
             const double result_work = rate * timediff(t_commit0, my_second());
-            /* Smooth isolated queue or allocator delays without adding a calibration pass. */
-            g_s3.prep_work = (g_s3.prep_work > 0.0) ? (0.75 * g_s3.prep_work + 0.25 * prep_work) : prep_work;
+            /* Smooth isolated queue or allocator delays without adding a calibration pass.
+             * Avoid updating g_s3.prep_work when forced_lp ran so est_prep_work never double-counts
+             * forced-LP overhead before copy_work_per_byte is calibrated. */
+            if(!g_s3.active_forced_lp) {
+                g_s3.prep_work = (g_s3.prep_work > 0.0) ? (0.75 * g_s3.prep_work + 0.25 * prep_work) : prep_work;
+            }
             g_s3.result_work = (g_s3.result_work > 0.0) ? (0.75 * g_s3.result_work + 0.25 * result_work) : result_work;
             if(g_s3.active_did_prefetch && g_s3.active_prefetch_s > 0.0) {
                 const double pf_w = rate * g_s3.active_prefetch_s;
                 g_s3.prefetch_work = (g_s3.prefetch_work > 0.0)
                     ? (0.75 * g_s3.prefetch_work + 0.25 * pf_w) : pf_w;
             }
-            if(g_s3.active_forced_lp && g_s3.active_forced_lp_npart > 0 && g_s3.active_forced_lp_t0 > 0.0) {
-                /* Measure full incremental forced eager source + leaf-pack cost (allocation + kernel
-                 * completion inside donor_ready fence) separately from pure slab D2D copy rate. */
-                const double total_forced_s = timediff(g_s3.active_forced_lp_t0, g_s3.active_ready_at);
-                const double est_copy_s = (g_s3.copy_work_per_byte > 0.0 && rate > 0.0)
-                    ? ((g_s3.copy_work_per_byte * (double) g_s3.active_copied_bytes) / rate) : 0.0;
-                const double flp_s = total_forced_s - g_s3.active_alloc_s - g_s3.active_prefetch_s - est_copy_s;
-                if(flp_s > 0.0) {
-                    const double flp_wpp = (rate * flp_s) / (double) g_s3.active_forced_lp_npart;
-                    g_s3.forced_lp_work_per_part = (g_s3.forced_lp_work_per_part > 0.0)
-                        ? (0.75 * g_s3.forced_lp_work_per_part + 0.25 * flp_wpp) : flp_wpp;
-                }
-            } else if(g_s3.active_copied_bytes > 0 && g_s3.active_copy_s > 0.0) {
+            const bool copy_is_pure = (!g_s3.active_forced_lp || g_s3.active_dev_sliced);
+            if(copy_is_pure && g_s3.active_copied_bytes > 0 && g_s3.active_copy_s > 0.0) {
                 const double wpb = (rate * g_s3.active_copy_s) / (double) g_s3.active_copied_bytes;
                 const double non_fixed = g_s3.active_copy_s + g_s3.active_prefetch_s;
                 const double fixed_s = (g_s3.active_prep_s > non_fixed) ? (g_s3.active_prep_s - non_fixed) : 0.0;
                 const double fixed_w = rate * fixed_s;
                 g_s3.copy_work_per_byte = (g_s3.copy_work_per_byte > 0.0)
                     ? (0.75 * g_s3.copy_work_per_byte + 0.25 * wpb) : wpb;
-                g_s3.prep_fixed_work = (g_s3.prep_fixed_work > 0.0)
-                    ? (0.75 * g_s3.prep_fixed_work + 0.25 * fixed_w) : fixed_w;
+                if(!g_s3.active_forced_lp) {
+                    g_s3.prep_fixed_work = (g_s3.prep_fixed_work > 0.0)
+                        ? (0.75 * g_s3.prep_fixed_work + 0.25 * fixed_w) : fixed_w;
+                }
+            }
+            if(g_s3.active_forced_lp && g_s3.active_forced_lp_npart > 0 && g_s3.active_forced_lp_t0 > 0.0) {
+                /* Measure full incremental forced eager source + leaf-pack cost separately from slab D2D copy.
+                 * When dev_sliced fenced before t_copy0, active_copy_t0 already marks eager-prep completion. */
+                double flp_s = 0.0;
+                if(g_s3.active_dev_sliced && g_s3.active_copy_t0 > g_s3.active_forced_lp_t0) {
+                    flp_s = timediff(g_s3.active_forced_lp_t0, g_s3.active_copy_t0)
+                          - g_s3.active_alloc_s - g_s3.active_prefetch_s;
+                } else if(g_s3.copy_work_per_byte > 0.0 && rate > 0.0) {
+                    const double total_forced_s = timediff(g_s3.active_forced_lp_t0, g_s3.active_ready_at);
+                    const double est_copy_s = (g_s3.copy_work_per_byte * (double) g_s3.active_copied_bytes) / rate;
+                    flp_s = total_forced_s - g_s3.active_alloc_s - g_s3.active_prefetch_s - est_copy_s;
+                }
+                if(flp_s > 0.0) {
+                    const double flp_wpp = (rate * flp_s) / (double) g_s3.active_forced_lp_npart;
+                    g_s3.forced_lp_work_per_part = (g_s3.forced_lp_work_per_part > 0.0)
+                        ? (0.75 * g_s3.forced_lp_work_per_part + 0.25 * flp_wpp) : flp_wpp;
+                }
             }
         }
         g_s3.win_leased_calls++;
@@ -9114,8 +9162,15 @@ static int gpu_gravtree_walk_primary_impl(int *host_candidates_left, const StepA
             want_leaf_pack = true;
         } else if(scratch_is_device_only && !idx_host) {
             if(!gravity_last_ninter_is_enabled() || g_last_grav_ninter_shared != nullptr) {
-                want_leaf_pack = (gravity_walk_estimate_work_device(d_idx, num_active, P_dev, nullptr)
-                                  >= leaf_pack_work_mult * (long long) NumPart);
+#ifdef GIZMO_GRAV_S3_LEASE_ENABLED
+                const long long est_w = (g_s3.last_dev_est_d_idx == d_idx && g_s3.last_dev_est_act == num_active
+                                         && g_s3.last_dev_est_work > 0LL)
+                    ? g_s3.last_dev_est_work
+                    : gravity_walk_estimate_work_device(d_idx, num_active, P_dev, nullptr);
+#else
+                const long long est_w = gravity_walk_estimate_work_device(d_idx, num_active, P_dev, nullptr);
+#endif
+                want_leaf_pack = (est_w >= leaf_pack_work_mult * (long long) NumPart);
             } else {
                 std::vector<int> h_idx_est((size_t) num_active);
                 Kokkos::deep_copy(
@@ -9145,7 +9200,7 @@ static int gpu_gravtree_walk_primary_impl(int *host_candidates_left, const StepA
     /* If S3 selected this rank as the lone node donor below native_can_lp, force eager
      * leaf-pack + device source construction (priced O(NumPart) in s3_node_entry) so S3
      * helpers can walk the donor's exported slabs; OOM falls back cleanly to decline_early(). */
-    if(grav_s3_is_current_donor() && (!want_leaf_pack || use_lazy_source)
+    if(!is_shortfall_replay && grav_s3_is_current_donor() && (!want_leaf_pack || use_lazy_source)
        && gizmo_gpu_default_space_is_host() == 0 && NumPart > 0) {
         g_s3.active_forced_lp = 1;
         g_s3.active_forced_lp_npart = NumPart;

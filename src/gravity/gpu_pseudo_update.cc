@@ -403,6 +403,7 @@ struct PseudoPinBorrow {
         const size_t cap = std::min(g_pseudo_pin_d2h_max, std::max(bytes, (size_t)4096));
         g_pseudo_pin_d2h = static_cast<unsigned char *>(gizmo_gpu_alloc_pinned_host(cap, "pseudo_small_d2h_pin"));
         g_pseudo_pin_d2h_cap = g_pseudo_pin_d2h ? cap : 0;
+        if(!g_pseudo_pin_d2h) {release(); return nullptr;}
         ptr = g_pseudo_pin_d2h;
         return ptr;
     }
@@ -4365,7 +4366,7 @@ static long long let_install_device_window(const unsigned char *d_recv_buf, size
         }
 
         {
-            long long *pin_bp = static_cast<long long *>(pin_win_b.acquire(2u * sizeof(long long)));
+            long long *pin_bp = reinterpret_cast<long long *>(pin_win_b.acquire(2u * sizeof(long long)));
             if(pin_bp) {
                 Kokkos::deep_copy(ex, Kokkos::View<long long *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(pin_bp, 2),
                                   Kokkos::View<const long long *, DevSpace, Unm>(d_bad_pair, 2));
@@ -4382,7 +4383,7 @@ static long long let_install_device_window(const unsigned char *d_recv_buf, size
         const long long result = readback.status(bad_peer_out);
         if(result == -1 && stage_rid) {
             const size_t rid_bytes = (size_t) rid_total_nodes * sizeof(int);
-            int *pin_rid = static_cast<int *>(pin_win_b.acquire(rid_bytes));
+            int *pin_rid = reinterpret_cast<int *>(pin_win_b.acquire(rid_bytes));
             if(pin_rid) {
                 Kokkos::deep_copy(ex, Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(pin_rid, rid_total_nodes),
                                   Kokkos::View<const int *, DevSpace, Unm>(d_rid, rid_total_nodes));
@@ -4460,7 +4461,7 @@ int gpu_let_direct_topleaves(int *pairs, int count, int base, bool redirect, boo
             if(capacity_refused) {*capacity_refused = true;}
             return 0;
         }
-        int *pin_pairs = static_cast<int *>(pin_pairs_b.acquire(pair_bytes));
+        int *pin_pairs = reinterpret_cast<int *>(pin_pairs_b.acquire(pair_bytes));
         const auto device = Kokkos::View<int *, DevSpace, Unm>(reinterpret_cast<int *>(pool.data), 2ULL * count);
         if(pin_pairs) {
             memcpy(pin_pairs, pairs, pair_bytes);

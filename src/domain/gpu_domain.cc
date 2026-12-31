@@ -2793,7 +2793,8 @@ int gpu_domain_exchange_compact_batch(const struct GpuDomainCompactBatch *batch)
                                      (const struct particle_data *) (pp + batch->shift_src),
                                      (int64_t) n_sh, (const unsigned long long *) nullptr);
     }
-    if(!ok || !dd_fence("gpu_domain_exchange_compact_batch", (long long) (total_pairs + (size_t) n_sh))) {
+    const bool fenced = dd_fence("gpu_domain_exchange_compact_batch", (long long) (total_pairs + (size_t) n_sh));
+    if(!ok || !fenced) {
         gizmo_request_controlled_stop(90032003, "gpu_domain_exchange_compact_batch failed after mutating launch",
                                       __FILE__, __LINE__, __FUNCTION__);
         return -1;

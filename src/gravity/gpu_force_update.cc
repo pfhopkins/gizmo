@@ -1623,7 +1623,6 @@ void gpu_force_update_release(void)
 extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct TopNodeKick *acc_host,
                                            int nuniq, integertime ti_now)
 {
-    gpu_top_bounds_drain_async();
     const bool wave65a = force_update_tree_wave65a_storage() && gpu_gravity_tree_valid();
     /* Host AoS retired: the merged top-level kicks go into the canonical mirror at every size, since the host
      * route would first have to materialize the whole tree -- unless host-only was set explicitly
@@ -4679,9 +4678,6 @@ static void top_bounds_trim_oversize_unfenced(void)
     }
 }
 
-static bool g_top_bounds_pending_receipt = false;
-static int  g_top_bounds_pending_receipt_count = 0;
-
 bool gpu_top_bounds_async_is_pending(void)
 {
     return __atomic_load_n(&g_top_bounds_async_pending, __ATOMIC_ACQUIRE);
@@ -4728,11 +4724,6 @@ void gpu_top_bounds_drain_async_ex(bool already_fenced)
     }
     const char *lbl = g_top_bounds_async_label ? g_top_bounds_async_label : "top_bounds_async";
     const int cnt = g_top_bounds_async_count;
-    const bool had_receipt = g_top_bounds_pending_receipt;
-    const int rcpt_cnt = g_top_bounds_pending_receipt_count;
-    g_top_bounds_pending_receipt = false;
-    g_top_bounds_pending_receipt_count = 0;
-    if(had_receipt) {remote_tree_input_in_flight = false;}
     __atomic_store_n(&g_top_bounds_async_pending, false, __ATOMIC_RELEASE);
     g_top_bounds_async_label = nullptr;
     g_top_bounds_async_count = 0;
@@ -4741,16 +4732,6 @@ void gpu_top_bounds_drain_async_ex(bool already_fenced)
             gizmo_request_controlled_stop(929714,
                 "gpu_top_bounds_drain_async: async top-bounds kernel reported error",
                 __FILE__, __LINE__, __FUNCTION__);
-        }
-    } else if(had_receipt && remote_hmax_receipt_pin) {
-        const auto &done = *remote_hmax_receipt_pin;
-        if(done.drift.invalid || done.drift.overflow || done.drift.validated != rcpt_cnt ||
-           done.drift.drift_failed || done.drift.drifted != done.drift.count || done.raised_overflow) {
-            if(gizmo_controlled_stop_local_reason() == NULL) {
-                gizmo_request_controlled_stop(929714,
-                    "gpu_top_bounds_drain_async: async remote hmax receipt reported drift/raise failure",
-                    __FILE__, __LINE__, __FUNCTION__);
-            }
         }
     }
     if(g_top_bounds_trim_deferred && !g_hmax_dev_in_use) {
@@ -5004,7 +4985,7 @@ KOKKOS_INLINE_FUNCTION static void hmax_raise_remote_record(const DomainHmaxPack
 enum class RemoteHmaxApply { Stock, Applied, Failed };
 
 static RemoteHmaxApply hmax_try_remote_receipt(const DomainHmaxPacked *host, int count,
-    const gpu_gravity_tree_soa_t &tree, int base, int ntop, integertime ti, bool no_host_tree)
+    const gpu_gravity_tree_soa_t &tree, int base, int ntop, integertime ti)
 {
     if(count > kRemoteTreeReceiptMaxLimit || !gpu_gravity_tree_mirror_canonical() || ntop <= 0 ||
        ntop > Numnodestree || Numnodestree > gpu_gravity_tree_capacity() || !tree.flag || !tree.father ||
@@ -5162,28 +5143,6 @@ static RemoteHmaxApply hmax_try_remote_receipt(const DomainHmaxPacked *host, int
                                   Kokkos::View<const char*, Dev, Raw>(
                                       reinterpret_cast<const char *>(status), sizeof(RemoteHmaxReceipt)));
             }
-            if(no_host_tree && !modeb_inline_nodes && !gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent()) {
-                const bool armed = top_bounds_arm_async(exec, "gpu_hmax_remote_fused_async", count, false);
-                if(!armed) {
-                    remote_tree_input_in_flight = false;
-                    return RemoteHmaxApply::Failed;
-                }
-                if(gpu_top_bounds_async_is_pending()) {
-                    g_top_bounds_pending_receipt = true;
-                    g_top_bounds_pending_receipt_count = count;
-                    return RemoteHmaxApply::Applied;
-                }
-                /* Synchronous completion fallback inside top_bounds_arm_async: validate receipt now. */
-                remote_tree_input_in_flight = false;
-                const auto &done = *remote_hmax_receipt_pin;
-                if(done.drift.invalid || done.drift.overflow || done.drift.validated != count) {
-                    return (done.drift.drifted == 0 && !done.drift.drift_failed) ? RemoteHmaxApply::Stock : RemoteHmaxApply::Failed;
-                }
-                if(done.drift.drift_failed || done.drift.drifted != done.drift.count || done.raised_overflow) {
-                    return RemoteHmaxApply::Failed;
-                }
-                return RemoteHmaxApply::Applied;
-            }
             exec.fence("gpu_hmax_remote_fused");
             remote_tree_input_in_flight = false;
             if(gizmo_gpu_check_last_error("gpu_hmax_remote_fused", count)) {return RemoteHmaxApply::Failed;}
@@ -5236,27 +5195,6 @@ static RemoteHmaxApply hmax_try_remote_receipt(const DomainHmaxPacked *host, int
                               reinterpret_cast<char *>(remote_hmax_receipt_pin), sizeof(RemoteHmaxReceipt)),
                           Kokkos::View<const char*, Dev, Raw>(
                               reinterpret_cast<const char *>(status), sizeof(RemoteHmaxReceipt)));
-        if(no_host_tree && !gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent()) {
-            const bool armed = top_bounds_arm_async(exec, "gpu_hmax_remote_receipt_async", count, false);
-            if(!armed) {
-                remote_tree_input_in_flight = false;
-                return RemoteHmaxApply::Failed;
-            }
-            if(gpu_top_bounds_async_is_pending()) {
-                g_top_bounds_pending_receipt = true;
-                g_top_bounds_pending_receipt_count = count;
-                return RemoteHmaxApply::Applied;
-            }
-            remote_tree_input_in_flight = false;
-            const auto &done = *remote_hmax_receipt_pin;
-            if(done.drift.invalid || done.drift.overflow || done.drift.validated != count) {
-                return (done.drift.drifted == 0 && !done.drift.drift_failed) ? RemoteHmaxApply::Stock : RemoteHmaxApply::Failed;
-            }
-            if(done.drift.drift_failed || done.drift.drifted != done.drift.count || done.raised_overflow) {
-                return RemoteHmaxApply::Failed;
-            }
-            return RemoteHmaxApply::Applied;
-        }
         exec.fence("gpu_hmax_remote_receipt");
         remote_tree_input_in_flight = false;
         if(gizmo_gpu_check_last_error("gpu_hmax_remote_receipt", count)) {return RemoteHmaxApply::Failed;}
@@ -5341,7 +5279,7 @@ bool gpu_hmax_apply_top_bounds(const DomainHmaxPacked *host, int count)
             return false;
         }
     }
-    const auto receipt = hmax_try_remote_receipt(host, count, tree, base, ntop, ti, no_host_tree);
+    const auto receipt = hmax_try_remote_receipt(host, count, tree, base, ntop, ti);
     if(receipt == RemoteHmaxApply::Applied) {return true;}
     if(receipt == RemoteHmaxApply::Failed) {
         mode_b_host_tree_invalidate();
