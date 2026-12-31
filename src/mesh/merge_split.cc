@@ -873,10 +873,15 @@ void merge_and_split_particles(void)
            ones stays too large however often it splits: its size alone only proposes a split, and its mass must agree, at the density of its surroundings. */
         std::vector<double> kernel_densities;
         auto median_density = [&](int aa) {
-            const int i_s = ms_src_idx[aa]; kernel_densities.assign(1, CellP[i_s].Density);
+            const int i_s = ms_src_idx[aa];
+            if (!(CellP[i_s].Density > 0) || !isfinite(CellP[i_s].Density)) {return 0.0;} /* no valid density: the callers then use none either */
+            kernel_densities.assign(1, CellP[i_s].Density);
             for (int64_t nn = gnl.offsets[aa]; nn < gnl.offsets[aa+1]; nn++) {
                 const int k = gnl_neighbors[nn];
-                if ((k < 0) || (k >= local_count) || (k == i_s) || (P[k].Type != 0) || !(P[k].Mass > 0) || !(CellP[k].Density > 0)) {continue;}
+                if ((k < 0) || (k >= local_count) || (k == i_s) || (P[k].Type != 0) || !(P[k].Mass > 0) || !(CellP[k].Density > 0) || !isfinite(CellP[k].Density)) {continue;}
+#ifdef HYDRO_MULTIFLUID
+                if (!same_lagrangian_fluid_id(P[i_s].FluidType, P[k].FluidType)) {continue;}
+#endif
                 if (gx_pair_accept_wrap_and_test((double)P[i_s].Pos[0] - P[k].Pos[0], (double)P[i_s].Pos[1] - P[k].Pos[1], (double)P[i_s].Pos[2] - P[k].Pos[2], ms_src_radii[aa], 0.0, NGB_SEARCH_ONEWAY)) {kernel_densities.push_back(CellP[k].Density);}
             }
             std::nth_element(kernel_densities.begin(), kernel_densities.begin() + kernel_densities.size()/2, kernel_densities.end());
@@ -1175,7 +1180,7 @@ void merge_and_split_particles(void)
                 if ((P[i].Type == 0) && !((CellP[i].Density > 0) && isfinite(CellP[i].Density))) {continue;}
                 /* a cell with no neighbour of its own type in its list has no local geometry to split along: it is not split on this step */
 #ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
-                if ((ms_src_kind[aa] == 3) && !mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 8.) && !mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 2., median_density(aa))) {continue;}
+                if ((ms_src_kind[aa] == 3) && !mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 8.) && !mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 2., median_density(aa))) {Ptmp[i].flag = 4; continue;} /* vetoed: not pulled by a lighter neighbour either */
 #endif
                 int has_neighbor = 0;
                 for (int64_t nn = nl_start; nn < nl_end && !has_neighbor; nn++) {
