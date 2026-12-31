@@ -229,14 +229,33 @@ struct ShellKernelCtx {
     bool   pm_active;
     double inv_2rs;
     double rcut;
+    bool   use_spline;
+    double H_soft;
+    double inv_H;
 };
+
+static inline double spline_s_vsoft(double s, double H_soft, double inv_H)
+{
+    if(!(H_soft > 0.0) || s >= H_soft) {return 1.0;}
+    const double u = s * inv_H;
+    if(!(u > 0.0)) {return 0.0;}
+    return -u * kernel_gravity(u, 1.0, 1.0, -1);
+}
+
+static inline double spline_vsoft(double s, double H_soft, double inv_H)
+{
+    if(!(H_soft > 0.0) || s >= H_soft) {return (s > 0.0) ? (1.0 / s) : 0.0;}
+    const double u = s * inv_H;
+    return -kernel_gravity(u, inv_H, inv_H * inv_H * inv_H, -1);
+}
 
 static double shell_kernel_s_integrand(double s, const void *p)
 {
     const auto &c = *static_cast<const ShellKernelCtx *>(p);
-    const double mu  = (c.a2_b2_e2 - s * s) * c.inv_2ab;
+    const double mu  = std::clamp((c.a2_b2_e2 - s * s) * c.inv_2ab, -1.0, 1.0);
     const double fsr = c.pm_active ? std::erfc(s * c.inv_2rs) : 1.0;
-    return fsr * legendre_p(c.l, mu);
+    const double sv  = c.use_spline ? spline_s_vsoft(s, c.H_soft, c.inv_H) : 1.0;
+    return sv * fsr * legendre_p(c.l, mu);
 }
 
 static double shell_kernel_mu_integrand(double mu, const void *p)
@@ -246,7 +265,9 @@ static double shell_kernel_mu_integrand(double mu, const void *p)
     const double s  = std::sqrt((s2 > 0.0) ? s2 : 0.0);
     if(c.pm_active && c.rcut > 0.0 && s >= c.rcut) {return 0.0;}
     const double fsr = c.pm_active ? std::erfc(s * c.inv_2rs) : 1.0;
-    return (s > 0.0) ? ((fsr / s) * legendre_p(c.l, mu)) : 0.0;
+    const double vs  = c.use_spline ? spline_vsoft(s, c.H_soft, c.inv_H)
+                                    : ((s > 0.0) ? (1.0 / s) : 0.0);
+    return vs * fsr * legendre_p(c.l, mu);
 }
 
 /* ============================================================================
@@ -647,8 +668,11 @@ struct MultipoleBasisPOD {
     double R_31    = 0.0;
     double r_half_0 = 0.0;
     double eps_med = 0.0;
+    double H_med   = 0.0;
     double T[kNKnotVec];
     double R_eff[kNShell];
+    double H_shell[kNShell];
+    double R_ext_knot[kExtNShell];
     double K_harm[kLMaxCap + 1][kNShell][kNShell];
 };
 
@@ -938,7 +962,7 @@ static bool build_multipole_basis_collective(
     const double r_half_0 = hist_r_quantile(0.5);
     if(!(r_half_0 > 0.0) || !std::isfinite(r_half_0)) {return false;}
 
-    double eps_med = std::max(eps_max, 1.0e-6 * r_max0);
+    double H_med = std::max(eps_max, 1.0e-6 * r_max0);
     if(eps_has_span) {
         double m_eps_tot = 0.0;
         for(int b = 0; b < kHistBinsEps; b++) {m_eps_tot += h_glb[kHistBinsR + b];}
@@ -951,14 +975,16 @@ static bool build_multipole_basis_collective(
                     const double frac = (h_glb[kHistBinsR + b] > 0.0)
                                         ? std::clamp((target - acc) / h_glb[kHistBinsR + b], 0.0, 1.0) : 0.5;
                     const double u = (static_cast<double>(b) + frac) / static_cast<double>(kHistBinsEps);
-                    eps_med = eps_min * std::exp(u * log_eps_span);
+                    H_med = eps_min * std::exp(u * log_eps_span);
                     break;
                 }
                 acc = nxt;
             }
         }
     }
-    if(!(eps_med > 0.0) || !std::isfinite(eps_med)) {eps_med = 1.0e-6 * r_max0;}
+    if(!(H_med > 0.0) || !std::isfinite(H_med)) {H_med = 1.0e-6 * r_max0;}
+    const double plum_fac = cfg.use_spline_multipole ? KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER : 1.0;
+    const double eps_med  = std::max(H_med * plum_fac, 1.0e-6 * r_max0);
 
     /* Pin R_0 > 0 and velocity-aware outer knot R_31 */
     double R_0  = std::max(0.5 * r_min_pos, 1.0e-6 * r_max0);
@@ -966,7 +992,7 @@ static bool build_multipole_basis_collective(
     if(R_0 >= 0.25 * r_max0) {R_0 = 0.1 * r_max0;}
 
     double R_knot[kNShell];
-    R_knot[0]          = R_0;
+    R_knot[0]           = R_0;
     R_knot[kNShell - 1] = R_31;
     for(int k = 1; k < kNShell - 1; k++) {
         const double q  = static_cast<double>(k) / static_cast<double>(kNShell - 1);
@@ -989,11 +1015,57 @@ static bool build_multipole_basis_collective(
         for(int k = 1; k < kNShell - 1; k++) {R_knot[k] = R_0 * std::pow(ratio, static_cast<double>(k));}
     }
 
+    /* Exact 16-knot radial grid for conservative external potential Phi_ext (q = k/15, k = 0..15) */
+    basis.R_ext_knot[0]              = R_0;
+    basis.R_ext_knot[kExtNShell - 1] = R_31;
+    for(int k = 1; k < kExtNShell - 1; k++) {
+        const double q     = static_cast<double>(k) / static_cast<double>(kExtNShell - 1);
+        double rk          = hist_r_quantile(q);
+        const double r_log = R_0 * std::pow(R_31 / R_0, q);
+        if(!(rk > R_0) || !(rk < R_31)) {rk = r_log;}
+        basis.R_ext_knot[k] = rk;
+    }
+    bool ext_mono_ok = true;
+    for(int k = 1; k < kExtNShell - 1; k++) {
+        const double lo = basis.R_ext_knot[k - 1] * (1.0 + 1.0e-3);
+        if(basis.R_ext_knot[k] < lo) {basis.R_ext_knot[k] = lo;}
+    }
+    if(basis.R_ext_knot[kExtNShell - 2] >= R_31 * (1.0 - 1.0e-3)) {ext_mono_ok = false;}
+    if(!ext_mono_ok) {
+        const double ratio = std::pow(R_31 / R_0, 1.0 / static_cast<double>(kExtNShell - 1));
+        for(int k = 1; k < kExtNShell - 1; k++) {basis.R_ext_knot[k] = R_0 * std::pow(ratio, static_cast<double>(k));}
+    }
+
     basis.R_0      = R_0;
     basis.R_31     = R_31;
     basis.r_half_0 = r_half_0;
     basis.eps_med  = eps_med;
+    basis.H_med    = H_med;
     build_clamped_knot_vector(R_knot, basis.T, basis.R_eff);
+
+    /* Per-shell mass-weighted mean softening H_shell[0..kNShell-1] for mixed-softening cohorts */
+    double hs_loc[2 * kNShell] = {0.0}, hs_glb[2 * kNShell] = {0.0};
+    for(int i : subset_idx) {
+        const double rx = periodic_wrap_delta(x[i] - xc[0], cfg.BoxSize, cfg.periodic);
+        const double ry = periodic_wrap_delta(y[i] - xc[1], cfg.BoxSize, cfg.periodic);
+        const double rz = periodic_wrap_delta(z[i] - xc[2], cfg.BoxSize, cfg.periodic);
+        const double r  = std::sqrt(rx * rx + ry * ry + rz * rz);
+        int lo = 0, hi = kNShell - 1;
+        while(lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if(r > R_knot[mid]) {lo = mid + 1;} else {hi = mid;}
+        }
+        const int sb = std::clamp(lo, 0, kNShell - 1);
+        const double hi_s = (soft[i] > 0.0 && std::isfinite(soft[i])) ? soft[i] : H_med;
+        hs_loc[sb]           += mass[i] * hi_s;
+        hs_loc[kNShell + sb] += mass[i];
+    }
+    MPI_Allreduce(hs_loc, hs_glb, 2 * kNShell, MPI_DOUBLE, MPI_SUM, comm);
+    for(int k = 0; k < kNShell; k++) {
+        basis.H_shell[k] = (hs_glb[kNShell + k] > 0.0 && std::isfinite(hs_glb[k]))
+                           ? std::max(hs_glb[k] / hs_glb[kNShell + k], 1.0e-6 * r_max0)
+                           : H_med;
+    }
 
     /* Precompute symmetric K_l^harm(R_eff[a], R_eff[b]) for l = 0..l_max */
     bool all_conv = true;
@@ -1001,9 +1073,13 @@ static bool build_multipole_basis_collective(
         for(int a = 0; a < kNShell; a++) {
             for(int b = a; b < kNShell; b++) {
                 bool conv = true;
-                const double val = compute_shell_green_kharm(
-                    l, basis.R_eff[a], basis.R_eff[b], eps_med,
-                    cfg.pm_active, cfg.pm_asmth, cfg.pm_rcut, &conv);
+                const double val = cfg.use_spline_multipole
+                    ? compute_shell_green_kharm_spline(
+                          l, basis.R_eff[a], basis.R_eff[b], basis.H_shell[a], basis.H_shell[b],
+                          cfg.pm_active, cfg.pm_asmth, cfg.pm_rcut, &conv)
+                    : compute_shell_green_kharm(
+                          l, basis.R_eff[a], basis.R_eff[b], eps_med,
+                          cfg.pm_active, cfg.pm_asmth, cfg.pm_rcut, &conv);
                 if(!conv || !std::isfinite(val)) {all_conv = false;}
                 basis.K_harm[l][a][b] = val;
                 basis.K_harm[l][b][a] = val;
@@ -1017,7 +1093,7 @@ static bool build_multipole_basis_collective(
 }
 
 /* Piegl & Tiller Algorithm A2.3 for cubic (p=3) B-spline values and 1st/2nd derivatives on span s */
-KOKKOS_INLINE_FUNCTION void eval_cubic_bspline_span_ders_dev(double r, int s, const double T[kNKnotVec],
+KOKKOS_INLINE_FUNCTION void eval_cubic_bspline_span_ders_dev(double r, int s, const double *T,
                                                              double ders[3][4])
 {
     double ndu[4][4];
@@ -1069,10 +1145,30 @@ KOKKOS_INLINE_FUNCTION void eval_cubic_bspline_span_ders_dev(double r, int s, co
     }
 }
 
-KOKKOS_INLINE_FUNCTION bool eval_folded_c2_cubic_bspline_dev(double r, const double T[kNKnotVec],
-                                                             int idx[4], double phi[4], double d1[4], double d2[4], int &n_act)
+template <int K>
+static inline void build_clamped_knot_vector_n(const double R_knot[K],
+                                               double T_out[K + 6],
+                                               double R_eff_out[K])
 {
-    if(!(r >= 0.0) || !(r == r) || r > T[34]) {
+    /* Multiplicity-4 clamped ends: T[0..3]=R_0, T[4..K+1]=R_1..R_{K-2}, T[K+2..K+5]=R_{K-1} */
+    T_out[0] = T_out[1] = T_out[2] = T_out[3] = R_knot[0];
+    for(int k = 1; k <= K - 2; k++) {T_out[3 + k] = R_knot[k];}
+    T_out[K + 2] = T_out[K + 3] = T_out[K + 4] = T_out[K + 5] = R_knot[K - 1];
+
+    if(R_eff_out) {
+        R_eff_out[0] = R_knot[0];
+        for(int j = 1; j < K; j++) {
+            R_eff_out[j] = (T_out[j + 3] + T_out[j + 4] + T_out[j + 5]) / 3.0;
+        }
+    }
+}
+
+template <int K>
+KOKKOS_INLINE_FUNCTION bool eval_folded_c2_cubic_bspline_n_dev(double r, const double *T,
+                                                               int idx[4], double phi[4], double d1[4], double d2[4], int &n_act)
+{
+    constexpr int kLast = K + 2;
+    if(!(r >= 0.0) || !(r == r) || r > T[kLast]) {
         n_act = 0;
         return false;
     }
@@ -1084,9 +1180,9 @@ KOKKOS_INLINE_FUNCTION bool eval_folded_c2_cubic_bspline_dev(double r, const dou
         d2[0]  = 0.0;
         return true;
     }
-    int s = 33;
-    if(r < T[34]) {
-        int lo = 3, hi = 34;
+    int s = kLast - 1;
+    if(r < T[kLast]) {
+        int lo = 3, hi = kLast;
         while(hi - lo > 1) {
             const int mid = (lo + hi) >> 1;
             if(r < T[mid]) {hi = mid;} else {lo = mid;}
@@ -1112,6 +1208,12 @@ KOKKOS_INLINE_FUNCTION bool eval_folded_c2_cubic_bspline_dev(double r, const dou
         }
     }
     return true;
+}
+
+KOKKOS_INLINE_FUNCTION bool eval_folded_c2_cubic_bspline_dev(double r, const double T[kNKnotVec],
+                                                             int idx[4], double phi[4], double d1[4], double d2[4], int &n_act)
+{
+    return eval_folded_c2_cubic_bspline_n_dev<kNShell>(r, T, idx, phi, d1, d2, n_act);
 }
 
 /* Evaluate self-force-free, COM-Jacobian-exact multipole acceleration (and optional Hermite jerk)
@@ -2293,6 +2395,201 @@ static bool eval_head_potential_clump(
  * 10. Full-System State & Collective Force Evaluator (with Live Guards)
  * ============================================================================ */
 
+/* ============================================================================
+ * 10b. Conservative Spatially-Varying External Potential Phi_ext,c(r) Fitted at t0
+ *      - Multipole clumps (N_c > 512): 16-knot C^2-at-R_0 B-spline x l_max=2 solid harmonics
+ *        (fixed inertial x_ext = x_COM(t0), gauge c[0,15]=0, NUMDIMS-aware active modes,
+ *         sparse 36-col banded Kokkos accumulation, rank-0 SPD Cholesky + MPI_Bcast).
+ *      - Direct clumps (16 <= N_c <= 512): nondimensionalized L_ref-scaled 9-param quadratic
+ *        tidal potential Phi_ext(r_tilde) = -L_ref*(g0.r_tilde + 0.5*r_tilde^T T_tilde r_tilde).
+ * ============================================================================ */
+
+enum ExtPotKind : int {
+    EXT_POT_NONE      = 0,
+    EXT_POT_BSPLINE   = 1,
+    EXT_POT_QUADRATIC = 2
+};
+
+constexpr int kExtMaxModes = kNModesL2; /* 9 */
+constexpr int kExtMaxP     = kExtMaxModes * kExtNShell; /* 144 */
+
+struct ExtPotClump {
+    ExtPotKind kind      = EXT_POT_NONE;
+    double     x_ext[3]  = {0.0, 0.0, 0.0};
+    double     R_0       = 0.0;
+    double     R_max     = 0.0; /* R_31 for B-spline, 2*r_max0 for quadratic */
+    double     eps_reg   = 0.0;
+    double     L_ref     = 1.0;
+    double     T_ext[kExtNKnotVec]{};
+    double     c_bspl[kExtMaxModes * kExtNShell]{}; /* full [m * kExtNShell + k], unused modes = 0 */
+    double     g0[3]     = {0.0, 0.0, 0.0};
+    double     T_tid[6]  = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}; /* [xx, xy, xz, yy, yz, zz] in physical units */
+};
+
+static inline void get_ext_active_modes(int modes_out[kExtMaxModes], int &n_modes_out)
+{
+#if (NUMDIMS == 1)
+    modes_out[0] = 0; modes_out[1] = 2; modes_out[2] = 7;
+    n_modes_out = 3;
+#elif (NUMDIMS == 2)
+    modes_out[0] = 0; modes_out[1] = 2; modes_out[2] = 3;
+    modes_out[3] = 4; modes_out[4] = 7; modes_out[5] = 8;
+    n_modes_out = 6;
+#else
+    for(int m = 0; m < kExtMaxModes; m++) {modes_out[m] = m;}
+    n_modes_out = kExtMaxModes;
+#endif
+}
+
+/* Dense symmetric positive-definite Cholesky solver (G stored upper-packed or full n x n).
+ * Returns false if matrix is not numerically SPD. */
+static bool solve_spd_cholesky(int n, const std::vector<double> &A_upper,
+                               const std::vector<double> &b, std::vector<double> &x_out)
+{
+    if(n <= 0) {return false;}
+    std::vector<double> L(static_cast<size_t>(n) * static_cast<size_t>(n), 0.0);
+    auto idx_up = [n](int r, int c) -> size_t {
+        return static_cast<size_t>(r) * static_cast<size_t>(n) - (static_cast<size_t>(r) * static_cast<size_t>(r - 1)) / 2ULL
+             + static_cast<size_t>(c - r);
+    };
+    for(int i = 0; i < n; i++) {
+        for(int j = 0; j <= i; j++) {
+            double s = A_upper[idx_up(j, i)];
+            for(int k = 0; k < j; k++) {
+                s -= L[static_cast<size_t>(i) * n + k] * L[static_cast<size_t>(j) * n + k];
+            }
+            if(i == j) {
+                if(!(s > 0.0) || !std::isfinite(s)) {return false;}
+                L[static_cast<size_t>(i) * n + j] = std::sqrt(s);
+            } else {
+                L[static_cast<size_t>(i) * n + j] = s / L[static_cast<size_t>(j) * n + j];
+            }
+        }
+    }
+    std::vector<double> y(static_cast<size_t>(n), 0.0);
+    for(int i = 0; i < n; i++) {
+        double s = b[static_cast<size_t>(i)];
+        for(int k = 0; k < i; k++) {s -= L[static_cast<size_t>(i) * n + k] * y[static_cast<size_t>(k)];}
+        y[static_cast<size_t>(i)] = s / L[static_cast<size_t>(i) * n + i];
+    }
+    x_out.assign(static_cast<size_t>(n), 0.0);
+    for(int i = n - 1; i >= 0; i--) {
+        double s = y[static_cast<size_t>(i)];
+        for(int k = i + 1; k < n; k++) {s -= L[static_cast<size_t>(k) * n + i] * x_out[static_cast<size_t>(k)];}
+        x_out[static_cast<size_t>(i)] = s / L[static_cast<size_t>(i) * n + i];
+        if(!std::isfinite(x_out[static_cast<size_t>(i)])) {return false;}
+    }
+    return true;
+}
+
+/* Evaluate conservative external potential, acceleration, and optional Hermite jerk at one point.
+ * Returns false if |r - x_ext| exceeds R_max (triggers clean t0 reject -> r31_rejects++). */
+KOKKOS_INLINE_FUNCTION bool eval_ext_pot_point_dev(
+    const ExtPotClump &ep,
+    double px, double py, double pz,
+    double vx, double vy, double vz,
+    double boxsize, bool periodic,
+    bool compute_jerk,
+    double &phi_out,
+    double &ax_out, double &ay_out, double &az_out,
+    double &jx_out, double &jy_out, double &jz_out)
+{
+    phi_out = 0.0;
+    ax_out = ay_out = az_out = 0.0;
+    jx_out = jy_out = jz_out = 0.0;
+    if(ep.kind == EXT_POT_NONE) {return true;}
+
+    const double rx = periodic_wrap_delta(px - ep.x_ext[0], boxsize, periodic);
+    const double ry = periodic_wrap_delta(py - ep.x_ext[1], boxsize, periodic);
+    const double rz = periodic_wrap_delta(pz - ep.x_ext[2], boxsize, periodic);
+    const double r  = sqrt(rx * rx + ry * ry + rz * rz);
+    if(!(r <= ep.R_max) || !(r == r)) {return false;}
+
+    if(ep.kind == EXT_POT_QUADRATIC) {
+        const double Txx = ep.T_tid[0], Txy = ep.T_tid[1], Txz = ep.T_tid[2];
+        const double Tyy = ep.T_tid[3], Tyz = ep.T_tid[4], Tzz = ep.T_tid[5];
+        const double Trx = Txx * rx + Txy * ry + Txz * rz;
+        const double Try = Txy * rx + Tyy * ry + Tyz * rz;
+        const double Trz = Txz * rx + Tyz * ry + Tzz * rz;
+        phi_out = -(ep.g0[0] * rx + ep.g0[1] * ry + ep.g0[2] * rz
+                    + 0.5 * (rx * Trx + ry * Try + rz * Trz));
+        ax_out  = ep.g0[0] + Trx;
+        ay_out  = ep.g0[1] + Try;
+        az_out  = ep.g0[2] + Trz;
+        if(compute_jerk) {
+            jx_out = Txx * vx + Txy * vy + Txz * vz;
+            jy_out = Txy * vx + Tyy * vy + Tyz * vz;
+            jz_out = Txz * vx + Tyz * vy + Tzz * vz;
+        }
+        return true;
+    }
+
+    int idx[4], n_act = 0;
+    double phi[4], d1[4], d2[4];
+    if(!eval_folded_c2_cubic_bspline_n_dev<kExtNShell>(r, ep.T_ext, idx, phi, d1, d2, n_act)) {
+        return false;
+    }
+    double Rlm[kNModesL4], dRlm[kNModesL4][3], d2Rlm[kNModesL4][6];
+    eval_orthonormal_solid_harmonics(rx, ry, rz, 2, compute_jerk, Rlm, dRlm, d2Rlm);
+
+    const bool   above  = (r > ep.R_0);
+    const double inv_r  = above ? (1.0 / r) : 0.0;
+    const double inv_r2 = inv_r * inv_r;
+    const double inv_r3 = inv_r2 * inv_r;
+    const double s_reg  = r * r + ep.eps_reg * ep.eps_reg;
+    const double inv_s  = 1.0 / s_reg;
+    const double inv_sr = 1.0 / sqrt(s_reg);
+    double w_l[3] = {1.0, inv_sr, inv_sr * inv_sr};
+    const double rdotv = rx * vx + ry * vy + rz * vz;
+
+    double pot_s = 0.0;
+    double ax = 0.0, ay = 0.0, az = 0.0;
+    double jx = 0.0, jy = 0.0, jz = 0.0;
+    for(int m = 0; m < kExtMaxModes; m++) {
+        const int l = mode_degree_l(m);
+        const double wl  = w_l[l];
+        const double w1r = -static_cast<double>(l) * wl * inv_s;
+        const double w2r = static_cast<double>(l * (l + 2)) * wl * inv_s * inv_s;
+        const double Rm  = Rlm[m];
+        const double dRx = dRlm[m][0], dRy = dRlm[m][1], dRz = dRlm[m][2];
+        const double dR_dot_v = compute_jerk ? (dRx * vx + dRy * vy + dRz * vz) : 0.0;
+        const double hRx = compute_jerk ? (d2Rlm[m][0] * vx + d2Rlm[m][1] * vy + d2Rlm[m][2] * vz) : 0.0;
+        const double hRy = compute_jerk ? (d2Rlm[m][1] * vx + d2Rlm[m][3] * vy + d2Rlm[m][4] * vz) : 0.0;
+        const double hRz = compute_jerk ? (d2Rlm[m][2] * vx + d2Rlm[m][4] * vy + d2Rlm[m][5] * vz) : 0.0;
+        for(int a = 0; a < n_act; a++) {
+            const int ka = idx[a];
+            const double cmk = ep.c_bspl[m * kExtNShell + ka];
+            if(cmk == 0.0) {continue;}
+            const double gk  = phi[a] * wl;
+            const double p1r = above ? (d1[a] * inv_r) : 0.0;
+            const double cB  = p1r * wl + phi[a] * w1r;
+            const double c_rad = cB * Rm;
+            pot_s += cmk * (gk * Rm);
+            ax    += cmk * (c_rad * rx + gk * dRx);
+            ay    += cmk * (c_rad * ry + gk * dRy);
+            az    += cmk * (c_rad * rz + gk * dRz);
+            if(compute_jerk) {
+                const double p2r  = above ? (d2[a] * inv_r2 - d1[a] * inv_r3) : 0.0;
+                const double cA   = p2r * wl + 2.0 * p1r * w1r + phi[a] * w2r;
+                const double c_r  = cA * Rm * rdotv + cB * dR_dot_v;
+                const double c_dR = cB * rdotv;
+                const double c_v  = cB * Rm;
+                jx += cmk * (c_r * rx + c_v * vx + c_dR * dRx + gk * hRx);
+                jy += cmk * (c_r * ry + c_v * vy + c_dR * dRy + gk * hRy);
+                jz += cmk * (c_r * rz + c_v * vz + c_dR * dRz + gk * hRz);
+            }
+        }
+    }
+    phi_out = -pot_s;
+    ax_out  = ax;
+    ay_out  = ay;
+    az_out  = az;
+    jx_out  = jx;
+    jy_out  = jy;
+    jz_out  = jz;
+    return true;
+}
+
 struct FullRolloutState {
     const GravRolloutConfig *cfg = nullptr;
     MPI_Comm comm = MPI_COMM_WORLD;
@@ -2307,6 +2604,7 @@ struct FullRolloutState {
     MultipoleBasisPOD  clump_basis[kMaxClumps];
     MultipoleWorkspace clump_ws[kMaxClumps];
     PotEvalWorkspace   clump_pot_ws[kMaxClumps];
+    ExtPotClump        clump_ext_pot[kMaxClumps];
     std::vector<int> clump_id;
     std::vector<int> clump_members[kMaxClumps];
     DirectGatherPlan dir_plan;
@@ -2340,9 +2638,422 @@ struct FullRolloutState {
     uint64_t sep_rejects    = 0;
     uint64_t excise_rejects = 0;
     uint64_t ood_rejects    = 0;
+    uint64_t anc_work_rejects = 0;
+    uint64_t ext_pot_fits_ok  = 0;
+    uint64_t ext_pot_fits_rej = 0;
+    double   ext_pot_res_ratio = 1.0;
     double   max_int_com_res = 0.0;
     double   last_U_total    = 0.0;
 };
+
+/* Fit conservative Phi_ext,c(r) to the complete S4 residual st.anc (after self + inter + analytic +
+ * Head::Potential + Coriolis are already subtracted) using sparse banded Kokkos accumulation and
+ * rank-0 SPD Cholesky + MPI_Bcast. Subtracts fitted a_ext(r_0) from st.anc (and st.com_anc). */
+static bool fit_ext_pot_clumps_collective(FullRolloutState &st)
+{
+    const auto &cfg = *st.cfg;
+    if(!cfg.enable_conservative_ext_pot || cfg.zero_anchor_pure_self) {return true;}
+
+    int my_rank = 0;
+    MPI_Comm_rank(st.comm, &my_rank);
+
+    for(int c = 0; c < st.K_clump; c++) {
+        ExtPotClump &ep = st.clump_ext_pot[c];
+        ep = ExtPotClump{};
+        const auto &mem = st.clump_members[c];
+        const int n_sub = static_cast<int>(mem.size());
+
+        /* Collective clump COM(t0), r_max0, a_rms2, and N_c */
+        double s1_loc[6] = {0, 0, 0, 0, 0, 0}, s1_glb[6] = {0, 0, 0, 0, 0, 0};
+        for(int i : mem) {
+            const double mi = st.mass[i];
+            const double a2 = st.anc_x[i] * st.anc_x[i] + st.anc_y[i] * st.anc_y[i] + st.anc_z[i] * st.anc_z[i];
+            s1_loc[0] += mi;
+            s1_loc[1] += mi * st.x[i];
+            s1_loc[2] += mi * st.y[i];
+            s1_loc[3] += mi * st.z[i];
+            s1_loc[4] += a2;
+            s1_loc[5] += 1.0;
+        }
+        MPI_Allreduce(s1_loc, s1_glb, 6, MPI_DOUBLE, MPI_SUM, st.comm);
+        const double Nc = s1_glb[5];
+        if(!(s1_glb[0] > 0.0) || !(Nc >= 16.0)) {continue;}
+        const double a_rms2 = s1_glb[4] / Nc;
+        if(!(a_rms2 > 0.0) || !std::isfinite(a_rms2)) {continue;}
+        const double xc0[3] = {s1_glb[1] / s1_glb[0], s1_glb[2] / s1_glb[0], s1_glb[3] / s1_glb[0]};
+        const double w_floor = 0.01 * a_rms2;
+
+        if(st.clump_regime[c] == GRAV_REGIME_MULTIPOLE) {
+            const MultipoleBasisPOD &bas = st.clump_basis[c];
+            ep.x_ext[0] = xc0[0]; ep.x_ext[1] = xc0[1]; ep.x_ext[2] = xc0[2];
+            ep.R_0      = bas.R_0;
+            ep.R_max    = bas.R_31;
+            ep.eps_reg  = bas.eps_med;
+            build_clamped_knot_vector_n<kExtNShell>(bas.R_ext_knot, ep.T_ext, nullptr);
+
+            int act_modes[kExtMaxModes];
+            int n_act_m = 0;
+            get_ext_active_modes(act_modes, n_act_m);
+            /* Map (slot_m in [0..n_act_m-1], k in [0..kExtNShell-1]) -> col in [0..P_free-1],
+             * fixing gauge on (slot_m==0, k==kExtNShell-1) -> -1 (c[0, 15] === 0). */
+            const int P_free = n_act_m * kExtNShell - 1;
+            const size_t n_up = (static_cast<size_t>(P_free) * static_cast<size_t>(P_free + 1)) / 2ULL;
+            const size_t tot_red = n_up + static_cast<size_t>(P_free);
+
+            int err_loc = 0, err_glb = 0;
+            std::vector<double> gb_loc, gb_glb;
+            try {
+                gb_loc.assign(tot_red, 0.0);
+                gb_glb.assign(tot_red, 0.0);
+                if(n_sub > 0) {
+                    Kokkos::View<double*, ExecSpace> d_pos("ml_dg_ep_pos", static_cast<size_t>(n_sub) * 3ULL);
+                    Kokkos::View<double*, ExecSpace> d_anc("ml_dg_ep_anc", static_cast<size_t>(n_sub) * 3ULL);
+                    Kokkos::View<double*, ExecSpace> d_T("ml_dg_ep_T", kExtNKnotVec);
+                    Kokkos::View<int*,    ExecSpace> d_modes("ml_dg_ep_m", n_act_m);
+                    Kokkos::View<double*, ExecSpace> d_gb("ml_dg_ep_gb", tot_red);
+                    auto h_pos = Kokkos::create_mirror_view(d_pos);
+                    auto h_anc = Kokkos::create_mirror_view(d_anc);
+                    auto h_T   = Kokkos::create_mirror_view(d_T);
+                    auto h_m   = Kokkos::create_mirror_view(d_modes);
+                    for(int s = 0; s < n_sub; s++) {
+                        const int i = mem[s];
+                        h_pos(3 * s + 0) = periodic_wrap_delta(st.x[i] - xc0[0], cfg.BoxSize, cfg.periodic);
+                        h_pos(3 * s + 1) = periodic_wrap_delta(st.y[i] - xc0[1], cfg.BoxSize, cfg.periodic);
+                        h_pos(3 * s + 2) = periodic_wrap_delta(st.z[i] - xc0[2], cfg.BoxSize, cfg.periodic);
+                        h_anc(3 * s + 0) = st.anc_x[i];
+                        h_anc(3 * s + 1) = st.anc_y[i];
+                        h_anc(3 * s + 2) = st.anc_z[i];
+                    }
+                    for(int k = 0; k < kExtNKnotVec; k++) {h_T(k) = ep.T_ext[k];}
+                    for(int k = 0; k < n_act_m; k++) {h_m(k) = act_modes[k];}
+                    Kokkos::deep_copy(d_pos, h_pos);
+                    Kokkos::deep_copy(d_anc, h_anc);
+                    Kokkos::deep_copy(d_T,   h_T);
+                    Kokkos::deep_copy(d_modes, h_m);
+                    Kokkos::deep_copy(d_gb, 0.0);
+
+                    const double R_0_loc = ep.R_0;
+                    const double eps_loc = ep.eps_reg;
+                    const double *p_pos  = d_pos.data();
+                    const double *p_anc  = d_anc.data();
+                    const double *p_T    = d_T.data();
+                    const int    *p_m    = d_modes.data();
+                    double       *p_gb   = d_gb.data();
+
+                    Kokkos::parallel_for("ml_dg_extpot_accum", Kokkos::RangePolicy<ExecSpace>(0, n_sub),
+                        KOKKOS_LAMBDA(const int s) {
+                            const double rx = p_pos[3 * s + 0];
+                            const double ry = p_pos[3 * s + 1];
+                            const double rz = p_pos[3 * s + 2];
+                            const double ax = p_anc[3 * s + 0];
+                            const double ay = p_anc[3 * s + 1];
+                            const double az = p_anc[3 * s + 2];
+                            const double r  = sqrt(rx * rx + ry * ry + rz * rz);
+                            int idx[4], n_act = 0;
+                            double phi[4], d1[4], d2[4];
+                            if(!eval_folded_c2_cubic_bspline_n_dev<kExtNShell>(r, p_T, idx, phi, d1, d2, n_act)) {return;}
+                            double Rlm[kNModesL4], dRlm[kNModesL4][3], d2Rlm[kNModesL4][6];
+                            eval_orthonormal_solid_harmonics(rx, ry, rz, 2, false, Rlm, dRlm, d2Rlm);
+                            const double wi = 1.0 / (ax * ax + ay * ay + az * az + w_floor);
+                            const bool   above  = (r > R_0_loc);
+                            const double inv_r  = above ? (1.0 / r) : 0.0;
+                            const double s_reg  = r * r + eps_loc * eps_loc;
+                            const double inv_s  = 1.0 / s_reg;
+                            const double inv_sr = 1.0 / sqrt(s_reg);
+                            double w_l[3] = {1.0, inv_sr, inv_sr * inv_sr};
+
+                            int    cols[36];
+                            double jx[36], jy[36], jz[36];
+                            int nnz = 0;
+                            for(int sm = 0; sm < n_act_m; sm++) {
+                                const int m = p_m[sm];
+                                const int l = mode_degree_l(m);
+                                const double wl  = w_l[l];
+                                const double w1r = -static_cast<double>(l) * wl * inv_s;
+                                const double Rm  = Rlm[m];
+                                const double dRx = dRlm[m][0], dRy = dRlm[m][1], dRz = dRlm[m][2];
+                                for(int a = 0; a < n_act; a++) {
+                                    const int ka = idx[a];
+                                    if(sm == 0 && ka == kExtNShell - 1) {continue;} /* gauge c[0,15]=0 */
+                                    const int raw = sm * kExtNShell + ka;
+                                    const int col = (raw > (kExtNShell - 1)) ? (raw - 1) : raw;
+                                    const double gk  = phi[a] * wl;
+                                    const double p1r = above ? (d1[a] * inv_r) : 0.0;
+                                    const double c_rad = (p1r * wl + phi[a] * w1r) * Rm;
+                                    cols[nnz] = col;
+                                    jx[nnz]   = c_rad * rx + gk * dRx;
+                                    jy[nnz]   = c_rad * ry + gk * dRy;
+                                    jz[nnz]   = c_rad * rz + gk * dRz;
+                                    nnz++;
+                                }
+                            }
+                            for(int p = 0; p < nnz; p++) {
+                                const int cp = cols[p];
+                                const double rhs_p = wi * (jx[p] * ax + jy[p] * ay + jz[p] * az);
+                                Kokkos::atomic_add(&p_gb[n_up + static_cast<size_t>(cp)], rhs_p);
+                                for(int q = p; q < nnz; q++) {
+                                    const int cq = cols[q];
+                                    const int r0 = (cp <= cq) ? cp : cq;
+                                    const int c0 = (cp <= cq) ? cq : cp;
+                                    const size_t uoff = static_cast<size_t>(r0) * static_cast<size_t>(P_free)
+                                                      - (static_cast<size_t>(r0) * static_cast<size_t>(r0 - 1)) / 2ULL
+                                                      + static_cast<size_t>(c0 - r0);
+                                    const double gpq = wi * (jx[p] * jx[q] + jy[p] * jy[q] + jz[p] * jz[q]);
+                                    Kokkos::atomic_add(&p_gb[uoff], gpq);
+                                }
+                            }
+                        });
+                    ExecSpace().fence("ml_dg_extpot_accum");
+                    auto h_gb = Kokkos::create_mirror_view(d_gb);
+                    Kokkos::deep_copy(h_gb, d_gb);
+                    for(size_t k = 0; k < tot_red; k++) {gb_loc[k] = h_gb(k);}
+                }
+            } catch(...) {
+                err_loc = 1;
+            }
+            MPI_Allreduce(&err_loc, &err_glb, 1, MPI_INT, MPI_MAX, st.comm);
+            if(err_glb != 0) {return false;}
+            MPI_Allreduce(gb_loc.data(), gb_glb.data(), static_cast<int>(tot_red), MPI_DOUBLE, MPI_SUM, st.comm);
+
+            /* Rank-0 SPD Cholesky with scale-free second-difference radial smoothness + tiny ridge */
+            int solve_ok = 0;
+            std::vector<double> c_full(static_cast<size_t>(kExtMaxP), 0.0);
+            if(my_rank == 0) {
+                auto uoff = [P_free](int r0, int c0) -> size_t {
+                    if(r0 > c0) {std::swap(r0, c0);}
+                    return static_cast<size_t>(r0) * static_cast<size_t>(P_free)
+                         - (static_cast<size_t>(r0) * static_cast<size_t>(r0 - 1)) / 2ULL
+                         + static_cast<size_t>(c0 - r0);
+                };
+                double trG = 0.0;
+                for(int p = 0; p < P_free; p++) {trG += gb_glb[uoff(p, p)];}
+                if(trG > 0.0 && std::isfinite(trG)) {
+                    const double scale_g = trG / static_cast<double>(P_free);
+                    const double lam0 = 1.0e-8 * scale_g;
+                    const double lam2 = 1.0e-4 * scale_g;
+                    std::vector<double> A_up(gb_glb.begin(), gb_glb.begin() + static_cast<std::ptrdiff_t>(n_up));
+                    std::vector<double> b_vec(gb_glb.begin() + static_cast<std::ptrdiff_t>(n_up), gb_glb.end());
+                    for(int p = 0; p < P_free; p++) {A_up[uoff(p, p)] += lam0;}
+                    /* Second-difference penalty sum_k (c_{m,k} - 2 c_{m,k+1} + c_{m,k+2})^2 per active mode */
+                    auto col_of = [](int sm, int k) -> int {
+                        if(sm == 0 && k == kExtNShell - 1) {return -1;}
+                        const int raw = sm * kExtNShell + k;
+                        return (raw > (kExtNShell - 1)) ? (raw - 1) : raw;
+                    };
+                    for(int sm = 0; sm < n_act_m; sm++) {
+                        for(int k = 0; k <= kExtNShell - 3; k++) {
+                            const int cc[3] = {col_of(sm, k), col_of(sm, k + 1), col_of(sm, k + 2)};
+                            const double wt[3] = {1.0, -2.0, 1.0};
+                            for(int a = 0; a < 3; a++) {
+                                if(cc[a] < 0) {continue;}
+                                for(int b = a; b < 3; b++) {
+                                    if(cc[b] < 0) {continue;}
+                                    A_up[uoff(cc[a], cc[b])] += lam2 * wt[a] * wt[b];
+                                }
+                            }
+                        }
+                    }
+                    std::vector<double> sol;
+                    if(solve_spd_cholesky(P_free, A_up, b_vec, sol)) {
+                        solve_ok = 1;
+                        for(int sm = 0; sm < n_act_m; sm++) {
+                            const int m = act_modes[sm];
+                            for(int k = 0; k < kExtNShell; k++) {
+                                const int col = col_of(sm, k);
+                                c_full[static_cast<size_t>(m * kExtNShell + k)] = (col >= 0) ? sol[static_cast<size_t>(col)] : 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+            MPI_Bcast(&solve_ok, 1, MPI_INT, 0, st.comm);
+            if(solve_ok) {
+                MPI_Bcast(c_full.data(), kExtMaxP, MPI_DOUBLE, 0, st.comm);
+                for(int k = 0; k < kExtMaxP; k++) {ep.c_bspl[k] = c_full[static_cast<size_t>(k)];}
+                ep.kind = EXT_POT_BSPLINE;
+            }
+        } else {
+            /* Direct tiny-N clump (16 <= N_c <= 512): nondimensionalized L_ref-scaled 9-param quadratic tidal fit */
+            double rm_loc[2] = {0.0, 0.0}, rm_glb[2] = {0.0, 0.0};
+            for(int i : mem) {
+                const double rx = periodic_wrap_delta(st.x[i] - xc0[0], cfg.BoxSize, cfg.periodic);
+                const double ry = periodic_wrap_delta(st.y[i] - xc0[1], cfg.BoxSize, cfg.periodic);
+                const double rz = periodic_wrap_delta(st.z[i] - xc0[2], cfg.BoxSize, cfg.periodic);
+                const double r  = std::sqrt(rx * rx + ry * ry + rz * rz);
+                if(r > rm_loc[0]) {rm_loc[0] = r;}
+                if(st.soft[i] > rm_loc[1]) {rm_loc[1] = st.soft[i];}
+            }
+            MPI_Allreduce(rm_loc, rm_glb, 2, MPI_DOUBLE, MPI_MAX, st.comm);
+            const double L_ref = std::max(rm_glb[0], std::max(rm_glb[1], 1.0e-30));
+            if(!(rm_glb[0] > 0.0) || !std::isfinite(L_ref)) {continue;}
+            const double inv_L = 1.0 / L_ref;
+
+            /* 9 nondimensional params: [g0x, g0y, g0z, Txx, Txy, Txz, Tyy, Tyz, Tzz] */
+            constexpr int P9 = 9;
+            constexpr int kUp9 = (P9 * (P9 + 1)) / 2; /* 45 */
+            double gb9_loc[kUp9 + P9] = {0.0}, gb9_glb[kUp9 + P9] = {0.0};
+            auto uoff9 = [](int r0, int c0) -> int {
+                if(r0 > c0) {std::swap(r0, c0);}
+                return r0 * P9 - (r0 * (r0 - 1)) / 2 + (c0 - r0);
+            };
+            for(int i : mem) {
+                const double tx = periodic_wrap_delta(st.x[i] - xc0[0], cfg.BoxSize, cfg.periodic) * inv_L;
+                const double ty = periodic_wrap_delta(st.y[i] - xc0[1], cfg.BoxSize, cfg.periodic) * inv_L;
+                const double tz = periodic_wrap_delta(st.z[i] - xc0[2], cfg.BoxSize, cfg.periodic) * inv_L;
+                const double ax = st.anc_x[i], ay = st.anc_y[i], az = st.anc_z[i];
+                const double wi = 1.0 / (ax * ax + ay * ay + az * az + w_floor);
+                const double Jx[P9] = {1.0, 0.0, 0.0, tx,  ty,  tz,  0.0, 0.0, 0.0};
+                const double Jy[P9] = {0.0, 1.0, 0.0, 0.0, tx,  0.0, ty,  tz,  0.0};
+                const double Jz[P9] = {0.0, 0.0, 1.0, 0.0, 0.0, tx,  0.0, ty,  tz };
+                for(int p = 0; p < P9; p++) {
+                    gb9_loc[kUp9 + p] += wi * (Jx[p] * ax + Jy[p] * ay + Jz[p] * az);
+                    for(int q = p; q < P9; q++) {
+                        gb9_loc[uoff9(p, q)] += wi * (Jx[p] * Jx[q] + Jy[p] * Jy[q] + Jz[p] * Jz[q]);
+                    }
+                }
+            }
+            MPI_Allreduce(gb9_loc, gb9_glb, kUp9 + P9, MPI_DOUBLE, MPI_SUM, st.comm);
+
+            int solve_ok = 0;
+            double p9_sol[P9] = {0.0};
+            if(my_rank == 0) {
+                double trG = 0.0;
+                for(int p = 0; p < P9; p++) {trG += gb9_glb[uoff9(p, p)];}
+                if(trG > 0.0 && std::isfinite(trG)) {
+                    const double lam0 = 1.0e-6 * (trG / static_cast<double>(P9));
+                    std::vector<double> A_up(gb9_glb, gb9_glb + kUp9);
+                    std::vector<double> b_vec(gb9_glb + kUp9, gb9_glb + kUp9 + P9);
+                    for(int p = 0; p < P9; p++) {A_up[uoff9(p, p)] += lam0;}
+                    std::vector<double> sol;
+                    if(solve_spd_cholesky(P9, A_up, b_vec, sol)) {
+                        solve_ok = 1;
+                        for(int p = 0; p < P9; p++) {p9_sol[p] = sol[static_cast<size_t>(p)];}
+                    }
+                }
+            }
+            MPI_Bcast(&solve_ok, 1, MPI_INT, 0, st.comm);
+            if(solve_ok) {
+                MPI_Bcast(p9_sol, P9, MPI_DOUBLE, 0, st.comm);
+                ep.kind     = EXT_POT_QUADRATIC;
+                ep.x_ext[0] = xc0[0]; ep.x_ext[1] = xc0[1]; ep.x_ext[2] = xc0[2];
+                ep.R_max    = 2.0 * rm_glb[0];
+                ep.L_ref    = L_ref;
+                ep.g0[0]    = p9_sol[0]; ep.g0[1] = p9_sol[1]; ep.g0[2] = p9_sol[2];
+                for(int k = 0; k < 6; k++) {ep.T_tid[k] = p9_sol[3 + k] * inv_L;}
+            }
+        }
+
+        /* Collective zero-regression acceptance gate (rank-0 decides & broadcasts) */
+        if(ep.kind != EXT_POT_NONE) {
+            double res_loc[3] = {0.0, 0.0, 0.0}, res_glb[3] = {0.0, 0.0, 0.0};
+            for(int i : mem) {
+                double phi = 0, ex = 0, ey = 0, ez = 0, jx = 0, jy = 0, jz = 0;
+                const bool ok = eval_ext_pot_point_dev(ep, st.x[i], st.y[i], st.z[i], 0, 0, 0,
+                                                       cfg.BoxSize, cfg.periodic, false,
+                                                       phi, ex, ey, ez, jx, jy, jz);
+                if(!ok || !std::isfinite(ex) || !std::isfinite(ey) || !std::isfinite(ez)) {
+                    res_loc[2] += 1.0;
+                    continue;
+                }
+                const double a2 = st.anc_x[i] * st.anc_x[i] + st.anc_y[i] * st.anc_y[i] + st.anc_z[i] * st.anc_z[i];
+                const double wi = 1.0 / (a2 + w_floor);
+                const double dx = st.anc_x[i] - ex, dy = st.anc_y[i] - ey, dz = st.anc_z[i] - ez;
+                res_loc[0] += wi * a2;
+                res_loc[1] += wi * (dx * dx + dy * dy + dz * dz);
+            }
+            MPI_Allreduce(res_loc, res_glb, 3, MPI_DOUBLE, MPI_SUM, st.comm);
+            int accept = 0;
+            double ratio = 1.0;
+            if(my_rank == 0) {
+                if(res_glb[2] < 0.5 && res_glb[0] > 0.0 && std::isfinite(res_glb[1]) &&
+                   res_glb[1] < 0.75 * res_glb[0]) {
+                    accept = 1;
+                    ratio = res_glb[1] / res_glb[0];
+                }
+            }
+            MPI_Bcast(&accept, 1, MPI_INT, 0, st.comm);
+            MPI_Bcast(&ratio,  1, MPI_DOUBLE, 0, st.comm);
+            if(accept) {
+                st.ext_pot_fits_ok++;
+                if(ratio < st.ext_pot_res_ratio) {st.ext_pot_res_ratio = ratio;}
+                for(int i : mem) {
+                    double phi = 0, ex = 0, ey = 0, ez = 0, jx = 0, jy = 0, jz = 0;
+                    (void)eval_ext_pot_point_dev(ep, st.x[i], st.y[i], st.z[i], 0, 0, 0,
+                                                 cfg.BoxSize, cfg.periodic, false,
+                                                 phi, ex, ey, ez, jx, jy, jz);
+                    st.anc_x[i] -= ex;
+                    st.anc_y[i] -= ey;
+                    st.anc_z[i] -= ez;
+                    st.com_anc_x[i] -= ex;
+                    st.com_anc_y[i] -= ey;
+                    st.com_anc_z[i] -= ez;
+                }
+            } else {
+                ep = ExtPotClump{};
+                st.ext_pot_fits_rej++;
+            }
+        }
+    }
+    return true;
+}
+
+static bool add_ext_pot_subset(FullRolloutState &st, const std::vector<int> &subset_idx,
+                               bool use_all_particles, bool compute_jerk,
+                               std::vector<double> &ax_out, std::vector<double> &ay_out, std::vector<double> &az_out,
+                               std::vector<double> *jx_out, std::vector<double> *jy_out, std::vector<double> *jz_out,
+                               std::vector<double> *com_ax_out, std::vector<double> *com_ay_out, std::vector<double> *com_az_out,
+                               double &U_ext_out)
+{
+    U_ext_out = 0.0;
+    bool any_active = false;
+    for(int c = 0; c < st.K_clump; c++) {
+        if(st.clump_ext_pot[c].kind != EXT_POT_NONE) {any_active = true; break;}
+    }
+    if(!any_active) {return true;}
+
+    const auto &cfg = *st.cfg;
+    const int n_iter = use_all_particles ? st.n_loc : static_cast<int>(subset_idx.size());
+    int r_err_loc = 0, r_err_glb = 0;
+    double u_loc = 0.0, u_glb = 0.0;
+    for(int k = 0; k < n_iter; k++) {
+        const int i = use_all_particles ? k : subset_idx[k];
+        const int c = st.clump_id[i];
+        const ExtPotClump &ep = st.clump_ext_pot[c];
+        if(ep.kind == EXT_POT_NONE) {continue;}
+        double phi = 0, ex = 0, ey = 0, ez = 0, jx = 0, jy = 0, jz = 0;
+        if(!eval_ext_pot_point_dev(ep, st.x[i], st.y[i], st.z[i],
+                                   compute_jerk ? st.vx[i] : 0.0,
+                                   compute_jerk ? st.vy[i] : 0.0,
+                                   compute_jerk ? st.vz[i] : 0.0,
+                                   cfg.BoxSize, cfg.periodic, compute_jerk,
+                                   phi, ex, ey, ez, jx, jy, jz)) {
+            r_err_loc = 1;
+            break;
+        }
+        ax_out[i] += ex;
+        ay_out[i] += ey;
+        az_out[i] += ez;
+        if(compute_jerk && jx_out && jy_out && jz_out) {
+            (*jx_out)[i] += jx;
+            (*jy_out)[i] += jy;
+            (*jz_out)[i] += jz;
+        }
+        if(com_ax_out && com_ay_out && com_az_out) {
+            (*com_ax_out)[i] += ex;
+            (*com_ay_out)[i] += ey;
+            (*com_az_out)[i] += ez;
+        }
+        u_loc += st.mass[i] * phi;
+    }
+    MPI_Allreduce(&r_err_loc, &r_err_glb, 1, MPI_INT, MPI_LOR, st.comm);
+    if(r_err_glb != 0) {
+        st.r31_rejects++;
+        return false;
+    }
+    MPI_Allreduce(&u_loc, &u_glb, 1, MPI_DOUBLE, MPI_SUM, st.comm);
+    U_ext_out = u_glb;
+    return true;
+}
 
 /* Evaluate full non-Coriolis gravitational acceleration:
  *   a_all = a_self (Direct + Multipole) + a_inter + a_analytic + a_pot_NN + (add_anchor ? Delta_a_anchor : 0)
@@ -2494,9 +3205,13 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
                 st.r31_rejects++;
                 return false;
             }
-            if(cfg.periodic && cfg.BoxSize > 0.0 && b_max_glb[c] > 0.25 * cfg.BoxSize) {
-                st.sep_rejects++;
-                return false;
+            if(cfg.periodic && cfg.BoxSize > 0.0) {
+                const double box_lim = (st.clump_regime[c] == GRAV_REGIME_DIRECT)
+                                       ? (0.45 * cfg.BoxSize) : (0.25 * cfg.BoxSize);
+                if(b_max_glb[c] > box_lim) {
+                    st.sep_rejects++;
+                    return false;
+                }
             }
             /* Update scale-free clump radius scale for FD steps */
             if(st.clump_regime[c] == GRAV_REGIME_MULTIPOLE && st.clump_basis[c].r_half_0 > 0.0) {
@@ -2683,7 +3398,19 @@ static bool eval_full_system_gravity(FullRolloutState &st, double t_phys,
         }
     }
 
-    /* Add frozen t0 anchor Delta_a_anchor (outer kicks only!) */
+    /* Conservative spatially-varying external potential Phi_ext,c(r) (fitted at t0 in S4) */
+    {
+        double u_ext = 0.0;
+        const std::vector<int> empty_sub;
+        if(!add_ext_pot_subset(st, empty_sub, true, compute_jerk,
+                               ax_out, ay_out, az_out, jx_out, jy_out, jz_out,
+                               com_ax_out, com_ay_out, com_az_out, u_ext)) {
+            return false;
+        }
+        U_tot += u_ext;
+    }
+
+    /* Add frozen t0 residual anchor Delta_a_anchor_res (outer kicks only!) */
     if(add_anchor && !cfg.zero_anchor_pure_self) {
         for(int i = 0; i < n; i++) {
             ax_out[i] += st.anc_x[i];
@@ -2827,6 +3554,17 @@ static bool eval_bridge_fast_gravity(FullRolloutState &st, BridgeFastSolver &fs,
         MPI_Allreduce(&ex_loc, &ex_glb, 1, MPI_INT, MPI_LOR, st.comm);
         if(ex_glb != 0) {
             st.excise_rejects++;
+            return false;
+        }
+    }
+
+    /* Static one-body conservative external potential Phi_ext,c(r) belongs inside H_grav,fast
+     * for fast particles (cancelled cleanly from slow outer kicks via a_all - a_FF). */
+    {
+        double u_ext_f = 0.0;
+        if(!add_ext_pot_subset(st, fs.fast_idx, false, false,
+                               ax_f, ay_f, az_f, nullptr, nullptr, nullptr,
+                               nullptr, nullptr, nullptr, u_ext_f)) {
             return false;
         }
     }
@@ -3290,7 +4028,8 @@ static bool partition_and_merge_clumps_collective(FullRolloutState &st)
                     const double dy = periodic_wrap_delta(xc[cp][1] - xc[c][1], cfg.BoxSize, cfg.periodic);
                     const double dz = periodic_wrap_delta(xc[cp][2] - xc[c][2], cfg.BoxSize, cfg.periodic);
                     const double d_cc = std::sqrt(dx * dx + dy * dy + dz * dz);
-                    if(d_cc < 2.0 * (rmax_glb[c] + rmax_glb[cp])) {
+                    const double sep_mult = (st.n_glob <= kDirectMaxN) ? 3.0 : 2.0;
+                    if(d_cc < sep_mult * (rmax_glb[c] + rmax_glb[cp])) {
                         const int rc = find_root(c), rcp = find_root(cp);
                         if(rc != rcp) {parent[rcp] = rc; any_merged = true;}
                     }
@@ -3367,16 +4106,7 @@ void build_clamped_knot_vector(const double R_knot[kNShell],
                                double T_out[kNKnotVec],
                                double R_eff_out[kNShell])
 {
-    /* Multiplicity-4 clamped ends: T[0..3]=R_0, T[4..33]=R_1..R_30, T[34..37]=R_31 */
-    T_out[0] = T_out[1] = T_out[2] = T_out[3] = R_knot[0];
-    for(int k = 1; k <= 30; k++) {T_out[3 + k] = R_knot[k];}
-    T_out[34] = T_out[35] = T_out[36] = T_out[37] = R_knot[kNShell - 1];
-
-    /* Greville abscissae: phi_tilde_0 pinned at R_0; phi_tilde_j = B_{j+2} at (T[j+3]+T[j+4]+T[j+5])/3 */
-    R_eff_out[0] = R_knot[0];
-    for(int j = 1; j < kNShell; j++) {
-        R_eff_out[j] = (T_out[j + 3] + T_out[j + 4] + T_out[j + 5]) / 3.0;
-    }
+    build_clamped_knot_vector_n<kNShell>(R_knot, T_out, R_eff_out);
 }
 
 bool eval_folded_c2_cubic_bspline(double r, const double T[kNKnotVec],
@@ -3425,7 +4155,7 @@ double compute_shell_green_kharm(int l, double Ra, double Rb, double eps_med,
             const double fsr = pm_on ? std::erfc(s0 * inv_2rs) : 1.0;
             return (s0 > 0.0) ? ((4.0 * M_PI) * fsr / s0) : 0.0;
         }
-        ShellKernelCtx ctx{l, a2_b2_e2, 0.0, two_ab, pm_on, inv_2rs, rcut};
+        ShellKernelCtx ctx{l, a2_b2_e2, 0.0, two_ab, pm_on, inv_2rs, rcut, false, 0.0, 0.0};
         constexpr double pref = 2.0 * M_PI;
         const double whole = gl16_eval_panel(-1.0, 1.0, shell_kernel_mu_integrand, &ctx);
         const double tol   = std::max(1.0e-12 * std::fabs(whole), 1.0e-12 * (scale_ref / pref));
@@ -3445,13 +4175,107 @@ double compute_shell_green_kharm(int l, double Ra, double Rb, double eps_med,
         return 0.0;
     }
 
-    ShellKernelCtx ctx{l, a2_b2_e2, 1.0 / two_ab, two_ab, pm_on, inv_2rs, rcut};
+    ShellKernelCtx ctx{l, a2_b2_e2, 1.0 / two_ab, two_ab, pm_on, inv_2rs, rcut, false, 0.0, 0.0};
     const double pref = (4.0 * M_PI) / two_ab;
     const double whole = gl16_eval_panel(s_min, s_max, shell_kernel_s_integrand, &ctx);
     const double tol   = std::max(1.0e-12 * std::fabs(whole), 1.0e-12 * (scale_ref / pref));
     const double res   = pref * gl16_adaptive_rec(s_min, s_max, whole, tol, 8, shell_kernel_s_integrand, &ctx, conv);
     if(converged_out) {*converged_out = conv;}
     return res;
+}
+
+static double compute_shell_green_kharm_spline_single(int l, double Ra, double Rb, double H_soft,
+                                                      bool pm_active, double asmth, double rcut,
+                                                      bool *converged_out)
+{
+    bool conv = true;
+    const double a = std::min(Ra, Rb);
+    const double b = std::max(Ra, Rb);
+    const double a2_b2  = a * a + b * b;
+    const double two_ab = 2.0 * a * b;
+    const double inv_H  = (H_soft > 0.0) ? (1.0 / H_soft) : 0.0;
+    const double len_ref = std::max(std::max(a, b), H_soft * KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER);
+    if(!(len_ref > 0.0)) {
+        if(converged_out) {*converged_out = false;}
+        return 0.0;
+    }
+    const double scale_ref = (4.0 * M_PI) / len_ref;
+    const bool   pm_on     = (pm_active && asmth > 0.0);
+    const double inv_2rs   = pm_on ? (0.5 / asmth) : 0.0;
+
+    if(two_ab <= 1.0e-4 * a2_b2 || a == 0.0) {
+        if(a == 0.0) {
+            if(converged_out) {*converged_out = true;}
+            if(l > 0) {return 0.0;}
+            if(pm_active && rcut > 0.0 && b >= rcut) {return 0.0;}
+            const double fsr = pm_on ? std::erfc(b * inv_2rs) : 1.0;
+            return (4.0 * M_PI) * fsr * spline_vsoft(b, H_soft, inv_H);
+        }
+        ShellKernelCtx ctx{l, a2_b2, 0.0, two_ab, pm_on, inv_2rs, rcut, true, H_soft, inv_H};
+        constexpr double pref = 2.0 * M_PI;
+        const double whole = gl16_eval_panel(-1.0, 1.0, shell_kernel_mu_integrand, &ctx);
+        const double tol   = std::max(1.0e-12 * std::fabs(whole), 1.0e-12 * (scale_ref / pref));
+        const double res   = pref * gl16_adaptive_rec(-1.0, 1.0, whole, tol, 8, shell_kernel_mu_integrand, &ctx, conv);
+        if(converged_out) {*converged_out = conv;}
+        return res;
+    }
+
+    const double s_min = b - a;
+    double s_max = b + a;
+    if(pm_active && rcut > 0.0 && rcut < s_max) {s_max = rcut;}
+    if(!(s_max > s_min)) {
+        if(converged_out) {*converged_out = true;}
+        return 0.0;
+    }
+
+    /* Derive exact spline knot breakpoints from compiled KERNEL_FUNCTION for 1-pass GL16 accuracy */
+    double pts[6];
+    int n_pts = 0;
+    pts[n_pts++] = s_min;
+    if(H_soft > 0.0) {
+#if (KERNEL_FUNCTION == 3)
+        const double bp[2] = {0.5 * H_soft, H_soft};
+        for(double v : bp) {if(v > s_min && v < s_max) {pts[n_pts++] = v;}}
+#elif (KERNEL_FUNCTION == 4)
+        const double bp[3] = {0.2 * H_soft, 0.6 * H_soft, H_soft};
+        for(double v : bp) {if(v > s_min && v < s_max) {pts[n_pts++] = v;}}
+#elif (KERNEL_FUNCTION == 5)
+        const double bp[3] = {(1.0 / 3.0) * H_soft, (2.0 / 3.0) * H_soft, H_soft};
+        for(double v : bp) {if(v > s_min && v < s_max) {pts[n_pts++] = v;}}
+#else
+        if(H_soft > s_min && H_soft < s_max) {pts[n_pts++] = H_soft;}
+#endif
+    }
+    pts[n_pts++] = s_max;
+
+    ShellKernelCtx ctx{l, a2_b2, 1.0 / two_ab, two_ab, pm_on, inv_2rs, rcut, true, H_soft, inv_H};
+    const double pref = (4.0 * M_PI) / two_ab;
+    const double tol_base = 1.0e-12 * (scale_ref / pref);
+    double sum_int = 0.0;
+    for(int p = 0; p < n_pts - 1; p++) {
+        const double whole = gl16_eval_panel(pts[p], pts[p + 1], shell_kernel_s_integrand, &ctx);
+        const double tol   = std::max(1.0e-12 * std::fabs(whole), tol_base);
+        sum_int += gl16_adaptive_rec(pts[p], pts[p + 1], whole, tol, 8, shell_kernel_s_integrand, &ctx, conv);
+    }
+    if(converged_out) {*converged_out = conv;}
+    return pref * sum_int;
+}
+
+double compute_shell_green_kharm_spline(int l, double Ra, double Rb, double H_a, double H_b,
+                                        bool pm_active, double asmth, double rcut,
+                                        bool *converged_out)
+{
+#ifdef ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING
+    bool c1 = true, c2 = true;
+    const double v1 = compute_shell_green_kharm_spline_single(l, Ra, Rb, H_a, pm_active, asmth, rcut, &c1);
+    const double v2 = (H_a == H_b) ? v1
+                    : compute_shell_green_kharm_spline_single(l, Ra, Rb, H_b, pm_active, asmth, rcut, &c2);
+    if(converged_out) {*converged_out = (c1 && c2);}
+    return 0.5 * (v1 + v2);
+#else
+    return compute_shell_green_kharm_spline_single(l, Ra, Rb, std::max(H_a, H_b),
+                                                   pm_active, asmth, rcut, converged_out);
+#endif
 }
 
 void eval_interclump_V_d0123(double D, double G, bool pm_active, double asmth, double rcut,
@@ -3847,7 +4671,7 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
                 st.com_anc_y[i] = st.anc_y[i];
                 st.com_anc_z[i] = st.anc_z[i];
             }
-            /* Full non-Coriolis accel at t0 now includes Delta_a_anchor */
+            /* Full non-Coriolis accel at t0 now includes complete residual Delta_a_anchor */
             st.ax[i] += st.anc_x[i];
             st.ay[i] += st.anc_y[i];
             st.az[i] += st.anc_z[i];
@@ -3855,6 +4679,52 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
                 st.com_ax[i] += st.com_anc_x[i];
                 st.com_ay[i] += st.com_anc_y[i];
                 st.com_az[i] += st.com_anc_z[i];
+            }
+        }
+
+        /* Fit conservative spatially-varying external potential Phi_ext,c(r) against complete
+         * S4 residual st.anc (after Head::Potential is already subtracted -> zero double-counting!),
+         * reducing st.anc to the tiny non-conservative residual Delta_a_anchor_res. */
+        if(!fit_ext_pot_clumps_collective(st)) {
+            return GRAV_REGIME_NATIVE_ABORT;
+        }
+        diag.ext_pot_fits_ok   = st.ext_pot_fits_ok;
+        diag.ext_pot_fits_rej  = st.ext_pot_fits_rej;
+        diag.ext_pot_res_ratio = st.ext_pot_res_ratio;
+
+        /* Refresh t0 potential energy and Hermite jerk with fitted Phi_ext,c(r) */
+        if(st.ext_pot_fits_ok > 0) {
+            double u_ext0 = 0.0;
+            std::vector<double> dum_ax(static_cast<size_t>(st.n_loc), 0.0);
+            std::vector<double> dum_ay(static_cast<size_t>(st.n_loc), 0.0);
+            std::vector<double> dum_az(static_cast<size_t>(st.n_loc), 0.0);
+            const std::vector<int> empty_sub;
+            if(!add_ext_pot_subset(st, empty_sub, true, use_hermite,
+                                   dum_ax, dum_ay, dum_az,
+                                   use_hermite ? &st.jx : nullptr,
+                                   use_hermite ? &st.jy : nullptr,
+                                   use_hermite ? &st.jz : nullptr,
+                                   nullptr, nullptr, nullptr, u_ext0)) {
+                diag.r31_rejects = st.r31_rejects;
+                return GRAV_REGIME_NATIVE_ABORT;
+            }
+            diag.E_self_0 += u_ext0;
+        }
+
+        /* Secular anchor-work physical-realizability guard (rejects unmodeled dissipative anchors cleanly at t0) */
+        if(cfg.enable_conservative_ext_pot) {
+            double aw_loc[2] = {0.0, 0.0}, aw_glb[2] = {0.0, 0.0};
+            for(int i = 0; i < st.n_loc; i++) {
+                const double da = std::sqrt(st.anc_x[i] * st.anc_x[i] + st.anc_y[i] * st.anc_y[i] + st.anc_z[i] * st.anc_z[i]);
+                const double v2 = st.vx[i] * st.vx[i] + st.vy[i] * st.vy[i] + st.vz[i] * st.vz[i];
+                aw_loc[0] += st.mass[i] * da * std::sqrt(v2);
+                aw_loc[1] += 0.5 * st.mass[i] * v2;
+            }
+            MPI_Allreduce(aw_loc, aw_glb, 2, MPI_DOUBLE, MPI_SUM, comm);
+            if(aw_glb[1] > 0.0 && (aw_glb[0] * dt_win_phys) / (2.0 * aw_glb[1]) > 0.25) {
+                st.anc_work_rejects++;
+                diag.anc_work_rejects = st.anc_work_rejects;
+                return GRAV_REGIME_NATIVE_ABORT;
             }
         }
     }
@@ -4327,6 +5197,10 @@ GravRolloutRegime execute_deep_grav_rollout_collective(const GravRolloutConfig &
     diag.excise_rejects    = st.excise_rejects;
     diag.boris_det_rejects = static_cast<uint64_t>(bdet_glb);
     diag.ood_rejects       = st.ood_rejects;
+    diag.anc_work_rejects  = st.anc_work_rejects;
+    diag.ext_pot_fits_ok   = st.ext_pot_fits_ok;
+    diag.ext_pot_fits_rej  = st.ext_pot_fits_rej;
+    diag.ext_pot_res_ratio = st.ext_pot_res_ratio;
 
     /* STRICT CONTRACT: Write ZERO bytes to `out` unless err_end_glb == 0! */
     if(err_end_glb != 0LL) {

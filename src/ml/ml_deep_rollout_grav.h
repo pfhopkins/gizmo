@@ -53,6 +53,8 @@ constexpr int kDirectMaxN   = 512;
 constexpr int kNShell       = 32;
 constexpr int kNRawSpline   = 34; /* 31 intervals + multiplicity-4 clamped ends -> 34 B-splines -> 32 folded */
 constexpr int kNKnotVec     = 38; /* 4 + 30 + 4 = 38 clamped knots */
+constexpr int kExtNShell    = 16; /* coarse conservative external potential radial B-spline basis */
+constexpr int kExtNKnotVec  = kExtNShell + 6; /* 22 clamped knots (mult-4 ends -> 18 raw -> 16 folded) */
 constexpr int kLMaxCap      = 4;
 constexpr int kNModesL2     = 9;
 constexpr int kNModesL4     = 25;
@@ -168,6 +170,8 @@ struct GravRolloutConfig {
     double         pot_ood_pad_frac   = 0.15;
 
     bool           enable_multiclump  = true;
+    bool           use_spline_multipole = true; /* exact GIZMO native kernel_gravity softening in K_l^harm */
+    bool           enable_conservative_ext_pot = true; /* conservative Phi_ext(r) fitted at t0 */
     int            max_clumps         = kMaxClumps;
     int            bridge_outer_cap   = kBridgeCap;
     int            bridge_max_depth   = kBridgeMaxDep;
@@ -243,6 +247,10 @@ struct GravRolloutDiag {
     uint64_t          excise_rejects    = 0;
     uint64_t          boris_det_rejects = 0;
     uint64_t          ood_rejects       = 0;
+    uint64_t          anc_work_rejects  = 0;
+    uint64_t          ext_pot_fits_ok   = 0;
+    uint64_t          ext_pot_fits_rej  = 0;
+    double            ext_pot_res_ratio = 1.0;
     double            M_tot_all         = 0.0;
     double            E_self_0          = 0.0;
     double            E_self_1          = 0.0;
@@ -281,6 +289,13 @@ double eval_raw_b2_d2_at_r0(const double T[kNKnotVec]);
 double compute_shell_green_kharm(int l, double Ra, double Rb, double eps_med,
                                  bool pm_active, double asmth, double rcut,
                                  bool *converged_out = nullptr);
+
+/* Exact GIZMO native kernel_gravity softened shell kernel K_l^harm(R_a, R_b) using the compiled
+ * symmetric pair softening rule (max(H_a, H_b) or averaged 0.5*(K(H_a)+K(H_b)) under AGS averaging)
+ * and exact Hamiltonian TreePM screening V_soft(s)*erfc(s/(2*asmth)). */
+double compute_shell_green_kharm_spline(int l, double Ra, double Rb, double H_a, double H_b,
+                                        bool pm_active, double asmth, double rcut,
+                                        bool *converged_out = nullptr);
 
 /* Inter-clump screened potential V(D) and exact analytical derivatives V'(D), V''(D), V'''(D)
  * with degree-7 C^3 septic smoothstep taper on [0.95*rcut, rcut] under PMGRID. */

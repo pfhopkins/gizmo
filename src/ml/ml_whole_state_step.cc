@@ -979,9 +979,16 @@ struct WsStepState {
     uint64_t     l1_grav_excise_rejects = 0ULL;
     uint64_t     l1_grav_boris_det_rejects = 0ULL;
     uint64_t     l1_grav_ood_rejects    = 0ULL;
+    uint64_t     l1_grav_anc_work_rejects = 0ULL;
+    uint64_t     l1_grav_ext_pot_ok     = 0ULL;
+    uint64_t     l1_grav_ext_pot_rej    = 0ULL;
     long long    l1_grav_direct_wins    = 0;
     long long    l1_grav_mult_wins      = 0;
     long long    l1_grav_mixed_wins     = 0;
+    long long    l1_audit_signed_n[WS_N_OPS_L1][WS_NL1]{};
+    double       l1_audit_signed_sum[WS_N_OPS_L1][WS_NL1]{};
+    double       l1_audit_signed_sum2[WS_N_OPS_L1][WS_NL1]{};
+    double       l1_audit_cum_e_drift[WS_N_OPS_L1][WS_NL1]{};
     int          l1_cap_backoff_gap[WS_NL1]{};
     long long    l1_next_cap_substep[WS_NL1]{};
     int          l1_consec_rejects[WS_NL1]{};
@@ -1118,6 +1125,10 @@ static inline void ws_l1_sync_gen_counters_sub(int l1o, int s, uint64_t pgen)
         g_wss.l1_missed_audit_cnt[l1o][s]    = 0;
         g_wss.l1_audit_due[l1o][s]           = false;
         g_wss.l1_audit_suspended[l1o][s]     = false;
+        g_wss.l1_audit_signed_n[l1o][s]      = 0;
+        g_wss.l1_audit_signed_sum[l1o][s]    = 0.0;
+        g_wss.l1_audit_signed_sum2[l1o][s]   = 0.0;
+        g_wss.l1_audit_cum_e_drift[l1o][s]   = 0.0;
     }
 }
 
@@ -5306,6 +5317,9 @@ static ml_deep_grav::GravRolloutRegime ws_run_deep_grav_rollout_collective(
     g_wss.l1_grav_excise_rejects    += res.diag.excise_rejects;
     g_wss.l1_grav_boris_det_rejects += res.diag.boris_det_rejects;
     g_wss.l1_grav_ood_rejects       += res.diag.ood_rejects;
+    g_wss.l1_grav_anc_work_rejects  += res.diag.anc_work_rejects;
+    g_wss.l1_grav_ext_pot_ok        += res.diag.ext_pot_fits_ok;
+    g_wss.l1_grav_ext_pot_rej       += res.diag.ext_pot_fits_rej;
     if(res.regime == ml_deep_grav::GRAV_REGIME_DIRECT)       {g_wss.l1_grav_direct_wins++;}
     else if(res.regime == ml_deep_grav::GRAV_REGIME_MULTIPOLE) {g_wss.l1_grav_mult_wins++;}
     else if(res.regime == ml_deep_grav::GRAV_REGIME_MIXED_CLUMPS) {g_wss.l1_grav_mixed_wins++;}
@@ -8806,13 +8820,16 @@ static void ws_emit_summary(const char *tag)
         printf("[ML_WS_STEP] l1_modeb_gate: min_rank_frac=%.3f frac_vetos=%lld ema_ckpt=%.3fs ema_substep_rate=%.3e\n",
                g_wss.l1_modeb_min_rank_frac_seen, g_wss.l1_modeb_frac_vetos,
                g_wss.ema_ckpt_s, g_wss.ema_substep_s_per_pstep);
-        printf("[ML_WS_STEP] l1_deep_grav: dir=%lld mult=%lld mix=%lld rejects(r31=%llu sep=%llu exc=%llu bdet=%llu ood=%llu) pot(rows=%lld gen=%llu)\n",
+        printf("[ML_WS_STEP] l1_deep_grav: dir=%lld mult=%lld mix=%lld rejects(r31=%llu sep=%llu exc=%llu bdet=%llu ood=%llu ancw=%llu) extpot(ok=%llu rej=%llu) pot(rows=%lld gen=%llu)\n",
                g_wss.l1_grav_direct_wins, g_wss.l1_grav_mult_wins, g_wss.l1_grav_mixed_wins,
                (unsigned long long)g_wss.l1_grav_r31_rejects,
                (unsigned long long)g_wss.l1_grav_sep_rejects,
                (unsigned long long)g_wss.l1_grav_excise_rejects,
                (unsigned long long)g_wss.l1_grav_boris_det_rejects,
                (unsigned long long)g_wss.l1_grav_ood_rejects,
+               (unsigned long long)g_wss.l1_grav_anc_work_rejects,
+               (unsigned long long)g_wss.l1_grav_ext_pot_ok,
+               (unsigned long long)g_wss.l1_grav_ext_pot_rej,
                g_wss.l1_pot_rows_submitted,
                (unsigned long long)g_wss.l1_pot_last_pub_gen);
         printf("=========================================================================================\n");
@@ -10815,12 +10832,42 @@ bool ml_whole_state_step_end(void)
                         const double ledger_rel = g_wss.l1_shadow_coh_ledger_rel;
                         const double dp_norm = sqrt(agg_glob[3]*agg_glob[3] + agg_glob[4]*agg_glob[4] + agg_glob[5]*agg_glob[5]);
                         const double p_rel   = (agg_glob[6] > 0.0) ? (dp_norm / agg_glob[6]) : (dp_norm > 0.0 ? 1.0 : 0.0);
-                        const double de_abs  = fabs(agg_glob[7] - agg_glob[8]);
-                        const double e_rel   = (agg_glob[9] > 0.0)
+                        const double de_signed = agg_glob[7] - agg_glob[8];
+                        const double de_abs    = fabs(de_signed);
+                        const double e_rel     = (agg_glob[9] > 0.0)
                             ? (de_abs / agg_glob[9]) : (de_abs > 0.0 ? 1.0 : 0.0);
+                        const double e_rel_signed = (agg_glob[9] > 0.0)
+                            ? (de_signed / agg_glob[9]) : ((de_signed > 0.0) ? 1.0 : ((de_signed < 0.0) ? -1.0 : 0.0));
                         const double drop_frac = (n_all_s > 0)
                             ? (1.0 - (double)mt_glob[0] / (double)n_all_s) : 1.0;
-                        const bool aud_ok = (mt_glob[0] > 0) &&
+
+                        /* Cumulative signed energy-drift & systematic-bias detector across commits
+                         * (prevents sub-threshold one-sided secular bias from accumulating undetected). */
+                        bool secular_bias_fail = false;
+                        double cum_e_report = 0.0;
+                        if(as >= 0 && as < WS_NL1 && mt_glob[0] > 0) {
+                            for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+                                const int l1o = ws_l1_op_sub(g_wss.l1_shadow_regime, cls);
+                                if(g_wss.l1_shadow_gen[cls] > 0ULL && g_wss.l1_audit_gen[l1o][as] == g_wss.l1_shadow_gen[cls]) {
+                                    const long long n_int = std::max(1LL, g_wss.l1_commits_since_audit[l1o][as]);
+                                    g_wss.l1_audit_signed_n[l1o][as]++;
+                                    g_wss.l1_audit_signed_sum[l1o][as]  += e_rel_signed;
+                                    g_wss.l1_audit_signed_sum2[l1o][as] += e_rel_signed * e_rel_signed;
+                                    g_wss.l1_audit_cum_e_drift[l1o][as] += e_rel_signed * (double)n_int;
+                                    const long long na = g_wss.l1_audit_signed_n[l1o][as];
+                                    const double mean_e = g_wss.l1_audit_signed_sum[l1o][as] / (double)na;
+                                    const double var_e  = std::max(0.0, g_wss.l1_audit_signed_sum2[l1o][as] / (double)na - mean_e * mean_e);
+                                    const double se_e   = sqrt(var_e / (double)na);
+                                    const double ce     = g_wss.l1_audit_cum_e_drift[l1o][as];
+                                    if(fabs(ce) > fabs(cum_e_report)) {cum_e_report = ce;}
+                                    if(fabs(ce) > 1.5e-2 ||
+                                       (na >= 6 && fabs(mean_e) > 5.0e-4 && fabs(mean_e) > 3.0 * se_e)) {
+                                        secular_bias_fail = true;
+                                    }
+                                }
+                            }
+                        }
+                        const bool aud_ok = (mt_glob[0] > 0) && !secular_bias_fail &&
                                             (dx_p95_glob < 1.0e-2) && (dx_max_glob < 5.0e-2) &&
                                             (dv_rms < 1.0e-2) && (du_rms < 1.0e-2) &&
                                             (p_rel < 5.0e-3) && (e_rel < 5.0e-3) &&
@@ -10851,11 +10898,11 @@ bool ml_whole_state_step_end(void)
                             }
                         }
                         if(ThisTask == 0) {
-                            printf("[ML_WS_STEP] l1_shadow_audit: S=%d t1=%lld dx_p95=%.3e dx_max=%.3e dv_rms=%.3e du_rms=%.3e p_rel=%.3e e_rel=%.3e m_rel=%.3e matched=%lld/%zu drop_frac=%.3f verdict=%s\n",
+                            printf("[ML_WS_STEP] l1_shadow_audit: S=%d t1=%lld dx_p95=%.3e dx_max=%.3e dv_rms=%.3e du_rms=%.3e p_rel=%.3e e_rel=%+.3e cum_e=%+.3e m_rel=%.3e matched=%lld/%zu drop_frac=%.3f verdict=%s\n",
                                    (as >= 0 && as < WS_NL1) ? WS_L1_S_LIST[as] : 0,
                                    (long long)g_wss.l1_shadow_t1, dx_p95_glob, dx_max_glob, dv_rms, du_rms,
-                                   p_rel, e_rel, ledger_rel, mt_glob[0], n_all_s, drop_frac,
-                                   aud_ok ? "PASS" : "FAIL_RETIRE");
+                                   p_rel, e_rel_signed, cum_e_report, ledger_rel, mt_glob[0], n_all_s, drop_frac,
+                                   aud_ok ? "PASS" : (secular_bias_fail ? "FAIL_SECULAR_RETIRE" : "FAIL_RETIRE"));
                             fflush(stdout);
                         }
                     }
