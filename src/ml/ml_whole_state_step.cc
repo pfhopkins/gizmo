@@ -656,8 +656,10 @@ struct WsStepState {
     uint64_t next_hermite_epoch   = 1ULL;
     uint64_t l0_hermite_epoch     = 0ULL;
     uint64_t l1_hermite_epoch     = 0ULL;
-    bool     macro_abort_pending  = false;
-    bool     l1_abort_pending     = false;
+    bool     macro_abort_pending   = false; /* strictly rank-uniform (only set after MPI_Allreduce) */
+    bool     l1_abort_pending      = false; /* strictly rank-uniform (only set after MPI_Allreduce) */
+    bool     macro_local_mut_abort = false; /* rank-local mutation flag; collectively OR'd at step boundaries */
+    bool     l1_local_mut_abort    = false; /* rank-local mutation flag; collectively OR'd at step boundaries */
     bool     l0_audit_forced_this_window   = false;
     bool     l1_reserved_audit_this_window = false;
 
@@ -2030,6 +2032,7 @@ static void ws_restore_rollback_ckpt(void)
         g_wss.macro_all_promoted            = false;
         g_wss.exp_state_ready               = false;
         g_wss.macro_abort_pending           = false;
+        g_wss.macro_local_mut_abort         = false;
         g_wss.l0_audit_forced_this_window   = false;
         g_wss.l0_hermite_epoch              = 0ULL;
         g_wss.l0_nested_prov.clear();
@@ -2040,6 +2043,7 @@ static void ws_restore_rollback_ckpt(void)
         g_wss.l1_all_promoted               = false;
         g_wss.l1_exp_state_ready            = false;
         g_wss.l1_abort_pending              = false;
+        g_wss.l1_local_mut_abort            = false;
         g_wss.l1_reserved_audit_this_window = false;
         g_wss.l1_hermite_epoch              = 0ULL;
         g_wss.l1_active_idx.clear();
@@ -2261,8 +2265,10 @@ static void ws_restore_rollback_ckpt(void)
     g_wss.l1_reserved_audit_this_window = false;
     g_wss.l0_hermite_epoch    = 0ULL;
     g_wss.l1_hermite_epoch    = 0ULL;
-    g_wss.macro_abort_pending = false;
-    g_wss.l1_abort_pending    = false;
+    g_wss.macro_abort_pending   = false;
+    g_wss.l1_abort_pending      = false;
+    g_wss.macro_local_mut_abort = false;
+    g_wss.l1_local_mut_abort    = false;
     g_wss.kin_valid_this_step = false;
     g_wss.kin_last_full_step  = -1000;
     g_wss.promoted_mask.clear();
@@ -4293,7 +4299,8 @@ static void ws_l1_release_context_only(void)
     g_wss.l1_is_standalone   = false;
     g_wss.l1_all_promoted    = false;
     g_wss.l1_exp_state_ready = false;
-    g_wss.l1_abort_pending   = false;
+    g_wss.l1_abort_pending     = false;
+    g_wss.l1_local_mut_abort   = false;
     g_wss.l1_reserved_audit_this_window = false;
     g_wss.l1_hermite_epoch   = 0ULL; /* preserves l0_hermite_epoch untouched! */
     g_wss.l1_active_idx.clear();
@@ -6197,6 +6204,7 @@ static void ws_l1_before_find_timesteps(double dt_disp)
     g_wss.l1_pm_expected_at_t1 = (pm_synced && ti_pm_nat == dti_l1);
     g_wss.l1_exp_state_ready   = false;
     g_wss.l1_abort_pending     = false;
+    g_wss.l1_local_mut_abort   = false;
     g_wss.l1_cert_mask[0]      = chosen_cm[0];
     g_wss.l1_cert_mask[1]      = chosen_cm[1];
     g_wss.l1_active_gen[0]     = chosen_gen[0];
@@ -6822,19 +6830,38 @@ static inline void ws_l1_pos_set(int idx, int pos)
     }
 }
 
+static void ws_sync_local_mut_aborts_collective(void)
+{
+    if(!g_wss.macro_active && !g_wss.l1_active) {
+        g_wss.macro_local_mut_abort = false;
+        g_wss.l1_local_mut_abort    = false;
+        return;
+    }
+    int loc[2] = {
+        (g_wss.macro_active && g_wss.macro_local_mut_abort) ? 1 : 0,
+        (g_wss.l1_active    && g_wss.l1_local_mut_abort)    ? 1 : 0
+    };
+    int glob[2] = {0, 0};
+    MPI_Allreduce(loc, glob, 2, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    if(glob[0]) {g_wss.macro_abort_pending = true;}
+    if(glob[1]) {g_wss.l1_abort_pending    = true;}
+    g_wss.macro_local_mut_abort = false;
+    g_wss.l1_local_mut_abort    = false;
+}
+
 void ml_whole_state_note_slot_mutated(int idx)
 {
     if(!g_wss.macro_active && !g_wss.l1_active) {return;}
     if(idx < 0) {return;}
     if(g_wss.macro_active && (size_t)idx < g_wss.promoted_mask.size() &&
        g_wss.promoted_mask[(size_t)idx] == WS_OWN_ACTIVE) {
-        g_wss.macro_abort_pending = true;
+        g_wss.macro_local_mut_abort = true;
     }
     if(g_wss.l1_active) {
         const int pos = ws_l1_pos_get(idx);
         if(pos >= 0 && (size_t)pos < g_wss.l1_own_state.size() &&
            g_wss.l1_own_state[(size_t)pos] == WS_OWN_ACTIVE) {
-            g_wss.l1_abort_pending = true;
+            g_wss.l1_local_mut_abort = true;
         }
     }
 }
@@ -6847,8 +6874,10 @@ void ml_whole_state_note_rearrange_begin(int orig_numpart, int new_numpart, bool
     }
     g_wss.in_rearrange              = true;
     g_wss.rearrange_has_conversions = has_conversions;
-    g_wss.rearrange_touched_l0      = g_wss.macro_abort_pending;
-    g_wss.rearrange_touched_l1      = g_wss.l1_abort_pending;
+    g_wss.rearrange_touched_l0      = g_wss.macro_abort_pending || g_wss.macro_local_mut_abort;
+    g_wss.rearrange_touched_l1      = g_wss.l1_abort_pending || g_wss.l1_local_mut_abort;
+    g_wss.macro_local_mut_abort     = false;
+    g_wss.l1_local_mut_abort        = false;
 
     const int max_n = std::max(orig_numpart, new_numpart);
     if(g_wss.macro_active && max_n > 0) {
@@ -7056,7 +7085,11 @@ bool ml_whole_state_is_assigning_t0(void)
 bool ml_whole_state_is_macro_endpoint(void) {return g_wss.macro_active && (All.Ti_Current >= g_wss.macro_t1);}
 bool ml_whole_state_is_l1_endpoint(void)    {return g_wss.l1_active && (All.Ti_Current >= g_wss.l1_t1);}
 bool ml_whole_state_needs_tree_rebuild(void) {return g_wss.last_item1_needs_tree_rebuild;}
-bool ml_whole_state_has_abort_pending(void) {return g_wss.macro_abort_pending || g_wss.l1_abort_pending;}
+bool ml_whole_state_has_abort_pending(void)
+{
+    ws_sync_local_mut_aborts_collective();
+    return g_wss.macro_abort_pending || g_wss.l1_abort_pending;
+}
 bool ml_whole_state_requires_native_all_ops(void)
 {
     return (g_ml_whole_state_mode_param == 2) && ws_any_capture_or_audit_active();
@@ -7670,6 +7703,7 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
     g_wss.l0_nested_prov.clear();
     g_wss.l0_audit_forced_this_window = ws_any_l1_suspended_gen();
     g_wss.macro_abort_pending         = false;
+    g_wss.macro_local_mut_abort       = false;
     g_wss.macro_t0_wtime              = MPI_Wtime();
     g_wss.macro_active         = true;
     g_wss.macro_k_idx          = chosen_k;
@@ -7747,7 +7781,9 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
 
 bool ml_whole_state_after_drift_apply_item1(void)
 {
-    /* Handle deferred interior topology/state abort flags first (triggered from void kick hooks). */
+    /* Collectively reduce any rank-local pre-drift slot mutations before inspecting abort flags. */
+    ws_sync_local_mut_aborts_collective();
+    /* Handle deferred interior topology/state abort flags first (triggered from void kick/mutation hooks). */
     if((g_wss.l1_active && g_wss.l1_abort_pending) || (g_wss.macro_active && g_wss.macro_abort_pending)) {
         if(g_wss.l1_active && g_wss.l1_abort_pending && g_wss.l1_s_idx >= 0 && g_wss.l1_s_idx < WS_NL1) {
             g_wss.l1_rej_item1[g_wss.l1_s_idx]++;
@@ -8213,6 +8249,22 @@ bool ml_whole_state_step_end(void)
             }
         }
         g_wss.last_substep_psteps = 0.0;
+    }
+
+    /* Collectively reduce any rank-local post-force slot mutations (SF/sink/grain conversion)
+     * BEFORE retirement or commit so every rank rolls back together cleanly. */
+    ws_sync_local_mut_aborts_collective();
+    if((g_wss.l1_active && g_wss.l1_abort_pending) || (g_wss.macro_active && g_wss.macro_abort_pending)) {
+        if(g_wss.l1_active && g_wss.l1_abort_pending && g_wss.l1_s_idx >= 0 && g_wss.l1_s_idx < WS_NL1) {
+            g_wss.l1_rej_post[g_wss.l1_s_idx]++;
+            ws_note_l1_slot_reject(g_wss.l1_s_idx);
+        }
+        if(g_wss.macro_active && g_wss.macro_abort_pending && g_wss.macro_k_idx >= 0 && g_wss.macro_k_idx < WS_NK_ALL) {
+            g_wss.n_macro_rej_post[g_wss.macro_k_idx]++;
+            ws_note_slot_reject(g_wss.macro_k_idx);
+        }
+        ws_restore_rollback_ckpt();
+        return false;
     }
 
     /* 1. Handle active Level-1 (Sub-Hierarchy) window first (both Mode A nested and Mode B standalone). */
@@ -8903,6 +8955,8 @@ bool ml_whole_state_step_end(void)
     g_wss.l0_hermite_epoch            = 0ULL;
     g_wss.l1_hermite_epoch            = 0ULL;
     g_wss.macro_abort_pending         = false;
+    g_wss.macro_local_mut_abort       = false;
+    g_wss.l1_local_mut_abort          = false;
     g_wss.l0_audit_forced_this_window = false;
     g_wss.l0_nested_prov.clear();
     g_wss.y_res_valid_n               = 0;
