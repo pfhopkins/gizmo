@@ -111,6 +111,8 @@ void StellaRadpSpec::reset_per_iter_device_context(const neighbor_loop_args_iter
 /* the star recoils by what its kicks did not cancel (non-zero only when its gas lies on one ray) */
 void StellaRadpSpec::apply_active_writeback(const neighbor_loop_args& args, int, int i, const AccumData& a)
 {
+    static_assert(!nlr_spec_writeback_writes_only_own_particle_v<StellaRadpSpec>,
+                  "StellaRadpSpec::recoiled_stars push_back assumes serial writeback");
     if(!(P[i].Mass > 0) || (a.dp[0] == 0 && a.dp[1] == 0 && a.dp[2] == 0)) {return;}
     for(int k = 0; k < 3; k++) {P[i].Vel[k] -= a.dp[k] * All.cf_atime / P[i].Mass; P[i].dp[k] -= a.dp[k] * All.cf_atime;} /* dp: the momentum the tree nodes carry, as for the kicked cells */
     Aux *aux = nlr_aux<StellaRadpSpec>(args);

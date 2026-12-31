@@ -66,7 +66,14 @@ GIZMO_GPU_FUNCTION inline double peano_coincident_local_scale(const struct parti
     return s;
 }
 
-/*! Single source of truth for first-ordering coincidence detection on host and device. */
+/*! Bitwise-identical positions are the invariant the rest of the code actually depends on, but a
+ *  pair that merely starts a few ulp apart converges to bitwise-identical on its own: with equal
+ *  mass and velocity the two co-move, and roundoff in the force sum erases an offset that small
+ *  within a few hundred steps. Validating the input therefore has to use a tolerance, not equality.
+ *  The threshold is a small fraction of the displacement a repair would apply, and the code never
+ *  places anything closer than EPSILON_FOR_TREERND_SUBNODE_SPLITTING times the local scale, so this
+ *  cannot flag a pair the code itself would regard as separated. With no usable scale it degrades
+ *  to the exact test. Single source of truth shared across host and device first-ordering checks. */
 GIZMO_GPU_FUNCTION inline int peano_positions_are_coincident(const struct particle_data *pp, int iu, int iv,
                                                              int blk_lo, int blk_hi, const double *type_soft)
 {

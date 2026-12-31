@@ -31,8 +31,8 @@ int gpu_domain_sort_key_slots(const peanokey *keys_host, int n, int keys_on_devi
  *  0 = declined with nothing changed -- including when two keys are equal, so that the host path, which owns the
  *      coincident-particle scan, sees them;
  * -1 = device failure, possibly after the records began to move (a controlled stop has been requested; do not
- *      replay on the host).  Peak device scratch is the larger of the radix sort (~52 B/slot) and the 4 B/slot
- *      permutation plus one record array, admitted only under the 45 GiB/GCD HBM ceiling. */
+ *      replay on the host).  Peak device scratch is the larger of the radix sort (~48-64 B/slot plus temp)
+ *      and the 4 B/slot permutation plus one record array, admitted only under the dynamic HBM ceiling. */
 int gpu_domain_peano_reorder(const peanokey *keys_host, int lo, int n, int with_cells, long long *moved_out);
 int gpu_domain_peano_reorder_ex(const peanokey *keys_host, int lo, int n, int with_cells, int skip_coinc_check, long long *moved_out);
 /* First-ordering SSOT coincidence check on device after [0, n_gas) and [n_gas, n_tot) have been
