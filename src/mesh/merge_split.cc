@@ -173,11 +173,13 @@ static void set_max_resolution_region(void)
 }
 #endif
 
-/*! Does a gas cell with the density of cell i and the given mass exceed 'tolerance' times the mass at which its size (Mass/Density)^(1/NUMDIMS) equals the
-    value of the flag, a physical length in code units? Cells split above a tolerance of 2, and do not merge above 0.5, whatever the other criteria ask for. */
-static int mass_exceeds_spatial_resolution_limit(int i, double mass, double tolerance)
+/*! Does a gas cell with the given density (that of cell i, unless passed) and mass exceed 'tolerance' times the mass at which its size (Mass/Density)^(1/NUMDIMS) equals the
+    value of the flag, a physical length in code units? A cell is a candidate to split for its size above a tolerance of
+    1 and to merge below 1 by its own density, but splits (merges) only if above 2 (below 0.5) at the median density in its kernel, too; above 8 by its own it always may split. */
+static int mass_exceeds_spatial_resolution_limit(int i, double mass, double tolerance, double density = 0)
 {
     if((P[i].Type != 0) || !(CellP[i].Density > 0)) {return 0;}
+    if(!(density > 0)) {density = CellP[i].Density;}
     double dx_max = (MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION) / All.cf_atime; // density is co-moving, so convert the physical size to co-moving
 #if (MAX_RESOLUTION_REGION_MODE >= 0)
     if(MaxResolutionRegion_Centers.empty()) {return 0;}
@@ -190,7 +192,7 @@ static int mass_exceeds_spatial_resolution_limit(int i, double mass, double tole
     double r = sqrt(r2_min) * All.cf_atime * UNIT_LENGTH_IN_KPC / MAX_RESOLUTION_REGION_RADIUS_IN_KPC;
     if(r > 1) {dx_max *= pow(r, 4);} // steep ramp, so the limit quickly becomes irrelevant outside of the region
 #endif
-    return (mass >= tolerance * CellP[i].Density * pow(dx_max, NUMDIMS)) ? 1 : 0;
+    return (mass >= tolerance * density * pow(dx_max, NUMDIMS)) ? 1 : 0;
 }
 #endif
 
@@ -215,7 +217,7 @@ int does_particle_need_to_be_merged(int i)
     return 0;
 #endif
 #ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
-    if(mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 0.5)) {return 0;} // before the criteria below: a merger is considered first, so would prevent the split
+    if(mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 1.)) {return 0;} // before the criteria below: a merger is considered first, so would prevent the split
 #endif
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
     if(P[i].Type==4) {return evaluate_starstar_merger_for_starcluster_eligibility(i);}
@@ -277,7 +279,7 @@ int does_particle_need_to_be_split(int i)
     }
 #endif
 #ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
-    if(mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 2.)) {return 2;} // 2: split only because the cell is larger than the limit (the coarse-first rule below applies to these alone)
+    if(mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 1.)) {return 2;} // 2: split only because the cell is larger than the limit (the coarse-first rule below applies to these alone)
 #endif
     return 0;
 #endif
@@ -866,6 +868,20 @@ void merge_and_split_particles(void)
 #ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
         std::vector<int> ms_pull; /* heavier neighbours that size-only candidates wait for: split after every candidate has been decided */
 #endif
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+        /* median density in the kernel of gas candidate aa, itself included. A cell's own volume follows the positions of its neighbours, so a light cell among heavier
+           ones stays too large however often it splits: its size alone only proposes a split, and its mass must agree, at the density of its surroundings. */
+        std::vector<double> kernel_densities;
+        auto median_density = [&](int aa) {
+            const int i_s = ms_src_idx[aa]; kernel_densities.assign(1, CellP[i_s].Density);
+            for (int64_t nn = gnl.offsets[aa]; nn < gnl.offsets[aa+1]; nn++) {
+                const int k = gnl_neighbors[nn];
+                if ((k < 0) || (k >= local_count) || (k == i_s) || (P[k].Type != 0) || !(P[k].Mass > 0) || !(CellP[k].Density > 0)) {continue;}
+                if (gx_pair_accept_wrap_and_test((double)P[i_s].Pos[0] - P[k].Pos[0], (double)P[i_s].Pos[1] - P[k].Pos[1], (double)P[i_s].Pos[2] - P[k].Pos[2], ms_src_radii[aa], 0.0, NGB_SEARCH_ONEWAY)) {kernel_densities.push_back(CellP[k].Density);}
+            }
+            std::nth_element(kernel_densities.begin(), kernel_densities.begin() + kernel_densities.size()/2, kernel_densities.end());
+            return kernel_densities[kernel_densities.size()/2];};
+#endif
         for (int aa = 0; aa < num_src; aa++) {
             i = ms_src_idx[aa];
             /* A particle already claimed as somebody's merge target must not also
@@ -877,6 +893,9 @@ void merge_and_split_particles(void)
             int64_t nl_start = gnl.offsets[aa], nl_end = gnl.offsets[aa+1];
 
             if (ms_src_kind[aa] == 1) {
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+                if ((P[i].Type == 0) && mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 0.5, median_density(aa))) {continue;}
+#endif
                 target_for_merger = -1;
                 threshold_val = MAX_REAL_NUMBER;
                 /* The list holds candidates, not only neighbours: the merge target and the ambient
@@ -1155,6 +1174,9 @@ void merge_and_split_particles(void)
                 /* a cell without a valid density has no volume to divide: it is not split on this step */
                 if ((P[i].Type == 0) && !((CellP[i].Density > 0) && isfinite(CellP[i].Density))) {continue;}
                 /* a cell with no neighbour of its own type in its list has no local geometry to split along: it is not split on this step */
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+                if ((ms_src_kind[aa] == 3) && !mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 8.) && !mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 2., median_density(aa))) {continue;}
+#endif
                 int has_neighbor = 0;
                 for (int64_t nn = nl_start; nn < nl_end && !has_neighbor; nn++) {
                     j = gnl_neighbors[nn];
@@ -1165,7 +1187,7 @@ void merge_and_split_particles(void)
                 /* coarse first: a cell split only for its size waits while a heavier kernel neighbour is itself larger than the limit. A lone
                    light cell cannot reduce its own volume by splitting while heavier neighbours set its kernel, so without this its daughters keep
                    exceeding the limit and split without end. The heavier blocker is split in this same pass instead (the neighbourhood is
-                   refined from its coarse side, as a group), if it is active, the waiting cell lies in its kernel (so it has a neighbour to split along), and its own cooldown has passed. */
+                   refined from its coarse side, as a group), if it is active, the waiting cell lies in its kernel (so it has a neighbour to split along), and its own cooldown has passed, or it has never split. */
                 if (has_neighbor && ms_src_kind[aa] == 3) {
                     const double h2_i = P[i].KernelRadius * P[i].KernelRadius;
                     for (int64_t nn = nl_start; nn < nl_end; nn++) {
@@ -1178,7 +1200,7 @@ void merge_and_split_particles(void)
                         if ((dp_j.norm_sq() >= h2_i) || !mass_exceeds_spatial_resolution_limit(j, P[j].Mass, 1.)) continue;
                         has_neighbor = 0;
                         if ((Ptmp[j].flag == 0) && TimeBinActive[P[j].TimeBin] && (dp_j.norm_sq() < P[j].KernelRadius * P[j].KernelRadius) && (CellP[j].recent_refinement_flag == 0)
-                            && check_if_sufficient_mergesplit_time_has_passed(j)) {ms_pull.push_back(j);}
+                            && ((P[j].Time_Of_Last_MergeSplit <= All.TimeBegin) || check_if_sufficient_mergesplit_time_has_passed(j))) {ms_pull.push_back(j);}
                     }
                     if (!has_neighbor) {Ptmp[i].flag = 4;} /* waiting: a later lighter candidate cannot pull it over its own heavier blocker */
                 }
