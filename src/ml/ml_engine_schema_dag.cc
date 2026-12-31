@@ -1746,14 +1746,17 @@ static bool freeze_begin_device(SchemaSlotState &sl, const SchemaOpState &op, co
 }
 
 /* Enqueue REAL bounded passes using the shared ml_freeze::advance_pass_cursor SSOT */
-static bool freeze_enqueue_batch_device(SchemaSlotState &sl, const ExecSpace &bg_exec, bool &out_finished)
+static bool freeze_enqueue_batch_device(SchemaSlotState &sl, const ExecSpace &bg_exec,
+                                        int max_passes, bool &out_finished, int &out_passes_run)
 {
-    out_finished = false;
+    out_finished   = false;
+    out_passes_run = 0;
     constexpr uint64_t kRowTile = 8192ULL;
     constexpr uint64_t kColTile = 128ULL;
 
     const double t0 = MPI_Wtime();
-    const int batch = std::max(1, sl.freeze_batch_size);
+    const int host_cap = std::max(1, sl.freeze_batch_size);
+    const int batch = (max_passes > 0) ? std::max(1, std::min(host_cap, max_passes)) : host_cap;
     for(int b = 0; b < batch && sl.freeze_cursor.next != ml_freeze::Primitive::Finished; b++) {
         const ml_freeze::Primitive prim = sl.freeze_cursor.next;
         const uint64_t ext = ml_freeze::pass_extent(sl.freeze_params, prim);
@@ -1789,12 +1792,13 @@ static bool freeze_enqueue_batch_device(SchemaSlotState &sl, const ExecSpace &bg
             return false;
         }
         g_stats.freeze_passes_run++;
+        out_passes_run++;
     }
     const double ms = (MPI_Wtime() - t0) * 1000.0;
-    /* Dynamic host-launch pricing targeting <= 0.50 ms per quantum so large freezes finish in
-     * ~5-10 dispatches instead of starving TRAIN across 100+ idle windows on multi-op runs. */
+    /* Dynamic host-launch cap targeting <= 0.50 ms per quantum; GPU pass budget is enforced
+     * separately by eval_best_candidate via per-pass est_stage_ms[ML_DAG_FREEZE]. */
     if(ms > 0.50 && sl.freeze_batch_size > 1) {sl.freeze_batch_size /= 2;}
-    else if(ms < 0.20 && sl.freeze_batch_size < 128) {sl.freeze_batch_size *= 2;}
+    else if(ms < 0.20 && out_passes_run == host_cap && sl.freeze_batch_size < 128) {sl.freeze_batch_size *= 2;}
 
     out_finished = (sl.freeze_cursor.next == ml_freeze::Primitive::Finished);
     return true;
@@ -5693,6 +5697,34 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                 q_steps = std::min(rem, 4);
                 est     = sl.est_stage_ms[ML_DAG_TRAIN_QUANTUM] * static_cast<double>(q_steps);
             }
+        } else if(stg == ML_DAG_FREEZE && sl.freeze_sub == FreezeSubstate::EnqueuePass) {
+            const int host_cap = std::max(1, sl.freeze_batch_size);
+            if(check_budget) {
+                const double kMaxFreezeLaunchMs = (q_budget_ms >= 25.00) ? 4.00 : 2.00;
+                const double eff_budget_ms = std::min(q_budget_ms, kMaxFreezeLaunchMs);
+                const double eff_hard_ms   = std::min(q_hard_ms,   kMaxFreezeLaunchMs);
+                const double per_pass = std::max(0.01, sl.est_stage_ms[ML_DAG_FREEZE]);
+                int fit = (eff_budget_ms > 0.0) ? static_cast<int>(std::floor(eff_budget_ms / per_pass)) : 0;
+                if(fit < 1 && per_pass <= eff_hard_ms) {fit = 1;}
+                if(fit < 1) {
+                    can = false;
+                    if(eff_hard_ms >= 1.00 && per_pass > eff_hard_ms && ++sl.cost_refusals >= 64) {
+                        sl.est_stage_ms[ML_DAG_FREEZE] =
+                            std::max(0.05, 0.5 * sl.est_stage_ms[ML_DAG_FREEZE]);
+                        sl.cost_refusals = 0;
+                    }
+                } else {
+                    q_steps = std::min(host_cap, fit);
+                    est     = per_pass * static_cast<double>(q_steps);
+                }
+            } else {
+                q_steps = host_cap;
+                est     = std::max(0.01, sl.est_stage_ms[ML_DAG_FREEZE]) * static_cast<double>(q_steps);
+            }
+        } else if(stg == ML_DAG_FREEZE) {
+            /* Non-enqueue freeze substates (Begin/ReceiptD2H/Adopt/SplitTH) are lightweight fixed steps. */
+            est = 0.15;
+            if(check_budget && est > q_hard_ms) {can = false;}
         } else if(check_budget && est > q_hard_ms) {
             can = false;
             if(q_hard_ms >= 1.00 && ++sl.cost_refusals >= 64) {
@@ -5718,7 +5750,12 @@ void report_quantum_latency_ms(int gslot, int stage, int steps_done, double gpu_
     if(gslot < 0 || gslot >= static_cast<int>(g_slots.size())) {return;}
     if(stage < 0 || stage >= 4 || !(gpu_ms > 0.0) || !std::isfinite(gpu_ms)) {return;}
     SchemaSlotState &sl = g_slots[static_cast<size_t>(gslot)];
-    const double unit_ms = (stage == ML_DAG_TRAIN_QUANTUM && steps_done > 0)
+    if(stage == ML_DAG_FREEZE && steps_done <= 0) {
+        /* Only EnqueuePass updates per-pass freeze GPU pricing; non-enqueue substates use fixed est. */
+        sl.cost_refusals = 0;
+        return;
+    }
+    const double unit_ms = ((stage == ML_DAG_TRAIN_QUANTUM || stage == ML_DAG_FREEZE) && steps_done > 0)
                          ? (gpu_ms / static_cast<double>(steps_done))
                          : gpu_ms;
     if(stage == ML_DAG_TRAIN_QUANTUM && !sl.train_lat_measured) {
@@ -5868,10 +5905,13 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
         }
         if(sl.freeze_sub == FreezeSubstate::EnqueuePass) {
             bool finished = false;
-            if(!freeze_enqueue_batch_device(sl, bg_exec, finished)) {
+            int passes_run = 0;
+            const int pass_cap = (max_train_steps > 0) ? max_train_steps : sl.freeze_batch_size;
+            if(!freeze_enqueue_batch_device(sl, bg_exec, pass_cap, finished, passes_run)) {
                 abort_attempt(true);
                 return finish_return(true);
             }
+            if(out_dispatched_steps) {*out_dispatched_steps = passes_run;}
             if(finished) {
                 sl.freeze_sub = FreezeSubstate::ReceiptD2H;
             }

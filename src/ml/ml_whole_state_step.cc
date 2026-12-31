@@ -817,8 +817,9 @@ struct WsStepState {
     WsIdentBloom *d_ident_bloom  = nullptr;
     std::vector<int>         h_ro_bins;
     std::vector<integertime> h_ro_ti;
-    bool         ro_valid_this_step = false;
-    int          ro_top_bin         = 0;
+    bool         ro_valid_this_step    = false;
+    bool         ro_deferred_to_native = false;
+    int          ro_top_bin            = 0;
     integertime  ro_dti_top         = 0;
     bool         pm_synced_at_t0    = true;
     integertime  ti_pm_nat_at_t0    = 0;
@@ -2970,8 +2971,13 @@ static inline int ws_l1_local_stratum(integertime dti_l1, integertime dti_i)
 static inline int ws_particle_stratum(int i, integertime dti_top)
 {
     const int is_gas = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
-    const integertime dti_i = ((size_t)i < g_wss.h_ro_ti.size() && g_wss.h_ro_ti[(size_t)i] > 0)
-                            ? g_wss.h_ro_ti[(size_t)i] : dti_top;
+    integertime dti_i = dti_top;
+    if(g_wss.ro_deferred_to_native) {
+        const int tb = (int)P[i].TimeBin;
+        if(tb > 0 && tb < TIMEBINS) {dti_i = GET_INTEGERTIME_FROM_TIMEBIN(tb);}
+    } else if((size_t)i < g_wss.h_ro_ti.size() && g_wss.h_ro_ti[(size_t)i] > 0) {
+        dti_i = g_wss.h_ro_ti[(size_t)i];
+    }
     int jb = 0;
     if(dti_top > dti_i && dti_i > 0) {
         const unsigned long long utop = (unsigned long long)dti_top;
@@ -3682,16 +3688,24 @@ static uint64_t ws_compute_required_strata_mask(integertime dti_top)
 {
     uint64_t req_loc = 0ULL;
     double sub_work_loc[WS_N_STRATA]{};
-    if(ws_can_run_gpu_inplace(NumPart) && g_wss.d_ro_ti_valid && g_wss.d_ro_ti != nullptr) {
+    const bool use_native_tb = g_wss.ro_deferred_to_native;
+    if(ws_can_run_gpu_inplace(NumPart) &&
+       (use_native_tb || (g_wss.d_ro_ti_valid && g_wss.d_ro_ti != nullptr))) {
         const particle_data *kp = P;
         const gas_cell_data *kc = CellP;
-        const integertime   *d_ti = g_wss.d_ro_ti;
+        const integertime   *d_ti = use_native_tb ? nullptr : g_wss.d_ro_ti;
         const int ngas = N_gas;
         WsStrataReduce sred{};
         Kokkos::parallel_reduce("ws_req_strata_gpu", Kokkos::RangePolicy<int>(0, NumPart),
             KOKKOS_LAMBDA(const int i, WsStrataReduce &acc) {
                 if(ws_particle_excluded_native_only(i, ngas, kp, kc)) {return;}
-                const integertime dti_i = (d_ti[i] > 0) ? d_ti[i] : dti_top;
+                integertime dti_i = dti_top;
+                if(use_native_tb) {
+                    const int tb = (int)kp[i].TimeBin;
+                    if(tb > 0 && tb < TIMEBINS) {dti_i = GET_INTEGERTIME_FROM_TIMEBIN(tb);}
+                } else if(d_ti[i] > 0) {
+                    dti_i = d_ti[i];
+                }
                 const int st = ws_particle_stratum_impl(i, ngas, kp, kc, dti_i, dti_top);
                 acc.req |= (1ULL << st);
                 if((st % WS_N_STRATA_CLASS) > 0) {
@@ -3717,8 +3731,13 @@ static uint64_t ws_compute_required_strata_mask(integertime dti_top)
                 const int st = ws_particle_stratum(i, dti_top);
                 req_loc |= (1ULL << st);
                 if((st % WS_N_STRATA_CLASS) > 0) {
-                    const integertime dti_i = ((size_t)i < g_wss.h_ro_ti.size() && g_wss.h_ro_ti[(size_t)i] > 0)
-                                            ? g_wss.h_ro_ti[(size_t)i] : dti_top;
+                    integertime dti_i = dti_top;
+                    if(use_native_tb) {
+                        const int tb = (int)P[i].TimeBin;
+                        if(tb > 0 && tb < TIMEBINS) {dti_i = GET_INTEGERTIME_FROM_TIMEBIN(tb);}
+                    } else if((size_t)i < g_wss.h_ro_ti.size() && g_wss.h_ro_ti[(size_t)i] > 0) {
+                        dti_i = g_wss.h_ro_ti[(size_t)i];
+                    }
                     if(dti_i > 0 && dti_top > dti_i) {
                         thr_w[st] += (double)(dti_top / dti_i) - 1.0;
                     }
@@ -3737,8 +3756,13 @@ static uint64_t ws_compute_required_strata_mask(integertime dti_top)
             const int st = ws_particle_stratum(i, dti_top);
             req_loc |= (1ULL << st);
             if((st % WS_N_STRATA_CLASS) > 0) {
-                const integertime dti_i = ((size_t)i < g_wss.h_ro_ti.size() && g_wss.h_ro_ti[(size_t)i] > 0)
-                                        ? g_wss.h_ro_ti[(size_t)i] : dti_top;
+                integertime dti_i = dti_top;
+                if(use_native_tb) {
+                    const int tb = (int)P[i].TimeBin;
+                    if(tb > 0 && tb < TIMEBINS) {dti_i = GET_INTEGERTIME_FROM_TIMEBIN(tb);}
+                } else if((size_t)i < g_wss.h_ro_ti.size() && g_wss.h_ro_ti[(size_t)i] > 0) {
+                    dti_i = g_wss.h_ro_ti[(size_t)i];
+                }
                 if(dti_i > 0 && dti_top > dti_i) {
                     sub_work_loc[st] += (double)(dti_top / dti_i) - 1.0;
                 }
@@ -3915,19 +3939,27 @@ static void ws_open_capture_slots(double dt_disp)
     std::vector<int> cand_idx;
     if(NumPart > 0) {
         int cnt_st[WS_N_STRATA]{};
+        const bool use_native_tb = g_wss.ro_deferred_to_native;
         const bool gpu_cap_ok = ws_can_run_gpu_inplace(NumPart) &&
-                                g_wss.d_ro_ti_valid && g_wss.d_ro_ti != nullptr;
+                                (use_native_tb || (g_wss.d_ro_ti_valid && g_wss.d_ro_ti != nullptr));
         if(gpu_cap_ok) {
             Kokkos::View<int*, Kokkos::DefaultExecutionSpace> d_cnt("ws_cap_cnt", WS_N_STRATA);
             Kokkos::deep_copy(d_cnt, 0);
             const particle_data *kp = P;
             const gas_cell_data *kc = CellP;
             const int ngas = N_gas;
-            const integertime *d_ti = g_wss.d_ro_ti;
+            const integertime *d_ti = use_native_tb ? nullptr : g_wss.d_ro_ti;
             Kokkos::parallel_for("ws_cap_pass1_gpu", Kokkos::RangePolicy<int>(0, NumPart),
                 KOKKOS_LAMBDA(const int i) {
                     if(ws_particle_excluded_native_only(i, ngas, kp, kc)) {return;}
-                    const int st = ws_particle_stratum_impl(i, ngas, kp, kc, d_ti[i], dti_top);
+                    integertime dti_i = dti_top;
+                    if(use_native_tb) {
+                        const int tb = (int)kp[i].TimeBin;
+                        if(tb > 0 && tb < TIMEBINS) {dti_i = GET_INTEGERTIME_FROM_TIMEBIN(tb);}
+                    } else if(d_ti[i] > 0) {
+                        dti_i = d_ti[i];
+                    }
+                    const int st = ws_particle_stratum_impl(i, ngas, kp, kc, dti_i, dti_top);
                     Kokkos::atomic_inc(&d_cnt(st));
                 });
             auto h_cnt = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_cnt);
@@ -4005,7 +4037,14 @@ static void ws_open_capture_slots(double dt_disp)
                     Kokkos::parallel_for("ws_cap_pass2_gpu", Kokkos::RangePolicy<int>(0, NumPart),
                         KOKKOS_LAMBDA(const int i) {
                             if(ws_particle_excluded_native_only(i, ngas, kp, kc)) {return;}
-                            const int st = ws_particle_stratum_impl(i, ngas, kp, kc, d_ti[i], dti_top);
+                            integertime dti_i = dti_top;
+                            if(use_native_tb) {
+                                const int tb = (int)kp[i].TimeBin;
+                                if(tb > 0 && tb < TIMEBINS) {dti_i = GET_INTEGERTIME_FROM_TIMEBIN(tb);}
+                            } else if(d_ti[i] > 0) {
+                                dti_i = d_ti[i];
+                            }
+                            const int st = ws_particle_stratum_impl(i, ngas, kp, kc, dti_i, dti_top);
                             const int q = d_q(st);
                             if(q <= 0) {return;}
                             const int sidx = Kokkos::atomic_fetch_add(&d_seen(st), 1);
@@ -4188,7 +4227,13 @@ static void ws_open_capture_slots(double dt_disp)
                        (int32_t)ThisTask, (int32_t)slot.rows.size(), 0};
             rec.stratum  = st_i;
             rec.has_cell = (rec.stratum >= (WS_N_STRATA / 2)) ? 1 : 0;
-            const integertime dti_i = (g_wss.h_ro_ti[(size_t)i] > 0) ? g_wss.h_ro_ti[(size_t)i] : dti_top;
+            integertime dti_i = dti_top;
+            if(g_wss.ro_deferred_to_native) {
+                const int tb = (int)P[i].TimeBin;
+                if(tb > 0 && tb < TIMEBINS) {dti_i = GET_INTEGERTIME_FROM_TIMEBIN(tb);}
+            } else if((size_t)i < g_wss.h_ro_ti.size() && g_wss.h_ro_ti[(size_t)i] > 0) {
+                dti_i = g_wss.h_ro_ti[(size_t)i];
+            }
             if(!ws_extract_features(i, P, CellP, dti_macro, dti_i,
                                     g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
                                     g_wss.rho_geom_gas, g_wss.u_geom_gas,
@@ -9418,7 +9463,7 @@ void ml_whole_state_step_register(void)
             pspec.n_slots            = 1;
             pspec.n_strata           = 1;
             pspec.topology_invariant = 1;
-            pspec.priority           = 8.6;
+            pspec.priority           = 9.2;
             pspec.holdout_fraction   = 0.20;
             pspec.learning_rate      = 0.005;
             pspec.weight_decay       = 0.0;
@@ -9461,7 +9506,7 @@ void ml_whole_state_step_register(void)
         spec.n_slots               = n_sl;
         spec.n_strata              = is_top ? 1 : (is_l1 ? WS_N_STRATA_L1 : (WS_N_STRATA_CLASS - 1));
         spec.topology_invariant    = 1;
-        spec.priority              = is_top ? ((cls == 0) ? 9.0 : 8.8)
+        spec.priority              = is_top ? ((cls == 0) ? 8.2 : 8.0)
                                             : (is_l1 ? ((cls == 0) ? 8.5 : 8.3)
                                                      : ((cls == 0) ? 4.5 : 4.3));
         spec.holdout_fraction      = 0.20;
@@ -10296,10 +10341,28 @@ void ml_whole_state_on_interior_pm_kick(double dt_gravkick)
 #endif
 }
 
+static bool ws_any_l0_slot_published(void)
+{
+    for(int op = 0; op < WS_N_OPS_L0; ++op) {
+        if(g_wss.op_id[op] < 0) {continue;}
+        for(int k = 0; k < WS_NK_ALL; ++k) {
+            const int sl = ws_op_slot_for_k(op, k);
+            if(sl < 0) {continue;}
+            uint64_t pgen = 0, pcm = 0, ptok = 0;
+            if(ml_schema_dag::get_slot_published_info(g_wss.op_id[op], sl, pgen, pcm, ptok) &&
+               pgen > 0 && pcm != 0ULL && !ws_slot_is_retired(op, k, pgen)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void ml_whole_state_before_find_timesteps(double dt_disp)
 {
     if(g_ml_whole_state_mode_param < 2) {return;}
-    g_wss.ro_valid_this_step = false;
+    g_wss.ro_valid_this_step    = false;
+    g_wss.ro_deferred_to_native = false;
     g_wss.req_strata_valid_this_step = false;
     g_wss.l1_ro_valid_this_step = false;
 
@@ -10331,6 +10394,16 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
     g_wss.pm_synced_at_t0 = true;
     g_wss.ti_pm_nat_at_t0 = 0;
 #endif
+
+    const long long next_ro_step = g_wss.parity_checked_steps + 1;
+    const bool need_parity = (next_ro_step <= 3) || ((next_ro_step % 10) == 0);
+    int can_defer_loc = (g_ml_whole_state_mode_param == 2 && !need_parity && !ws_any_l0_slot_published()) ? 1 : 0;
+    int can_defer_glob = 0;
+    MPI_Allreduce(&can_defer_loc, &can_defer_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(can_defer_glob != 0) {
+        g_wss.ro_deferred_to_native = true;
+        return;
+    }
 
     if(!ws_run_readonly_native_bins(dt_disp)) {return;}
 #ifdef SUPER_TIMESTEP_DIFFUSION
@@ -10571,43 +10644,85 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
         return;
     }
     if(g_wss.macro_active || g_wss.l1_active) {return;}
-    if(!g_wss.ro_valid_this_step) {return;}
-
-    g_wss.parity_checked_steps++;
-    if(g_wss.parity_checked_steps <= 3 || (g_wss.parity_checked_steps % 10) == 0) {
-        long long mis_loc = 0;
-        long long sample_loc[4] = {-1, -1, -1, -1}; /* ID, Type, nat_bin, ro_bin */
+    if(g_wss.ro_deferred_to_native) {
+        int max_bin_loc = 0;
+        if(NumPart > 0) {
+            for(int b = TIMEBINS - 1; b > 0; --b) {
+                if(TimeBinCount[b] > 0) {max_bin_loc = b; break;}
+            }
+        }
+        int max_bin_glob = 0;
+        MPI_Allreduce(&max_bin_loc, &max_bin_glob, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        g_wss.ro_top_bin         = max_bin_glob;
+        g_wss.ro_dti_top         = (max_bin_glob > 0 && max_bin_glob < TIMEBINS)
+                                 ? GET_INTEGERTIME_FROM_TIMEBIN(max_bin_glob) : 0;
+        g_wss.ro_valid_this_step = (g_wss.ro_dti_top > 0);
+        if(!g_wss.ro_valid_this_step) {
+            g_wss.ro_deferred_to_native = false;
+            return;
+        }
+#ifdef SUPER_TIMESTEP_DIFFUSION
+        {
+            integertime min_gas_ro_ti_loc = TIMEBASE;
+            int all_sts_boundary_loc = 1;
+            for(int i = 0; i < N_gas; ++i) {
+                if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+                if(CellP[i].Super_Timestep_j != 0) {all_sts_boundary_loc = 0;}
+                const int tb = (int)P[i].TimeBin;
+                const integertime gti = (tb > 0 && tb < TIMEBINS) ? GET_INTEGERTIME_FROM_TIMEBIN(tb) : 0;
+                if(gti > 0 && gti < min_gas_ro_ti_loc) {min_gas_ro_ti_loc = gti;}
+            }
+            int all_sts_boundary_glob = 0;
+            MPI_Allreduce(&all_sts_boundary_loc, &all_sts_boundary_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            long long min_gti_loc_ll = (long long)min_gas_ro_ti_loc;
+            long long min_gti_glob_ll = 0;
+            MPI_Allreduce(&min_gti_loc_ll, &min_gti_glob_ll, 1, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+            g_wss.sts_boundary_at_t0      = (all_sts_boundary_glob != 0);
+            g_wss.sts_min_gas_ro_ti_at_t0 = (integertime)min_gti_glob_ll;
+        }
+#endif
+        g_wss.parity_checked_steps++;
+    } else {
+        if(!g_wss.ro_valid_this_step) {
+            g_wss.ro_deferred_to_native = false;
+            return;
+        }
+        g_wss.parity_checked_steps++;
+        if(g_wss.parity_checked_steps <= 3 || (g_wss.parity_checked_steps % 10) == 0) {
+            long long mis_loc = 0;
+            long long sample_loc[4] = {-1, -1, -1, -1}; /* ID, Type, nat_bin, ro_bin */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:mis_loc)
 #endif
-        for(int i = 0; i < NumPart; ++i) {
-            if((int)P[i].TimeBin != g_wss.h_ro_bins[(size_t)i]) {
+            for(int i = 0; i < NumPart; ++i) {
+                if((int)P[i].TimeBin != g_wss.h_ro_bins[(size_t)i]) {
 #ifdef _OPENMP
 #pragma omp critical
 #endif
-                {
-                    if(sample_loc[0] < 0) {
-                        sample_loc[0] = (long long)P[i].ID;
-                        sample_loc[1] = (long long)P[i].Type;
-                        sample_loc[2] = (long long)P[i].TimeBin;
-                        sample_loc[3] = (long long)g_wss.h_ro_bins[(size_t)i];
+                    {
+                        if(sample_loc[0] < 0) {
+                            sample_loc[0] = (long long)P[i].ID;
+                            sample_loc[1] = (long long)P[i].Type;
+                            sample_loc[2] = (long long)P[i].TimeBin;
+                            sample_loc[3] = (long long)g_wss.h_ro_bins[(size_t)i];
+                        }
                     }
+                    mis_loc++;
                 }
-                mis_loc++;
             }
-        }
-        long long mis_glob = 0;
-        MPI_Allreduce(&mis_loc, &mis_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        g_wss.parity_mismatch_tot += mis_glob;
-        if(mis_glob > 0) {
-            g_wss.parity_failed = true;
-            long long sample_glob[4]{};
-            MPI_Allreduce(sample_loc, sample_glob, 4, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-            if(ThisTask == 0) {
-                printf("[ML_WS_STEP] PARITY_FAIL: step=%lld mismatches=%lld sample(ID=%lld Type=%lld nat_bin=%lld ro_bin=%lld) -- disabling macro-step admission.\n",
-                       g_wss.parity_checked_steps, mis_glob,
-                       sample_glob[0], sample_glob[1], sample_glob[2], sample_glob[3]);
-                fflush(stdout);
+            long long mis_glob = 0;
+            MPI_Allreduce(&mis_loc, &mis_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+            g_wss.parity_mismatch_tot += mis_glob;
+            if(mis_glob > 0) {
+                g_wss.parity_failed = true;
+                long long sample_glob[4]{};
+                MPI_Allreduce(sample_loc, sample_glob, 4, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+                if(ThisTask == 0) {
+                    printf("[ML_WS_STEP] PARITY_FAIL: step=%lld mismatches=%lld sample(ID=%lld Type=%lld nat_bin=%lld ro_bin=%lld) -- disabling macro-step admission.\n",
+                           g_wss.parity_checked_steps, mis_glob,
+                           sample_glob[0], sample_glob[1], sample_glob[2], sample_glob[3]);
+                    fflush(stdout);
+                }
             }
         }
     }
@@ -10616,6 +10731,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
         ws_submit_live_neural_pot_samples(ActiveParticleList);
         ws_open_capture_slots(dt_disp);
     }
+    g_wss.ro_deferred_to_native = false;
 }
 
 bool ml_whole_state_after_drift_apply_item1(void)

@@ -6465,7 +6465,7 @@ bool ml_op_cooling_register_schema_full_output(int n_aux_all, MPI_Comm comm)
     spec.n_slots            = 2; /* ping-pong shadow retraining slots */
     spec.n_strata           = ML_COOL_STRATA_N;
     spec.topology_invariant = 1;
-    spec.priority           = 8.0;
+    spec.priority           = 9.1;
     spec.learning_rate      = 0.003;
     spec.weight_decay       = 1.0e-5;
     spec.grad_clip_norm     = 10.0;
