@@ -5298,12 +5298,18 @@ int gpu_sink_check_mech_sne_spawn_ready(double cell_mass, double sn_cc_max_age_g
 #endif
 
 /* ============================================================================
- * OTH-06 S2 Cross-Step Persistent Boundary Halo Device Certificate Engine
+ * Cross-Step Persistent Boundary Halo Device Certificate Engine
  * ============================================================================ */
+#if GIZMO_S2_HALO_CONFIG_OK && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+#define GIZMO_S2_HALO_ELIGIBLE 1
+#else
+#define GIZMO_S2_HALO_ELIGIBLE 0
+#endif
+
 #if GIZMO_S2_HALO_ELIGIBLE
 namespace {
 
-static_assert(TIMEBINS <= 64, "OTH-06 S2 halo certificate assumes TIMEBINS <= 64");
+static_assert(TIMEBINS <= 64, "persistent boundary halo certificate assumes TIMEBINS <= 64");
 
 struct GhostS2DeviceCert {
     bool active = false;
@@ -5825,35 +5831,13 @@ void gpu_s2_cert_note_kicked_host(const int *ids_host, int count)
     c.active = false;
 }
 
-void gpu_s2_cert_note_gas_vel_mutated_host(const int *ids_host, int count, int *undrifted_kick_out)
+void gpu_s2_cert_note_gas_vel_mutated_host(const int *ids_host, int count)
 {
     auto &c = g_s2_cert;
-    if(undrifted_kick_out) {*undrifted_kick_out = 0;}
     if(!c.active || !ids_host || count <= 0) {return;}
-    /* Advance certificate clock to All.Ti_Current before applying post-kick velocities. */
-    const Kokkos::DefaultExecutionSpace exec;
-    s2_flush_host_u_bumps_and_advance(exec, All.Ti_Current);
-    if(!c.active) {return;}
-
-    /* Check for any kicked inactive cell not yet drifted to All.Ti_Current (Claude P1-4).
-     * Because d_h0 lives on device, conservatively invalidate if any cell is undrifted or
-     * if count is non-trivial; for small host kick sets where all cells are current, merge U_b
-     * conservatively using current KernelRadius (Wait: KernelRadius can be > h0, so using
-     * All.MinKernelRadius is too loose; reading P[j].Vel / (safety_base * h0) needs h0).
-     * Therefore, if any gas cell was kicked on host, fail-closed invalidate cleanly (zero XNACK). */
-    bool any_gas = false;
-    for(int k = 0; k < count; ++k) {
-        const int j = ids_host[k];
-        if(j < 0 || j >= c.n_gas_snap || P[j].Type != 0 || P[j].Mass <= 0.0) {continue;}
-        any_gas = true;
-        if(P[j].Ti_current < All.Ti_Current) {
-            if(undrifted_kick_out) {*undrifted_kick_out = 1;}
-            break;
-        }
-    }
-    if(any_gas) {
-        c.active = false;
-    }
+    /* Fail-closed invalidate on host-only j-side kicks without reading device-resident P[] from host. */
+    c.active = false;
+    c.clear_host_bumps();
 }
 
 int gpu_s2_check_active_and_certify_send(const int *device_gas_ids, int n_act,
@@ -5980,8 +5964,8 @@ int gpu_s2_check_active_and_certify_send(const int *device_gas_ids, int n_act,
         return 1;
     }
 
-    /* Certify unique send slots BEFORE the collective preflight vote (Codex P1 / Claude P1-3)
-     * using the canonical stream-ordered drift_particles_device_unique_async (0 extra fences!). */
+    /* Certify unique send slots before the collective preflight vote using the canonical
+     * stream-ordered drift_particles_device_unique_async on the default execution space. */
     int drift_ok = 1;
     if(c.n_unique_send > 0 && gizmo_full_drift_ti() != ti_now) {
         const int rc = drift_particles_device_unique_async(
@@ -6040,7 +6024,7 @@ void gpu_s2_propagate_outside_extent_after_fence(void) {}
 void gpu_s2_cert_advance_time(integertime) {}
 void gpu_s2_cert_note_kicked_device(const int *, int) {}
 void gpu_s2_cert_note_kicked_host(const int *, int) {}
-void gpu_s2_cert_note_gas_vel_mutated_host(const int *, int, int *u) { if(u) *u = 0; }
+void gpu_s2_cert_note_gas_vel_mutated_host(const int *, int) {}
 void gpu_s2_cert_invalidate(void) {}
 void gpu_s2_cert_release_all(void) {}
 

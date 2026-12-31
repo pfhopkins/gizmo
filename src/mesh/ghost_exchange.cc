@@ -5104,11 +5104,16 @@ void ghost_exchange_hydro_compact(double safety_factor, const struct ghost_compa
     ghost_exchange_impl(&sp, import_rec, false, nullptr, defer_forward_stop_poll);
 }
 
-/* Internal OTH-06 S2 cross-step persistent boundary halo helpers (defined after gx_plan_run_impl). */
+/* Internal cross-step persistent boundary halo helpers (defined after gx_plan_run_impl). */
+#if GIZMO_S2_HALO_CONFIG_OK && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+#define GIZMO_S2_HALO_ELIGIBLE 1
+#else
+#define GIZMO_S2_HALO_ELIGIBLE 0
+#endif
 static int  ghost_s2_preflight_vote_state(double safety_factor, int local_eligible_gas,
                                           const int *device_gas_ids, bool live_pool,
                                           bool backing_ready, int *certified_send_out);
-static bool ghost_s2_materialize_hit(const ghost_compact_record *import_rec, bool defer_forward_stop_poll);
+static void ghost_s2_materialize_hit(const ghost_compact_record *import_rec, bool defer_forward_stop_poll);
 static bool ghost_s2_try_build_and_import(double safety_factor, const ghost_compact_record *import_rec,
                                           bool backing_ready, bool defer_forward_stop_poll);
 static void ghost_s2_note_bypass(void);
@@ -5185,13 +5190,10 @@ bool ghost_exchange_hydro_compact_preflight(double safety_factor, const ghost_co
     import_t0 = my_second();
     import_child0 = CPU_ChildCharged;
 
-    /* S2 HIT (rank-uniform): materialize live ghosts from cloned halo topology + 1-round GPU-direct P2P. */
+    /* Persistent halo hit (rank-uniform): materialize live ghosts from cloned topology + 1-round P2P. */
     if(readiness.max[2] == 0 && readiness.stop == 0) {
-        if(ghost_s2_materialize_hit(import_rec, defer_forward_stop_poll)) {
-            return true;
-        }
-        /* Materialization failed locally (e.g., OOM -> controlled stop); fall through cleanly. */
-        ghost_exchange_cleanup();
+        ghost_s2_materialize_hit(import_rec, defer_forward_stop_poll);
+        return true;
     }
 
     /* If any rank had valid==0 (max[2]==2), synchronize invalidation across all ranks and try one-pass
@@ -9062,7 +9064,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
 }
 
 /* ============================================================================
- * OTH-06 S2 Cross-Step Persistent Boundary Halo (Independent Metadata + 1-Round P2P)
+ * Cross-Step Persistent Boundary Halo (Independent Metadata + 1-Round P2P)
  * ============================================================================ */
 namespace {
 struct GhostS2Halo {
@@ -9091,7 +9093,7 @@ struct GhostS2Halo {
     size_t d_home_idx_cap = 0;
     GhostStridePlan plan;
 
-    long long builds = 0, hits = 0, bypasses = 0, skin_viols = 0, cap_rejects = 0, undrifted_kicks = 0;
+    long long builds = 0, hits = 0, bypasses = 0, skin_viols = 0, cap_rejects = 0;
     double hit_s = 0.0, build_s = 0.0;
     int disabled_until_domain = 0;
 
@@ -9124,17 +9126,18 @@ struct GhostS2Halo {
 
     bool capture_from_live_pool(size_t rec_bytes, int b_used, uint32_t gen, double safety_base) {
         valid = 0;
-        if(NumPart_before_ghost < 0 || !ghost_wb_recv_count || !ghost_wb_send_count
-           || !ghost_wb_recv_disp || !ghost_wb_send_disp || !g_active_peers_valid) {
-            return false;
-        }
-        const int loc_recv = NumGhostParticles;
-        const int loc_send = ghost_send_home_count;
-        const int has_home = (loc_recv == 0 || (g_ghost_home_dev_epoch != 0
+        const bool pool_ok = (NumPart_before_ghost >= 0 && ghost_wb_recv_count != NULL
+                              && ghost_wb_send_count != NULL && ghost_wb_recv_disp != NULL
+                              && ghost_wb_send_disp != NULL && g_active_peers_valid != 0);
+        const int loc_recv = pool_ok ? NumGhostParticles : 0;
+        const int loc_send = pool_ok ? ghost_send_home_count : 0;
+        const int has_home = (pool_ok && (loc_recv == 0 || (g_ghost_home_dev_epoch != 0
                               && g_ghost_home_dev_epoch == g_ghost_provenance_epoch
-                              && g_ghost_home_dev != nullptr)) ? 1 : 0;
-        const int has_send = (loc_send == 0 || ghost_send_home_idx != nullptr || g_ghost_send_home_dev != nullptr) ? 1 : 0;
-        int loc_chk[4] = {loc_recv, loc_send, (has_home && has_send) ? 0 : 1,
+                              && g_ghost_home_dev != nullptr))) ? 1 : 0;
+        const int has_send = (pool_ok && (loc_send == 0 || ghost_send_home_idx != nullptr
+                              || g_ghost_send_home_dev != nullptr)) ? 1 : 0;
+        /* Every rank participates unconditionally before any return so collectives always match. */
+        int loc_chk[4] = {loc_recv, loc_send, (pool_ok && has_home && has_send) ? 0 : 1,
                           (gizmo_controlled_stop_local_reason() != nullptr) ? 1 : 0};
         int glob_chk[4] = {0, 0, 0, 0};
         MPI_Allreduce(loc_chk, glob_chk, 4, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
@@ -9236,23 +9239,24 @@ struct GhostS2Halo {
         wb_max_rank_slots = g_ghost_wb_max_rank_slots;
         base_safety = safety_base;
         valid = 1;
-        builds++;
         return true;
     }
 
-    bool materialize_hit(const ghost_compact_record *import_rec, bool defer_forward_stop_poll) {
+    void materialize_hit(const ghost_compact_record *import_rec, bool defer_forward_stop_poll) {
         const double t0 = MPI_Wtime();
+        /* Entered strictly after a rank-uniform hit vote: any local resource failure here must
+         * terminate rather than fall through into a divergent collective discovery path. */
         if(!valid || !plan.valid || !import_rec || NumPart_before_ghost >= 0
            || NumPart != num_local || N_gas != num_gas_live) {
-            return false;
+            gizmo_fatal_hard_exit_reviewed(90009004, "persistent halo hit: inconsistent live pool state",
+                                          __FILE__, __LINE__, __FUNCTION__);
         }
         int *comm_runs = (int *)malloc((size_t)(4 * NTask) * sizeof(int));
         int *s_idx = (send_home_count > 0) ? (int *)malloc((size_t)send_home_count * sizeof(int)) : nullptr;
         if(!comm_runs || (send_home_count > 0 && !s_idx)) {
             free(comm_runs); free(s_idx);
-            gizmo_request_controlled_stop(90009001, "ghost S2 hit: provenance allocation failed",
+            gizmo_fatal_hard_exit_reviewed(90009004, "persistent halo hit: provenance allocation failed",
                                           __FILE__, __LINE__, __FUNCTION__);
-            return false;
         }
         if(send_home_count > 0) {
             memcpy(s_idx, h_send_home.data(), (size_t)send_home_count * sizeof(int));
@@ -9261,9 +9265,8 @@ struct GhostS2Halo {
             if(!gx_ensure_dev_slots(g_ghost_home_dev, g_ghost_home_dev_cap, (size_t)num_ghosts * sizeof(int),
                                     "gx_ghost_home_dev")) {
                 free(comm_runs); free(s_idx);
-                gizmo_request_controlled_stop(90009001, "ghost S2 hit: device home_idx alloc failed",
+                gizmo_fatal_hard_exit_reviewed(90009004, "persistent halo hit: device home_idx alloc failed",
                                               __FILE__, __LINE__, __FUNCTION__);
-                return false;
             }
             try {
                 const GxPlanExec exec;
@@ -9272,9 +9275,8 @@ struct GhostS2Halo {
                     Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_home_idx, num_ghosts));
             } catch(...) {
                 free(comm_runs); free(s_idx);
-                gizmo_request_controlled_stop(90009001, "ghost S2 hit: device home_idx copy failed",
+                gizmo_fatal_hard_exit_reviewed(90009004, "persistent halo hit: device home_idx copy failed",
                                               __FILE__, __LINE__, __FUNCTION__);
-                return false;
             }
         }
 
@@ -9316,14 +9318,14 @@ struct GhostS2Halo {
                 g_corridor_bufs.statuses.resize(g_corridor_bufs.reqs.size());
             }
         } catch(const std::bad_alloc &) {
-            gizmo_fatal_hard_exit_reviewed(90009004, "ghost S2 hit: request vector allocation failed",
+            gizmo_fatal_hard_exit_reviewed(90009004, "persistent halo hit: request vector allocation failed",
                                           __FILE__, __LINE__, __FUNCTION__);
         }
 
         const int run_ok = gx_plan_run_impl(plan, g_corridor_bufs, import_rec, 0, 0, 0, kS2TagBase);
         gpu_s2_propagate_outside_extent_after_fence();
         if(!run_ok && gizmo_controlled_stop_local_reason() == NULL) {
-            gizmo_request_controlled_stop(90009001, "ghost S2 hit: compact payload refresh failed",
+            gizmo_request_controlled_stop(90009001, "persistent halo hit: compact payload refresh failed",
                                           __FILE__, __LINE__, __FUNCTION__);
         }
         if(defer_forward_stop_poll) {
@@ -9343,10 +9345,9 @@ struct GhostS2Halo {
         g_gx_corridor_diag.caller_s[0] += dt;
         g_gx_corridor_diag.caller_bytes[0] += (long long)num_ghosts * (long long)import_rec->bytes;
         if(ThisTask == 0 && (hits == 1 || (hits % 250 == 0))) {
-            printf("..gi_corridor_s2 (rank0 cum): builds=%lld hits=%lld bypasses=%lld skin_viols=%lld cap_rej=%lld undrifted_kicks=%lld b_halo=%d n_gh=%d hit_s=%.3f build_s=%.3f\n",
-                   builds, hits, bypasses, skin_viols, cap_rejects, undrifted_kicks, b_halo, num_ghosts, hit_s, build_s);
+            printf("..gi_corridor_s2 (rank0 cum): builds=%lld hits=%lld bypasses=%lld skin_viols=%lld cap_rej=%lld b_halo=%d n_gh=%d hit_s=%.3f build_s=%.3f\n",
+                   builds, hits, bypasses, skin_viols, cap_rejects, b_halo, num_ghosts, hit_s, build_s);
         }
-        return true;
     }
 };
 static GhostS2Halo g_s2_halo;
@@ -9397,13 +9398,12 @@ static int ghost_s2_preflight_vote_state(double safety_factor, int local_eligibl
 #endif
 }
 
-static bool ghost_s2_materialize_hit(const ghost_compact_record *import_rec, bool defer_forward_stop_poll)
+static void ghost_s2_materialize_hit(const ghost_compact_record *import_rec, bool defer_forward_stop_poll)
 {
 #if GIZMO_S2_HALO_ELIGIBLE
-    return g_s2_halo.materialize_hit(import_rec, defer_forward_stop_poll);
+    g_s2_halo.materialize_hit(import_rec, defer_forward_stop_poll);
 #else
     (void)import_rec; (void)defer_forward_stop_poll;
-    return false;
 #endif
 }
 
@@ -9415,20 +9415,26 @@ static bool ghost_s2_try_build_and_import(double safety_factor, const ghost_comp
     return false;
 #else
     auto &h = g_s2_halo;
-    if(h.disabled_until_domain || !import_rec || !import_rec->native_hydro
+    if(!import_rec || !import_rec->native_hydro
        || All.TotN_gas <= 0 || All.HighestActiveTimeBin >= All.HighestOccupiedTimeBin) {
         return false;
     }
-    /* Adaptive anti-churn guard: if S2 averaged <1.5 hits/build over >=8 builds, pause until domain decomp. */
-    if(h.builds >= 8 && (h.hits * 2 < h.builds * 3)) {
-        h.disabled_until_domain = 1;
+
+    /* Fold local anti-churn / disabled state into the histogram Allreduce so all ranks agree
+     * uniformly before deciding whether to build or pause until the next domain decomposition. */
+    long long loc_hist[TIMEBINS + 1], glob_hist[TIMEBINS + 1];
+    for(int b = 0; b < TIMEBINS; ++b) {loc_hist[b] = TimeBinCountGas[b];}
+    const int loc_disabled = (h.disabled_until_domain || (h.builds >= 8 && (h.hits * 2 < h.builds * 3))) ? 1 : 0;
+    loc_hist[TIMEBINS] = loc_disabled;
+    MPI_Allreduce(loc_hist, glob_hist, TIMEBINS + 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(glob_hist[TIMEBINS] > 0) {
+        if(!h.disabled_until_domain) {
+            int dev_fenced = 0;
+            h.release_all(dev_fenced);
+            h.disabled_until_domain = 1;
+        }
         return false;
     }
-
-    /* Choose tight b_target from global gas timebin histogram (<= 1% global gas & <= kMaxRankQueryCap/rank). */
-    long long loc_hist[TIMEBINS], glob_hist[TIMEBINS];
-    for(int b = 0; b < TIMEBINS; ++b) {loc_hist[b] = TimeBinCountGas[b];}
-    MPI_Allreduce(loc_hist, glob_hist, TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     int b_target = -1;
     long long cum_glob = 0;
     const long long glob_lim = std::max(1024LL, (long long)All.TotN_gas / 100LL);
@@ -9482,7 +9488,9 @@ static bool ghost_s2_try_build_and_import(double safety_factor, const ghost_comp
     int cap_all = 0;
     const int cap_loc = captured ? 1 : 0;
     MPI_Allreduce(&cap_loc, &cap_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(!cap_all) {
+    if(cap_all) {
+        h.builds++;
+    } else {
         h.invalidate_local("capture_declined");
     }
     h.build_s += MPI_Wtime() - build_t0;
@@ -9545,11 +9553,8 @@ void ghost_s2_note_kicked_host(const int *ids_host, int count)
 void ghost_s2_note_gas_vel_mutated_host(const int *ids_host, int count)
 {
 #if GIZMO_S2_HALO_ELIGIBLE
-    if(!g_s2_halo.valid) {return;}
-    int undrifted = 0;
-    gpu_s2_cert_note_gas_vel_mutated_host(ids_host, count, &undrifted);
-    if(undrifted) {g_s2_halo.undrifted_kicks++;}
-    /* Sync local valid bit with cert state. */
+    if(!g_s2_halo.valid || !ids_host || count <= 0) {return;}
+    gpu_s2_cert_note_gas_vel_mutated_host(ids_host, count);
     g_s2_halo.valid = 0;
 #else
     (void)ids_host; (void)count;

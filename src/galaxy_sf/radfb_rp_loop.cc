@@ -429,6 +429,7 @@ void RadFBRPSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
                                           const AccumData& accum)
 {
     radfb_rp_log_n_touched   += accum.n_touched;
+    if(accum.n_touched > 0) {ghost_s2_invalidate("radfb_rp");}
     radfb_rp_log_mom_coupled += accum.mom_coupled;
     radfb_rp_log_sum_v_kick  += accum.sum_v_kick;
     radfb_rp_log_sum_taufac  += accum.sum_taufac;
