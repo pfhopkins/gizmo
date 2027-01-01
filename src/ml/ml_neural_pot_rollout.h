@@ -33,7 +33,8 @@ namespace ml_neural_pot {
  * All scales are purely empirical from the active cohort at capture time (zero hardcoded scales). */
 struct NeuralPotFrame {
     uint64_t generation   = 0ULL;
-    double   x0[3]        = {0.0, 0.0, 0.0}; /* cohort empirical origin */
+    double   x0[3]        = {0.0, 0.0, 0.0}; /* cohort empirical origin at t0 */
+    double   v0[3]        = {0.0, 0.0, 0.0}; /* co-moving Galilean drift velocity (canonical Vel) */
     double   r0           = 1.0;             /* empirical spatial scale (acceleration-weighted geometric radius) */
     double   a0           = 1.0;             /* cohort empirical RMS acceleration scale */
     int64_t  ref_dti_ceil = 0;               /* training reference cohort timestep ceiling */
@@ -76,6 +77,7 @@ struct RolloutConfig {
     bool     single_star_binary = false;
     double   ood_pad_frac       = 0.05;
     double   max_da_t0_rms      = 0.08;
+    double   max_rollout_ms     = 0.0; /* Law 2 measured-cost budget bound (0 = unbounded) */
     NeuralPotFrame frame{};
     const ml_schema_dag::SchemaModelLease *pot_lease = nullptr;
     RolloutHooks hooks{};
@@ -115,6 +117,8 @@ struct RolloutDiag {
     uint64_t nonfinite_rejects = 0ULL;
     uint64_t boris_det_rejects = 0ULL;
     bool     da_t0_rejected    = false;
+    bool     budget_deferred   = false;
+    int64_t  launches_planned  = 0;
     double   da_t0_rms         = 0.0; /* RMS |a_theta(x0) - a_nat(x0)| / |a_nat(x0)| */
 };
 

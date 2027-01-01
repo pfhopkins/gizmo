@@ -83,7 +83,24 @@ static inline void min_image_disp(const double pos[3], const double ref[3], doub
     disp[0] = dx; disp[1] = dy; disp[2] = dz;
 }
 
+static double g_ema_eval_launch_ms = 0.08;
+
+static inline void eval_frame_origin_at_ti(const RolloutConfig &cfg, int64_t ti, double x0_out[3])
+{
+    double dt_d = 0.0;
+    if(!cfg.box_shearing && ti != cfg.ti_start && cfg.hooks.get_drift_factor != nullptr &&
+       (cfg.frame.v0[0] != 0.0 || cfg.frame.v0[1] != 0.0 || cfg.frame.v0[2] != 0.0)) {
+        dt_d = cfg.hooks.get_drift_factor(cfg.hooks.user_ctx, -1, cfg.ti_start, ti);
+        if(!std::isfinite(dt_d)) {dt_d = 0.0;}
+    }
+    x0_out[0] = cfg.frame.x0[0] + cfg.frame.v0[0] * dt_d;
+    x0_out[1] = cfg.frame.x0[1] + cfg.frame.v0[1] * dt_d;
+    x0_out[2] = cfg.frame.x0[2] + cfg.frame.v0[2] * dt_d;
+    wrap_periodic_pos(x0_out, cfg.periodic, cfg.BoxSize);
+}
+
 static bool eval_neural_accel_batch(const RolloutConfig &cfg,
+                                    const double x0_ref[3],
                                     const double *px, const double *py, const double *pz,
                                     int n_loc,
                                     double *ax_out, double *ay_out, double *az_out,
@@ -94,12 +111,13 @@ static bool eval_neural_accel_batch(const RolloutConfig &cfg,
         nonfin_cnt += (uint64_t)n_loc;
         return false;
     }
+    const double t_ev0  = MPI_Wtime();
     const double inv_r0 = 1.0 / cfg.frame.r0;
     const double a0     = cfg.frame.a0;
     for(int i = 0; i < n_loc; ++i) {
         const double pos[3] = {px[i], py[i], pz[i]};
         double disp[3];
-        min_image_disp(pos, cfg.frame.x0, disp);
+        min_image_disp(pos, x0_ref, disp);
         g_ws.h_xin[3u * (size_t)i + 0u] = disp[0] * inv_r0;
         g_ws.h_xin[3u * (size_t)i + 1u] = disp[1] * inv_r0;
         g_ws.h_xin[3u * (size_t)i + 2u] = disp[2] * inv_r0;
@@ -120,6 +138,10 @@ static bool eval_neural_accel_batch(const RolloutConfig &cfg,
        !gizmo_gpu_copy_from_device_staged(g_ws.h_ood.data(),  g_ws.d_ood,  (size_t)n_loc * sizeof(uint8_t))) {
         nonfin_cnt += (uint64_t)n_loc;
         return false;
+    }
+    const double ev_ms = (MPI_Wtime() - t_ev0) * 1000.0;
+    if(ev_ms > 0.0 && std::isfinite(ev_ms)) {
+        g_ema_eval_launch_ms = 0.85 * g_ema_eval_launch_ms + 0.15 * std::max(0.01, ev_ms);
     }
     bool all_ok = true;
     for(int i = 0; i < n_loc; ++i) {
@@ -157,6 +179,7 @@ struct JerkScratch {
 };
 
 static bool eval_neural_jerk_subset(const RolloutConfig &cfg,
+                                    const double x0_ref[3],
                                     const std::vector<int> &h_idx,
                                     const double *px, const double *py, const double *pz,
                                     const double *vx, const double *vy, const double *vz,
@@ -167,21 +190,28 @@ static bool eval_neural_jerk_subset(const RolloutConfig &cfg,
     const int nh = (int)h_idx.size();
     if(nh <= 0) {return true;}
     const double eps_r = 1.0e-4 * cfg.frame.r0;
+    const double v0x = cfg.box_shearing ? 0.0 : cfg.frame.v0[0];
+    const double v0y = cfg.box_shearing ? 0.0 : cfg.frame.v0[1];
+    const double v0z = cfg.box_shearing ? 0.0 : cfg.frame.v0[2];
     for(int k = 0; k < nh; ++k) {
         const int i = h_idx[(size_t)k];
-        const double vn  = std::sqrt(vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i]);
+        /* Co-moving relative velocity v_rel = v - v0 gives exact Galilean-invariant jerk. */
+        const double rvx = vx[i] - v0x;
+        const double rvy = vy[i] - v0y;
+        const double rvz = vz[i] - v0z;
+        const double vn  = std::sqrt(rvx * rvx + rvy * rvy + rvz * rvz);
         const double dte = (vn > 1.0e-30) ? (eps_r / vn) : 0.0;
         sc.dt_eps[(size_t)k] = dte;
-        double pp[3] = {px[i] + dte * vx[i], py[i] + dte * vy[i], pz[i] + dte * vz[i]};
-        double pm[3] = {px[i] - dte * vx[i], py[i] - dte * vy[i], pz[i] - dte * vz[i]};
+        double pp[3] = {px[i] + dte * rvx, py[i] + dte * rvy, pz[i] + dte * rvz};
+        double pm[3] = {px[i] - dte * rvx, py[i] - dte * rvy, pz[i] - dte * rvz};
         wrap_periodic_pos(pp, cfg.periodic, cfg.BoxSize);
         wrap_periodic_pos(pm, cfg.periodic, cfg.BoxSize);
         sc.xp[(size_t)k] = pp[0]; sc.yp[(size_t)k] = pp[1]; sc.zp[(size_t)k] = pp[2];
         sc.xm[(size_t)k] = pm[0]; sc.ym[(size_t)k] = pm[1]; sc.zm[(size_t)k] = pm[2];
     }
-    if(!eval_neural_accel_batch(cfg, sc.xp.data(), sc.yp.data(), sc.zp.data(), nh,
+    if(!eval_neural_accel_batch(cfg, x0_ref, sc.xp.data(), sc.yp.data(), sc.zp.data(), nh,
                                 sc.apx.data(), sc.apy.data(), sc.apz.data(), ood_cnt, nonfin_cnt) ||
-       !eval_neural_accel_batch(cfg, sc.xm.data(), sc.ym.data(), sc.zm.data(), nh,
+       !eval_neural_accel_batch(cfg, x0_ref, sc.xm.data(), sc.ym.data(), sc.zm.data(), nh,
                                 sc.amx.data(), sc.amy.data(), sc.amz.data(), ood_cnt, nonfin_cnt)) {
         return false;
     }
@@ -312,6 +342,10 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                             const int64_t r = (cfg.dti_l1 + in.dti_i[i] - 1) / in.dti_i[i];
                             int64_t p = std::max<int64_t>((int64_t)S, 1LL);
                             while(p < r && p <= (cfg.dti_l1 / 4) && (cfg.dti_l1 % (p * 2)) == 0) {p *= 2;}
+                            if(p < r) {
+                                pre_ok_loc = 0;
+                                break;
+                            }
                             n_sub_i = p;
                         }
                     }
@@ -337,12 +371,8 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                 jerk_sc.reserve(hermite_idx.size());
             }
             if(sub_buckets.size() > 1 || (n_bin_expected > 0 && !sub_buckets.empty())) {
-                size_t max_bkt_sz = 0;
-                for(const auto &kv : sub_buckets) {
-                    if(kv.second.size() > max_bkt_sz) {max_bkt_sz = kv.second.size();}
-                }
-                sub_px.resize(max_bkt_sz); sub_py.resize(max_bkt_sz); sub_pz.resize(max_bkt_sz);
-                sub_ax.resize(max_bkt_sz); sub_ay.resize(max_bkt_sz); sub_az.resize(max_bkt_sz);
+                sub_px.resize((size_t)n_loc); sub_py.resize((size_t)n_loc); sub_pz.resize((size_t)n_loc);
+                sub_ax.resize((size_t)n_loc); sub_ay.resize((size_t)n_loc); sub_az.resize((size_t)n_loc);
             }
             if(cfg.single_star_binary) {
                 com_ax.assign(n_loc, 0.0); com_ay.assign(n_loc, 0.0); com_az.assign(n_loc, 0.0);
@@ -357,11 +387,43 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
     MPI_Allreduce(&pre_ok_loc, &pre_ok_all, 1, MPI_INT, MPI_LAND, comm);
     if(!pre_ok_all) {return false;}
 
-    /* Evaluate Neural Potential at t0 for live accuracy gate BEFORE paying for S substeps. */
+    /* Compute planned synchronous GPU launches across ranks and enforce Law 2 measured-cost budget
+     * BEFORE paying for any drift or force evaluation (cost deferral, not a physics/depth refusal). */
+    int64_t n_sub_max_loc = 0, sum_n_sub_loc = 0, herm_max_loc = 0, herm_sum_loc = 0;
+    for(const auto &kv : sub_buckets) {
+        if(kv.first > n_sub_max_loc) {n_sub_max_loc = kv.first;}
+        sum_n_sub_loc += kv.first;
+    }
+    for(const auto &kv : herm_buckets) {
+        if(!kv.second.empty()) {
+            if(kv.first > herm_max_loc) {herm_max_loc = kv.first;}
+            herm_sum_loc += kv.first;
+        }
+    }
+    bool can_sweep_loc = (n_sub_max_loc > 0);
+    for(const auto &kv : sub_buckets) {
+        if(kv.first <= 0 || (n_sub_max_loc % kv.first) != 0) {can_sweep_loc = false; break;}
+    }
+    const int64_t planned_loc = (can_sweep_loc ? (n_sub_max_loc + 2LL * herm_max_loc)
+                                               : (sum_n_sub_loc + 2LL * herm_sum_loc))
+                              + (n_bin_expected > 0 ? 1LL : 0LL) + (n_loc > 0 ? 1LL : 0LL);
+    long long planned_loc_ll = (long long)planned_loc, planned_glob_ll = 0;
+    MPI_Allreduce(&planned_loc_ll, &planned_glob_ll, 1, MPI_LONG_LONG, MPI_MAX, comm);
+    double ema_loc = g_ema_eval_launch_ms, ema_glob = 0.0;
+    MPI_Allreduce(&ema_loc, &ema_glob, 1, MPI_DOUBLE, MPI_MAX, comm);
+    diag.launches_planned = (int64_t)planned_glob_ll;
+    if(cfg.max_rollout_ms > 0.0 && (double)planned_glob_ll * ema_glob > cfg.max_rollout_ms) {
+        diag.budget_deferred = true;
+        return false;
+    }
+
+    /* Evaluate Neural Potential at t0 (in live Galilean frame x0(t0)) BEFORE paying for substeps. */
+    double x0_t0[3];
+    eval_frame_origin_at_ti(cfg, cfg.ti_start, x0_t0);
     int ok_t0_loc = 1;
     double da_sq_loc = 0.0, a_sq_loc = 0.0;
     if(n_loc > 0) {
-        if(!eval_neural_accel_batch(cfg, px.data(), py.data(), pz.data(), n_loc,
+        if(!eval_neural_accel_batch(cfg, x0_t0, px.data(), py.data(), pz.data(), n_loc,
                                     ax.data(), ay.data(), az.data(),
                                     diag.ood_rejects, diag.nonfinite_rejects)) {
             ok_t0_loc = 0;
@@ -405,7 +467,7 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
 
     int ok_loc = 1;
     if(any_hermite_loc) {
-        if(!eval_neural_jerk_subset(cfg, hermite_idx, px.data(), py.data(), pz.data(),
+        if(!eval_neural_jerk_subset(cfg, x0_t0, hermite_idx, px.data(), py.data(), pz.data(),
                                     vx.data(), vy.data(), vz.data(), jerk_sc,
                                     jx_cur.data(), jy_cur.data(), jz_cur.data(),
                                     diag.ood_rejects, diag.nonfinite_rejects)) {
@@ -413,181 +475,291 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
         }
     }
 
-    /* Per-particle adaptive hierarchical symplectic KDK (and 4th-order Hermite) grouped by
-     * exact particle substep count n_sub_b = max(S, dti_l1 / dti_i) on pure on-the-fly Neural
-     * Potential a_theta(x) = -grad Phi_theta(x). Each particle integrates independently at its
-     * own native timestep (O(sum_i dti_l1/dti_i) work, zero depth cap, zero cohort coupling). */
-    for(const auto &kv : sub_buckets) {
-        if(!ok_loc) {break;}
-        const int64_t n_sub_b   = kv.first;
-        const std::vector<int> &b_idx = kv.second;
-        const int64_t dti_sub_b = cfg.dti_l1 / n_sub_b;
-        const auto h_it = herm_buckets.find(n_sub_b);
-        const bool b_has_herm = (h_it != herm_buckets.end() && !h_it->second.empty());
-        const bool b_is_all   = ((int)b_idx.size() == n_loc && n_bin_expected == 0);
-
-        for(int64_t sub = 0; sub < n_sub_b && ok_loc; ++sub) {
-            const int64_t ti_a   = cfg.ti_start + sub * dti_sub_b;
-            const int64_t ti_mid = ti_a + dti_sub_b / 2;
-            const int64_t ti_b   = ti_a + dti_sub_b;
-
-            /* 1. Opening half-kick + drift (or Hermite predictor) for particles in this timestep bucket. */
-            for(int i : b_idx) {
-                if(b_has_herm && is_hermite_particle(cfg, in, i)) {
-                    x0_sub[i] = px[i]; y0_sub[i] = py[i]; z0_sub[i] = pz[i];
-                    vx0_sub[i] = vx[i]; vy0_sub[i] = vy[i]; vz0_sub[i] = vz[i];
-                    const double dt  = cfg.hooks.get_phys_dt(cfg.hooks.user_ctx, i, ti_a, ti_b);
-                    const double dt2 = 0.5 * dt * dt;
-                    const double dt3 = dt * dt * dt / 6.0;
-                    double a_eff[3]  = {ax_cur[i], ay_cur[i], az_cur[i]};
-                    if(cfg.box_shearing && cfg.hooks.eval_shearing_coriolis_boris != nullptr) {
-                        const double u[3] = {vx[i], vy[i], vz[i]};
-                        double a_cor[3] = {0.0, 0.0, 0.0};
-                        bool det_ok = true;
-                        cfg.hooks.eval_shearing_coriolis_boris(u, a_eff, dt, cfg.shearing_phi_coord,
-                                                               cfg.shearing_omega, a_cor, &det_ok);
-                        if(!det_ok) {diag.boris_det_rejects++; ok_loc = 0; break;}
-                        a_eff[0] += a_cor[0]; a_eff[1] += a_cor[1]; a_eff[2] += a_cor[2];
-                    }
-                    double dv_ng[3] = {0.0, 0.0, 0.0};
-                    if(in.has_gas && in.has_gas[i] && cfg.hooks.eval_nongrav_gas_kick != nullptr) {
-                        cfg.hooks.eval_nongrav_gas_kick(cfg.hooks.user_ctx, i, ti_a, ti_b, dv_ng);
-                    }
-                    const double a_ng[3] = {
-                        (dt > 0.0) ? (dv_ng[0] / dt) : 0.0,
-                        (dt > 0.0) ? (dv_ng[1] / dt) : 0.0,
-                        (dt > 0.0) ? (dv_ng[2] / dt) : 0.0
-                    };
-                    double pos[3] = {
-                        px[i] + dt * vx[i] + dt2 * (a_eff[0] + a_ng[0]) + dt3 * jx_cur[i],
-                        py[i] + dt * vy[i] + dt2 * (a_eff[1] + a_ng[1]) + dt3 * jy_cur[i],
-                        pz[i] + dt * vz[i] + dt2 * (a_eff[2] + a_ng[2]) + dt3 * jz_cur[i]
-                    };
-                    wrap_periodic_pos(pos, cfg.periodic, cfg.BoxSize);
-                    px[i] = pos[0]; py[i] = pos[1]; pz[i] = pos[2];
-                    vx[i] += dt * a_eff[0] + dv_ng[0] + dt2 * jx_cur[i];
-                    vy[i] += dt * a_eff[1] + dv_ng[1] + dt2 * jy_cur[i];
-                    vz[i] += dt * a_eff[2] + dv_ng[2] + dt2 * jz_cur[i];
-                    continue;
-                }
-                const double dtk1 = cfg.hooks.get_gravkick_factor(cfg.hooks.user_ctx, i, ti_a, ti_mid);
-                const double dtd  = cfg.hooks.get_drift_factor(cfg.hooks.user_ctx, i, ti_a, ti_b);
-                double a_eff[3]   = {ax_cur[i], ay_cur[i], az_cur[i]};
+    /* Budget-bounded block-timestep symplectic KDK (and 4th-order Hermite) in the co-moving
+     * Galilean frame x0(t) = x0(t0) + v0 * drift_factor(t0, t) on pure on-the-fly Neural Potential
+     * a_theta(x, t) = -grad Phi_theta(x - x0(t)). Buckets ending at the same finest-level tick
+     * share one batched GPU force launch (max_b n_sub_b launches, O(sum_i dti_l1/dti_i) evals). */
+    auto run_open_bucket = [&](const std::vector<int> &b_idx, bool b_has_herm,
+                               int64_t ti_a, int64_t ti_mid, int64_t ti_b) {
+        for(int i : b_idx) {
+            if(b_has_herm && is_hermite_particle(cfg, in, i)) {
+                x0_sub[i] = px[i]; y0_sub[i] = py[i]; z0_sub[i] = pz[i];
+                vx0_sub[i] = vx[i]; vy0_sub[i] = vy[i]; vz0_sub[i] = vz[i];
+                const double dt  = cfg.hooks.get_phys_dt(cfg.hooks.user_ctx, i, ti_a, ti_b);
+                const double dt2 = 0.5 * dt * dt;
+                const double dt3 = dt * dt * dt / 6.0;
+                double a_eff[3]  = {ax_cur[i], ay_cur[i], az_cur[i]};
                 if(cfg.box_shearing && cfg.hooks.eval_shearing_coriolis_boris != nullptr) {
-                    const double dt_hk = cfg.hooks.get_phys_dt(cfg.hooks.user_ctx, i, ti_a, ti_mid);
-                    const double u[3]  = {vx[i], vy[i], vz[i]};
-                    double a_cor[3]    = {0.0, 0.0, 0.0};
+                    const double u[3] = {vx[i], vy[i], vz[i]};
+                    double a_cor[3] = {0.0, 0.0, 0.0};
                     bool det_ok = true;
-                    cfg.hooks.eval_shearing_coriolis_boris(u, a_eff, dt_hk, cfg.shearing_phi_coord,
+                    cfg.hooks.eval_shearing_coriolis_boris(u, a_eff, dt, cfg.shearing_phi_coord,
                                                            cfg.shearing_omega, a_cor, &det_ok);
                     if(!det_ok) {diag.boris_det_rejects++; ok_loc = 0; break;}
                     a_eff[0] += a_cor[0]; a_eff[1] += a_cor[1]; a_eff[2] += a_cor[2];
                 }
                 double dv_ng[3] = {0.0, 0.0, 0.0};
                 if(in.has_gas && in.has_gas[i] && cfg.hooks.eval_nongrav_gas_kick != nullptr) {
-                    cfg.hooks.eval_nongrav_gas_kick(cfg.hooks.user_ctx, i, ti_a, ti_mid, dv_ng);
+                    cfg.hooks.eval_nongrav_gas_kick(cfg.hooks.user_ctx, i, ti_a, ti_b, dv_ng);
                 }
-                vx[i] += dtk1 * a_eff[0] + dv_ng[0];
-                vy[i] += dtk1 * a_eff[1] + dv_ng[1];
-                vz[i] += dtk1 * a_eff[2] + dv_ng[2];
-
-                double pos[3] = {px[i] + dtd * vx[i], py[i] + dtd * vy[i], pz[i] + dtd * vz[i]};
+                const double a_ng[3] = {
+                    (dt > 0.0) ? (dv_ng[0] / dt) : 0.0,
+                    (dt > 0.0) ? (dv_ng[1] / dt) : 0.0,
+                    (dt > 0.0) ? (dv_ng[2] / dt) : 0.0
+                };
+                double pos[3] = {
+                    px[i] + dt * vx[i] + dt2 * (a_eff[0] + a_ng[0]) + dt3 * jx_cur[i],
+                    py[i] + dt * vy[i] + dt2 * (a_eff[1] + a_ng[1]) + dt3 * jy_cur[i],
+                    pz[i] + dt * vz[i] + dt2 * (a_eff[2] + a_ng[2]) + dt3 * jz_cur[i]
+                };
                 wrap_periodic_pos(pos, cfg.periodic, cfg.BoxSize);
                 px[i] = pos[0]; py[i] = pos[1]; pz[i] = pos[2];
+                vx[i] += dt * a_eff[0] + dv_ng[0] + dt2 * jx_cur[i];
+                vy[i] += dt * a_eff[1] + dv_ng[1] + dt2 * jy_cur[i];
+                vz[i] += dt * a_eff[2] + dv_ng[2] + dt2 * jz_cur[i];
+                continue;
+            }
+            const double dtk1 = cfg.hooks.get_gravkick_factor(cfg.hooks.user_ctx, i, ti_a, ti_mid);
+            const double dtd  = cfg.hooks.get_drift_factor(cfg.hooks.user_ctx, i, ti_a, ti_b);
+            double a_eff[3]   = {ax_cur[i], ay_cur[i], az_cur[i]};
+            if(cfg.box_shearing && cfg.hooks.eval_shearing_coriolis_boris != nullptr) {
+                const double dt_hk = cfg.hooks.get_phys_dt(cfg.hooks.user_ctx, i, ti_a, ti_mid);
+                const double u[3]  = {vx[i], vy[i], vz[i]};
+                double a_cor[3]    = {0.0, 0.0, 0.0};
+                bool det_ok = true;
+                cfg.hooks.eval_shearing_coriolis_boris(u, a_eff, dt_hk, cfg.shearing_phi_coord,
+                                                       cfg.shearing_omega, a_cor, &det_ok);
+                if(!det_ok) {diag.boris_det_rejects++; ok_loc = 0; break;}
+                a_eff[0] += a_cor[0]; a_eff[1] += a_cor[1]; a_eff[2] += a_cor[2];
+            }
+            double dv_ng[3] = {0.0, 0.0, 0.0};
+            if(in.has_gas && in.has_gas[i] && cfg.hooks.eval_nongrav_gas_kick != nullptr) {
+                cfg.hooks.eval_nongrav_gas_kick(cfg.hooks.user_ctx, i, ti_a, ti_mid, dv_ng);
+            }
+            vx[i] += dtk1 * a_eff[0] + dv_ng[0];
+            vy[i] += dtk1 * a_eff[1] + dv_ng[1];
+            vz[i] += dtk1 * a_eff[2] + dv_ng[2];
+
+            double pos[3] = {px[i] + dtd * vx[i], py[i] + dtd * vy[i], pz[i] + dtd * vz[i]};
+            wrap_periodic_pos(pos, cfg.periodic, cfg.BoxSize);
+            px[i] = pos[0]; py[i] = pos[1]; pz[i] = pos[2];
+        }
+    };
+
+    auto run_close_bucket = [&](const std::vector<int> &b_idx, bool b_has_herm,
+                                int64_t ti_a, int64_t ti_mid, int64_t ti_b) {
+        for(int i : b_idx) {
+            if(b_has_herm && is_hermite_particle(cfg, in, i)) {
+                const double dt  = cfg.hooks.get_phys_dt(cfg.hooks.user_ctx, i, ti_a, ti_b);
+                const double dt2 = dt * dt;
+                double a0_eff[3] = {ax_cur[i], ay_cur[i], az_cur[i]};
+                double a1_eff[3] = {ax[i], ay[i], az[i]};
+                if(cfg.box_shearing && cfg.hooks.eval_shearing_coriolis_boris != nullptr) {
+                    const double u0[3] = {vx0_sub[i], vy0_sub[i], vz0_sub[i]};
+                    const double u1[3] = {vx[i], vy[i], vz[i]};
+                    double c0[3] = {0.0, 0.0, 0.0}, c1[3] = {0.0, 0.0, 0.0};
+                    bool ok0 = true, ok1 = true;
+                    cfg.hooks.eval_shearing_coriolis_boris(u0, a0_eff, dt, cfg.shearing_phi_coord, cfg.shearing_omega, c0, &ok0);
+                    cfg.hooks.eval_shearing_coriolis_boris(u1, a1_eff, dt, cfg.shearing_phi_coord, cfg.shearing_omega, c1, &ok1);
+                    if(!ok0 || !ok1) {diag.boris_det_rejects++; ok_loc = 0; break;}
+                    for(int d = 0; d < 3; ++d) {a0_eff[d] += c0[d]; a1_eff[d] += c1[d];}
+                }
+                double dv_ng[3] = {0.0, 0.0, 0.0};
+                if(in.has_gas && in.has_gas[i] && cfg.hooks.eval_nongrav_gas_kick != nullptr) {
+                    cfg.hooks.eval_nongrav_gas_kick(cfg.hooks.user_ctx, i, ti_a, ti_b, dv_ng);
+                }
+                const double v1x = vx0_sub[i] + 0.5 * dt * (a0_eff[0] + a1_eff[0]) + dv_ng[0] + (dt2 / 12.0) * (jx_cur[i] - jx_new[i]);
+                const double v1y = vy0_sub[i] + 0.5 * dt * (a0_eff[1] + a1_eff[1]) + dv_ng[1] + (dt2 / 12.0) * (jy_cur[i] - jy_new[i]);
+                const double v1z = vz0_sub[i] + 0.5 * dt * (a0_eff[2] + a1_eff[2]) + dv_ng[2] + (dt2 / 12.0) * (jz_cur[i] - jz_new[i]);
+                double pos[3] = {
+                    x0_sub[i] + 0.5 * dt * (vx0_sub[i] + v1x) + (dt2 / 12.0) * (a0_eff[0] - a1_eff[0]),
+                    y0_sub[i] + 0.5 * dt * (vy0_sub[i] + v1y) + (dt2 / 12.0) * (a0_eff[1] - a1_eff[1]),
+                    z0_sub[i] + 0.5 * dt * (vz0_sub[i] + v1z) + (dt2 / 12.0) * (a0_eff[2] - a1_eff[2])
+                };
+                wrap_periodic_pos(pos, cfg.periodic, cfg.BoxSize);
+                px[i] = pos[0]; py[i] = pos[1]; pz[i] = pos[2];
+                vx[i] = v1x; vy[i] = v1y; vz[i] = v1z;
+                ax_cur[i] = ax[i]; ay_cur[i] = ay[i]; az_cur[i] = az[i];
+                jx_cur[i] = jx_new[i]; jy_cur[i] = jy_new[i]; jz_cur[i] = jz_new[i];
+                continue;
+            }
+            const double dtk2 = cfg.hooks.get_gravkick_factor(cfg.hooks.user_ctx, i, ti_mid, ti_b);
+            double a_eff[3]   = {ax[i], ay[i], az[i]};
+            if(cfg.box_shearing && cfg.hooks.eval_shearing_coriolis_boris != nullptr) {
+                const double dt_hk = cfg.hooks.get_phys_dt(cfg.hooks.user_ctx, i, ti_mid, ti_b);
+                const double u[3]  = {vx[i], vy[i], vz[i]};
+                double a_cor[3]    = {0.0, 0.0, 0.0};
+                bool det_ok = true;
+                cfg.hooks.eval_shearing_coriolis_boris(u, a_eff, dt_hk, cfg.shearing_phi_coord,
+                                                       cfg.shearing_omega, a_cor, &det_ok);
+                if(!det_ok) {diag.boris_det_rejects++; ok_loc = 0; break;}
+                a_eff[0] += a_cor[0]; a_eff[1] += a_cor[1]; a_eff[2] += a_cor[2];
+            }
+            double dv_ng[3] = {0.0, 0.0, 0.0};
+            if(in.has_gas && in.has_gas[i] && cfg.hooks.eval_nongrav_gas_kick != nullptr) {
+                cfg.hooks.eval_nongrav_gas_kick(cfg.hooks.user_ctx, i, ti_mid, ti_b, dv_ng);
+            }
+            vx[i] += dtk2 * a_eff[0] + dv_ng[0];
+            vy[i] += dtk2 * a_eff[1] + dv_ng[1];
+            vz[i] += dtk2 * a_eff[2] + dv_ng[2];
+            ax_cur[i] = ax[i]; ay_cur[i] = ay[i]; az_cur[i] = az[i];
+        }
+    };
+
+    if(ok_loc && can_sweep_loc && n_sub_max_loc > 0) {
+        const int64_t dti_finest = cfg.dti_l1 / n_sub_max_loc;
+        std::vector<int> eval_idx, eval_herm_idx;
+        if(sub_buckets.size() > 1 || n_bin_expected > 0) {eval_idx.reserve((size_t)n_loc);}
+        if(any_hermite_loc) {eval_herm_idx.reserve(hermite_idx.size());}
+
+        for(int64_t step = 0; step < n_sub_max_loc && ok_loc; ++step) {
+            /* 1. Opening half-kick + drift for every bucket starting at finest tick `step`. */
+            for(const auto &kv : sub_buckets) {
+                const int64_t n_sub_b  = kv.first;
+                const int64_t stride_b = n_sub_max_loc / n_sub_b;
+                if((step % stride_b) != 0) {continue;}
+                const int64_t dti_sub_b = cfg.dti_l1 / n_sub_b;
+                const int64_t ti_a      = cfg.ti_start + step * dti_finest;
+                const int64_t ti_mid    = ti_a + dti_sub_b / 2;
+                const int64_t ti_b      = ti_a + dti_sub_b;
+                const auto h_it = herm_buckets.find(n_sub_b);
+                const bool b_has_herm = (h_it != herm_buckets.end() && !h_it->second.empty());
+                run_open_bucket(kv.second, b_has_herm, ti_a, ti_mid, ti_b);
+                if(!ok_loc) {break;}
             }
             if(!ok_loc) {break;}
 
-            /* 2. Batched GPU Neural Potential force evaluation a_theta(x_{n+1}) = -grad Phi_theta(x_{n+1}) */
-            if(b_is_all) {
-                if(!eval_neural_accel_batch(cfg, px.data(), py.data(), pz.data(), n_loc,
+            /* 2. Single batched GPU force evaluation at co-moving x0(ti_end_tick) across all
+             *    buckets ending at tick `step + 1`. */
+            const int64_t step1 = step + 1;
+            const int64_t ti_end_tick = cfg.ti_start + step1 * dti_finest;
+            double x0_tick[3];
+            eval_frame_origin_at_ti(cfg, ti_end_tick, x0_tick);
+
+            const bool single_all = (sub_buckets.size() == 1 && n_bin_expected == 0);
+            if(single_all) {
+                if(!eval_neural_accel_batch(cfg, x0_tick, px.data(), py.data(), pz.data(), n_loc,
                                             ax.data(), ay.data(), az.data(),
                                             diag.ood_rejects, diag.nonfinite_rejects)) {
                     ok_loc = 0;
                     break;
                 }
+                if(any_hermite_loc) {
+                    if(!eval_neural_jerk_subset(cfg, x0_tick, hermite_idx, px.data(), py.data(), pz.data(),
+                                                vx.data(), vy.data(), vz.data(), jerk_sc,
+                                                jx_new.data(), jy_new.data(), jz_new.data(),
+                                                diag.ood_rejects, diag.nonfinite_rejects)) {
+                        ok_loc = 0;
+                        break;
+                    }
+                }
             } else {
-                const int ns = (int)b_idx.size();
-                for(int k = 0; k < ns; ++k) {
-                    const int i = b_idx[(size_t)k];
-                    sub_px[(size_t)k] = px[i]; sub_py[(size_t)k] = py[i]; sub_pz[(size_t)k] = pz[i];
+                eval_idx.clear();
+                eval_herm_idx.clear();
+                for(const auto &kv : sub_buckets) {
+                    const int64_t stride_b = n_sub_max_loc / kv.first;
+                    if((step1 % stride_b) != 0) {continue;}
+                    eval_idx.insert(eval_idx.end(), kv.second.begin(), kv.second.end());
+                    const auto h_it = herm_buckets.find(kv.first);
+                    if(h_it != herm_buckets.end() && !h_it->second.empty()) {
+                        eval_herm_idx.insert(eval_herm_idx.end(), h_it->second.begin(), h_it->second.end());
+                    }
                 }
-                if(!eval_neural_accel_batch(cfg, sub_px.data(), sub_py.data(), sub_pz.data(), ns,
-                                            sub_ax.data(), sub_ay.data(), sub_az.data(),
-                                            diag.ood_rejects, diag.nonfinite_rejects)) {
-                    ok_loc = 0;
-                    break;
+                const int ns = (int)eval_idx.size();
+                if(ns > 0) {
+                    for(int k = 0; k < ns; ++k) {
+                        const int i = eval_idx[(size_t)k];
+                        sub_px[(size_t)k] = px[i]; sub_py[(size_t)k] = py[i]; sub_pz[(size_t)k] = pz[i];
+                    }
+                    if(!eval_neural_accel_batch(cfg, x0_tick, sub_px.data(), sub_py.data(), sub_pz.data(), ns,
+                                                sub_ax.data(), sub_ay.data(), sub_az.data(),
+                                                diag.ood_rejects, diag.nonfinite_rejects)) {
+                        ok_loc = 0;
+                        break;
+                    }
+                    for(int k = 0; k < ns; ++k) {
+                        const int i = eval_idx[(size_t)k];
+                        ax[i] = sub_ax[(size_t)k]; ay[i] = sub_ay[(size_t)k]; az[i] = sub_az[(size_t)k];
+                    }
                 }
-                for(int k = 0; k < ns; ++k) {
-                    const int i = b_idx[(size_t)k];
-                    ax[i] = sub_ax[(size_t)k]; ay[i] = sub_ay[(size_t)k]; az[i] = sub_az[(size_t)k];
-                }
-            }
-            if(b_has_herm) {
-                if(!eval_neural_jerk_subset(cfg, h_it->second, px.data(), py.data(), pz.data(),
-                                            vx.data(), vy.data(), vz.data(), jerk_sc,
-                                            jx_new.data(), jy_new.data(), jz_new.data(),
-                                            diag.ood_rejects, diag.nonfinite_rejects)) {
-                    ok_loc = 0;
-                    break;
+                if(!eval_herm_idx.empty()) {
+                    if(!eval_neural_jerk_subset(cfg, x0_tick, eval_herm_idx, px.data(), py.data(), pz.data(),
+                                                vx.data(), vy.data(), vz.data(), jerk_sc,
+                                                jx_new.data(), jy_new.data(), jz_new.data(),
+                                                diag.ood_rejects, diag.nonfinite_rejects)) {
+                        ok_loc = 0;
+                        break;
+                    }
                 }
             }
 
-            /* 3. Closing half-kick (or 4th-order Hermite corrector) for particles in this timestep bucket. */
-            for(int i : b_idx) {
-                if(b_has_herm && is_hermite_particle(cfg, in, i)) {
-                    const double dt  = cfg.hooks.get_phys_dt(cfg.hooks.user_ctx, i, ti_a, ti_b);
-                    const double dt2 = dt * dt;
-                    double a0_eff[3] = {ax_cur[i], ay_cur[i], az_cur[i]};
-                    double a1_eff[3] = {ax[i], ay[i], az[i]};
-                    if(cfg.box_shearing && cfg.hooks.eval_shearing_coriolis_boris != nullptr) {
-                        const double u0[3] = {vx0_sub[i], vy0_sub[i], vz0_sub[i]};
-                        const double u1[3] = {vx[i], vy[i], vz[i]};
-                        double c0[3] = {0.0, 0.0, 0.0}, c1[3] = {0.0, 0.0, 0.0};
-                        bool ok0 = true, ok1 = true;
-                        cfg.hooks.eval_shearing_coriolis_boris(u0, a0_eff, dt, cfg.shearing_phi_coord, cfg.shearing_omega, c0, &ok0);
-                        cfg.hooks.eval_shearing_coriolis_boris(u1, a1_eff, dt, cfg.shearing_phi_coord, cfg.shearing_omega, c1, &ok1);
-                        if(!ok0 || !ok1) {diag.boris_det_rejects++; ok_loc = 0; break;}
-                        for(int d = 0; d < 3; ++d) {a0_eff[d] += c0[d]; a1_eff[d] += c1[d];}
+            /* 3. Closing half-kick (or Hermite corrector) for every bucket ending at `step + 1`. */
+            for(const auto &kv : sub_buckets) {
+                const int64_t n_sub_b  = kv.first;
+                const int64_t stride_b = n_sub_max_loc / n_sub_b;
+                if((step1 % stride_b) != 0) {continue;}
+                const int64_t dti_sub_b = cfg.dti_l1 / n_sub_b;
+                const int64_t ti_b      = ti_end_tick;
+                const int64_t ti_a      = ti_b - dti_sub_b;
+                const int64_t ti_mid    = ti_a + dti_sub_b / 2;
+                const auto h_it = herm_buckets.find(n_sub_b);
+                const bool b_has_herm = (h_it != herm_buckets.end() && !h_it->second.empty());
+                run_close_bucket(kv.second, b_has_herm, ti_a, ti_mid, ti_b);
+                if(!ok_loc) {break;}
+            }
+        }
+    } else if(ok_loc) {
+        /* Fallback independent bucket sweep when non-power-of-2 bucket sizes do not divide n_sub_max. */
+        for(const auto &kv : sub_buckets) {
+            if(!ok_loc) {break;}
+            const int64_t n_sub_b = kv.first;
+            const std::vector<int> &b_idx = kv.second;
+            const int64_t dti_sub_b = cfg.dti_l1 / n_sub_b;
+            const auto h_it = herm_buckets.find(n_sub_b);
+            const bool b_has_herm = (h_it != herm_buckets.end() && !h_it->second.empty());
+            const bool b_is_all   = ((int)b_idx.size() == n_loc && n_bin_expected == 0);
+            for(int64_t sub = 0; sub < n_sub_b && ok_loc; ++sub) {
+                const int64_t ti_a   = cfg.ti_start + sub * dti_sub_b;
+                const int64_t ti_mid = ti_a + dti_sub_b / 2;
+                const int64_t ti_b   = ti_a + dti_sub_b;
+                run_open_bucket(b_idx, b_has_herm, ti_a, ti_mid, ti_b);
+                if(!ok_loc) {break;}
+                double x0_b[3];
+                eval_frame_origin_at_ti(cfg, ti_b, x0_b);
+                if(b_is_all) {
+                    if(!eval_neural_accel_batch(cfg, x0_b, px.data(), py.data(), pz.data(), n_loc,
+                                                ax.data(), ay.data(), az.data(),
+                                                diag.ood_rejects, diag.nonfinite_rejects)) {
+                        ok_loc = 0;
+                        break;
                     }
-                    double dv_ng[3] = {0.0, 0.0, 0.0};
-                    if(in.has_gas && in.has_gas[i] && cfg.hooks.eval_nongrav_gas_kick != nullptr) {
-                        cfg.hooks.eval_nongrav_gas_kick(cfg.hooks.user_ctx, i, ti_a, ti_b, dv_ng);
+                } else {
+                    const int ns = (int)b_idx.size();
+                    for(int k = 0; k < ns; ++k) {
+                        const int i = b_idx[(size_t)k];
+                        sub_px[(size_t)k] = px[i]; sub_py[(size_t)k] = py[i]; sub_pz[(size_t)k] = pz[i];
                     }
-                    const double v1x = vx0_sub[i] + 0.5 * dt * (a0_eff[0] + a1_eff[0]) + dv_ng[0] + (dt2 / 12.0) * (jx_cur[i] - jx_new[i]);
-                    const double v1y = vy0_sub[i] + 0.5 * dt * (a0_eff[1] + a1_eff[1]) + dv_ng[1] + (dt2 / 12.0) * (jy_cur[i] - jy_new[i]);
-                    const double v1z = vz0_sub[i] + 0.5 * dt * (a0_eff[2] + a1_eff[2]) + dv_ng[2] + (dt2 / 12.0) * (jz_cur[i] - jz_new[i]);
-                    double pos[3] = {
-                        x0_sub[i] + 0.5 * dt * (vx0_sub[i] + v1x) + (dt2 / 12.0) * (a0_eff[0] - a1_eff[0]),
-                        y0_sub[i] + 0.5 * dt * (vy0_sub[i] + v1y) + (dt2 / 12.0) * (a0_eff[1] - a1_eff[1]),
-                        z0_sub[i] + 0.5 * dt * (vz0_sub[i] + v1z) + (dt2 / 12.0) * (a0_eff[2] - a1_eff[2])
-                    };
-                    wrap_periodic_pos(pos, cfg.periodic, cfg.BoxSize);
-                    px[i] = pos[0]; py[i] = pos[1]; pz[i] = pos[2];
-                    vx[i] = v1x; vy[i] = v1y; vz[i] = v1z;
-                    ax_cur[i] = ax[i]; ay_cur[i] = ay[i]; az_cur[i] = az[i];
-                    jx_cur[i] = jx_new[i]; jy_cur[i] = jy_new[i]; jz_cur[i] = jz_new[i];
-                    continue;
+                    if(!eval_neural_accel_batch(cfg, x0_b, sub_px.data(), sub_py.data(), sub_pz.data(), ns,
+                                                sub_ax.data(), sub_ay.data(), sub_az.data(),
+                                                diag.ood_rejects, diag.nonfinite_rejects)) {
+                        ok_loc = 0;
+                        break;
+                    }
+                    for(int k = 0; k < ns; ++k) {
+                        const int i = b_idx[(size_t)k];
+                        ax[i] = sub_ax[(size_t)k]; ay[i] = sub_ay[(size_t)k]; az[i] = sub_az[(size_t)k];
+                    }
                 }
-                const double dtk2 = cfg.hooks.get_gravkick_factor(cfg.hooks.user_ctx, i, ti_mid, ti_b);
-                double a_eff[3]   = {ax[i], ay[i], az[i]};
-                if(cfg.box_shearing && cfg.hooks.eval_shearing_coriolis_boris != nullptr) {
-                    const double dt_hk = cfg.hooks.get_phys_dt(cfg.hooks.user_ctx, i, ti_mid, ti_b);
-                    const double u[3]  = {vx[i], vy[i], vz[i]};
-                    double a_cor[3]    = {0.0, 0.0, 0.0};
-                    bool det_ok = true;
-                    cfg.hooks.eval_shearing_coriolis_boris(u, a_eff, dt_hk, cfg.shearing_phi_coord,
-                                                           cfg.shearing_omega, a_cor, &det_ok);
-                    if(!det_ok) {diag.boris_det_rejects++; ok_loc = 0; break;}
-                    a_eff[0] += a_cor[0]; a_eff[1] += a_cor[1]; a_eff[2] += a_cor[2];
+                if(b_has_herm) {
+                    if(!eval_neural_jerk_subset(cfg, x0_b, h_it->second, px.data(), py.data(), pz.data(),
+                                                vx.data(), vy.data(), vz.data(), jerk_sc,
+                                                jx_new.data(), jy_new.data(), jz_new.data(),
+                                                diag.ood_rejects, diag.nonfinite_rejects)) {
+                        ok_loc = 0;
+                        break;
+                    }
                 }
-                double dv_ng[3] = {0.0, 0.0, 0.0};
-                if(in.has_gas && in.has_gas[i] && cfg.hooks.eval_nongrav_gas_kick != nullptr) {
-                    cfg.hooks.eval_nongrav_gas_kick(cfg.hooks.user_ctx, i, ti_mid, ti_b, dv_ng);
-                }
-                vx[i] += dtk2 * a_eff[0] + dv_ng[0];
-                vy[i] += dtk2 * a_eff[1] + dv_ng[1];
-                vz[i] += dtk2 * a_eff[2] + dv_ng[2];
-                ax_cur[i] = ax[i]; ay_cur[i] = ay[i]; az_cur[i] = az[i];
+                run_close_bucket(b_idx, b_has_herm, ti_a, ti_mid, ti_b);
             }
         }
     }
@@ -644,7 +816,9 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                 if(ok_loc && !bin_idx.empty()) {
                     const int nb = (int)bin_idx.size();
                     b_acx.assign(nb, 0.0); b_acy.assign(nb, 0.0); b_acz.assign(nb, 0.0);
-                    if(!eval_neural_accel_batch(cfg, b_cx.data(), b_cy.data(), b_cz.data(), nb,
+                    double x0_end[3];
+                    eval_frame_origin_at_ti(cfg, cfg.ti_end, x0_end);
+                    if(!eval_neural_accel_batch(cfg, x0_end, b_cx.data(), b_cy.data(), b_cz.data(), nb,
                                                 b_acx.data(), b_acy.data(), b_acz.data(),
                                                 diag.ood_rejects, diag.nonfinite_rejects)) {
                         ok_loc = 0;
