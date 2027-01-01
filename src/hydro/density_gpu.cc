@@ -12664,13 +12664,15 @@ struct TransportGradCrBinRows {
     struct gas_cell_data *kc_write;
     const struct transport_grad_pair_weight *kweights;
     int64_t kweight_pairs;
+    const int *row_map = nullptr;
 
     KOKKOS_INLINE_FUNCTION
     void operator()(int64_t flat_idx) const
     {
-        const int aa = (int)(flat_idx / N_CR_PARTICLE_BINS);
-        const int k  = (int)(flat_idx - (int64_t)aa * N_CR_PARTICLE_BINS);
-        const int i  = active[aa];
+        const int slot = (int)(flat_idx / N_CR_PARTICLE_BINS);
+        const int k    = (int)(flat_idx - (int64_t)slot * N_CR_PARTICLE_BINS);
+        const int aa   = row_map ? row_map[slot] : slot;
+        const int i    = active[aa];
         const bool enabled = (kp[i].Mass > 0 && kc[i].Density > 0);
         if(!enabled) {
             kc_write[i].Gradients.CosmicRayPressure[k] = {};
@@ -12836,6 +12838,7 @@ struct TransportGradCrBinTeam {
     struct gas_cell_data *kc_write;
     const struct transport_grad_pair_weight *kweights;
     int64_t kweight_pairs;
+    const int *row_map = nullptr;
 
     struct Shared {
         double local_pcr, gamma_cr_m1;
@@ -12857,9 +12860,10 @@ struct TransportGradCrBinTeam {
         const int tsz  = team.team_size();
         if(lane == 0) {
             const int64_t flat_idx = (int64_t)team.league_rank();
-            const int aa = (int)(flat_idx / N_CR_PARTICLE_BINS);
-            const int k  = (int)(flat_idx - (int64_t)aa * N_CR_PARTICLE_BINS);
-            const int i  = active[aa];
+            const int slot = (int)(flat_idx / N_CR_PARTICLE_BINS);
+            const int k    = (int)(flat_idx - (int64_t)slot * N_CR_PARTICLE_BINS);
+            const int aa   = row_map ? row_map[slot] : slot;
+            const int i    = active[aa];
             sh.i = i; sh.k = k;
             sh.enabled = (kp[i].Mass > 0 && kc[i].Density > 0) ? 1 : 0;
             if(!sh.enabled) {
@@ -12940,10 +12944,12 @@ struct TransportGradCrDiffFallbackRows {
     struct particle_data *kp;
     struct gas_cell_data *kc;
     struct gas_cell_data *kc_write;
+    const int *row_map = nullptr;
 
     KOKKOS_INLINE_FUNCTION
-    void operator()(int aa) const
+    void operator()(int slot) const
     {
+        const int aa = row_map ? row_map[slot] : slot;
         const int i = active[aa];
         if(!(kp[i].Mass > 0 && kc[i].Density > 0)) {return;}
         CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(i, kp, kc);
@@ -12974,6 +12980,99 @@ static void note_cr_small_gradient(bool cached, bool stream)
     if(++count == 1) {transport_gradient_cr_small_route_report();}
 }
 #endif
+
+bool transport_gradients_evaluate_gpu_slice(
+    struct particle_data *P_host, struct gas_cell_data *CellP_host,
+    int num_total, int num_active_full, int64_t csr_total_pairs,
+    int n_slice, const int *d_row_map,
+    int transport_sub, struct transport_grad_pair_weight *grad_weights, int64_t grad_weight_pairs)
+{
+    if(n_slice <= 0) {return true;}
+#if defined(TSUB_CR_BIN_GRAD_GPU) && !defined(RADTRANSFER) \
+    && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED)
+    if(transport_sub <= 0 || num_active_full <= 0 || n_slice > num_active_full
+       || grad_weights == nullptr || csr_total_pairs > grad_weight_pairs
+       || gizmo_gpu_default_space_is_host() != 0
+       || !gizmo_particle_storage_device_reads_in_place()
+       || !g_substep_dev_csr_active
+       || num_active_full > g_substep_dev_csr_rows
+       || csr_total_pairs > g_substep_dev_csr_pairs) {
+        return false;
+    }
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    gpu_particles_arena_set_site("density_gpu_transport_grad_slice");
+    gpu_particles_arena_acquire(num_total, P_host, CellP_host);
+    struct particle_data *P_gpu = gpu_particles_arena_P();
+    struct gas_cell_data *CellP_gpu = gpu_particles_arena_CellP();
+    if(P_gpu != P_host || CellP_gpu != CellP_host) {return false;}
+    struct particle_data *kp = P_gpu;
+    struct gas_cell_data *kc = CellP_gpu;
+    struct gas_cell_data *kc_write = CellP_gpu;
+    const int64_t *pair_starts = g_substep_dev_pair_starts;
+    int64_t *offsets = transport_substep_device_offsets();
+    int *neighbors = transport_substep_device_neighbors();
+    int *active = transport_substep_device_active();
+    if(!offsets || !active || (csr_total_pairs > 0 && !neighbors)) {return false;}
+#if defined(TRANSPORT_SUBCYCLE) && defined(KOKKOS_ENABLE_CUDA)
+    TsubHbmInUseGuard tsub_hbm_guard{&g_tsub_hbm_in_use};
+    tsub_hbm_prepare_read_mirror(false, num_total, num_active_full, csr_total_pairs,
+                                 All.Transport_Subcycle_N,
+                                 true, g_substep_dev_csr_rows, g_substep_dev_csr_pairs,
+                                 active, neighbors, P_gpu, CellP_gpu, &kp, &kc);
+    if(kp != P_gpu || kc != CellP_gpu) {return false;}
+#endif
+    const int64_t n_flat = (int64_t)n_slice * N_CR_PARTICLE_BINS;
+    try {
+        Kokkos::DefaultExecutionSpace exec;
+        bool used_g_team = false;
+        if constexpr (TSUB_CR_TEAM_SIZE > 1) {
+            if(n_flat <= TSUB_CR_TEAM_MAX_LEAGUE) {
+                const TransportGradCrBinTeam cr_grad_team{
+                    offsets, pair_starts, neighbors, active, kp, kc, kc_write,
+                    grad_weights, grad_weight_pairs, d_row_map
+                };
+                TsubCrBinTeamPolicy g_policy(exec, (int)n_flat, TSUB_CR_TEAM_SIZE);
+                g_policy.set_scratch_size(0, Kokkos::PerTeam(TransportGradCrBinTeam::shmem_bytes()));
+                Kokkos::parallel_for("transport_grad_cr_bin_slice_kernel", g_policy, cr_grad_team);
+                used_g_team = true;
+            }
+        }
+        if(!used_g_team) {
+            const TransportGradCrBinRows cr_grad_body{
+                offsets, pair_starts, neighbors, active, kp, kc, kc_write,
+                grad_weights, grad_weight_pairs, d_row_map
+            };
+            Kokkos::parallel_for("transport_grad_cr_bin_slice_kernel",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int64_t>>(
+                    exec, 0, n_flat),
+                cr_grad_body);
+        }
+#if !defined(CRFLUID_DIFFUSION_SIMPLE_DEVICE)
+        const TransportGradCrDiffFallbackRows diff_body{active, kp, kc, kc_write, d_row_map};
+        Kokkos::parallel_for("transport_grad_cr_diff_slice_kernel",
+            Kokkos::RangePolicy<>(exec, 0, n_slice), diff_body);
+#endif
+        (void)tsub_check_launch_error_unfenced("transport_grad_cr_bin_slice_kernel", n_slice);
+        transport_substep_async_note_pending();
+        return true;
+    } catch(...) {
+        try { Kokkos::fence("transport_grad_cr_slice_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "transport_gradients_evaluate_gpu_slice: CR gradient recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(90009001,
+            "transport_gradients_evaluate_gpu_slice: CR gradient slice kernel failed",
+            __FILE__, __LINE__, __FUNCTION__);
+        return false;
+    }
+#else
+    (void)P_host; (void)CellP_host; (void)num_total; (void)num_active_full; (void)csr_total_pairs;
+    (void)d_row_map; (void)transport_sub; (void)grad_weights; (void)grad_weight_pairs;
+    return false;
+#endif
+}
 
 /* Direct fused Kokkos kernel for transported-fields-only gradient refresh
  * (TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS when neither slope-limiter extrema nor

@@ -3704,23 +3704,12 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     }
     cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
-    /* Gradients from the values this sub-step starts from (sub-step 0: the main pass's are stale by
-       the source injection and chemistry since), then what the neighbours read of them to the ghosts. */
-    if(!g_transport_substep_flush_failed) {
-        hydro_transport_gradients_refresh(n_rows_grad, transport_sub,
-                                          g_substep_grad_weights, g_substep_grad_weight_pairs,
-                                          g_substep_run_on_host);
-        transport_mark_hbm_mirror_dirty_rows(n_rows_grad);
-        if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
-    }
-    if(transport_subcycle_last_round(transport_sub)) {hydro_transport_gradients_release();}
-    cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());   /* part of the sub-step's flux evaluation */
-
     /* RAII-guarded async gradient completion: under the compile-time gate below (matching
      * hydro_pair_types.h:884-911 where transport_gradient_ghost_fields carries ONLY
      * CosmicRayDiffusionCoeff, and hydro_functions.h:548-573 where SkipCrFlux=true skips all
      * CR reads in HydroPairRowsGeomTeam / HydroPairRows<true,true>), overlap gradient MPI with
-     * substep-0 face-geometry evaluation on GPU and guarantee exactly-once drain on every exit. */
+     * substep-0 face-geometry evaluation (or sub>0 I_grad + I_flux) on GPU and guarantee
+     * exactly-once drain on every exit. */
     struct AsyncGradOverlap {
         const struct ghost_compact_record *rec = nullptr;
         bool active = false;
@@ -3759,19 +3748,119 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         return static_cast<AsyncGradOverlap *>(ctx)->finish();
     };
 
+    static struct ghost_compact_record gradient_record = {
+        transport_gradient_ghost_record_bytes(),
+        transport_gradient_ghost_pack,
+        transport_gradient_ghost_unpack,
+        NULL,
+        NULL,
+        transport_gradient_pack_device_guarded,
+        transport_gradient_unpack_device_guarded,
+        false, false, false, transport_gradient_write_mask()
+    };
+
+    bool grad_refreshed_by_bi = false;
+    bool grad_async_started = false;
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) \
+    && defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED) && !defined(RADTRANSFER) \
+    && !defined(RT_SOLVER_EXPLICIT) && !(defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)) \
+    && !defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_M1_SECONDORDER) \
+    && !defined(CBE_INTEGRATOR_RADIATION) && (N_CR_PARTICLE_BINS >= 4) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) \
+    && defined(TRANSPORT_SUBSTEP_KICK_INPLACE_GPU)
+    /* Stage 171 Pillar 3: On sub>0 CR-only stride steps, split gradient refresh into boundary
+     * (B_send) -> fence+pack+MPI_Isend -> interior (I_grad, unfenced on default stream ahead of
+     * I_flux) reusing the existing g_tsub_inplace_exp_rows/int_rows partition (built from
+     * ghost_send_home_lookup, a strict superset of every stride plan's d_send_slots for the same
+     * ghost_provenance_epoch). Zero extra partition scan, zero extra fence, and 1-to-1 MPI
+     * collective lockstep with non-split ranks running the identical AsyncGradOverlap protocol. */
+    if(NTask > 1 && gizmo_sym_any_active_global && gradient_record.bytes > 0
+       && transport_sub > 0 && later_ok && !g_transport_substep_flush_failed && !g_substep_run_on_host
+       && !g_substep_ghosts_compact_only && !gizmo_gpu_is_host_backend()
+       && !hydro_substep_default_space_is_host()
+       && gizmo_particle_storage_device_reads_in_place()
+       && gizmo_mpi_gpu_direct_enabled()
+       && g_substep_geom_active && g_substep_geom != nullptr
+       && n_rows_grad == n_rows_now && n_rows_grad >= 64
+       && g_substep_grad_weights != nullptr
+       && g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch
+       && gradient_record.pack_device(nullptr, nullptr, 0, gradient_record.bytes) != 0
+       && gradient_record.unpack_device(nullptr, nullptr, 0, gradient_record.bytes, nullptr, -1) != 0) {
+        const int64_t grad_pairs = transport_subcycle_prefix_pairs(n_rows_grad);
+        const int *d_exp_rows = nullptr, *d_int_rows = nullptr;
+        int n_exp_grad = 0, n_int_grad = 0;
+        if(grad_pairs <= g_substep_geom_pairs && grad_pairs <= g_substep_grad_weight_pairs
+           && transport_substep_cr_inplace_get_export_split(n_rows_grad, &d_exp_rows, &n_exp_grad,
+                                                            &d_int_rows, &n_int_grad)) {
+            const int plan_key = refresh.gradient_class;
+            const int *d_send_slots = nullptr;
+            char *d_send_buf = nullptr;
+            int tot_send = 0;
+            if(ghost_refresh_stride_plan_async_prepare_send(plan_key, gradient_record.bytes,
+                                                            &d_send_slots, &d_send_buf, &tot_send)) {
+                const bool b_ok = (n_exp_grad == 0)
+                    || transport_gradients_evaluate_gpu_slice(P, CellP, NumPart, n_rows_grad, grad_pairs,
+                                                              n_exp_grad, d_exp_rows, transport_sub,
+                                                              g_substep_grad_weights, g_substep_grad_weight_pairs);
+                if(b_ok) {
+                    if(n_exp_grad > 0) {transport_mark_hbm_mirror_dirty_rows(n_rows_grad);}
+                    if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
+                    cpu_charge(CPU_TRANSPORT_FLUXN, measure_time());
+                    int pack_aborted = g_transport_substep_flush_failed ? 1 : 0;
+                    if(!pack_aborted) {
+                        (void)ghost_refresh_stride_plan_async_pack_stage_fence(
+                            &gradient_record, plan_key, gradient_record.bytes,
+                            d_send_slots, d_send_buf, tot_send, &pack_aborted);
+                    }
+                    if(gizmo_controlled_stop_local_reason() != NULL) {pack_aborted = 1;}
+                    (void)ghost_refresh_stride_plan_begin_async(plan_key, gradient_record.bytes, pack_aborted);
+                    async_grad.rec = &gradient_record;
+                    async_grad.active = true;
+                    async_grad.use_stride = true;
+                    async_grad.finished = false;
+                    async_grad.ok = (pack_aborted == 0);
+                    if(pack_aborted) {
+                        g_transport_substep_flush_failed = 1;
+                        (void)async_grad.finish();
+                    }
+                    cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
+                    if(!pack_aborted && !g_transport_substep_flush_failed) {
+                        if(!transport_gradients_evaluate_gpu_slice(P, CellP, NumPart, n_rows_grad, grad_pairs,
+                                                                   n_int_grad, d_int_rows, transport_sub,
+                                                                   g_substep_grad_weights, g_substep_grad_weight_pairs)) {
+                            /* Should not happen once B_send preconditions passed; finish sync safely if so. */
+                            (void)async_grad.finish();
+                            hydro_transport_gradients_refresh(n_rows_grad, transport_sub,
+                                                              g_substep_grad_weights, g_substep_grad_weight_pairs,
+                                                              g_substep_run_on_host);
+                        }
+                        transport_mark_hbm_mirror_dirty_rows(n_rows_grad);
+                        if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
+                    }
+                    if(transport_subcycle_last_round(transport_sub)) {hydro_transport_gradients_release();}
+                    cpu_charge(CPU_TRANSPORT_FLUXN, measure_time());
+                    grad_refreshed_by_bi = true;
+                    grad_async_started = true;
+                }
+            }
+        }
+    }
+#endif
+
+    if(!grad_refreshed_by_bi) {
+    /* Gradients from the values this sub-step starts from (sub-step 0: the main pass's are stale by
+       the source injection and chemistry since), then what the neighbours read of them to the ghosts. */
+    if(!g_transport_substep_flush_failed) {
+        hydro_transport_gradients_refresh(n_rows_grad, transport_sub,
+                                          g_substep_grad_weights, g_substep_grad_weight_pairs,
+                                          g_substep_run_on_host);
+        transport_mark_hbm_mirror_dirty_rows(n_rows_grad);
+        if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
+    }
+    if(transport_subcycle_last_round(transport_sub)) {hydro_transport_gradients_release();}
+    cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());   /* part of the sub-step's flux evaluation */
+
     if(NTask > 1 && gizmo_sym_any_active_global) {   /* the same on every rank: the refresh is collective */
-        static struct ghost_compact_record gradient_record = {
-            transport_gradient_ghost_record_bytes(),
-            transport_gradient_ghost_pack,
-            transport_gradient_ghost_unpack,
-            NULL,
-            NULL,
-            transport_gradient_pack_device_guarded,
-            transport_gradient_unpack_device_guarded,
-            false, false, false, transport_gradient_write_mask()
-        };
         if(gradient_record.bytes > 0) {
-            bool grad_async_started = false;
 #if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) \
     && !defined(RT_SOLVER_EXPLICIT) && !(defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)) \
     && !defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_M1_SECONDORDER) \
@@ -3879,6 +3968,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         }
     }
     cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
+    } /* !grad_refreshed_by_bi */
 #endif
     int64_t csr_pairs_now = transport_subcycle_prefix_pairs(n_rows_now);
 #ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN

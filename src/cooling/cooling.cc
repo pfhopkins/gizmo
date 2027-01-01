@@ -690,7 +690,11 @@ struct CoolingSplitTimer {
    count the host cools the cells in place. */
 #if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
 // False means the spectral integration was deferred before any cell writes.
-static COOLING_SOLVE_INLINE_FUNCTION bool cooling_apply_cr_losses(int i, struct particle_data *pp, struct gas_cell_data *cell, int max_cr_substeps = 0)
+static COOLING_SOLVE_INLINE_FUNCTION bool cooling_apply_cr_losses(int i, struct particle_data *pp, struct gas_cell_data *cell, int max_cr_substeps = 0
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+    , const CrBinGeomConst *bin_geom = nullptr
+#endif
+)
 {
 #ifdef HYDRO_MULTIFLUID_DM
     if(pp[i].FluidType == FLUID_DM) {return true;}
@@ -703,12 +707,15 @@ static COOLING_SOLVE_INLINE_FUNCTION bool cooling_apply_cr_losses(int i, struct 
         const double nHcgs = cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS;
 #ifdef CRFLUID_EVOLVE_SPECTRUM
         return CR_cooling_and_losses_multibin(i, cell[i].Ne, nHcgs, dtime * UNIT_TIME_IN_CGS,
-                                             0, pp, cell, max_cr_substeps);
+                                             0, pp, cell, max_cr_substeps, bin_geom);
 #else
         CR_cooling_and_losses(i, cell[i].Ne, nHcgs, dtime * UNIT_TIME_IN_CGS, pp, cell);
 #endif
     }
     (void)max_cr_substeps;
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+    (void)bin_geom;
+#endif
     return true;
 }
 #endif
@@ -1547,6 +1554,36 @@ struct CoolingCRAbandonQueue {
 /* Each substep walks the loss modes and ordered bins of one species. */
 static constexpr int COOLING_CR_DEVICE_SUBSTEP_BUDGET = 64;
 
+#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+static CrBinGeomConst *g_cr_bin_geom_dev = nullptr;
+static CrBinGeomConst  g_cr_bin_geom_host;
+static bool            g_cr_bin_geom_ready = false;
+static double          g_cr_bin_geom_r0 = 0.0;
+
+static const CrBinGeomConst *cooling_ensure_cr_bin_geom_device()
+{
+    const double cur_r0 = All.CR_global_rigidity_at_bin_center[0];
+    if(!g_cr_bin_geom_ready || cur_r0 != g_cr_bin_geom_r0) {
+        cr_fill_bin_geom_const(g_cr_bin_geom_host);
+        g_cr_bin_geom_r0 = cur_r0;
+        if(gizmo_gpu_default_space_is_host()) {
+            g_cr_bin_geom_ready = true;
+            return &g_cr_bin_geom_host;
+        }
+        if(!g_cr_bin_geom_dev) {
+            g_cr_bin_geom_dev = static_cast<CrBinGeomConst *>(
+                gizmo_gpu_alloc_device(sizeof(CrBinGeomConst), "cool_cr_bin_geom"));
+            if(!g_cr_bin_geom_dev) {return nullptr;}
+        }
+        if(!gizmo_gpu_copy_to_device_staged(g_cr_bin_geom_dev, &g_cr_bin_geom_host, sizeof(CrBinGeomConst))) {
+            return nullptr;
+        }
+        g_cr_bin_geom_ready = true;
+    }
+    return gizmo_gpu_default_space_is_host() ? &g_cr_bin_geom_host : g_cr_bin_geom_dev;
+}
+#endif
+
 static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, int count,
                                     struct particle_data *kp, struct gas_cell_data *kc,
                                     const int *kmap, double *kdt, struct EosTableView eos_tab,
@@ -1576,6 +1613,14 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
     }
     if(!peek_gpu_launch_error("cooling_loop", err_buf, err_cap, failed_tag_out)) { return 0; }
 #if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+    const CrBinGeomConst *cr_bin_geom = cooling_ensure_cr_bin_geom_device();
+    if(!cr_bin_geom) {
+        if(failed_tag_out) {*failed_tag_out = "cr_bin_geom";}
+        snprintf(err_buf, err_cap, "cooling: failed to prepare CrBinGeomConst device buffer");
+        return 0;
+    }
+#endif
 #if defined(KOKKOS_ENABLE_HIP)
     constexpr bool use_cr_buckets = false;
 #else
@@ -1589,7 +1634,13 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
                 if(bucket_count <= 0) {continue;}
                 const int *bucket_map = cr_maps[bucket];
                 Kokkos::parallel_for("cr_cooling_bucket", Kokkos::RangePolicy<>(ex, 0, bucket_count), KOKKOS_LAMBDA(int jslot) {
-                    if(!gizmo_gpu_device_has_error()) {cooling_apply_cr_losses(bucket_map[jslot], kp, kc);}
+                    if(!gizmo_gpu_device_has_error()) {
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+                        cooling_apply_cr_losses(bucket_map[jslot], kp, kc, 0, cr_bin_geom);
+#else
+                        cooling_apply_cr_losses(bucket_map[jslot], kp, kc);
+#endif
+                    }
                 });
             }
         } catch(const std::exception &e) {
@@ -1617,7 +1668,11 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
 #if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
             if(!use_cr_buckets) {
                 int budget = cr_abandon.ids ? COOLING_CR_DEVICE_SUBSTEP_BUDGET : 0;
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+                while(!cooling_apply_cr_losses(j, kp, kc, budget, cr_bin_geom)) {
+#else
                 while(!cooling_apply_cr_losses(j, kp, kc, budget)) {
+#endif
                     const int slot = Kokkos::atomic_fetch_add(cr_abandon.count, 1);
                     if(slot < cr_abandon.capacity) {cr_abandon.ids[slot] = j; return;}
                     // The rejected call made no writes, so a full queue can finish here.
@@ -2212,6 +2267,9 @@ static void cooling_gpu_buffers_release(void)
     if(cool_abandon_count) {gizmo_gpu_free_device_unfenced(cool_abandon_count);}
     if(cool_abandon_count_host) {gizmo_gpu_free_pinned_host(cool_abandon_count_host);}
 #if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+    if(g_cr_bin_geom_dev) {gizmo_gpu_free_device_unfenced(g_cr_bin_geom_dev); g_cr_bin_geom_dev = nullptr;}
+    g_cr_bin_geom_ready = false;
+    g_cr_bin_geom_r0 = 0.0;
     if(cool_cr_abandon.ids) {gizmo_gpu_free_device_unfenced(cool_cr_abandon.ids);}
     if(cool_cr_abandon.count) {gizmo_gpu_free_device_unfenced(cool_cr_abandon.count);}
     if(cool_cr_abandon_count_host) {
@@ -8564,8 +8622,50 @@ static void transport_substep_cr_inplace_prepare_partition(const int *active_d, 
     g_tsub_inplace_has_sink_cr = (g_tsub_inplace_part_meta_pin[TSUB_CR_INPLACE_MAX_BOUNDS] != 0) ? 1 : 0;
     g_tsub_inplace_part_valid = 1;
 }
+
+int transport_substep_cr_inplace_get_export_split(int n_rows, const int **exp_rows_out,
+                                                  int *n_exp_out, const int **int_rows_out,
+                                                  int *n_int_out)
+{
+    if(exp_rows_out) {*exp_rows_out = nullptr;}
+    if(n_exp_out)    {*n_exp_out = 0;}
+    if(int_rows_out) {*int_rows_out = nullptr;}
+    if(n_int_out)    {*n_int_out = 0;}
+    if(!g_tsub_inplace_part_valid || n_rows <= 0 || n_rows > g_tsub_inplace_active_n) {return 0;}
+    if(g_tsub_inplace_part_epoch != ghost_provenance_epoch()) {return 0;}
+    if(!g_tsub_inplace_exp_rows || !g_tsub_inplace_int_rows) {return 0;}
+    int n_exp = -1;
+    for(int bk = 0; bk < g_tsub_inplace_n_bounds; ++bk) {
+        if(g_tsub_inplace_bound_rows[bk] == n_rows) {
+            n_exp = g_tsub_inplace_bound_exp[bk];
+            break;
+        }
+    }
+    if(n_exp < 0 || n_exp > n_rows) {return 0;}
+    const int n_int = n_rows - n_exp;
+    if(n_int <= 0) {return 0;}
+    if(exp_rows_out) {*exp_rows_out = (n_exp > 0) ? g_tsub_inplace_exp_rows : nullptr;}
+    if(n_exp_out)    {*n_exp_out = n_exp;}
+    /* When n_exp == 0, every row 0..n_rows-1 is interior; pass nullptr for identity indexing. */
+    if(int_rows_out) {*int_rows_out = (n_exp > 0) ? g_tsub_inplace_int_rows : nullptr;}
+    if(n_int_out)    {*n_int_out = n_int;}
+    return 1;
+}
 #endif
 #endif /* TSUB_CR_BIN_KICK_GPU */
+#if !defined(TSUB_CR_INPLACE_ASYNC_OVERLAP)
+int transport_substep_cr_inplace_get_export_split(int n_rows, const int **exp_rows_out,
+                                                  int *n_exp_out, const int **int_rows_out,
+                                                  int *n_int_out)
+{
+    (void)n_rows;
+    if(exp_rows_out) {*exp_rows_out = nullptr;}
+    if(n_exp_out)    {*n_exp_out = 0;}
+    if(int_rows_out) {*int_rows_out = nullptr;}
+    if(n_int_out)    {*n_int_out = 0;}
+    return 0;
+}
+#endif
 #if defined(TSUB_CR_GPU_PIPELINE_ELIGIBLE) && !defined(TSUB_CR_BIN_KICK_GPU)
 static_assert(false, "TSUB_CR_GPU_PIPELINE_ELIGIBLE requires TSUB_CR_BIN_KICK_GPU");
 #endif
