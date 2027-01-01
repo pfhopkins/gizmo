@@ -4059,8 +4059,10 @@ static void ws_open_capture_slots(double dt_disp)
         }
         if(!need_any_cls) {continue;}
         const bool init_exempt = (g_wss.cap_open_attempts[k] == 0);
-        if(!init_exempt && !ret_exempt) {
-            if(g_wss.n_full_steps_seen < g_wss.next_cap_full_step[k]) {
+        /* First open per K is the one-off bootstrap; retirement retries skip only the backoff gap
+         * and remain subject to the shared steady-state capture budget. */
+        if(!init_exempt) {
+            if(!ret_exempt && g_wss.n_full_steps_seen < g_wss.next_cap_full_step[k]) {
                 continue;
             }
             const double est_total = cap_t_glob[0] +
