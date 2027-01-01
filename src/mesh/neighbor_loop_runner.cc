@@ -2812,6 +2812,7 @@ static bool evaluate_pairs_mode_b_device_leased(const typename Spec::DeviceConte
  * with per-Spec decaying capacity estimate and 1x GPU grow-and-retry on clean pre-drift
  * capacity decline (kModeBHdrDeclinedPreDrift) before falling back to CPU walk. */
 static constexpr size_t kModeBCoopMaxRaw = (256ULL * 1024ULL * 1024ULL / 16ULL);
+static constexpr int kModeBHostExportWalkMaxQ = 256;
 static inline size_t mode_b_coop_min_per_q()
 {
     return (size_t)std::max(64.0, std::ceil(2.0 * std::max(16.0, (double)All.DesNumNgb)));
@@ -7704,7 +7705,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                     }
                     std::vector<int> exp_off, exp_leaves;
                     const bool exp_ok =
-                        ((n_miss < 256) &&
+                        ((n_miss < kModeBHostExportWalkMaxQ) &&
                          mode_b_host_oneway_export_walk_top_tree(q_exp.data(), n_miss, topleaf_map, exp_off, exp_leaves)) ||
                         mode_b_gpu_oneway_export_walk_device(q_exp.data(), n_miss, exp_off, exp_leaves);
                     if(exp_ok) {

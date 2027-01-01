@@ -564,9 +564,9 @@ int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
                                          std::vector<int>& out_off,
                                          std::vector<int>& out_leaves);
 
-/* S10-v2: Zero-fence, zero-launch host ONEWAY top-tree export walk using ModeBTopTreeCache
- * (or already-ready ModeBHostTreeView), never triggering full host-tree pack. Used for small
- * query batches (n_queries < 256) so tiny steps incur 0 GPU launches/fences AND 0 full packs.
+/* S10-v2: Host ONEWAY top-tree export walk using ModeBTopTreeCache (or already-ready
+ * ModeBHostTreeView), never triggering full host-tree pack (0 GPU launches/fences on a warm
+ * top-tree cache). Used for small query batches (< kModeBHostExportWalkMaxQ).
  * Returns 1 on success, 0 on clean decline (caller falls back to GPU export walk). */
 int mode_b_host_oneway_export_walk_top_tree(const ModeBDeviceQuery *queries_host,
                                             int n_queries,

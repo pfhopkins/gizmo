@@ -19370,13 +19370,17 @@ int gx_top_leaf_map_acquire(const struct GxDeviceTreeView *tree, struct GxTopLea
 }
 
 #if !defined(GHOST_WRITE_DETECTOR) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
-static bool gx_top_leaf_partition_acquire(const struct GxDeviceTreeView *tree,
-                                          struct GxTopLeafMapView *leafmap_out,
-                                          const int **local_nodes_out,
-                                          int *n_local_out)
+/* S10-v2: Currency-checked top-leaf map acquisition (verifies Peano device uploads of
+ * DomainNodeIndex & DomainTask are current for this tree generation before exposing raw
+ * device pointers; declines cleanly instead of hard-exiting when device uploads lag). */
+static bool gx_top_leaf_map_acquire_current(const struct GxDeviceTreeView *tree,
+                                            struct GxTopLeafMapView *leafmap_out,
+                                            uint64_t *dni_seq_out,
+                                            uint64_t *dtask_seq_out)
 {
     *leafmap_out = GxTopLeafMapView{};
-    *local_nodes_out = nullptr; *n_local_out = 0;
+    if(dni_seq_out)   { *dni_seq_out = 0; }
+    if(dtask_seq_out) { *dtask_seq_out = 0; }
 
     uint64_t cur_dni_seq = 0, cur_dtask_seq = 0;
     const bool dni_cur   = (gpu_peano_walk_domain_node_index_current(&cur_dni_seq) != 0);
@@ -19404,6 +19408,28 @@ static bool gx_top_leaf_partition_acquire(const struct GxDeviceTreeView *tree,
     lm.domain_task       = dtask;
     lm.domain_node_index = dni;
     lm.n_topleaves       = n_leaves;
+    *leafmap_out = lm;
+    if(dni_seq_out)   { *dni_seq_out = cur_dni_seq; }
+    if(dtask_seq_out) { *dtask_seq_out = cur_dtask_seq; }
+    return true;
+}
+
+static bool gx_top_leaf_partition_acquire(const struct GxDeviceTreeView *tree,
+                                          struct GxTopLeafMapView *leafmap_out,
+                                          const int **local_nodes_out,
+                                          int *n_local_out)
+{
+    *leafmap_out = GxTopLeafMapView{};
+    *local_nodes_out = nullptr; *n_local_out = 0;
+
+    uint64_t cur_dni_seq = 0, cur_dtask_seq = 0;
+    struct GxTopLeafMapView lm{};
+    if(!gx_top_leaf_map_acquire_current(tree, &lm, &cur_dni_seq, &cur_dtask_seq)) {
+        return false;
+    }
+    const int n_leaves = lm.n_topleaves;
+    const int span = lm.span;
+    const long gen = force_treebuild_generation();
 
     if(gx_top_part_tree_gen != gen || gx_top_part_dni_seq != cur_dni_seq ||
        gx_top_part_dtask_seq != cur_dtask_seq || gx_top_part_n_leaves != n_leaves ||
@@ -19601,12 +19627,7 @@ int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
     }
 
     struct GxTopLeafMapView leafmap{};
-    const int tl_rc = gx_top_leaf_map_acquire(&tree, &leafmap);
-    if(tl_rc == GX_TOP_LEAF_MAP_MALFORMED) {
-        gizmo_fatal_hard_exit_reviewed(7792, "mode_b_gpu_oneway_export_walk_device: malformed top-leaf map",
-                                       __FILE__, __LINE__, __FUNCTION__);
-    }
-    if(tl_rc != GX_TOP_LEAF_MAP_OK) { return 0; }
+    if(!gx_top_leaf_map_acquire_current(&tree, &leafmap, nullptr, nullptr)) { return 0; }
 
     struct ModeBFilterBorrow {
         int &flag;
@@ -19666,8 +19687,8 @@ int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
         const int this_task = ThisTask;
 
         /* S10-v2: Always use O(log NTopleaves) top-tree DFS on GPU (brute-force flat remote-leaf
-         * scan blew up to O(N_q * 121,962) on 16N CAAR!). Small n_queries < 256 are handled
-         * host-side via ModeBTopTreeCache with 0 GPU launches and 0 fences. */
+         * scan blew up to O(N_q * 121,962) on 16N CAAR!). Small batches (< kModeBHostExportWalkMaxQ)
+         * are handled host-side via ModeBTopTreeCache (0 GPU launches/fences on a warm cache). */
         Kokkos::parallel_for("modeb_oneway_exp_count", Kokkos::RangePolicy<int>(exec, 0, n_queries),
             KOKKOS_LAMBDA(const int mi) {
                 const int c = mode_b_oneway_export_walk_query(d_q[mi], tree, leafmap, this_task, nullptr, 0, d_hdr);

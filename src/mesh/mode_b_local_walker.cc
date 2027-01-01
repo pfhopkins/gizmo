@@ -2092,6 +2092,8 @@ int mode_b_host_oneway_export_walk_top_tree(const ModeBDeviceQuery *queries_host
             int no = tree_base;
             while(no >= 0) {
                 const int off = no - tree_base;
+                /* Intentional decline on non-top-node indices (e.g. pseudo-particles/particle slots);
+                 * caller falls back to mode_b_gpu_oneway_export_walk_device which handles them. */
                 if(off < 0 || off >= n_top) {
                     out_off.clear(); out_leaves.clear();
                     return 0;
