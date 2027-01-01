@@ -140,6 +140,10 @@ struct ModeBFilterPool {
     int              *inline_leaves = nullptr; size_t inline_cap_elems = 0; /* S9B-2 Pass-1 inline leaf capture */
     int              *peer_nl = nullptr;    size_t peer_nl_cap = 0; /* S9B-2 exported start-nodes [nq * NODELISTLENGTH] */
     int              *peer_nn = nullptr;    size_t peer_nn_cap = 0; /* S9B-2 exported start-node counts [nq] */
+    ModeBDeviceQuery *exp_q = nullptr;      size_t exp_q_cap = 0;   /* S9C top-tree export walk queries */
+    int              *exp_cnt = nullptr;    size_t exp_cnt_cap = 0; /* S9C per-query remote top-leaf counts */
+    int              *exp_off = nullptr;    size_t exp_off_cap = 0; /* S9C prefix offsets [nq + 1] */
+    int              *exp_leaves = nullptr; size_t exp_leaves_cap = 0; /* S9C packed remote top-leaf indices */
     int              *leaves = nullptr;     size_t raw_cap = 0;
     unsigned char    *keep = nullptr;
     unsigned char    *stale_flag = nullptr;
@@ -169,6 +173,10 @@ static void mode_b_filter_pool_free_unfenced(void)
     if(p.inline_leaves) {gizmo_gpu_free_device_unfenced(p.inline_leaves); p.inline_leaves = nullptr; p.inline_cap_elems = 0;}
     if(p.peer_nl)    {gizmo_gpu_free_device_unfenced(p.peer_nl);    p.peer_nl = nullptr;    p.peer_nl_cap = 0;}
     if(p.peer_nn)    {gizmo_gpu_free_device_unfenced(p.peer_nn);    p.peer_nn = nullptr;    p.peer_nn_cap = 0;}
+    if(p.exp_q)      {gizmo_gpu_free_device_unfenced(p.exp_q);      p.exp_q = nullptr;      p.exp_q_cap = 0;}
+    if(p.exp_cnt)    {gizmo_gpu_free_device_unfenced(p.exp_cnt);    p.exp_cnt = nullptr;    p.exp_cnt_cap = 0;}
+    if(p.exp_off)    {gizmo_gpu_free_device_unfenced(p.exp_off);    p.exp_off = nullptr;    p.exp_off_cap = 0;}
+    if(p.exp_leaves) {gizmo_gpu_free_device_unfenced(p.exp_leaves); p.exp_leaves = nullptr; p.exp_leaves_cap = 0;}
     if(p.leaves)     {gizmo_gpu_free_device_unfenced(p.leaves);     p.leaves = nullptr;     p.raw_cap = 0;}
     if(p.keep)       {gizmo_gpu_free_device_unfenced(p.keep);       p.keep = nullptr;}
     if(p.stale_flag) {gizmo_gpu_free_device_unfenced(p.stale_flag); p.stale_flag = nullptr;}
@@ -188,6 +196,7 @@ static int mode_b_filter_pool_trim_if_idle(void)
     auto &p = g_modeb_filter_pool;
     if(p.in_use) {return 0;}
     const bool has_dev = (p.q || p.ro || p.ro_raw || p.inline_leaves || p.peer_nl || p.peer_nn ||
+                          p.exp_q || p.exp_cnt || p.exp_off || p.exp_leaves ||
                           p.leaves || p.out || p.stale_bits || p.d_hdr);
     const bool has_pin = (p.h_hdr != nullptr || p.h_pin != nullptr);
     const bool has_host = (has_pin || p.stale_h.capacity() > 0 || p.drifted.capacity() > 0 || p.hc.capacity() > 0);
@@ -205,6 +214,7 @@ static void mode_b_filter_pool_release(void)
     auto &p = g_modeb_filter_pool;
     p.closed = 1;
     if(p.q || p.ro || p.ro_raw || p.inline_leaves || p.peer_nl || p.peer_nn ||
+       p.exp_q || p.exp_cnt || p.exp_off || p.exp_leaves ||
        p.leaves || p.out || p.stale_bits || p.d_hdr || p.h_hdr || p.h_pin) {
         try { Kokkos::DefaultExecutionSpace().fence("modeb_filter_pool_release"); } catch(...) {}
     }
@@ -18811,6 +18821,370 @@ int gx_top_leaf_map_acquire(const struct GxDeviceTreeView *tree, struct GxTopLea
     out->leaf_of_node = gx_top_leaf_map; out->span = gx_top_leaf_map_span;
     out->domain_task = dtask; out->domain_node_index = dni; out->n_topleaves = n_leaves;
     return GX_TOP_LEAF_MAP_OK;
+}
+
+#if !defined(GHOST_WRITE_DETECTOR) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+/* S9C device helper: ONEWAY top-tree-only export discovery walk (matching mode_b_walk_oneway_remote_leaves).
+ * - Never applies NODE_TYPE_PRESENCE pruning on top-level nodes.
+ * - Never descends into local top-leaves (steps directly to sibling; never reads P[]/CellP[]).
+ * - Strictly widens nodes iff 0 <= nti < ti_now (matching motion_bound_widening).
+ * - Bounds guard (P1-6): any internal node with leaf < 0 must carry BITFLAG_INTERNAL_TOPLEVEL and
+ *   kn < leafmap.span, otherwise sets fatal anomaly code 2 rather than descending into a local subtree.
+ * - Emits only raw top-leaf indices (0..n_topleaves-1) in exact DFS order. */
+KOKKOS_INLINE_FUNCTION int mode_b_oneway_export_walk_query(
+    const ModeBDeviceQuery &q,
+    const GxDeviceTreeView &tree,
+    const GxTopLeafMapView &leafmap,
+    int this_task,
+    int *dst,
+    int dst_cap,
+    int *d_hdr)
+{
+    const double h_q = q.h_search;
+    if(!(h_q > 0.0)) { return 0; } /* cleanly handles h_q <= 0 and NaN (P2-3) */
+    const double qx = q.pos[0], qy = q.pos[1], qz = q.pos[2];
+    integertime last_widen_ti = -1;
+    double last_widen_dt = 0.0;
+    int cnt = 0;
+    int no = tree.node_base;
+
+    while(no >= 0) {
+        if(no >= tree.particle_slots && no < tree.node_base) {
+            Kokkos::atomic_store(&d_hdr[3], 2);
+            return -1;
+        }
+        if(no < tree.particle_slots) {
+            no = tree.nextnode_aux[no];
+        } else if(no < tree.pseudo_start) {
+            const int kn = no - tree.node_base;
+            if(kn < 0 || kn >= tree.node_capacity) {
+                Kokkos::atomic_store(&d_hdr[3], 2);
+                return -1;
+            }
+            const int leaf = (kn < leafmap.span) ? leafmap.leaf_of_node[kn] : -1;
+            if(leaf >= 0) {
+                if(leaf >= leafmap.n_topleaves) {
+                    Kokkos::atomic_store(&d_hdr[3], 2);
+                    return -1;
+                }
+                if(leafmap.domain_task[leaf] == this_task) {
+                    no = tree.node_sibling[kn];
+                    continue;
+                }
+            } else {
+                /* P1-6 bounds guard: non-leaf node in top-tree export walk must be an internal top-level node. */
+                if(kn >= leafmap.span || !(tree.node_bitflags[kn] & (1u << BITFLAG_INTERNAL_TOPLEVEL))) {
+                    Kokkos::atomic_store(&d_hdr[3], 2);
+                    return -1;
+                }
+            }
+            double len_eff = (double)tree.node_len[kn];
+            if(tree.node_vmax && tree.node_ti && tree.drift_tables_ok) {
+                const integertime nti = tree.node_ti[kn];
+                if(nti >= 0 && nti < tree.ti_now) {
+                    if(nti != last_widen_ti) {
+                        last_widen_dt = get_drift_factor_impl(nti, tree.ti_now, 1.0, &tree.drift_tables);
+                        last_widen_ti = nti;
+                    }
+                    const double dl = TREE_NODE_WIDENING_DELTA((double)tree.node_vmax[kn], last_widen_dt);
+                    if(!motion_bound_widening_is_valid(dl)) {
+                        Kokkos::atomic_store(&d_hdr[3], 2);
+                        return -1;
+                    }
+                    len_eff += dl;
+                }
+            }
+            const double hw = 0.5 * len_eff;
+            const int do_open = gx_extended_overlap_wrap_and_test(
+                (double)tree.node_center[kn][0] - qx,
+                (double)tree.node_center[kn][1] - qy,
+                (double)tree.node_center[kn][2] - qz,
+                hw, hw, hw, h_q);
+            if(leaf >= 0) {
+                if(do_open) {
+                    if(dst != nullptr && cnt < dst_cap) { dst[cnt] = leaf; }
+                    ++cnt;
+                }
+                no = tree.node_sibling[kn];
+                continue;
+            }
+            if(do_open) {
+                const int child = tree.node_nextnode[kn];
+                no = (child >= tree.foreign_base && child < tree.pseudo_start)
+                         ? tree.node_sibling[kn] : child;
+            } else {
+                no = tree.node_sibling[kn];
+            }
+        } else {
+            const int leaf = no - tree.pseudo_start;
+            if(leaf < 0 || leaf >= tree.n_topleaves || leaf >= leafmap.n_topleaves) {
+                Kokkos::atomic_store(&d_hdr[3], 2);
+                return -1;
+            }
+            if(leafmap.domain_task[leaf] != this_task) {
+                if(dst != nullptr && cnt < dst_cap) { dst[cnt] = leaf; }
+                ++cnt;
+            }
+            no = tree.nextnode_aux[tree.particle_slots + leaf];
+        }
+    }
+    return cnt;
+}
+#endif
+
+int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
+                                         int n_queries,
+                                         std::vector<int>& out_off,
+                                         std::vector<int>& out_leaves)
+{
+    out_off.clear();
+    out_leaves.clear();
+#if defined(GHOST_WRITE_DETECTOR) || !(defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    (void)queries_host; (void)n_queries;
+    return 0;
+#else
+    if(!queries_host || n_queries <= 0 || NTask <= 1 || Numnodestree <= 0 ||
+       gizmo_gpu_memory_is_host_coherent() || gizmo_gpu_default_space_is_host()) {
+        return 0;
+    }
+#ifdef _OPENMP
+    if(omp_in_parallel() || omp_get_level() != 0) { return 0; }
+#endif
+    auto &pool = g_modeb_filter_pool;
+    if(pool.closed || pool.in_use) { return 0; }
+    const int num_local = ghost_get_num_local();
+    if(num_local <= 0) { return 0; }
+
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    struct GxDeviceTreeView tree{};
+    if(gx_device_tree_view_build(&tree, num_local, nullptr) != 0) { return 0; }
+    if(tree.particle_slots < num_local || tree.node_base >= tree.pseudo_start || tree.node_capacity <= 0) {
+        return 0;
+    }
+    const integertime ti_now = All.Ti_Current;
+    const bool strict_ok = (gpu_gravity_tree_nodes_current_at(ti_now) != 0);
+    const bool widen_armed = (tree.node_vmax && tree.node_ti && tree.drift_tables_ok);
+    if(!strict_ok && !(widen_armed && gpu_gravity_tree_oneway_safe_at(ti_now) != 0)) {
+        return 0;
+    }
+
+    /* P1-3: Verify Peano DomainNodeIndex/DomainTask mirror currency and top-leaf map generation
+     * before trusting device top-leaf routing (decline cleanly on stale/refused/malformed). */
+    uint64_t cur_dni_seq = 0, cur_dtask_seq = 0;
+    const bool dni_cur   = (gpu_peano_walk_domain_node_index_current(&cur_dni_seq) != 0);
+    const bool dtask_cur = (gpu_peano_walk_domain_task_current(&cur_dtask_seq) != 0);
+    if(!dni_cur || !dtask_cur || cur_dni_seq == 0 || cur_dtask_seq == 0) { return 0; }
+    struct GxTopLeafMapView leafmap{};
+    if(!gx_top_leaf_map_built) {
+        if(gx_top_leaf_map_acquire(&tree, &leafmap) != GX_TOP_LEAF_MAP_OK) { return 0; }
+    }
+    const int *dni = gpu_peano_walk_domain_node_index();
+    const int *dtask = gpu_peano_walk_domain_task();
+    const int n_leaves = NTopleaves;
+    const int span = NTopnodes;
+    if(gx_top_leaf_map_given_up || !gx_top_leaf_map_built || !gx_top_leaf_map ||
+       gx_top_leaf_map_tree_gen != force_treebuild_generation() ||
+       gx_top_leaf_map_dni_seq != cur_dni_seq ||
+       !dni || !dtask || n_leaves <= 0 || span < n_leaves || span > tree.node_capacity ||
+       gx_top_leaf_map_span != span || gx_top_leaf_map_cap < span) {
+        return 0;
+    }
+    leafmap.leaf_of_node      = gx_top_leaf_map;
+    leafmap.span              = gx_top_leaf_map_span;
+    leafmap.domain_task       = dtask;
+    leafmap.domain_node_index = dni;
+    leafmap.n_topleaves       = n_leaves;
+
+    struct ModeBFilterBorrow {
+        int &flag;
+        explicit ModeBFilterBorrow(int &f) : flag(f) { flag = 1; }
+        ~ModeBFilterBorrow() { flag = 0; }
+    };
+
+    try {
+        using Exec = Kokkos::DefaultExecutionSpace;
+        using Dev  = GIZMO_KOKKOS_DEVICE_SPACE;
+        using Pin  = GIZMO_KOKKOS_PINNED_HOST_SPACE;
+        using UV   = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+        using HQ   = Kokkos::View<const ModeBDeviceQuery*, Kokkos::HostSpace, UV>;
+        using HI   = Kokkos::View<int*, Kokkos::HostSpace, UV>;
+        using HPQ  = Kokkos::View<const ModeBDeviceQuery*, Pin, UV>;
+        using HPi  = Kokkos::View<int*, Pin, UV>;
+        using HPci = Kokkos::View<const int*, Pin, UV>;
+        using DQ   = Kokkos::View<ModeBDeviceQuery*, Dev, UV>;
+        using DI   = Kokkos::View<int*, Dev, UV>;
+
+        const size_t nq = (size_t)n_queries;
+        /* P2-2: Grow ONLY the lightweight dedicated export arrays + header (not leaves/keep/out/stale_bits). */
+        if(!mode_b_pool_grow_measured(pool.exp_q,   pool.exp_q_cap,   nq,      "modeb_exp_q") ||
+           !mode_b_pool_grow_measured(pool.exp_cnt, pool.exp_cnt_cap, nq,      "modeb_exp_cnt") ||
+           !mode_b_pool_grow_measured(pool.exp_off, pool.exp_off_cap, nq + 1u, "modeb_exp_off")) {
+            return 0;
+        }
+        if(!pool.d_hdr) {
+            if(!gizmo_device_has_room(ngl_alloc_rounded_bytes((size_t)kModeBHdrWords * sizeof(int)), 0.5)) { return 0; }
+            pool.d_hdr = (int *)gizmo_gpu_alloc_device((size_t)kModeBHdrWords * sizeof(int), "modeb_pool_hdr");
+            if(!pool.d_hdr) { return 0; }
+        }
+        if(!pool.h_hdr) {
+            pool.h_hdr = (int *)gizmo_gpu_alloc_pinned_host((size_t)kModeBHdrWords * sizeof(int), "modeb_pool_hdr_h");
+            if(!pool.h_hdr) { return 0; }
+        }
+
+        ModeBFilterBorrow borrow_guard(pool.in_use);
+        const Exec exec;
+        const size_t q_bytes = nq * sizeof(ModeBDeviceQuery);
+        void *pin_q = mode_b_filter_pool_acquire_pinned_pooled(pool, q_bytes);
+        if(pin_q) {
+            memcpy(pin_q, queries_host, q_bytes);
+            Kokkos::deep_copy(exec, DQ(pool.exp_q, nq),
+                              HPQ(reinterpret_cast<const ModeBDeviceQuery *>(pin_q), nq));
+        } else {
+            Kokkos::deep_copy(exec, DQ(pool.exp_q, nq), HQ(queries_host, nq));
+        }
+        pool.h_hdr[0] = 0; pool.h_hdr[1] = 0; pool.h_hdr[2] = 0; pool.h_hdr[3] = 0; pool.h_hdr[4] = 0;
+        Kokkos::deep_copy(exec, DI(pool.d_hdr, (size_t)kModeBHdrWords),
+                          HPci(pool.h_hdr, (size_t)kModeBHdrWords));
+
+        const ModeBDeviceQuery *d_q = pool.exp_q;
+        int *d_cnt = pool.exp_cnt;
+        int *d_off = pool.exp_off;
+        int *d_hdr = pool.d_hdr;
+        const int this_task = ThisTask;
+
+        /* Pass 1: Count exact remote top-leaf hits per query over L2-resident NTopnodes. */
+        Kokkos::parallel_for("modeb_oneway_exp_count", Kokkos::RangePolicy<int>(exec, 0, n_queries),
+            KOKKOS_LAMBDA(const int mi) {
+                const int c = mode_b_oneway_export_walk_query(d_q[mi], tree, leafmap, this_task, nullptr, 0, d_hdr);
+                d_cnt[mi] = (c > 0) ? c : 0;
+            });
+
+        /* Pass 2: Exclusive scan -> d_off[0..n_queries] & total_exp in d_hdr[1]. */
+        Kokkos::parallel_scan("modeb_oneway_exp_scan", Kokkos::RangePolicy<int>(exec, 0, n_queries),
+            KOKKOS_LAMBDA(const int mi, int64_t &pos, const bool final_pass) {
+                const int c = d_cnt[mi];
+                if(final_pass) {
+                    d_off[mi] = (pos <= (int64_t)INT_MAX) ? (int)pos : INT_MAX;
+                    if(mi + 1 == n_queries) {
+                        const int64_t tot = pos + (int64_t)c;
+                        if(tot > (int64_t)INT_MAX) {
+                            d_off[n_queries] = INT_MAX;
+                            d_hdr[1] = INT_MAX;
+                            if(d_hdr[3] == 0) { Kokkos::atomic_store(&d_hdr[3], kModeBHdrDeclinedPreDrift); }
+                        } else {
+                            d_off[n_queries] = (int)tot;
+                            d_hdr[1] = (int)tot;
+                        }
+                    }
+                }
+                pos += (int64_t)c;
+            });
+
+        out_off.resize(nq + 1u);
+        const size_t off_bytes = (nq + 1u) * sizeof(int);
+        /* Note: pin_q H2D was already enqueued ahead of Pass 1 on the same stream, and we wait
+         * on exec.fence() right below; use a disjoint slice or pageable fallback if off_bytes > 8 MiB. */
+        void *pin_off = (pin_q == nullptr) ? mode_b_filter_pool_acquire_pinned_pooled(pool, off_bytes) : nullptr;
+        if(pin_off) {
+            Kokkos::deep_copy(exec, HPi(reinterpret_cast<int *>(pin_off), nq + 1u), DI(d_off, nq + 1u));
+        } else {
+            Kokkos::deep_copy(exec, HI(out_off.data(), nq + 1u), DI(d_off, nq + 1u));
+        }
+        Kokkos::deep_copy(exec, HPi(pool.h_hdr, (size_t)kModeBHdrWords), DI(d_hdr, (size_t)kModeBHdrWords));
+        exec.fence("modeb_oneway_exp_count_done");
+        if(gizmo_gpu_check_last_error("modeb_oneway_exp_count", n_queries, 0) != 0) {
+            out_off.clear();
+            return 0;
+        }
+        const int h_err = pool.h_hdr[3];
+        const int total_exp = pool.h_hdr[1];
+        if(h_err == 2) {
+            gizmo_fatal_hard_exit_reviewed(7792, "mode_b_gpu_oneway_export_walk_device: malformed tree anomaly",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(h_err != 0 || total_exp < 0) {
+            out_off.clear();
+            return 0;
+        }
+        if(pin_off) { memcpy(out_off.data(), pin_off, off_bytes); }
+        if(out_off[nq] != total_exp) {
+            gizmo_fatal_hard_exit_reviewed(7792, "mode_b_gpu_oneway_export_walk_device: inconsistent export offset sum",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+
+        /* Fast path: 0 remote exports (100% interior step) exits after 1 fence with zero Pass 3 / leaf D2H! */
+        if(total_exp == 0) {
+#ifdef OTH_P0_SCOREBOARD
+            static unsigned long long s_exp_calls = 0, s_exp_zero = 0, s_exp_q = 0, s_exp_hits = 0;
+            ++s_exp_calls; ++s_exp_zero; s_exp_q += (unsigned long long)n_queries;
+            if((s_exp_calls == 1 && ThisTask == 0) || (ThisTask == 0 && (s_exp_calls % 512 == 0))) {
+                printf("[MODEB_GPU_EXP] rank=0 calls=%llu zero_exp=%llu total_q=%llu total_exp=%llu\n",
+                       s_exp_calls, s_exp_zero, s_exp_q, s_exp_hits);
+            }
+#endif
+            return 1;
+        }
+
+        /* Pass 3: Re-walk ONLY queries with hits > 0 and emit exact int32 top-leaf indices in DFS order. */
+        if(!mode_b_pool_grow_measured(pool.exp_leaves, pool.exp_leaves_cap, (size_t)total_exp, "modeb_exp_leaves")) {
+            out_off.clear();
+            return 0;
+        }
+        int *d_exp_leaves = pool.exp_leaves;
+        Kokkos::parallel_for("modeb_oneway_exp_fill", Kokkos::RangePolicy<int>(exec, 0, n_queries),
+            KOKKOS_LAMBDA(const int mi) {
+                const int lo = d_off[mi];
+                const int hi = d_off[mi + 1];
+                const int cnt = hi - lo;
+                if(cnt <= 0) { return; }
+                const int fcnt = mode_b_oneway_export_walk_query(
+                    d_q[mi], tree, leafmap, this_task, d_exp_leaves + lo, cnt, d_hdr);
+                if(fcnt != cnt) { Kokkos::atomic_store(&d_hdr[3], 2); }
+            });
+
+        out_leaves.resize((size_t)total_exp);
+        const size_t leaves_bytes = (size_t)total_exp * sizeof(int);
+        void *pin_l = mode_b_filter_pool_acquire_pinned_pooled(pool, leaves_bytes);
+        if(pin_l) {
+            Kokkos::deep_copy(exec, HPi(reinterpret_cast<int *>(pin_l), (size_t)total_exp),
+                              DI(d_exp_leaves, (size_t)total_exp));
+        } else {
+            Kokkos::deep_copy(exec, HI(out_leaves.data(), (size_t)total_exp),
+                              DI(d_exp_leaves, (size_t)total_exp));
+        }
+        Kokkos::deep_copy(exec, HPi(pool.h_hdr, (size_t)kModeBHdrWords), DI(d_hdr, (size_t)kModeBHdrWords));
+        exec.fence("modeb_oneway_exp_fill_done");
+        if(gizmo_gpu_check_last_error("modeb_oneway_exp_fill", total_exp, 0) != 0) {
+            out_off.clear(); out_leaves.clear();
+            return 0;
+        }
+        if(pool.h_hdr[3] == 2) {
+            gizmo_fatal_hard_exit_reviewed(7792, "mode_b_gpu_oneway_export_walk_device: fill mismatch or malformed tree",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(pool.h_hdr[3] != 0) {
+            out_off.clear(); out_leaves.clear();
+            return 0;
+        }
+        if(pin_l) { memcpy(out_leaves.data(), pin_l, leaves_bytes); }
+#ifdef OTH_P0_SCOREBOARD
+        {
+            static unsigned long long s_exp_calls = 0, s_exp_zero = 0, s_exp_q = 0, s_exp_hits = 0;
+            ++s_exp_calls; s_exp_q += (unsigned long long)n_queries; s_exp_hits += (unsigned long long)total_exp;
+            if((s_exp_calls == 1 && ThisTask == 0) || (ThisTask == 0 && (s_exp_calls % 512 == 0))) {
+                printf("[MODEB_GPU_EXP] rank=0 calls=%llu zero_exp=%llu total_q=%llu total_exp=%llu\n",
+                       s_exp_calls, s_exp_zero, s_exp_q, s_exp_hits);
+            }
+        }
+#endif
+        return 1;
+    } catch(...) {
+        try { Kokkos::DefaultExecutionSpace().fence("modeb_oneway_exp_unwind"); } catch(...) {}
+        out_off.clear();
+        out_leaves.clear();
+        return 0;
+    }
+#endif
 }
 
 int gx_device_fused_walk_peek_current(struct GxDeviceTreeView *tree, struct GxTopLeafMapView *map)

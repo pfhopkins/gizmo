@@ -7283,75 +7283,96 @@ static void mode_b_remote_evaluate_into_buffer_impl(
 
     /* Collect SELF candidates PRE-DRIFT for cache misses (all N when uncached).
      * On multi-rank runs (nt > 1), store candidates in per-thread flat buffers
-     * to eliminate O(n_miss) per-active heap allocations and malloc contention. */
+     * to eliminate O(n_miss) per-active heap allocations and malloc contention.
+     * S9C: for ONEWAY fused-eligible calls within kMaxRaw HBM cap, run a lightweight GPU
+     * top-tree export walk first (skipping host shadow + host tree materialization) and defer
+     * local self candidate walk + drift + eval + local_epoch into run_self_drift_cache_eval
+     * via S9B-2's cooperative GPU walk, with lazy OpenMP local-only fallback on any decline. */
     using SelfCandRef = ModeBRemoteWorkspace::SelfCandRef;
     using AaMeta = ModeBRemoteWorkspace::AaMeta;
     std::vector<std::vector<int>> cand_self_tree;
     std::vector<std::vector<int>> &flat_self_cands = ws.flat_self_cands;
     std::vector<SelfCandRef>      &flat_self_refs = ws.flat_self_refs;
     bool use_flat_self_cands = false;
-    if(n_miss > 0) {
+    bool self_cands_deferred_to_gpu_walk = false;
+
+    /* Factored OpenMP/serial CPU self-walk lambda (P1-4 & P2-5):
+     * do_exports == true:  combined local + export walk (standard CPU path).
+     * do_exports == false: local-only walk into flat_self_cands/flat_self_refs (lazy fallback if
+     *                      S9C deferred GPU cooperative self-walk declines pre-drift). */
+    auto run_cpu_self_walk_multi = [&](bool do_exports) {
         if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
             nlr_prepare_mode_b_particle_shadow<Spec>(n_miss);
         }
-        if(nt > 1) {
-            use_flat_self_cands = true;
-            flat_self_refs.assign(n_miss, SelfCandRef{0, 0, 0});
+        flat_self_refs.assign(n_miss, SelfCandRef{0, 0, 0});
+        if(do_exports) {
             csr_rec_off.assign(n_miss + 1, 0);
-            const bool use_omp_self = (n_miss >= 2) &&
-                                      gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
-                                                              (long long)n_miss * nlr_spec_modeb_omp_work_per_active_v<Spec>);
-            if(n_miss > 0 && gpu_gravity_tree_slabs_are_raw_ipc()) {
-                mode_b_host_tree_ensure_for_host_fallback();
-            }
-            if(use_omp_self) {
-                const int omp_chunk = nlr_modeb_omp_chunk(n_miss, MODEB_OMP_CHUNK_ACTIVE);
-                std::vector<AaMeta> &meta = ws.meta;
+            csr_recs.clear();
+            csr_nodes.clear();
+        }
+        const bool use_omp_self = (n_miss >= 2) &&
+                                  gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
+                                                          (long long)n_miss * nlr_spec_modeb_omp_work_per_active_v<Spec>);
+        if(n_miss > 0 && gpu_gravity_tree_slabs_are_raw_ipc()) {
+            mode_b_host_tree_ensure_for_host_fallback();
+        }
+        if(use_omp_self) {
+            const int omp_chunk = nlr_modeb_omp_chunk(n_miss, MODEB_OMP_CHUNK_ACTIVE);
+            std::vector<AaMeta> &meta = ws.meta;
+            std::vector<ModeBExportSink> &tsink = ws.tsink;
+            std::vector<std::vector<NlrFusedExportRec>> &trecs = ws.trecs;
+            std::vector<std::vector<int>> &tnodes = ws.tnodes;
+            if(do_exports) {
                 meta.resize(n_miss);
-                std::vector<ModeBExportSink> &tsink = ws.tsink;
                 if((int)tsink.size() < modeb_nthreads) {tsink.resize(modeb_nthreads);}
                 for(int t = 0; t < modeb_nthreads; t++) {tsink[t].ensure_size(nt); tsink[t].clear_all();}
-                std::vector<std::vector<NlrFusedExportRec>> &trecs = ws.trecs;
                 if((int)trecs.size() < modeb_nthreads) {trecs.resize(modeb_nthreads);}
                 for(int t = 0; t < modeb_nthreads; t++) {trecs[t].clear();}
-                std::vector<std::vector<int>> &tnodes = ws.tnodes;
                 if((int)tnodes.size() < modeb_nthreads) {tnodes.resize(modeb_nthreads);}
                 for(int t = 0; t < modeb_nthreads; t++) {tnodes[t].clear();}
-                if((int)flat_self_cands.size() < modeb_nthreads) {flat_self_cands.resize(modeb_nthreads);}
-                for(auto &v : flat_self_cands) {v.clear();}
-                std::vector<std::vector<int>> &tscratch = ws.tscratch;
-                if((int)tscratch.size() < modeb_nthreads) {tscratch.resize(modeb_nthreads);}
-                mode_b_host_tree_ensure_for_host_fallback_if_worth((long)n_miss);
+            }
+            if((int)flat_self_cands.size() < modeb_nthreads) {flat_self_cands.resize(modeb_nthreads);}
+            for(auto &v : flat_self_cands) {v.clear();}
+            std::vector<std::vector<int>> &tscratch = ws.tscratch;
+            if((int)tscratch.size() < modeb_nthreads) {tscratch.resize(modeb_nthreads);}
+            mode_b_host_tree_ensure_for_host_fallback_if_worth((long)n_miss);
 #ifdef _OPENMP
 #pragma omp parallel num_threads(modeb_nthreads)
 #endif
-                {
+            {
 #ifdef _OPENMP
-                    const int tid = omp_get_thread_num();
+                const int tid = omp_get_thread_num();
 #else
-                    const int tid = 0;
+                const int tid = 0;
 #endif
-                    ModeBExportSink& sink = tsink[tid];
-                    std::vector<NlrFusedExportRec>& lrecs = trecs[tid];
-                    std::vector<int>& lnodes = tnodes[tid];
-                    std::vector<int>& lcands = flat_self_cands[tid];
-                    std::vector<int>& scratch = tscratch[tid];
-                    if(scratch.capacity() < 128) {scratch.reserve(128);}
+                std::vector<int>& lcands = flat_self_cands[tid];
+                std::vector<int>& scratch = tscratch[tid];
+                if(scratch.capacity() < 128) {scratch.reserve(128);}
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, omp_chunk)
 #endif
-                    for(int mi = 0; mi < n_miss; mi++) {
-                        const int aa = use_cache ? miss_to_aa[mi] : mi;
+                for(int mi = 0; mi < n_miss; mi++) {
+                    const int aa = use_cache ? miss_to_aa[mi] : mi;
+                    if(do_exports) {
                         AaMeta& m = meta[mi];
-                        m.tid = tid; m.rec_off = (int)lrecs.size(); m.node_off = (int)lnodes.size();
+                        m.tid = tid; m.rec_off = (int)trecs[tid].size(); m.node_off = (int)tnodes[tid].size();
                         m.n_recs = 0; m.n_nodes = 0;
-                        const double h_q = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
-                        if(h_q <= 0) continue;
-                        double pos_arr[3] = {(double)actives[aa].pos[0],
-                                             (double)actives[aa].pos[1],
-                                             (double)actives[aa].pos[2]};
+                    }
+                    const double h_q = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
+                    if(h_q <= 0) continue;
+                    double pos_arr[3] = {(double)actives[aa].pos[0],
+                                         (double)actives[aa].pos[1],
+                                         (double)actives[aa].pos[2]};
+                    scratch.clear();
+                    if(!do_exports) {
+                        mode_b_local_neighbor_walk_raw(pos_arr, h_q, neighbor_type_mask,
+                                                       Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                       scratch, jscale);
+                    } else {
+                        ModeBExportSink& sink = tsink[tid];
+                        std::vector<NlrFusedExportRec>& lrecs = trecs[tid];
+                        std::vector<int>& lnodes = tnodes[tid];
                         sink.clear_all();
-                        scratch.clear();
                         if constexpr (nlr_spec_modeb_raw_gpu_filter_v<Spec>) {
                             const bool walk_raw = try_fused_self ||
                                 (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 &&
@@ -7371,11 +7392,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                                                     Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
                                                     &scratch, topleaf_map, sink, jscale);
                         }
-                        if(!scratch.empty()) {
-                            const size_t off = lcands.size();
-                            lcands.insert(lcands.end(), scratch.begin(), scratch.end());
-                            flat_self_refs[mi] = SelfCandRef{tid, off, (int)scratch.size()};
-                        }
+                        AaMeta& m = meta[mi];
                         for(int p : sink.sorted_touched_peers()) {
                             if(p == rank) continue;
                             const std::vector<int>& nodes = sink.nodes_per_peer[p];
@@ -7388,7 +7405,14 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                             m.n_nodes += nn;
                         }
                     }
+                    if(!scratch.empty()) {
+                        const size_t off = lcands.size();
+                        lcands.insert(lcands.end(), scratch.begin(), scratch.end());
+                        flat_self_refs[mi] = SelfCandRef{tid, off, (int)scratch.size()};
+                    }
                 }
+            }
+            if(do_exports) {
                 /* Deterministic active-ordered merge (prefix offsets + OpenMP scatter). */
                 size_t total_recs = 0, total_nodes = 0;
                 for(int mi = 0; mi < n_miss; mi++) {
@@ -7419,23 +7443,29 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                         csr_recs[rcur++] = rec;
                     }
                 }
-            } else {
-                if(flat_self_cands.empty()) {flat_self_cands.resize(1);}
-                for(auto &v : flat_self_cands) {v.clear();}
-                std::vector<int>& lcands = flat_self_cands[0];
-                if(ws.tscratch.empty()) {ws.tscratch.resize(1);}
-                std::vector<int>& scratch = ws.tscratch[0];
-                if(scratch.capacity() < 128) {scratch.reserve(128);}
-                for(int mi = 0; mi < n_miss; mi++) {
-                    const int aa = use_cache ? miss_to_aa[mi] : mi;
-                    csr_rec_off[mi] = (int)csr_recs.size();
-                    const double h_q = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
-                    if(h_q <= 0) continue;
-                    double pos_arr[3] = {(double)actives[aa].pos[0],
-                                         (double)actives[aa].pos[1],
-                                         (double)actives[aa].pos[2]};
+            }
+        } else {
+            if(flat_self_cands.empty()) {flat_self_cands.resize(1);}
+            for(auto &v : flat_self_cands) {v.clear();}
+            std::vector<int>& lcands = flat_self_cands[0];
+            if(ws.tscratch.empty()) {ws.tscratch.resize(1);}
+            std::vector<int>& scratch = ws.tscratch[0];
+            if(scratch.capacity() < 128) {scratch.reserve(128);}
+            for(int mi = 0; mi < n_miss; mi++) {
+                const int aa = use_cache ? miss_to_aa[mi] : mi;
+                if(do_exports) { csr_rec_off[mi] = (int)csr_recs.size(); }
+                const double h_q = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
+                if(h_q <= 0) continue;
+                double pos_arr[3] = {(double)actives[aa].pos[0],
+                                     (double)actives[aa].pos[1],
+                                     (double)actives[aa].pos[2]};
+                scratch.clear();
+                if(!do_exports) {
+                    mode_b_local_neighbor_walk_raw(pos_arr, h_q, neighbor_type_mask,
+                                                   Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                   scratch, jscale);
+                } else {
                     export_sink.clear_all();
-                    scratch.clear();
                     if constexpr (nlr_spec_modeb_raw_gpu_filter_v<Spec>) {
                         const bool walk_raw = try_fused_self ||
                             (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 &&
@@ -7455,11 +7485,6 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                                                 Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
                                                 &scratch, topleaf_map, export_sink, jscale);
                     }
-                    if(!scratch.empty()) {
-                        const size_t off = lcands.size();
-                        lcands.insert(lcands.end(), scratch.begin(), scratch.end());
-                        flat_self_refs[mi] = SelfCandRef{0, off, (int)scratch.size()};
-                    }
                     for(int p : export_sink.sorted_touched_peers()) {
                         if(p == rank) continue;
                         const std::vector<int>& nodes = export_sink.nodes_per_peer[p];
@@ -7470,9 +7495,124 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                         csr_nodes.insert(csr_nodes.end(), nodes.begin(), nodes.end());
                     }
                 }
-                csr_rec_off[n_miss] = (int)csr_recs.size();
+                if(!scratch.empty()) {
+                    const size_t off = lcands.size();
+                    lcands.insert(lcands.end(), scratch.begin(), scratch.end());
+                    flat_self_refs[mi] = SelfCandRef{0, off, (int)scratch.size()};
+                }
+            }
+            if(do_exports) { csr_rec_off[n_miss] = (int)csr_recs.size(); }
+        }
+    };
+
+    if(n_miss > 0) {
+        if(nt > 1) {
+            use_flat_self_cands = true;
+            for(auto &v : flat_self_cands) {v.clear();}
+            flat_self_refs.assign(n_miss, SelfCandRef{0, 0, 0});
+            csr_rec_off.assign(n_miss + 1, 0);
+#if !defined(GHOST_WRITE_DETECTOR) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+            if constexpr (Spec::search_mode == MODE_B_SEARCH_ONEWAY &&
+                          nlr_spec_modeb_fused_filter_eval_eligible_v<Spec>) {
+                constexpr size_t kMaxRawSelf = (256ULL * 1024ULL * 1024ULL / 16ULL);
+                const size_t min_per_q_self = (size_t)std::max(64.0, std::ceil(2.0 * std::max(16.0, (double)All.DesNumNgb)));
+                const size_t est_self_b = (size_t)n_miss * min_per_q_self * 10u + (size_t)n_miss * 512u;
+                if(try_fused_self && (size_t)n_miss * min_per_q_self <= kMaxRawSelf &&
+                   gizmo_device_has_room(est_self_b, 0.5)) {
+                    std::vector<ModeBDeviceQuery> &q_exp = ws.q_dev;
+                    q_exp.resize((size_t)n_miss);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_miss))
+#endif
+                    for(int mi = 0; mi < n_miss; mi++) {
+                        const int aa = use_cache ? miss_to_aa[mi] : mi;
+                        q_exp[(size_t)mi].pos[0] = (double)actives[aa].pos[0];
+                        q_exp[(size_t)mi].pos[1] = (double)actives[aa].pos[1];
+                        q_exp[(size_t)mi].pos[2] = (double)actives[aa].pos[2];
+                        q_exp[(size_t)mi].h_search = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
+                    }
+                    std::vector<int> exp_off, exp_leaves;
+                    if(mode_b_gpu_oneway_export_walk_device(q_exp.data(), n_miss, exp_off, exp_leaves)) {
+                        /* Stable group-by-peer from host DomainTask/DomainNodeIndex preserving exact DFS
+                         * node order within each peer (P1-1 & P1-3). */
+                        csr_recs.clear();
+                        csr_nodes.clear();
+                        csr_nodes.reserve(exp_leaves.size());
+                        std::vector<std::pair<int, int>> tmp_pn;
+                        for(int mi = 0; mi < n_miss; mi++) {
+                            csr_rec_off[mi] = (int)csr_recs.size();
+                            const int e0 = exp_off[(size_t)mi];
+                            const int e1 = exp_off[(size_t)mi + 1u];
+                            const int ne = e1 - e0;
+                            if(ne <= 0) { continue; }
+                            if(ne <= 8) {
+                                int ps[8], ns[8];
+                                int m = 0;
+                                for(int u = 0; u < ne; u++) {
+                                    const int lf = exp_leaves[(size_t)(e0 + u)];
+                                    const int p = DomainTask[lf];
+                                    if(p == rank) { continue; }
+                                    const int nd = DomainNodeIndex[lf];
+                                    int pos = m;
+                                    while(pos > 0 && ps[pos - 1] > p) {
+                                        ps[pos] = ps[pos - 1];
+                                        ns[pos] = ns[pos - 1];
+                                        --pos;
+                                    }
+                                    ps[pos] = p;
+                                    ns[pos] = nd;
+                                    ++m;
+                                }
+                                int u = 0;
+                                while(u < m) {
+                                    const int p = ps[u];
+                                    const int noff = (int)csr_nodes.size();
+                                    int cnt_p = 0;
+                                    while(u < m && ps[u] == p) {
+                                        csr_nodes.push_back(ns[u]);
+                                        ++cnt_p; ++u;
+                                    }
+                                    csr_recs.push_back(NlrFusedExportRec{p, noff, cnt_p});
+                                }
+                            } else {
+                                tmp_pn.clear();
+                                tmp_pn.reserve((size_t)ne);
+                                for(int u = 0; u < ne; u++) {
+                                    const int lf = exp_leaves[(size_t)(e0 + u)];
+                                    const int p = DomainTask[lf];
+                                    if(p == rank) { continue; }
+                                    tmp_pn.emplace_back(p, DomainNodeIndex[lf]);
+                                }
+                                std::stable_sort(tmp_pn.begin(), tmp_pn.end(),
+                                                 [](const std::pair<int, int> &a, const std::pair<int, int> &b) {
+                                                     return a.first < b.first;
+                                                 });
+                                size_t u = 0;
+                                while(u < tmp_pn.size()) {
+                                    const int p = tmp_pn[u].first;
+                                    const int noff = (int)csr_nodes.size();
+                                    int cnt_p = 0;
+                                    while(u < tmp_pn.size() && tmp_pn[u].first == p) {
+                                        csr_nodes.push_back(tmp_pn[u].second);
+                                        ++cnt_p; ++u;
+                                    }
+                                    csr_recs.push_back(NlrFusedExportRec{p, noff, cnt_p});
+                                }
+                            }
+                        }
+                        csr_rec_off[n_miss] = (int)csr_recs.size();
+                        self_cands_deferred_to_gpu_walk = true;
+                    }
+                }
+            }
+#endif
+            if(!self_cands_deferred_to_gpu_walk) {
+                run_cpu_self_walk_multi(/*do_exports=*/true);
             }
         } else {
+            if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
+                nlr_prepare_mode_b_particle_shadow<Spec>(n_miss);
+            }
             if(use_cache && (n_miss < N || use_envelope)) {
                 std::vector<int> miss_act_idx(n_miss);
                 std::vector<double> miss_rad(n_miss);
@@ -7687,9 +7827,197 @@ static void mode_b_remote_evaluate_into_buffer_impl(
         if(n_miss > 0) {
             if(use_flat_self_cands) {
                 const mode_b_radius_policy_t rpol = nlr_spec_modeb_sym_step_cache_policy_v<Spec>;
+                /* P0-1: Resolve S9C deferred cooperative GPU self-walk FIRST (before total_cands check).
+                 * On ANY decline, fall back immediately to run_cpu_self_walk_multi(false) so
+                 * flat_self_cands/flat_self_refs are populated before the existing path runs. */
+                if(self_cands_deferred_to_gpu_walk) {
+                    bool coop_self_ok = false;
+#if !defined(GHOST_WRITE_DETECTOR) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+                    if constexpr (Spec::search_mode == MODE_B_SEARCH_ONEWAY &&
+                                  nlr_spec_modeb_fused_filter_eval_eligible_v<Spec>) {
+                        std::vector<ModeBDeviceQuery> &q = ws.q_dev;
+                        q.resize((size_t)n_miss);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_miss))
+#endif
+                        for(int mi = 0; mi < n_miss; mi++) {
+                            const int aa = use_cache ? miss_to_aa[mi] : mi;
+                            q[(size_t)mi].pos[0] = (double)actives[aa].pos[0];
+                            q[(size_t)mi].pos[1] = (double)actives[aa].pos[1];
+                            q[(size_t)mi].pos[2] = (double)actives[aa].pos[2];
+                            q[(size_t)mi].h_search = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
+                        }
+                        const bool want_self_cache_out = (use_cache && populate_cache);
+                        std::vector<ActiveData> actives_miss;
+                        std::vector<AccumData>  accums_miss;
+                        const ActiveData *fused_actives_ptr = actives;
+                        AccumData        *fused_accums_ptr  = accums_out;
+                        bool prep_ok = true;
+                        if(n_miss < N) {
+                            try {
+                                actives_miss.resize((size_t)n_miss);
+                                accums_miss.resize((size_t)n_miss);
+                                for(int mi = 0; mi < n_miss; mi++) {
+                                    actives_miss[(size_t)mi] = actives[miss_to_aa[mi]];
+                                }
+                                if(use_cache) {
+                                    const size_t n_hit = (size_t)(N - n_miss);
+                                    fused_hit_aa.clear();
+                                    fused_hit_actives.clear();
+                                    fused_hit_aa.reserve(n_hit);
+                                    fused_hit_actives.reserve(n_hit);
+                                    for(int aa = 0; aa < N; aa++) {
+                                        if(aa_miss_idx[aa] < 0) {
+                                            fused_hit_aa.push_back(aa);
+                                            fused_hit_actives.push_back(actives[aa]);
+                                        }
+                                    }
+                                    fused_hit_accums.resize(fused_hit_aa.size());
+                                }
+                                fused_actives_ptr = actives_miss.data();
+                                fused_accums_ptr  = accums_miss.data();
+                            } catch(...) {
+                                fused_hit_aa.clear();
+                                fused_hit_actives.clear();
+                                fused_hit_accums.clear();
+                                prep_ok = false;
+                            }
+                        }
+                        using IterScratch = typename nlr_spec_iter_scratch_or_dummy<Spec>::type;
+                        std::vector<int>           le_pidx;
+                        std::vector<int>           le_cslot;
+                        std::vector<unsigned char> le_interior;
+                        std::vector<double>        le_cached_r;
+                        std::vector<double>        le_cached_pos;
+                        std::vector<double>        le_radii;
+                        std::vector<IterScratch>   le_scratch;
+                        std::vector<int>           le_next_iter;
+                        ModeBFusedLocalEpochKernelIO<Spec> le_io;
+                        ModeBFusedLocalEpochKernelIO<Spec> *le_io_ptr = nullptr;
+                        if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
+                            if(prep_ok && !suppress_local_epoch_replay && local_epoch_state != nullptr && use_cache &&
+                               subgroup_slots != nullptr && args.active_list != nullptr &&
+                               args.active_call_slot != nullptr &&
+                               local_epoch_state->slot_radii != nullptr &&
+                               local_epoch_state->slot_scratch != nullptr) {
+                                const bool le_check_pos = iter_cache->check_pos;
+                                try {
+                                    le_pidx.resize((size_t)n_miss);
+                                    le_cslot.resize((size_t)n_miss);
+                                    le_interior.resize((size_t)n_miss);
+                                    le_cached_r.resize((size_t)n_miss);
+                                    if(le_check_pos) {le_cached_pos.resize((size_t)n_miss * 3u);}
+                                    le_radii.resize((size_t)n_miss);
+                                    le_scratch.resize((size_t)n_miss);
+                                    le_next_iter.assign((size_t)n_miss, -1);
+                                    le_done_miss.assign((size_t)n_miss, (unsigned char)0u);
+                                    if((int)local_epoch_state->done.size() < local_epoch_state->num_slots) {
+                                        local_epoch_state->done.assign((size_t)local_epoch_state->num_slots, (unsigned char)0u);
+                                        local_epoch_state->next_iter.assign((size_t)local_epoch_state->num_slots, -1);
+                                    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_miss))
+#endif
+                                    for(int mi = 0; mi < n_miss; mi++) {
+                                        const int aa = use_cache ? miss_to_aa[mi] : mi;
+                                        const int slot = subgroup_slots[aa];
+                                        le_pidx[(size_t)mi]     = args.active_list[aa];
+                                        le_cslot[(size_t)mi]    = args.active_call_slot[aa];
+                                        le_interior[(size_t)mi] = (csr_rec_off[mi + 1] == csr_rec_off[mi]) ? (unsigned char)1u : (unsigned char)0u;
+                                        le_cached_r[(size_t)mi] = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
+                                        if(le_check_pos) {
+                                            le_cached_pos[(size_t)mi * 3u + 0u] = (double)actives[aa].pos[0];
+                                            le_cached_pos[(size_t)mi * 3u + 1u] = (double)actives[aa].pos[1];
+                                            le_cached_pos[(size_t)mi * 3u + 2u] = (double)actives[aa].pos[2];
+                                        }
+                                        le_radii[(size_t)mi]   = local_epoch_state->slot_radii[slot];
+                                        le_scratch[(size_t)mi] = local_epoch_state->slot_scratch[slot];
+                                    }
+                                    le_io.particle_idx  = le_pidx.data();
+                                    le_io.call_slot     = le_cslot.data();
+                                    le_io.is_interior   = le_interior.data();
+                                    le_io.cached_radius = le_cached_r.data();
+                                    le_io.cached_pos    = le_check_pos ? le_cached_pos.data() : nullptr;
+                                    le_io.radii         = le_radii.data();
+                                    le_io.scratch       = le_scratch.data();
+                                    le_io.next_iter     = le_next_iter.data();
+                                    le_io.done          = le_done_miss.data();
+                                    le_io.iter_index    = local_epoch_state->iter_index;
+                                    le_io.this_task     = local_epoch_state->this_task;
+                                    le_io.ti_current    = local_epoch_state->ti_current;
+                                    le_io.envelope_mode = use_envelope;
+                                    le_io.check_pos     = le_check_pos;
+                                    le_io_ptr           = &le_io;
+                                } catch(...) {
+                                    le_done_miss.clear();
+                                    le_io_ptr = nullptr;
+                                }
+                            }
+                        }
+                        const double env_scale_self = (use_envelope && iter_index > 0) ? 1.35 : 1.0;
+                        if(prep_ok &&
+                           evaluate_pairs_mode_b_device_fused_coop_walk<Spec>(
+                               ctx, fused_actives_ptr, n_miss, q.data(), nullptr, nullptr,
+                               neighbor_type_mask, rpol, jscale, fused_accums_ptr, cs, env_scale_self,
+                               want_self_cache_out ? &ws.filtered_off : nullptr,
+                               want_self_cache_out ? &ws.filtered : nullptr,
+                               le_io_ptr)) {
+                            coop_self_ok = true;
+                            gpu_fused_self_eval_done = true;
+                            if(n_miss < N) {
+                                for(int mi = 0; mi < n_miss; mi++) {
+                                    accums_out[miss_to_aa[mi]] = accums_miss[(size_t)mi];
+                                }
+                            }
+                            if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
+                                if(le_io_ptr != nullptr) {
+                                    bool any_le = false;
+                                    for(int mi = 0; mi < n_miss; mi++) {
+                                        if(!le_done_miss[(size_t)mi]) {continue;}
+                                        const int aa = use_cache ? miss_to_aa[mi] : mi;
+                                        const int slot = subgroup_slots[aa];
+                                        local_epoch_state->done[(size_t)slot]      = (unsigned char)1u;
+                                        local_epoch_state->next_iter[(size_t)slot] = le_next_iter[(size_t)mi];
+                                        local_epoch_state->slot_radii[slot]        = le_radii[(size_t)mi];
+                                        local_epoch_state->slot_scratch[slot]      = le_scratch[(size_t)mi];
+                                        any_le = true;
+                                    }
+                                    if(any_le) {local_epoch_state->any_done = true;}
+                                    if(le_io.stop_code > local_epoch_state->stop_code) {
+                                        local_epoch_state->stop_code     = le_io.stop_code;
+                                        local_epoch_state->stop_particle = le_io.stop_particle;
+                                    }
+                                }
+                            }
+                            if(want_self_cache_out && ws.filtered_off.size() == (size_t)n_miss + 1u) {
+                                if(flat_self_cands.empty()) {flat_self_cands.resize(1);}
+                                for(size_t t = 1; t < flat_self_cands.size(); t++) {flat_self_cands[t].clear();}
+                                flat_self_cands[0].swap(ws.filtered);
+                                for(int mi = 0; mi < n_miss; mi++) {
+                                    const int off0 = ws.filtered_off[(size_t)mi];
+                                    const int len0 = ws.filtered_off[(size_t)mi + 1] - off0;
+                                    flat_self_refs[mi] = SelfCandRef{0, (size_t)off0, len0};
+                                }
+                                gpu_fused_have_filtered_for_cache = true;
+                            }
+                        } else {
+                            le_done_miss.clear();
+                        }
+                    }
+#endif
+                    if(!coop_self_ok) {
+                        fused_hit_aa.clear();
+                        fused_hit_actives.clear();
+                        fused_hit_accums.clear();
+                        run_cpu_self_walk_multi(/*do_exports=*/false);
+                    }
+                    self_cands_deferred_to_gpu_walk = false;
+                }
                 size_t total_cands = 0;
-                for(const auto& b : flat_self_cands) {total_cands += b.size();}
-                if(total_cands > 0) {
+                if(!gpu_fused_self_eval_done) {
+                    for(const auto& b : flat_self_cands) {total_cands += b.size();}
+                }
+                if(!gpu_fused_self_eval_done && total_cands > 0) {
                     std::vector<double> &queries = ws.queries;
                     queries.resize((size_t)n_miss * 4u);
 #ifdef _OPENMP
@@ -7973,6 +8301,10 @@ static void mode_b_remote_evaluate_into_buffer_impl(
             if(progress_xch) {progress_xch->progress();}
         }
 
+        if(self_cands_deferred_to_gpu_walk) {
+            gizmo_fatal_hard_exit_reviewed(7792, "run_self_drift_cache_eval: unresolved S9C deferred self walk before cache store",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
         if(use_cache && populate_cache && (!gpu_fused_self_eval_done || gpu_fused_have_filtered_for_cache) && n_miss > 0) {
             size_t add_cands = 0, add_recs = 0, add_nodes = 0;
             size_t budget_rem = (iter_cache->used_bytes < NlrModeBFixedIterCache::kMaxBytes)
@@ -8094,6 +8426,10 @@ static void mode_b_remote_evaluate_into_buffer_impl(
             if(progress_xch) {progress_xch->progress();}
         }
 
+        if(self_cands_deferred_to_gpu_walk) {
+            gizmo_fatal_hard_exit_reviewed(7792, "run_self_drift_cache_eval: unresolved S9C deferred self walk before eval",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
         if(N > 0 && !gpu_fused_self_eval_done) {
             evaluate_pairs_post_drift_with_getter<Spec>(
                 ctx, actives, N,

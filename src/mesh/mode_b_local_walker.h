@@ -551,6 +551,15 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
                                              double j_reach_scale,
                                              ModeBDeviceFilteredLease &lease_out);
 
+/* S9C: GPU ONEWAY top-tree-only export discovery walk (2-pass count->scan->fill over NTopnodes;
+ * never descends into local subtrees or reads P[]/CellP[]). Populates out_off[n_queries+1] and
+ * out_leaves[total_exp] with remote top-leaf indices (0..NTopleaves-1) in exact DFS order.
+ * Returns 1 on success, 0 on clean pre-walk decline (caller falls back to CPU walk). */
+int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
+                                         int n_queries,
+                                         std::vector<int>& out_off,
+                                         std::vector<int>& out_leaves);
+
 /* Exact one-way overlap test between query sphere (pos, h_q) and a single tree
  * node's widened AABB at All.Ti_Current. Used to prune cached export start-nodes
  * when an iterative one-way search shrinks h_q below its cached envelope radius. */
