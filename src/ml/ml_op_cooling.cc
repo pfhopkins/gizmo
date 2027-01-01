@@ -643,6 +643,8 @@ struct MlOpCoolingCtx {
     uint8_t      *d_ood_flag       = nullptr;
     int          *d_ood_map        = nullptr;
     int          *d_in_idx         = nullptr;
+    int          *d_cap_sub        = nullptr;
+    int           d_cap_sub_cap    = 0;
     double       *d_pre_tnh        = nullptr; /* 3 doubles/cell [T_pre, ne_pre, hi_pre] for 2-half-step H2 update */
     int           d_buf_cap        = 0;
     AuxFieldDesc *d_aux_descs      = nullptr;
@@ -2066,6 +2068,8 @@ void ml_op_cooling_finalize(void)
     if(g_cool_ctx.d_ood_flag)    {gizmo_gpu_free_device(g_cool_ctx.d_ood_flag);    g_cool_ctx.d_ood_flag    = nullptr;}
     if(g_cool_ctx.d_ood_map)     {gizmo_gpu_free_device(g_cool_ctx.d_ood_map);     g_cool_ctx.d_ood_map     = nullptr;}
     if(g_cool_ctx.d_in_idx)      {gizmo_gpu_free_device(g_cool_ctx.d_in_idx);      g_cool_ctx.d_in_idx      = nullptr;}
+    if(g_cool_ctx.d_cap_sub)     {gizmo_gpu_free_device(g_cool_ctx.d_cap_sub);     g_cool_ctx.d_cap_sub     = nullptr;}
+    g_cool_ctx.d_cap_sub_cap = 0;
     if(g_cool_ctx.d_pre_tnh)     {gizmo_gpu_free_device(g_cool_ctx.d_pre_tnh);     g_cool_ctx.d_pre_tnh     = nullptr;}
     if(g_cool_ctx.d_aux_descs)   {gizmo_gpu_free_device(g_cool_ctx.d_aux_descs);   g_cool_ctx.d_aux_descs   = nullptr;}
     if(g_cool_ctx.d_schema_in)   {gizmo_gpu_free_device(g_cool_ctx.d_schema_in);   g_cool_ctx.d_schema_in   = nullptr;}
@@ -3049,6 +3053,13 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
     g_cool_ctx.live_cap_audit_mode = 0;
     g_cool_ctx.live_cap_ood_mode   = 0;
     if(!ml_op_cooling_wants_live_capture() || n_active <= 0) {return false;}
+    /* Keep tiny-N foreground capture throttled to 1/16 steps while initial training is pending,
+     * while preserving full coarse-step (n_active >= 4096) stratified reservoir enrichment. */
+    if(!g_cool_ctx.published_sa &&
+       (g_cool_ctx.async_slot[0].pending || g_cool_ctx.async_slot[2].pending) &&
+       n_active < 4096 && ((All.NumCurrentTiStep & 15) != 0)) {
+        return false;
+    }
     const int rk_quota = cool_live_cap_per_rank_quota();
     const bool is_audit = (g_cool_ctx.published_sa != 0) && ((All.NumCurrentTiStep % 12) == 0);
     const bool is_ood_enrich = (g_cool_ctx.published_sa != 0) && !is_audit;
@@ -3074,9 +3085,8 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
 
     std::vector<int> host_idx;
     const int *src = h_indices;
-    int n_eff = n_active;
-    int stride_eff = stride;
-    int phase_off_eff = phase_off;
+    bool gathered_two_pass = false;
+    int gathered_p0 = 0;
     if(!src && d_map) {
         try {
             const Kokkos::DefaultExecutionSpace ex{};
@@ -3087,32 +3097,37 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
                                   Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_map, (size_t)n_active));
                 ex.fence("ml_cool_live_cap_d2h");
             } else {
-                /* Gather only the <= 8192 strided sample indices on device (<= 32 KB D2H) instead
-                 * of copying the entire multi-million-cell active map to host every coarse step. */
-                const int n_gather = use_strat_pass0 ? 8192 : n_take;
-                Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE> d_sub(
-                    Kokkos::view_alloc(ex, Kokkos::WithoutInitializing, "ml_cool_live_cap_sub"), (size_t)n_gather);
+                /* Gather Pass-0 stratified indices (8192) and Pass-1 fallback strided indices
+                 * (n_take) into a persistent <= 40 KB device buffer in one kernel + one D2H copy,
+                 * preserving exact host-path sampling coverage across all n_active cells. */
+                const int n_p0 = use_strat_pass0 ? 8192 : 0;
+                const int n_gather = n_p0 + n_take;
+                if(g_cool_ctx.d_cap_sub_cap < n_gather) {
+                    if(g_cool_ctx.d_cap_sub) {gizmo_gpu_free_device(g_cool_ctx.d_cap_sub); g_cool_ctx.d_cap_sub = nullptr;}
+                    g_cool_ctx.d_cap_sub = (int *)gizmo_gpu_alloc_device((size_t)n_gather * sizeof(int));
+                    g_cool_ctx.d_cap_sub_cap = g_cool_ctx.d_cap_sub ? n_gather : 0;
+                }
+                if(!g_cool_ctx.d_cap_sub) {return false;}
+                int *d_sub_ptr = g_cool_ctx.d_cap_sub;
                 const int64_t n_act64 = (int64_t)n_active;
-                const int64_t n_gat64 = (int64_t)n_gather;
+                const int64_t n_p0_64 = (int64_t)std::max(1, n_p0);
                 const int64_t str64   = (int64_t)stride;
                 const int64_t poff64  = (int64_t)phase_off;
-                const bool strat_g    = use_strat_pass0;
                 Kokkos::parallel_for("ml_cool_live_cap_gather",
                     Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, n_gather),
                     KOKKOS_LAMBDA(const int k) {
-                        const int idx_k = strat_g
-                            ? (int)(((int64_t)k * n_act64 + poff64) / n_gat64 % n_act64)
-                            : (int)(((int64_t)k * str64 + poff64) % n_act64);
-                        d_sub(k) = d_map[idx_k];
+                        const int idx_k = (k < n_p0)
+                            ? (int)((((int64_t)k * n_act64) / n_p0_64 + poff64) % n_act64)
+                            : (int)(((int64_t)(k - n_p0) * str64 + poff64) % n_act64);
+                        d_sub_ptr[k] = d_map[idx_k];
                     });
                 host_idx.resize((size_t)n_gather);
                 Kokkos::deep_copy(ex,
                                   Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(host_idx.data(), (size_t)n_gather),
-                                  d_sub);
+                                  Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sub_ptr, (size_t)n_gather));
                 ex.fence("ml_cool_live_cap_d2h");
-                n_eff = n_gather;
-                stride_eff = strat_g ? std::max(1, n_eff / n_take) : 1;
-                phase_off_eff = 0;
+                gathered_two_pass = true;
+                gathered_p0 = n_p0;
             }
             src = host_idx.data();
         } catch(...) {return false;}
@@ -3133,15 +3148,25 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
         int step_bin_add[ML_COOL_STRATA_N] = {0};
         const double r_span = std::max(1.0e-3, g_cool_ctx.cap_rho_hi - g_cool_ctx.cap_rho_lo);
         const double x_span = std::max(1.0e-3, g_cool_ctx.cap_xi_hi  - g_cool_ctx.cap_xi_lo);
+        std::vector<int> picked_cells;
+        if(use_strat_pass0) {picked_cells.reserve((size_t)n_take);}
         for(int pass = 0; pass < (use_strat_pass0 ? 2 : 1) && (int)g_cool_ctx.live_cap_pending.size() < n_take; pass++) {
             const bool strat_p = (use_strat_pass0 && pass == 0);
-            const int n_iter   = strat_p ? std::min(n_eff, 8192) : n_take;
+            const int n_iter   = strat_p ? std::min(n_active, 8192) : n_take;
+            if(!strat_p && !picked_cells.empty()) {
+                std::sort(picked_cells.begin(), picked_cells.end());
+            }
             for(int k = 0; k < n_iter && (int)g_cool_ctx.live_cap_pending.size() < n_take; k++) {
                 /* ALWAYS span 0%..100% of the active list (never just the first Peano-Hilbert corner!). */
-                const int idx_k = strat_p
-                    ? (int)(((int64_t)k * (int64_t)n_eff + (int64_t)phase_off_eff) / (int64_t)std::max(1, n_iter)) % n_eff
-                    : (int)(((int64_t)k * (int64_t)stride_eff + (int64_t)phase_off_eff) % (int64_t)n_eff);
-                const int i = src[idx_k];
+                const int i = gathered_two_pass
+                    ? (strat_p ? src[k] : src[gathered_p0 + k])
+                    : src[strat_p
+                          ? (int)((((int64_t)k * (int64_t)n_active) / (int64_t)std::max(1, n_iter) + (int64_t)phase_off) % (int64_t)n_active)
+                          : (int)(((int64_t)k * (int64_t)stride + (int64_t)phase_off) % (int64_t)n_active)];
+                if(!strat_p && !picked_cells.empty() &&
+                   std::binary_search(picked_cells.begin(), picked_cells.end(), i)) {
+                    continue;
+                }
                 if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
                 if(cool_cell_has_discrete_fb_ood(i, CellP)) {continue;}
                 const double dtime = cool_cell_dtime_phys(i, P);
@@ -3183,6 +3208,7 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
                 row.f_hii  = cool_feat_is_hii(i, CellP);
                 cool_extract_ctx_dev(i, P, CellP, row.ctx);
                 g_cool_ctx.live_cap_pending.push_back(row);
+                if(strat_p) {picked_cells.push_back(i);}
                 const uint8_t *cb = reinterpret_cast<const uint8_t *>(&CellP[i]);
                 g_cool_ctx.live_cap_pre_cell_bytes.insert(g_cool_ctx.live_cap_pre_cell_bytes.end(),
                                                           cb, cb + sizeof(struct gas_cell_data));

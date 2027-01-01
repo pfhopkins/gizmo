@@ -6186,18 +6186,18 @@ static bool ws_run_neural_pot_rollout_collective(
 #endif
 }
 
-/* Single authoritative L1 capture budget check shared by both pre-gate and admission:
- * tracks L1's own wall_l1_capture_s <= 0.15% of ex-IO independently of L0's Step-1 full-box capture
- * (so a one-time full-box L0 capture on 35M particles never starves tiny-N L1 capture windows). */
-static inline bool ws_l1_cap_budget_allows(double l1_cap_s, double tot_cap_s, double exio_s,
+/* Single authoritative sub-budget + combined capture-cost check shared by L1 substep capture
+ * and full-step potential seeding: each sub-pathway tracks its own <= 0.15% of ex-IO (with
+ * cold-boot allowance <= 0.15 s so one-off Step-1 full-box capture never starves initial L1
+ * capture), while combined tot_cap_s stays strictly <= 0.45% of ex-IO after cold-boot. */
+static inline bool ws_l1_cap_budget_allows(double sub_cap_s, double tot_cap_s, double exio_s,
                                            double est_slot_s, int n_active_l1_slots, int n_new,
                                            bool allow_cold_boot)
 {
-    (void)tot_cap_s;
     const double res      = (double)(n_active_l1_slots + n_new) * est_slot_s;
-    const double next_l1  = l1_cap_s + res;
-    if(allow_cold_boot && next_l1 <= 0.15) {return true;}
-    return (next_l1 <= 0.0015 * exio_s);
+    const double next_sub = sub_cap_s + res;
+    if(allow_cold_boot && next_sub <= 0.15) {return true;}
+    return (next_sub <= 0.0015 * exio_s) && ((tot_cap_s + res) <= 0.0045 * exio_s);
 }
 
 static inline int ws_log10_n_bucket(long long n_act)

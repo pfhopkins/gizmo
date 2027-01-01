@@ -434,7 +434,7 @@ static inline double ml_phase_max_cap_ms(int phase_id)
     /* Adaptive ceiling (always further clamped by ml_phase_p10_frac() * measured p10 idle duration
      * and halved immediately with exponential backoff on any real window overrun):
      * - DOMAIN: 160.0 ms ceiling for long host domain decomposition phases.
-     * - TREEBUILD: 160.0 ms window-start ceiling (always clamped to <= 0.45 * p10_ms);
+     * - TREEBUILD: 160.0 ms window-start ceiling (always clamped to <= ml_phase_p10_frac() * p10_ms);
      *   mid-pack ticks in ml_engine_idle_tick_if_ready are gated to elapsed_ms < 0.55 * p10_ms
      *   and capped at <= 32.0 ms remaining budget so no late quantum overlaps exchange/unpack.
      * - COOLING, GHOST: 48.0 ms ceiling.
@@ -1011,7 +1011,7 @@ bool ml_engine_idle_tick_if_ready(int phase_id)
     const double p10_ms     = ml_phase_p10_ms(phase_id);
     const double elapsed_ms = std::max(0.0, (MPI_Wtime() - g_phase_t0[phase_id]) * 1000.0);
     const double rem_ms     = p10_ms - elapsed_ms;
-    if(rem_ms < 4.0 || elapsed_ms >= 0.55 * p10_ms) {return false;}
+    if(rem_ms < 4.0 || (phase_id == ML_IDLE_PHASE_TREEBUILD && elapsed_ms >= 0.55 * p10_ms)) {return false;}
     if(!ml_primary_stream_is_idle()) {
         g_stat_primary_busy_skips++;
         return false;
