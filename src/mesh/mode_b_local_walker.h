@@ -489,18 +489,26 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host,
  * or exception skips explicit finish while active, the destructor calls finish(false),
  * which runs conservative post-drift invalidations and hard-exits rather than silently
  * abandoning drifted device state. */
+static constexpr int kModeBHdrWords            = 5; /* [0]=n_stale, [1]=n_out, [2]=outside, [3]=status, [4]=total_raw */
+static constexpr int kModeBHdrDeclinedPreDrift = 4; /* pre-drift capacity/LDS decline; zero particles drifted */
+
 struct ModeBDeviceFilteredLease;
-bool mode_b_gpu_filter_drift_finish_device(ModeBDeviceFilteredLease &lease, bool eval_ok);
+bool mode_b_gpu_filter_drift_finish_device(ModeBDeviceFilteredLease &lease, bool eval_ok,
+                                           int *hdr_status_out = nullptr,
+                                           size_t *needed_raw_out = nullptr);
 
 struct ModeBDeviceFilteredLease {
-    const int *d_off     = nullptr; /* device [n_queries + 1] */
-    const int *d_cands   = nullptr; /* device [0..d_hdr[1]) */
-    const int *d_hdr     = nullptr; /* device [4]: [0]=n_stale, [1]=n_out, [2]=outside, [3]=oob_or_mismatch */
-    int       *h_hdr     = nullptr; /* pinned host [4]; caller copies d_hdr->h_hdr before terminal fence */
-    size_t     n_raw     = 0;
-    int        n_queries = 0;
-    bool       active    = false;
-    bool       fused_eval = false;
+    const int *d_off            = nullptr; /* device [n_queries + 1] */
+    const int *d_cands          = nullptr; /* device [0..d_hdr[1]) */
+    const int *d_hdr            = nullptr; /* device [kModeBHdrWords] */
+    int       *h_hdr            = nullptr; /* pinned host [kModeBHdrWords]; caller copies d_hdr->h_hdr before terminal fence */
+    size_t     n_raw            = 0;       /* host-known raw count, or raw_cap when device-walk sourced */
+    size_t     raw_cap          = 0;       /* upper bound on h_n_stale and h_n_out */
+    size_t     cands_cap        = 0;       /* upper bound on device candidate buffer & D2H cache copyback */
+    int        n_queries        = 0;
+    bool       active           = false;
+    bool       fused_eval       = false;
+    bool       from_device_walk = false;
 
     ModeBDeviceFilteredLease() = default;
     ModeBDeviceFilteredLease(const ModeBDeviceFilteredLease&) = delete;

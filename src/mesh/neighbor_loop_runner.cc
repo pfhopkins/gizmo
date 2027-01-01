@@ -1267,6 +1267,26 @@ struct ModeBDeviceEvalPool {
         return gizmo_gpu_alloc_device(need_bytes, "modeb_pair_eval_tmp");
     }
 
+    /* Pool-only retained pinned acquisition (<= 16 MiB); returns nullptr on miss
+     * so callers never fall through to temporary hipHostMalloc/hipHostFree churn. */
+    void *try_acquire_pinned_pooled(size_t need_bytes)
+    {
+        if(need_bytes == 0 || h_pin_in_use || need_bytes > kRetainPinCapBytes) {return nullptr;}
+        if(need_bytes > h_pin_cap || !h_pin) {
+            if(h_pin) {
+                Kokkos::fence("modeb_eval_pin_grow");
+                gizmo_gpu_free_pinned_host(h_pin);
+                h_pin = nullptr;
+                h_pin_cap = 0;
+            }
+            size_t alloc_b = (need_bytes < (256u << 10)) ? (256u << 10) : (need_bytes + (need_bytes >> 1));
+            if(alloc_b > kRetainPinCapBytes) {alloc_b = kRetainPinCapBytes;}
+            h_pin = gizmo_gpu_alloc_pinned_host(alloc_b, "modeb_pair_eval_pin");
+            if(h_pin) {h_pin_cap = alloc_b;}
+        }
+        return (h_pin && h_pin_cap >= need_bytes) ? h_pin : nullptr;
+    }
+
     void *acquire_pinned(size_t need_bytes, bool &from_pool)
     {
         from_pool = false;
@@ -2595,32 +2615,80 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
     const int *const d_off_ptr   = lease.d_off;
     const int *const d_cands_ptr = lease.d_cands;
     const int *const d_hdr_ptr   = lease.d_hdr;
-    const size_t n_raw_v = lease.n_raw;
+    const size_t raw_cap_v   = (lease.raw_cap > 0u) ? lease.raw_cap : lease.n_raw;
+    const size_t cands_cap_v = (lease.cands_cap > 0u) ? lease.cands_cap : raw_cap_v;
 
     using Exec = Kokkos::DefaultExecutionSpace;
     using Dev  = GIZMO_KOKKOS_DEVICE_SPACE;
+    using Pin  = GIZMO_KOKKOS_PINNED_HOST_SPACE;
     using Mem  = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     const Exec exec;
     unsigned long long h_le_stop_packed = 0ULL;
-    bool pin_from_pool = false;
-    void *le_pin_raw = run_local_epoch ? g_mode_b_eval_pool.acquire_pinned(le_total_b, pin_from_pool) : nullptr;
+
+    /* Single combined disjoint-offset retained pinned layout (<= 16 MiB, zero temp hipHostMalloc)
+     * packed in priority order: (1) local_epoch I/O, (2) actives H2D + accums D2H,
+     * (3) cache_off_out D2H, (4) cache_cands_out D2H if remaining budget fits. */
+    size_t pin_bytes = 0;
+    bool pin_le = false, pin_act_acc = false, pin_cache_off = false, pin_cache_cands = false;
+    size_t poff_le = 0, poff_act = 0, poff_acc = 0, poff_coff = 0, poff_ccands = 0;
+    if(run_local_epoch && le_total_b <= ModeBDeviceEvalPool::kRetainPinCapBytes) {
+        poff_le = pin_bytes;
+        pin_bytes = ModeBDeviceEvalPool::align256(pin_bytes + le_total_b);
+        pin_le = true;
+    }
+    {
+        const size_t a_off = pin_bytes;
+        const size_t o_off = ModeBDeviceEvalPool::align256(a_off + active_b);
+        const size_t next_b = ModeBDeviceEvalPool::align256(o_off + out_b);
+        if(next_b <= ModeBDeviceEvalPool::kRetainPinCapBytes) {
+            poff_act = a_off;
+            poff_acc = o_off;
+            pin_bytes = next_b;
+            pin_act_acc = true;
+        }
+    }
+    const size_t cache_off_b   = copy_cache_back ? ((size_t)N + 1u) * sizeof(int) : 0u;
+    const size_t cache_cands_b = copy_cache_back ? cands_cap_v * sizeof(int) : 0u;
+    if(copy_cache_back) {
+        const size_t next_b = ModeBDeviceEvalPool::align256(pin_bytes + cache_off_b);
+        if(next_b <= ModeBDeviceEvalPool::kRetainPinCapBytes) {
+            poff_coff = pin_bytes;
+            pin_bytes = next_b;
+            pin_cache_off = true;
+            const size_t next_c = ModeBDeviceEvalPool::align256(pin_bytes + cache_cands_b);
+            if(next_c <= ModeBDeviceEvalPool::kRetainPinCapBytes) {
+                poff_ccands = pin_bytes;
+                pin_bytes = next_c;
+                pin_cache_cands = true;
+            }
+        }
+    }
+    void *comb_pin_raw = (pin_bytes > 0) ? g_mode_b_eval_pool.try_acquire_pinned_pooled(pin_bytes) : nullptr;
+    if(!comb_pin_raw) {
+        pin_le = pin_act_acc = pin_cache_off = pin_cache_cands = false;
+    }
     struct PinPoolGuard {
         ModeBDeviceEvalPool &pool;
-        void *&ptr;
-        bool from_pool;
-        PinPoolGuard(ModeBDeviceEvalPool &p, void *&r, bool fp) : pool(p), ptr(r), from_pool(fp) {
-            if(from_pool) { pool.h_pin_in_use = true; }
+        bool held;
+        PinPoolGuard(ModeBDeviceEvalPool &p, bool h) : pool(p), held(h) {
+            if(held) { pool.h_pin_in_use = true; }
         }
         ~PinPoolGuard() {
-            if(from_pool) { pool.h_pin_in_use = false; }
-            else if(ptr)  { gizmo_gpu_free_pinned_host(ptr); ptr = nullptr; }
+            if(held) { pool.h_pin_in_use = false; }
         }
-    } pin_guard(g_mode_b_eval_pool, le_pin_raw, pin_from_pool);
+    } pin_guard(g_mode_b_eval_pool, comb_pin_raw != nullptr);
+    auto *comb_pin = static_cast<unsigned char *>(comb_pin_raw);
     bool eval_ok = false;
     try {
         Kokkos::View<ActiveData*, Dev, Mem> d_active(d_active_ptr, (size_t)N);
         Kokkos::View<AccumData*, Dev, Mem>  d_out(d_out_ptr, (size_t)N);
-        Kokkos::deep_copy(exec, d_active, Kokkos::View<const ActiveData*, Kokkos::HostSpace, Mem>(actives, (size_t)N));
+        if(pin_act_acc) {
+            memcpy(comb_pin + poff_act, actives, active_b);
+            Kokkos::deep_copy(exec, d_active,
+                              Kokkos::View<const ActiveData*, Pin, Mem>(reinterpret_cast<const ActiveData *>(comb_pin + poff_act), (size_t)N));
+        } else {
+            Kokkos::deep_copy(exec, d_active, Kokkos::View<const ActiveData*, Kokkos::HostSpace, Mem>(actives, (size_t)N));
+        }
         if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
             static_assert(std::is_trivially_copyable<IterScratch>::value,
                           "Fused Mode-B local-epoch IterScratch must be trivially copyable");
@@ -2637,8 +2705,8 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
                 auto *d_le_done       = reinterpret_cast<unsigned char *>(base + off_le_done);
                 auto *d_le_stop       = reinterpret_cast<unsigned long long *>(base + off_le_stop);
 
-                if(le_pin_raw) {
-                    auto *hp = static_cast<unsigned char *>(le_pin_raw);
+                if(pin_le) {
+                    auto *hp = comb_pin + poff_le;
                     memcpy(hp + (off_le_pidx - off_le_pidx),     local_epoch_io->particle_idx,  (size_t)N * sizeof(int));
                     memcpy(hp + (off_le_cslot - off_le_pidx),    local_epoch_io->call_slot,     (size_t)N * sizeof(int));
                     memcpy(hp + (off_le_interior - off_le_pidx), local_epoch_io->is_interior,   (size_t)N * sizeof(unsigned char));
@@ -2652,7 +2720,7 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
                     memcpy(hp + (off_le_stop - off_le_pidx), &h_le_stop_packed, sizeof(unsigned long long));
                     Kokkos::deep_copy(exec,
                                       Kokkos::View<unsigned char*, Dev, Mem>(base + off_le_pidx, le_total_b),
-                                      Kokkos::View<const unsigned char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Mem>(hp, le_total_b));
+                                      Kokkos::View<const unsigned char*, Pin, Mem>(hp, le_total_b));
                 } else {
                     Kokkos::deep_copy(exec, Kokkos::View<int*, Dev, Mem>(d_le_pidx, (size_t)N),
                                       Kokkos::View<const int*, Kokkos::HostSpace, Mem>(local_epoch_io->particle_idx, (size_t)N));
@@ -2678,16 +2746,16 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
 
                 launch_modeb_pair_eval_local_epoch_kernel<Spec, DeviceCtx>(
                     exec, ctx, d_active_ptr, d_off_ptr, d_cands_ptr, d_out_ptr,
-                    d_hdr_ptr, n_raw_v, N, cs,
+                    d_hdr_ptr, raw_cap_v, N, cs,
                     d_le_pidx, d_le_cslot, d_le_interior, d_le_cached_r, d_le_cached_pos,
                     d_le_radii, d_le_scratch, d_le_next_iter, d_le_done, d_le_stop,
                     local_epoch_io->iter_index, local_epoch_io->this_task, local_epoch_io->ti_current,
                     local_epoch_io->envelope_mode, local_epoch_io->check_pos);
 
-                if(le_pin_raw) {
-                    auto *hp = static_cast<unsigned char *>(le_pin_raw);
+                if(pin_le) {
+                    auto *hp = comb_pin + poff_le;
                     Kokkos::deep_copy(exec,
-                                      Kokkos::View<unsigned char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Mem>(hp + (off_le_radii - off_le_pidx), le_out_b),
+                                      Kokkos::View<unsigned char*, Pin, Mem>(hp + (off_le_radii - off_le_pidx), le_out_b),
                                       Kokkos::View<const unsigned char*, Dev, Mem>(base + off_le_radii, le_out_b));
                 } else {
                     Kokkos::deep_copy(exec, Kokkos::View<double*, Kokkos::HostSpace, Mem>(local_epoch_io->radii, (size_t)N),
@@ -2704,22 +2772,42 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
             } else {
                 launch_modeb_pair_eval_kernel<Spec, DeviceCtx, true>(
                     exec, ctx, d_active_ptr, d_off_ptr, d_cands_ptr, d_out_ptr, d_scratch_ptr,
-                    d_hdr_ptr, n_raw_v, N, cs);
+                    d_hdr_ptr, raw_cap_v, N, cs);
             }
         } else {
             launch_modeb_pair_eval_kernel<Spec, DeviceCtx, true>(
                 exec, ctx, d_active_ptr, d_off_ptr, d_cands_ptr, d_out_ptr, d_scratch_ptr,
-                d_hdr_ptr, n_raw_v, N, cs);
+                d_hdr_ptr, raw_cap_v, N, cs);
         }
-        Kokkos::deep_copy(exec, Kokkos::View<AccumData*, Kokkos::HostSpace, Mem>(accums, (size_t)N), d_out);
-        if(copy_cache_back) {
+        /* Submit all pinned async D2H copies first, then any pageable remainder right before the fence. */
+        if(pin_act_acc) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<AccumData*, Pin, Mem>(reinterpret_cast<AccumData *>(comb_pin + poff_acc), (size_t)N),
+                              d_out);
+        }
+        if(copy_cache_back && pin_cache_off) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<int*, Pin, Mem>(reinterpret_cast<int *>(comb_pin + poff_coff), (size_t)N + 1u),
+                              Kokkos::View<const int*, Dev, Mem>(d_off_ptr, (size_t)N + 1u));
+        }
+        if(copy_cache_back && pin_cache_cands && cands_cap_v > 0u) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<int*, Pin, Mem>(reinterpret_cast<int *>(comb_pin + poff_ccands), cands_cap_v),
+                              Kokkos::View<const int*, Dev, Mem>(d_cands_ptr, cands_cap_v));
+        }
+        Kokkos::deep_copy(exec, Kokkos::View<int*, Pin, Mem>(lease.h_hdr, (size_t)kModeBHdrWords),
+                          Kokkos::View<const int*, Dev, Mem>(d_hdr_ptr, (size_t)kModeBHdrWords));
+        if(!pin_act_acc) {
+            Kokkos::deep_copy(exec, Kokkos::View<AccumData*, Kokkos::HostSpace, Mem>(accums, (size_t)N), d_out);
+        }
+        if(copy_cache_back && !pin_cache_off) {
             Kokkos::deep_copy(exec, Kokkos::View<int*, Kokkos::HostSpace, Mem>(cache_off_out->data(), (size_t)N + 1u),
                               Kokkos::View<const int*, Dev, Mem>(d_off_ptr, (size_t)N + 1u));
-            Kokkos::deep_copy(exec, Kokkos::View<int*, Kokkos::HostSpace, Mem>(cache_cands_out->data(), n_raw_v),
-                              Kokkos::View<const int*, Dev, Mem>(d_cands_ptr, n_raw_v));
         }
-        Kokkos::deep_copy(exec, Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Mem>(lease.h_hdr, 4u),
-                          Kokkos::View<const int*, Dev, Mem>(d_hdr_ptr, 4u));
+        if(copy_cache_back && !pin_cache_cands && cands_cap_v > 0u) {
+            Kokkos::deep_copy(exec, Kokkos::View<int*, Kokkos::HostSpace, Mem>(cache_cands_out->data(), cands_cap_v),
+                              Kokkos::View<const int*, Dev, Mem>(d_cands_ptr, cands_cap_v));
+        }
         exec.fence("modeb_fused_filter_eval_done");
         eval_ok = (gizmo_gpu_check_last_error("modeb_fused_filter_eval", N, 0) == 0);
     } catch(...) {
@@ -2733,9 +2821,12 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
     /* Note: lease.fused_eval == true, so any post-drift/post-launch eval_ok == false hard-aborts
      * inside mode_b_gpu_filter_drift_finish_device rather than replaying host fallback. */
     const bool ok = mode_b_gpu_filter_drift_finish_device(lease, eval_ok);
+    if(ok && pin_act_acc) {
+        memcpy(accums, comb_pin + poff_acc, out_b);
+    }
     if(run_local_epoch && ok) {
-        if(le_pin_raw) {
-            const auto *hp = static_cast<const unsigned char *>(le_pin_raw);
+        if(pin_le) {
+            const auto *hp = comb_pin + poff_le;
             memcpy(local_epoch_io->radii,     hp + (off_le_radii - off_le_pidx),     (size_t)N * sizeof(double));
             memcpy(local_epoch_io->scratch,   hp + (off_le_scratch - off_le_pidx),   (size_t)N * sizeof(IterScratch));
             memcpy(local_epoch_io->next_iter, hp + (off_le_next_iter - off_le_pidx), (size_t)N * sizeof(int));
@@ -2748,9 +2839,15 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
     }
     if(copy_cache_back) {
         if(ok) {
+            if(pin_cache_off) {
+                memcpy(cache_off_out->data(), comb_pin + poff_coff, cache_off_b);
+            }
             const int n_out_v = (*cache_off_out)[(size_t)N];
-            if(n_out_v >= 0 && (size_t)n_out_v <= n_raw_v) {
+            if(n_out_v >= 0 && (size_t)n_out_v <= cands_cap_v) {
                 cache_cands_out->resize((size_t)n_out_v);
+                if(pin_cache_cands && n_out_v > 0) {
+                    memcpy(cache_cands_out->data(), comb_pin + poff_ccands, (size_t)n_out_v * sizeof(int));
+                }
             } else {
                 cache_off_out->clear();
                 cache_cands_out->clear();
