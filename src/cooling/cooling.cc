@@ -9645,28 +9645,38 @@ static int *g_kick_dev_warn_flags = nullptr; /* [0]: NaN Rad_E_gamma count, [1]:
 static int *g_kick_dev_exp_rows = nullptr;
 static int *g_kick_dev_int_rows = nullptr;
 static int *g_kick_dev_cidx = nullptr;
-static int *g_kick_dev_part_meta = nullptr;       /* [51]: 0..16 exp_cnt, 17..33 exp_long, 34..50 int_long */
+static int *g_kick_dev_part_meta = nullptr;       /* [68]: 0..16 exp_cnt, 17..33 exp_long, 34..50 int_long, 51..67 i1_cnt */
 static int *g_kick_host_part_meta_pin = nullptr;
-static constexpr int GIZMO_KICK_PART_META_INTS = 51;
+static constexpr int GIZMO_KICK_PART_META_INTS = 68;
 static int  g_kick_dev_cidx_cap = 0;
 static int  g_kick_dev_partitioned = 0;
 static int  g_kick_dev_cidx_is_dev_active = 0;
 static int  g_kick_dev_n_bounds = 0;
 static int  g_kick_dev_bound_rows[17] = {};
 static int  g_kick_dev_bound_exp[17] = {};
+static int  g_kick_dev_bound_i1[17] = {};
 static int  g_kick_hbm_tiled_stiff = 0;
 static int  g_kick_hbm_tile_slots = 0;
 static int  g_kick_dev_int_tile_base = 0;
+static int  g_kick_dev_i2_tile_base = 0;
+static int  g_kick_dev_ring_split_valid = 0;
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+static unsigned char *g_kick_dev_ring1_bmp = nullptr;
+static int  g_kick_dev_ring1_bmp_cap = 0;
+static int *g_kick_dev_i1_rows = nullptr;
+static int  g_kick_dev_i1_rows_cap = 0;
+static int *g_kick_dev_i2_rows = nullptr;
+static int  g_kick_dev_i2_rows_cap = 0;
 static int *g_kick_dev_tile_to_row = nullptr;
 static int  g_kick_dev_tile_to_row_cap = 0;
-static int *g_kick_dev_bucket_hist = nullptr; /* [2 * 17 * 16]: side (0=exp,1=int), seg 0..16, bucket 0..15 */
+static int *g_kick_dev_bucket_hist = nullptr; /* [3 * 17 * 16]: side (0=exp,1=i1,2=i2), seg 0..16, bucket 0..15 */
 static constexpr int GIZMO_KICK_STIFF_BUCKETS = 16;
-static constexpr int GIZMO_KICK_STIFF_HIST_INTS = 2 * 17 * GIZMO_KICK_STIFF_BUCKETS;
+static constexpr int GIZMO_KICK_STIFF_HIST_INTS = 3 * 17 * GIZMO_KICK_STIFF_BUCKETS;
 struct TsubKickStiffBounds {
     int n_segs;
     int exp_end[17];
-    int int_end[17];
+    int i1_end[17];
+    int i2_end[17];
 };
 KOKKOS_INLINE_FUNCTION int tsub_kick_stiff_bucket(uint8_t hint)
 {
@@ -10203,6 +10213,9 @@ static size_t transport_substep_kick_dev_pool_bytes(void)
     if(g_kick_dev_cidx)            {b += (size_t)g_kick_dev_cidx_cap     * sizeof(int);}
     if(g_kick_dev_part_meta)       {b += (size_t)GIZMO_KICK_PART_META_INTS * sizeof(int);}
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    if(g_kick_dev_ring1_bmp)       {b += (size_t)g_kick_dev_ring1_bmp_cap * sizeof(unsigned char);}
+    if(g_kick_dev_i1_rows)         {b += (size_t)g_kick_dev_i1_rows_cap * sizeof(int);}
+    if(g_kick_dev_i2_rows)         {b += (size_t)g_kick_dev_i2_rows_cap * sizeof(int);}
     if(g_kick_dev_tile_to_row)     {b += (size_t)g_kick_dev_tile_to_row_cap * sizeof(int);}
     if(g_kick_dev_bucket_hist)     {b += (size_t)GIZMO_KICK_STIFF_HIST_INTS * sizeof(int);}
 #endif
@@ -10237,6 +10250,9 @@ static void transport_substep_kick_dev_free_unfenced(void)
 #endif
 #endif
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    if(g_kick_dev_ring1_bmp)       {gizmo_gpu_free_device_unfenced(g_kick_dev_ring1_bmp);       g_kick_dev_ring1_bmp = nullptr; g_kick_dev_ring1_bmp_cap = 0;}
+    if(g_kick_dev_i1_rows)         {gizmo_gpu_free_device_unfenced(g_kick_dev_i1_rows);         g_kick_dev_i1_rows = nullptr;   g_kick_dev_i1_rows_cap = 0;}
+    if(g_kick_dev_i2_rows)         {gizmo_gpu_free_device_unfenced(g_kick_dev_i2_rows);         g_kick_dev_i2_rows = nullptr;   g_kick_dev_i2_rows_cap = 0;}
     if(g_kick_dev_bucket_hist)     {gizmo_gpu_free_device_unfenced(g_kick_dev_bucket_hist);     g_kick_dev_bucket_hist = nullptr;}
     if(g_kick_dev_tile_to_row)     {gizmo_gpu_free_device_unfenced(g_kick_dev_tile_to_row);     g_kick_dev_tile_to_row = nullptr;}
     g_kick_dev_tile_to_row_cap = 0;
@@ -10260,12 +10276,270 @@ static void transport_substep_kick_dev_free_unfenced(void)
     g_kick_dev_raw_cap      = 0;
 }
 
+#if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && defined(TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+#define GIZMO_TSUB_KICK_DUAL_STREAM 1
+struct TsubKickDualStreams {
+#ifdef KOKKOS_ENABLE_HIP
+    using RawStream = hipStream_t;
+    using RawEvent  = hipEvent_t;
+#else
+    using RawStream = cudaStream_t;
+    using RawEvent  = cudaEvent_t;
+#endif
+    RawStream s_hi = nullptr;
+    RawStream s_int = nullptr;
+    Kokkos::DefaultExecutionSpace *exec_hi = nullptr;
+    Kokkos::DefaultExecutionSpace *exec_int = nullptr;
+    RawEvent ev_int_flux_done = nullptr;
+    RawEvent ev_i2_kick_done = nullptr;
+    RawEvent ev_hi_done = nullptr;
+    RawEvent ev_default_handoff = nullptr;
+    bool ready = false;
+    bool failed = false;
+    bool hi_inflight = false;
+    bool i2_inflight = false;
+    bool hi_needs_default_join = true;
+
+    static RawStream raw_of(const Kokkos::DefaultExecutionSpace &ex)
+    {
+#ifdef KOKKOS_ENABLE_HIP
+        return ex.hip_stream();
+#else
+        return ex.cuda_stream();
+#endif
+    }
+    static bool create_event(RawEvent *ev)
+    {
+#ifdef KOKKOS_ENABLE_HIP
+        return hipEventCreateWithFlags(ev, hipEventDisableTiming) == hipSuccess;
+#else
+        return cudaEventCreateWithFlags(ev, cudaEventDisableTiming) == cudaSuccess;
+#endif
+    }
+    static void destroy_event(RawEvent &ev)
+    {
+        if(!ev) {return;}
+#ifdef KOKKOS_ENABLE_HIP
+        (void)hipEventDestroy(ev);
+#else
+        (void)cudaEventDestroy(ev);
+#endif
+        ev = nullptr;
+    }
+    static bool record_ev(RawEvent ev, RawStream s)
+    {
+#ifdef KOKKOS_ENABLE_HIP
+        return hipEventRecord(ev, s) == hipSuccess;
+#else
+        return cudaEventRecord(ev, s) == cudaSuccess;
+#endif
+    }
+    static bool wait_ev(RawStream s, RawEvent ev)
+    {
+#ifdef KOKKOS_ENABLE_HIP
+        return hipStreamWaitEvent(s, ev, 0) == hipSuccess;
+#else
+        return cudaStreamWaitEvent(s, ev, 0) == cudaSuccess;
+#endif
+    }
+    bool ensure_ready()
+    {
+        if(ready) {return true;}
+        if(failed || gizmo_gpu_default_space_is_host()) {return false;}
+        int lo_prio = 0, hi_prio = 0;
+#ifdef KOKKOS_ENABLE_HIP
+        (void)hipDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
+        const bool ok_hi  = hipStreamCreateWithPriority(&s_hi, hipStreamNonBlocking, hi_prio) == hipSuccess;
+        const bool ok_int = ok_hi && (hipStreamCreateWithPriority(&s_int, hipStreamNonBlocking, lo_prio) == hipSuccess);
+#else
+        (void)cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
+        const bool ok_hi  = cudaStreamCreateWithPriority(&s_hi, cudaStreamNonBlocking, hi_prio) == cudaSuccess;
+        const bool ok_int = ok_hi && (cudaStreamCreateWithPriority(&s_int, cudaStreamNonBlocking, lo_prio) == cudaSuccess);
+#endif
+        if(!ok_int || !create_event(&ev_int_flux_done) || !create_event(&ev_i2_kick_done)
+           || !create_event(&ev_hi_done) || !create_event(&ev_default_handoff)) {
+            destroy();
+            failed = true;
+            return false;
+        }
+        try {
+            exec_hi  = new Kokkos::DefaultExecutionSpace(s_hi);
+            exec_int = new Kokkos::DefaultExecutionSpace(s_int);
+        } catch(...) {
+            destroy();
+            failed = true;
+            return false;
+        }
+        gizmo_gpu_all_mirror_register_raw_stream(reinterpret_cast<void *>(s_hi));
+        gizmo_gpu_all_mirror_register_raw_stream(reinterpret_cast<void *>(s_int));
+        ready = true;
+        hi_needs_default_join = true;
+        return true;
+    }
+    bool is_managed_stream(const Kokkos::DefaultExecutionSpace &ex) const
+    {
+        if(!ready) {return false;}
+        const RawStream rs = raw_of(ex);
+        return (rs == s_hi || rs == s_int);
+    }
+    bool join_default_to_hi()
+    {
+        if(!ready || !hi_needs_default_join) {return true;}
+        Kokkos::DefaultExecutionSpace def_ex;
+        if(!record_ev(ev_default_handoff, raw_of(def_ex)) || !wait_ev(s_hi, ev_default_handoff)) {
+            return false;
+        }
+        hi_needs_default_join = false;
+        return true;
+    }
+    void join_to_default(const Kokkos::DefaultExecutionSpace &def_ex)
+    {
+        if(!ready || is_managed_stream(def_ex)) {return;}
+        if(!hi_inflight && !i2_inflight) {
+            hi_needs_default_join = true;
+            return;
+        }
+        const RawStream ds = raw_of(def_ex);
+        bool ok = true;
+        if(hi_inflight) {
+            ok = ok && record_ev(ev_hi_done, s_hi) && wait_ev(ds, ev_hi_done);
+        }
+        if(i2_inflight) {
+            ok = ok && wait_ev(ds, ev_i2_kick_done);
+        }
+        if(!ok) {
+            drain("tsub_kick_join_to_default_fb");
+        } else {
+            hi_inflight = false;
+            i2_inflight = false;
+            hi_needs_default_join = true;
+        }
+    }
+    void drain(const char *who)
+    {
+        if(!ready || (!hi_inflight && !i2_inflight)) {return;}
+        const char *lbl = (who && who[0]) ? who : "tsub_kick_dual_drain";
+        bool err = false;
+        if(hi_inflight && exec_hi) {
+            try { exec_hi->fence(lbl); } catch(...) { err = true; }
+        }
+        if(i2_inflight && exec_int) {
+            try { exec_int->fence(lbl); } catch(...) { err = true; }
+        }
+        hi_inflight = false;
+        i2_inflight = false;
+        hi_needs_default_join = true;
+        if(err) {
+            try { Kokkos::fence("tsub_kick_dual_drain_recover"); }
+            catch(...) {
+                gizmo_fatal_hard_exit_reviewed(90009003,
+                    "transport_substep_kick_drain_dual_streams: recovery fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_request_controlled_stop(90009004,
+                "transport_substep_kick_drain_dual_streams: dual-stream fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        } else if(gizmo_gpu_check_last_error(lbl, 0, 0) != 0) {
+            gizmo_request_controlled_stop(90009001,
+                "transport_substep_kick_drain_dual_streams: deferred dual-stream GPU error",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+    }
+    void destroy()
+    {
+        drain("tsub_kick_dual_destroy");
+        /* Destroy Kokkos execution space instances BEFORE destroying raw streams. */
+        if(exec_hi)  {delete exec_hi;  exec_hi = nullptr;}
+        if(exec_int) {delete exec_int; exec_int = nullptr;}
+        destroy_event(ev_int_flux_done);
+        destroy_event(ev_i2_kick_done);
+        destroy_event(ev_hi_done);
+        destroy_event(ev_default_handoff);
+        if(s_hi) {
+            gizmo_gpu_all_mirror_unregister_raw_stream(reinterpret_cast<void *>(s_hi));
+#ifdef KOKKOS_ENABLE_HIP
+            (void)hipStreamDestroy(s_hi);
+#else
+            (void)cudaStreamDestroy(s_hi);
+#endif
+            s_hi = nullptr;
+        }
+        if(s_int) {
+            gizmo_gpu_all_mirror_unregister_raw_stream(reinterpret_cast<void *>(s_int));
+#ifdef KOKKOS_ENABLE_HIP
+            (void)hipStreamDestroy(s_int);
+#else
+            (void)cudaStreamDestroy(s_int);
+#endif
+            s_int = nullptr;
+        }
+        ready = false;
+        hi_inflight = false;
+        i2_inflight = false;
+        hi_needs_default_join = true;
+    }
+};
+static TsubKickDualStreams g_kick_dual;
+
+static int tsub_kick_unpack_on_hi_exec(const Kokkos::DefaultExecutionSpace &exec,
+                                       const int *d_slots, const char *d_buf, int n,
+                                       size_t rb, const int *h_slots, int class_idx, void *)
+{
+    if(n == -2) {
+        g_kick_dual.drain("tsub_kick_hi_unpack_drain");
+    }
+    return hydro_substep_dev_cache_unpack_ghosts_device_on_exec(exec, d_slots, d_buf, n, rb, h_slots, class_idx);
+}
+#else
+#define GIZMO_TSUB_KICK_DUAL_STREAM 0
+#endif
+
+void transport_substep_kick_join_to_default_exec(const Kokkos::DefaultExecutionSpace &def_exec)
+{
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+    g_kick_dual.join_to_default(def_exec);
+#else
+    (void)def_exec;
+#endif
+}
+
+void transport_substep_kick_drain_dual_streams(const char *who)
+{
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+    g_kick_dual.drain(who);
+#else
+    (void)who;
+#endif
+}
+
+int transport_substep_kick_dual_stream_finish_async(const struct ghost_compact_record *rec)
+{
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+    if(!g_kick_hbm_active || !g_kick_hbm_tiled_stiff || !g_kick_dev_ring_split_valid || !g_kick_dual.ready) {
+        return 0;
+    }
+    if(!g_kick_dual.join_default_to_hi()) {
+        g_kick_dual.drain("tsub_kick_dual_finish_join_fb");
+        return 0;
+    }
+    const int rc = ghost_refresh_stride_plan_finish_async_on_exec(
+        *g_kick_dual.exec_hi, rec, tsub_kick_unpack_on_hi_exec, nullptr);
+    if(rc) {g_kick_dual.hi_inflight = true;}
+    return rc;
+#else
+    (void)rec;
+    return 0;
+#endif
+}
+
 extern "C" int transport_substep_kick_pool_trim_if_idle(void)
 {
     if(g_kick_hbm_active || g_kick_pool_acquiring) {return 0;}
+    transport_substep_kick_drain_dual_streams("transport_substep_kick_pool_trim_if_idle");
     if(!g_kick_dev_warn_flags && !g_kick_dev_part_meta && !g_kick_dev_cidx
        && !g_kick_dev_row_to_exp_slot && !g_kick_dev_int_rows && !g_kick_dev_exp_rows
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+       && !g_kick_dev_ring1_bmp && !g_kick_dev_i1_rows && !g_kick_dev_i2_rows
        && !g_kick_dev_tile_to_row && !g_kick_dev_bucket_hist
 #endif
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
@@ -10286,12 +10560,16 @@ extern "C" int transport_substep_kick_pool_trim_if_idle(void)
 
 void transport_substep_kick_hbm_release_all(void)
 {
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+    g_kick_dual.destroy();
+#endif
 #if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
     g_tsub_kick_split.release();
 #endif
     if(g_kick_hbm_active || g_kick_host_dyn_h2d_inflight || g_kick_dev_warn_flags
        || g_kick_dev_part_meta || g_kick_dev_cidx
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+       || g_kick_dev_ring1_bmp || g_kick_dev_i1_rows || g_kick_dev_i2_rows
        || g_kick_dev_tile_to_row || g_kick_dev_bucket_hist
 #endif
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
@@ -10314,6 +10592,8 @@ void transport_substep_kick_hbm_release_all(void)
     g_kick_hbm_tiled_stiff = 0;
     g_kick_hbm_tile_slots = 0;
     g_kick_dev_int_tile_base = 0;
+    g_kick_dev_i2_tile_base = 0;
+    g_kick_dev_ring_split_valid = 0;
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
     g_kick_dev_long_stride = 0;
     g_kick_wire_map_ready = false;
@@ -10342,12 +10622,14 @@ void transport_substep_kick_hbm_release_all(void)
 
 static void transport_substep_kick_hbm_device_release(int already_fenced = 0, int free_dev_pool = 0)
 {
+    transport_substep_kick_drain_dual_streams("transport_substep_kick_hbm_device_release");
     hydro_substep_dev_cache_clear_pending_boundary_publish();
     const int need_free_dev = free_dev_pool || (transport_substep_kick_dev_pool_bytes() > GIZMO_KICK_DEV_RETAIN_CAP_BYTES);
     const int has_dev_ptrs = (g_kick_dev_warn_flags || g_kick_dev_part_meta || g_kick_dev_cidx
                               || g_kick_dev_row_to_exp_slot
                               || g_kick_dev_int_rows || g_kick_dev_exp_rows
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+                              || g_kick_dev_ring1_bmp || g_kick_dev_i1_rows || g_kick_dev_i2_rows
                               || g_kick_dev_tile_to_row || g_kick_dev_bucket_hist
 #endif
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
@@ -10375,6 +10657,8 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0, in
     g_kick_hbm_tiled_stiff = 0;
     g_kick_hbm_tile_slots = 0;
     g_kick_dev_int_tile_base = 0;
+    g_kick_dev_i2_tile_base = 0;
+    g_kick_dev_ring_split_valid = 0;
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
     g_kick_dev_long_stride = 0;
     g_kick_long_ids_valid = false;
@@ -10489,6 +10773,7 @@ static int transport_substep_kick_hbm_flush_and_release_impl(struct particle_dat
                                                              struct gas_cell_data *CellP_host,
                                                              bool publish_stiff_hint)
 {
+    transport_substep_kick_drain_dual_streams("transport_substep_kick_hbm_flush");
     if(!g_kick_hbm_active) {return 1;}
     const int n_rows = g_kick_hbm_rows;
     int did_fence = 0;
@@ -11272,6 +11557,44 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 int *d_int_out = g_kick_dev_int_rows;
                 int *d_r2e_out = g_kick_dev_row_to_exp_slot;
                 int *d_meta    = kick_part_pin_ok ? g_kick_host_part_meta_pin : g_kick_dev_part_meta;
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+                const int64_t *d_csr_off = nullptr;
+                const int64_t *d_csr_ps  = nullptr;
+                const int     *d_csr_ngb = nullptr;
+                int csr_rows_now = 0;
+                hydro_substep_dev_cache_get_csr_views(&d_csr_off, &d_csr_ps, &d_csr_ngb, &csr_rows_now);
+                bool run_ring_part = (d_csr_off != nullptr && d_csr_ngb != nullptr && csr_rows_now >= n_rows_all && stamp_span > 0);
+                if(run_ring_part) {
+                    const bool need_rb = (!g_kick_dev_ring1_bmp || g_kick_dev_ring1_bmp_cap < stamp_span);
+                    const bool need_i1 = (!g_kick_dev_i1_rows || g_kick_dev_i1_rows_cap < n_rows_all);
+                    const bool need_i2 = (!g_kick_dev_i2_rows || g_kick_dev_i2_rows_cap < n_rows_all);
+                    const size_t ring_add_b = (need_rb ? (size_t)stamp_span : 0)
+                                            + (need_i1 ? row_arr_b : 0)
+                                            + (need_i2 ? row_arr_b : 0);
+                    if(ring_add_b > 0 && !gizmo_device_has_room(ring_add_b, 0.5)) {
+                        run_ring_part = false;
+                    } else {
+                        if(need_rb) {
+                            if(g_kick_dev_ring1_bmp) {fence_before_part_free(); gizmo_gpu_free_device_unfenced(g_kick_dev_ring1_bmp); g_kick_dev_ring1_bmp = nullptr; g_kick_dev_ring1_bmp_cap = 0;}
+                            g_kick_dev_ring1_bmp = (unsigned char *)gizmo_gpu_alloc_device((size_t)stamp_span, "tsub_kick_dev_ring1_bmp");
+                            if(g_kick_dev_ring1_bmp) {g_kick_dev_ring1_bmp_cap = stamp_span;}
+                        }
+                        if(need_i1) {
+                            if(g_kick_dev_i1_rows) {fence_before_part_free(); gizmo_gpu_free_device_unfenced(g_kick_dev_i1_rows); g_kick_dev_i1_rows = nullptr; g_kick_dev_i1_rows_cap = 0;}
+                            g_kick_dev_i1_rows = (int *)gizmo_gpu_alloc_device(row_arr_b, "tsub_kick_dev_i1_rows");
+                            if(g_kick_dev_i1_rows) {g_kick_dev_i1_rows_cap = n_rows_all;}
+                        }
+                        if(need_i2) {
+                            if(g_kick_dev_i2_rows) {fence_before_part_free(); gizmo_gpu_free_device_unfenced(g_kick_dev_i2_rows); g_kick_dev_i2_rows = nullptr; g_kick_dev_i2_rows_cap = 0;}
+                            g_kick_dev_i2_rows = (int *)gizmo_gpu_alloc_device(row_arr_b, "tsub_kick_dev_i2_rows");
+                            if(g_kick_dev_i2_rows) {g_kick_dev_i2_rows_cap = n_rows_all;}
+                        }
+                        run_ring_part = (g_kick_dev_ring1_bmp != nullptr && g_kick_dev_ring1_bmp_cap >= stamp_span
+                                         && g_kick_dev_i1_rows != nullptr && g_kick_dev_i1_rows_cap >= n_rows_all
+                                         && g_kick_dev_i2_rows != nullptr && g_kick_dev_i2_rows_cap >= n_rows_all);
+                    }
+                }
+#endif
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                 const bool have_long_meta = hydro_substep_long_row_ids_valid(n_rows_all);
                 int n_long = 0;
@@ -11351,6 +11674,72 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                             });
                     }
 #endif
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+                    if(run_ring_part) {
+                        unsigned char *d_ring1 = g_kick_dev_ring1_bmp;
+                        int *d_i1_out = g_kick_dev_i1_rows;
+                        int *d_i2_out = g_kick_dev_i2_rows;
+                        Kokkos::deep_copy(pexec,
+                            Kokkos::View<unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_ring1, (size_t)stamp_span),
+                            (unsigned char)0);
+                        /* Pass 1: every boundary row marks all of its local CSR neighbors as 1-ring interior. */
+                        Kokkos::parallel_for("tsub_kick_mark_ring1_dev",
+                            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(pexec, 0, n_rows_all),
+                            KOKKOS_LAMBDA(const int aa) {
+                                if(d_r2e_out[aa] < 0) {return;}
+                                const int64_t begin = d_csr_off[aa];
+                                const int64_t end   = d_csr_off[aa + 1];
+                                const int64_t pair_shift = d_csr_ps ? (d_csr_ps[aa] - begin) : 0;
+                                for(int64_t idx = begin; idx < end; ++idx) {
+                                    const int j = d_csr_ngb[idx + pair_shift];
+                                    if(j >= 0 && j < stamp_span) {d_ring1[j] = (unsigned char)1u;}
+                                }
+                            });
+                        /* Pass 2: partition interior rows into I_1 (touches B or ghost in either direction)
+                         * and I_2 (deep interior, zero edges to B or ghosts across all stride levels). */
+                        const int n_int_tot = n_rows_all;
+                        Kokkos::parallel_scan("tsub_kick_part_i1_i2_dev",
+                            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(pexec, 0, n_int_tot),
+                            KOKKOS_LAMBDA(const int q, int &running, const bool final) {
+                                const int tot_exp = d_meta[kbounds.n - 1];
+                                const int tot_int = n_rows_all - tot_exp;
+                                int is_i1 = 0;
+                                int aa = -1;
+                                if(q < tot_int) {
+                                    aa = d_int_out[q];
+                                    const int i = d_act[aa];
+                                    is_i1 = (i >= 0 && i < stamp_span && d_ring1[i] != 0) ? 1 : 0;
+                                    if(!is_i1) {
+                                        const int64_t begin = d_csr_off[aa];
+                                        const int64_t end   = d_csr_off[aa + 1];
+                                        const int64_t pair_shift = d_csr_ps ? (d_csr_ps[aa] - begin) : 0;
+                                        for(int64_t idx = begin; idx < end; ++idx) {
+                                            const int j = d_csr_ngb[idx + pair_shift];
+                                            if(j < 0 || j >= stamp_span || (j < bmp_span && d_send_bmp[j] != 0)) {
+                                                is_i1 = 1;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if(final && q < tot_int) {
+                                    const int w = running;
+                                    const int w_after = w + is_i1;
+                                    if(is_i1) {
+                                        d_i1_out[w] = aa;
+                                    } else {
+                                        d_i2_out[q - w] = aa;
+                                    }
+                                    for(int bk = 0; bk < kbounds.n; ++bk) {
+                                        if(q + 1 == kbounds.row[bk] - d_meta[bk]) {
+                                            d_meta[51 + bk] = w_after;
+                                        }
+                                    }
+                                }
+                                running += is_i1;
+                            });
+                    }
+#endif
                     if constexpr (!kick_part_pin_ok) {
                         Kokkos::deep_copy(pexec,
                             PinInt(g_kick_host_part_meta_pin, (size_t)GIZMO_KICK_PART_META_INTS),
@@ -11380,11 +11769,22 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 for(int bk = 0; bk < kbounds.n; ++bk) {
                     g_kick_dev_bound_rows[bk] = kbounds.row[bk];
                     g_kick_dev_bound_exp[bk]  = g_kick_host_part_meta_pin[bk];
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+                    g_kick_dev_bound_i1[bk]   = run_ring_part ? g_kick_host_part_meta_pin[51 + bk]
+                                                              : (kbounds.row[bk] - g_kick_host_part_meta_pin[bk]);
+#else
+                    g_kick_dev_bound_i1[bk]   = kbounds.row[bk] - g_kick_host_part_meta_pin[bk];
+#endif
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                     g_kick_dev_bound_exp_long[bk] = run_long_part ? g_kick_host_part_meta_pin[17 + bk] : 0;
                     g_kick_dev_bound_int_long[bk] = run_long_part ? g_kick_host_part_meta_pin[34 + bk] : 0;
 #endif
                 }
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+                g_kick_dev_ring_split_valid = run_ring_part ? 1 : 0;
+#else
+                g_kick_dev_ring_split_valid = 0;
+#endif
                 dev_n_exp = g_kick_dev_bound_exp[kbounds.n - 1];
                 dev_n_int = n_rows_all - dev_n_exp;
                 has_exp_map = (dev_n_exp > 0) ? 1 : 0;
@@ -11434,11 +11834,13 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 for(int bk = 0; bk < kbounds.n; ++bk) {
                     g_kick_dev_bound_rows[bk] = kbounds.row[bk];
                     g_kick_dev_bound_exp[bk]  = 0;
+                    g_kick_dev_bound_i1[bk]   = kbounds.row[bk];
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                     g_kick_dev_bound_exp_long[bk] = 0;
                     g_kick_dev_bound_int_long[bk] = 0;
 #endif
                 }
+                g_kick_dev_ring_split_valid = 0;
                 dev_n_exp = 0;
                 dev_n_int = 0;
                 has_exp_map = 0;
@@ -11755,7 +12157,10 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     const int n_int = g_kick_dev_partitioned ? dev_n_int : (int)g_kick_interior_rows.size();
     bool want_tiled_stiff = false;
     int cand_int_tile_base = 0;
+    int cand_i2_tile_base = 0;
     int cand_tile_slots = n_rows_all;
+    int cand_n_i1 = n_int;
+    int cand_n_i2 = 0;
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
     if(in_place_gpu && g_kick_dev_partitioned && g_kick_row_maps_valid
        && n_rows_all >= 256 && n_exp > 0 && n_int > 0
@@ -11767,7 +12172,15 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
        && g_kick_dev_row_to_exp_slot != nullptr) {
         want_tiled_stiff = true;
         cand_int_tile_base = (n_exp + kick_tile_mask) & ~kick_tile_mask;
-        cand_tile_slots = cand_int_tile_base + n_int;
+        if(g_kick_dev_ring_split_valid && g_kick_dev_i1_rows && g_kick_dev_i2_rows) {
+            cand_n_i1 = g_kick_dev_bound_i1[g_kick_dev_n_bounds - 1];
+            cand_n_i2 = n_int - cand_n_i1;
+        } else {
+            cand_n_i1 = n_int;
+            cand_n_i2 = 0;
+        }
+        cand_i2_tile_base = (cand_int_tile_base + cand_n_i1 + kick_tile_mask) & ~kick_tile_mask;
+        cand_tile_slots = cand_i2_tile_base + cand_n_i2;
     }
 #endif
     const size_t st_bytes  = kick_tile_count(cand_tile_slots) * sizeof(struct transport_substep_kick_static_tile);
@@ -12250,22 +12663,28 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         bool use_tiled_stiff = false;
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
         if(!inplace_err && want_tiled_stiff) {
+            const bool split_ring = (g_kick_dev_ring_split_valid != 0 && g_kick_dev_i1_rows != nullptr && g_kick_dev_i2_rows != nullptr);
             TsubKickStiffBounds sb{};
             sb.n_segs = g_kick_dev_n_bounds;
             for(int s = 0; s < sb.n_segs; ++s) {
                 sb.exp_end[s] = g_kick_dev_bound_exp[s];
-                sb.int_end[s] = g_kick_dev_bound_rows[s] - g_kick_dev_bound_exp[s];
+                const int int_s = g_kick_dev_bound_rows[s] - g_kick_dev_bound_exp[s];
+                sb.i1_end[s] = split_ring ? g_kick_dev_bound_i1[s] : int_s;
+                sb.i2_end[s] = split_ring ? (int_s - g_kick_dev_bound_i1[s]) : 0;
             }
             const int *d_act = dev_active;
             const int *d_exp_in = g_kick_dev_exp_rows;
-            const int *d_int_in = g_kick_dev_int_rows;
+            const int *d_i1_in  = split_ring ? g_kick_dev_i1_rows : g_kick_dev_int_rows;
+            const int *d_i2_in  = split_ring ? g_kick_dev_i2_rows : nullptr;
             int *d_r2e_out = g_kick_dev_row_to_exp_slot;
             int *d_tile_to_row = g_kick_dev_tile_to_row;
             int *d_hist = g_kick_dev_bucket_hist;
             const struct gas_cell_data *CellP_d = CellP_host;
             const int n_gas_k = N_gas;
             const int n_exp_k = n_exp;
+            const int n_i1_k  = cand_n_i1;
             const int int_base_k = cand_int_tile_base;
+            const int i2_base_k  = cand_i2_tile_base;
             try {
                 Kokkos::deep_copy(exec,
                     Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_hist, (size_t)GIZMO_KICK_STIFF_HIST_INTS),
@@ -12273,12 +12692,17 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 Kokkos::parallel_for("tsub_kick_stiff_hist",
                     Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_rows_all),
                     KOKKOS_LAMBDA(const int idx) {
-                        const int side = (idx < n_exp_k) ? 0 : 1;
-                        const int q = (side == 0) ? idx : (idx - n_exp_k);
-                        const int aa = (side == 0) ? d_exp_in[q] : d_int_in[q];
+                        int side = 0, q = 0, aa = 0;
+                        if(idx < n_exp_k) {
+                            side = 0; q = idx; aa = d_exp_in[q];
+                        } else if(idx < n_exp_k + n_i1_k) {
+                            side = 1; q = idx - n_exp_k; aa = d_i1_in[q];
+                        } else {
+                            side = 2; q = idx - n_exp_k - n_i1_k; aa = d_i2_in[q];
+                        }
                         int seg = sb.n_segs - 1;
                         for(int s = 0; s < sb.n_segs; ++s) {
-                            const int lim = (side == 0) ? sb.exp_end[s] : sb.int_end[s];
+                            const int lim = (side == 0) ? sb.exp_end[s] : ((side == 1) ? sb.i1_end[s] : sb.i2_end[s]);
                             if(q < lim) {seg = s; break;}
                         }
                         const int i = d_act[aa];
@@ -12289,8 +12713,8 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 Kokkos::parallel_for("tsub_kick_stiff_prefix",
                     Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, 1),
                     KOKKOS_LAMBDA(const int) {
-                        for(int side = 0; side < 2; ++side) {
-                            int cur = (side == 0) ? 0 : int_base_k;
+                        for(int side = 0; side < 3; ++side) {
+                            int cur = (side == 0) ? 0 : ((side == 1) ? int_base_k : i2_base_k);
                             for(int s = 0; s < sb.n_segs; ++s) {
                                 for(int b = 0; b < GIZMO_KICK_STIFF_BUCKETS; ++b) {
                                     const int slot = (side * 17 + s) * GIZMO_KICK_STIFF_BUCKETS + b;
@@ -12304,16 +12728,22 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 Kokkos::parallel_for("tsub_kick_stiff_scatter",
                     Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, cand_tile_slots),
                     KOKKOS_LAMBDA(const int idx) {
-                        if(idx >= n_exp_k && idx < int_base_k) {
+                        if((idx >= n_exp_k && idx < int_base_k)
+                           || (idx >= int_base_k + n_i1_k && idx < i2_base_k)) {
                             d_tile_to_row[idx] = -1;
                             return;
                         }
-                        const int side = (idx < n_exp_k) ? 0 : 1;
-                        const int q = (side == 0) ? idx : (idx - int_base_k);
-                        const int aa = (side == 0) ? d_exp_in[q] : d_int_in[q];
+                        int side = 0, q = 0, aa = 0;
+                        if(idx < n_exp_k) {
+                            side = 0; q = idx; aa = d_exp_in[q];
+                        } else if(idx < int_base_k + n_i1_k) {
+                            side = 1; q = idx - int_base_k; aa = d_i1_in[q];
+                        } else {
+                            side = 2; q = idx - i2_base_k; aa = d_i2_in[q];
+                        }
                         int seg = sb.n_segs - 1;
                         for(int s = 0; s < sb.n_segs; ++s) {
-                            const int lim = (side == 0) ? sb.exp_end[s] : sb.int_end[s];
+                            const int lim = (side == 0) ? sb.exp_end[s] : ((side == 1) ? sb.i1_end[s] : sb.i2_end[s]);
                             if(q < lim) {seg = s; break;}
                         }
                         const int i = d_act[aa];
@@ -12329,6 +12759,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                     g_kick_hbm_tiled_stiff = 1;
                     g_kick_hbm_tile_slots = cand_tile_slots;
                     g_kick_dev_int_tile_base = cand_int_tile_base;
+                    g_kick_dev_i2_tile_base  = cand_i2_tile_base;
                 }
             } catch(...) {
                 inplace_err = 1;
@@ -12721,6 +13152,9 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         }
     }
 #endif
+#endif
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+    g_kick_dual.hi_needs_default_join = true;
 #endif
     g_kick_hbm_active = 1;
     g_kick_hbm_rows   = n_rows_all;
@@ -13817,7 +14251,20 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 ? TsubWireProbe::Stop : TsubWireProbe::Plan);
         }
         if(wire_prepared) {
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+            bool use_dual_stream = (split_flux && use_tiled_stiff && g_kick_dev_ring_split_valid != 0
+                                    && g_kick_dual.ensure_ready());
+            if(use_dual_stream && !g_kick_dual.join_default_to_hi()) {
+                g_kick_dual.drain("tsub_kick_ov_join_fb");
+                use_dual_stream = false;
+            }
+            Kokkos::DefaultExecutionSpace exec = use_dual_stream
+                ? *g_kick_dual.exec_hi : Kokkos::DefaultExecutionSpace();
+            if(!use_dual_stream) {transport_substep_kick_join_to_default_exec(exec);}
+#else
+            constexpr bool use_dual_stream = false;
             Kokkos::DefaultExecutionSpace exec;
+#endif
             const int *halo_rows = n_int_now == 0 ? nullptr : g_kick_dev_exp_rows;
             const int *interior_rows = n_exp_now == 0 ? nullptr : g_kick_dev_int_rows;
             const bool defer_boundary_publish = split_flux && n_int_now > 0;
@@ -13891,12 +14338,15 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                         if(n_exp_now > g_kick_exp_dev_dirty_hi) {g_kick_exp_dev_dirty_hi = n_exp_now;}
                     }
                     if(tot_send > 0) {
-                        (void)ghost_refresh_stride_plan_async_stage_send_enqueue(overlap_c_max, wire_rb);
+                        (void)ghost_refresh_stride_plan_async_stage_send_enqueue_on_exec(exec, overlap_c_max, wire_rb);
                     }
-                    transport_substep_kick_hbm_copy_warn_async();
+                    transport_substep_kick_hbm_copy_warn_async(&exec);
                     const double halo_fence_t0 = my_second();
                     exec.fence(g_tsub_kick_halo_fence_lbl);
                     const double halo_fence_t1 = my_second();
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+                    if(use_dual_stream) {g_kick_dual.hi_inflight = false;}
+#endif
                     halo_fence_s = timediff(halo_fence_t0, halo_fence_t1);
                     if(causal_sample) {
                         enq_s = timediff(halo_enq_t0, halo_fence_t0);
@@ -13917,9 +14367,18 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                         "transport_substep_kick_hbm_run: overlap halo recovery fence failed",
                         __FILE__, __LINE__, __FUNCTION__);
                 }
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+                if(use_dual_stream) {g_kick_dual.hi_inflight = false;}
+#endif
             }
-            g_kick_host_dyn_h2d_inflight = 0;
-            const int flux_err = hydro_substep_dev_cache_note_stream_fenced();
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+            const bool i2_still_active = use_dual_stream && g_kick_dual.i2_inflight;
+#else
+            constexpr bool i2_still_active = false;
+#endif
+            if(!i2_still_active) {g_kick_host_dyn_h2d_inflight = 0;}
+            const int flux_err = i2_still_active ? hydro_substep_dev_cache_check_deferred_error()
+                                                 : hydro_substep_dev_cache_note_stream_fenced();
             const int dev_err = (!ov_err && flux_err == 0)
                 ? gizmo_gpu_check_last_error("transport_substep_kick_halo_kernel", n_exp_now, -1) : flux_err;
             const int warn_ok = (!ov_err && dev_err == 0)
@@ -13950,6 +14409,23 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             const double int_launch_t0 = my_second();
             bool int_ev_started = false;
             try {
+                int n_i1_now = n_int_now;
+                int n_i2_now = 0;
+                if(use_tiled_stiff && g_kick_dev_ring_split_valid) {
+                    const int bi = transport_substep_kick_find_bound_idx(n_act);
+                    if(bi < 0 || g_kick_dev_bound_i1[bi] < 0 || g_kick_dev_bound_i1[bi] > n_int_now) {
+                        throw std::runtime_error("missing stride bound for tiled-stiff ring split");
+                    }
+                    n_i1_now = g_kick_dev_bound_i1[bi];
+                    n_i2_now = n_int_now - n_i1_now;
+                }
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+                if(use_dual_stream && g_kick_dual.i2_inflight) {
+                    if(!TsubKickDualStreams::wait_ev(g_kick_dual.s_hi, g_kick_dual.ev_i2_kick_done)) {
+                        g_kick_dual.drain("tsub_kick_wait_prev_i2_fb");
+                    }
+                }
+#endif
                 if(causal_sample && n_int_now > 0) {
                     int_ev_started = g_tsub_kick_split.begin_interior(exec);
                 }
@@ -13961,12 +14437,70 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     ghost_refresh_stride_plan_progress_async();
                 }
 #endif
-                transport_substep_kick_launch_slice(
-                    exec, g_tsub_kick_int_kernel_lbl, n_int_now, use_tiled_stiff ? nullptr : interior_rows,
-                    kstat, kdyn, kir_arr, kout, kcells, nullptr, 0,
-                    g_kick_dev_warn_flags,
-                    cells_slots, levels_now, sub_frac, use_levels, k_update_cells, k_record_stiff,
-                    use_tiled_stiff ? g_kick_dev_int_tile_base : 0, -1, use_tiled_stiff);
+                if(use_tiled_stiff) {
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+                    bool i2_on_low = false;
+                    if(use_dual_stream && n_i2_now > 0) {
+                        if(TsubKickDualStreams::record_ev(g_kick_dual.ev_int_flux_done, g_kick_dual.s_hi)
+                           && TsubKickDualStreams::wait_ev(g_kick_dual.s_int, g_kick_dual.ev_int_flux_done)) {
+                            i2_on_low = true;
+                        }
+                    }
+#else
+                    constexpr bool i2_on_low = false;
+#endif
+                    if(n_i1_now > 0) {
+                        transport_substep_kick_launch_slice(
+                            exec, g_tsub_kick_int_kernel_lbl, n_i1_now, nullptr,
+                            kstat, kdyn, kir_arr, kout, kcells, nullptr, 0,
+                            g_kick_dev_warn_flags,
+                            cells_slots, levels_now, sub_frac, use_levels, k_update_cells, k_record_stiff,
+                            g_kick_dev_int_tile_base, -1, true);
+                    }
+                    if(n_i2_now > 0) {
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+                        if(i2_on_low) {
+                            transport_substep_kick_launch_slice(
+                                *g_kick_dual.exec_int, g_tsub_kick_int_kernel_lbl, n_i2_now, nullptr,
+                                kstat, kdyn, kir_arr, kout, kcells, nullptr, 0,
+                                g_kick_dev_warn_flags,
+                                cells_slots, levels_now, sub_frac, use_levels, k_update_cells, k_record_stiff,
+                                g_kick_dev_i2_tile_base, -1, true);
+                            if(!TsubKickDualStreams::record_ev(g_kick_dual.ev_i2_kick_done, g_kick_dual.s_int)) {
+                                g_kick_dual.exec_int->fence("tsub_kick_i2_ev_fb");
+                                g_kick_dual.i2_inflight = false;
+                            } else {
+                                g_kick_dual.i2_inflight = true;
+                            }
+                        } else
+#endif
+                        {
+                            transport_substep_kick_launch_slice(
+                                exec, g_tsub_kick_int_kernel_lbl, n_i2_now, nullptr,
+                                kstat, kdyn, kir_arr, kout, kcells, nullptr, 0,
+                                g_kick_dev_warn_flags,
+                                cells_slots, levels_now, sub_frac, use_levels, k_update_cells, k_record_stiff,
+                                g_kick_dev_i2_tile_base, -1, true);
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+                            if(use_dual_stream) {g_kick_dual.i2_inflight = false;}
+#endif
+                        }
+                    } else {
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+                        if(use_dual_stream) {g_kick_dual.i2_inflight = false;}
+#endif
+                    }
+                } else {
+                    transport_substep_kick_launch_slice(
+                        exec, g_tsub_kick_int_kernel_lbl, n_int_now, interior_rows,
+                        kstat, kdyn, kir_arr, kout, kcells, nullptr, 0,
+                        g_kick_dev_warn_flags,
+                        cells_slots, levels_now, sub_frac, use_levels, k_update_cells, k_record_stiff,
+                        0, -1, false);
+                }
+#if GIZMO_TSUB_KICK_DUAL_STREAM
+                if(use_dual_stream) {g_kick_dual.hi_inflight = true;}
+#endif
                 if(defer_boundary_publish) {
                     hydro_substep_dev_cache_set_pending_boundary_publish(kexp_buf, n_exp_now, cells_slots);
                 }
@@ -13982,6 +14516,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                         "transport_substep_kick_hbm_run: overlap interior kick recovery fence failed",
                         __FILE__, __LINE__, __FUNCTION__);
                 }
+                transport_substep_kick_drain_dual_streams("tsub_kick_ov_int_recover");
                 events_ok = false;
                 gizmo_request_controlled_stop(7717,
                     "transport_substep_kick_hbm_run: overlapped interior kick launch failed",
@@ -14019,6 +14554,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
     if(n_act > 0) {
         try {
             Kokkos::DefaultExecutionSpace exec;
+            transport_substep_kick_join_to_default_exec(exec);
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
             if(split_flux) {
                 /* Flux was deferred by the caller. Restore the unsplit
@@ -14030,8 +14566,6 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                                               __FILE__, __LINE__, __FUNCTION__);
             }
 #endif
-            int compact_tile_off = 0;
-            int compact_split_exp = -1;
             if(use_tiled_stiff) {
                 const int bi = transport_substep_kick_find_bound_idx(n_act);
                 if(bi < 0 || g_kick_dev_bound_exp[bi] < 0 || g_kick_dev_bound_exp[bi] > n_act) {
@@ -14041,15 +14575,41 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     transport_substep_kick_hbm_flush_and_release(P_host, CellP_host);
                     return 1;
                 }
-                compact_tile_off = g_kick_dev_int_tile_base;
-                compact_split_exp = g_kick_dev_bound_exp[bi];
+                const int n_exp_b = g_kick_dev_bound_exp[bi];
+                const int n_int_b = n_act - n_exp_b;
+                const int n_i1_b  = g_kick_dev_ring_split_valid ? g_kick_dev_bound_i1[bi] : n_int_b;
+                const int n_i2_b  = n_int_b - n_i1_b;
+                if(n_i1_b < 0 || n_i2_b < 0 || (n_exp_b + n_i1_b + n_i2_b != n_act)) {
+                    gizmo_request_controlled_stop(7718,
+                        "transport_substep_kick_hbm_run: inconsistent 3-region counts for tiled-stiff compact kick",
+                        __FILE__, __LINE__, __FUNCTION__);
+                    transport_substep_kick_hbm_flush_and_release(P_host, CellP_host);
+                    return 1;
+                }
+                struct KickReg { int base; int count; bool has_exp; };
+                const KickReg regs[3] = {
+                    {0, n_exp_b, true},
+                    {g_kick_dev_int_tile_base, n_i1_b, false},
+                    {g_kick_dev_i2_tile_base,  n_i2_b, false}
+                };
+                for(int r = 0; r < 3; ++r) {
+                    if(regs[r].count <= 0) {continue;}
+                    transport_substep_kick_launch_slice(
+                        exec, g_tsub_kick_compact_kernel_lbl, regs[r].count, nullptr,
+                        kstat, kdyn, kir_arr, kout, kcells,
+                        regs[r].has_exp ? kexp_buf : nullptr, regs[r].has_exp ? n_exp_now : 0,
+                        g_kick_dev_warn_flags,
+                        cells_slots, levels_now, sub_frac, use_levels, k_update_cells, k_record_stiff,
+                        regs[r].base, -1, true);
+                }
+            } else {
+                transport_substep_kick_launch_slice(
+                    exec, g_tsub_kick_compact_kernel_lbl, n_act, nullptr,
+                    kstat, kdyn, kir_arr, kout, kcells, kexp_buf, n_exp_now,
+                    g_kick_dev_warn_flags,
+                    cells_slots, levels_now, sub_frac, use_levels, k_update_cells, k_record_stiff,
+                    0, -1, false);
             }
-            transport_substep_kick_launch_slice(
-                exec, g_tsub_kick_compact_kernel_lbl, n_act, nullptr,
-                kstat, kdyn, kir_arr, kout, kcells, kexp_buf, n_exp_now,
-                g_kick_dev_warn_flags,
-                cells_slots, levels_now, sub_frac, use_levels, k_update_cells, k_record_stiff,
-                compact_tile_off, compact_split_exp, use_tiled_stiff);
         } catch(...) {
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
             abort_pipeline();
@@ -14258,6 +14818,7 @@ void transport_substep_kick_hbm_copy_warn_async(const Kokkos::DefaultExecutionSp
         return;
     }
     Kokkos::DefaultExecutionSpace exec = stream ? *stream : Kokkos::DefaultExecutionSpace();
+    if(!stream) {transport_substep_kick_join_to_default_exec(exec);}
     Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
     Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(g_kick_host_warn_pin, 2);
     Kokkos::deep_copy(exec, hw_v, dw_v);
@@ -14435,6 +14996,9 @@ void transport_substep_kick_hbm_ensure_host_export(void)
 void transport_substep_kick_init_causal_trace(void) {}
 void transport_substep_kick_note_causal_round(void) {}
 void transport_substep_kick_report_causal_window(unsigned long long topo_calls) {(void)topo_calls;}
+void transport_substep_kick_join_to_default_exec(const Kokkos::DefaultExecutionSpace &def_exec) {(void)def_exec;}
+void transport_substep_kick_drain_dual_streams(const char *who) {(void)who;}
+int  transport_substep_kick_dual_stream_finish_async(const struct ghost_compact_record *rec) {(void)rec; return 0;}
 #endif /* TRANSPORT_SUBSTEP_KICK_COMPACT_HBM */
 #ifndef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
 int transport_substep_kick_prepare_round(int, int, int, const struct transport_substep_pair_geom *, int64_t)
@@ -14444,4 +15008,7 @@ int transport_substep_kick_prepare_round(int, int, int, const struct transport_s
 #endif
 #else
 extern "C" int transport_substep_kick_pool_trim_if_idle(void) {return 0;}
+void transport_substep_kick_join_to_default_exec(const Kokkos::DefaultExecutionSpace &def_exec) {(void)def_exec;}
+void transport_substep_kick_drain_dual_streams(const char *who) {(void)who;}
+int  transport_substep_kick_dual_stream_finish_async(const struct ghost_compact_record *rec) {(void)rec; return 0;}
 #endif /* TRANSPORT_SUBCYCLE */

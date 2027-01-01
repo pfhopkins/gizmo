@@ -1196,6 +1196,7 @@ static size_t hydro_substep_dev_pool_total_bytes(void)
 
 static void hydro_substep_cells_release(bool already_fenced = false, bool free_dev_pool = false)
 {
+    transport_substep_kick_drain_dual_streams("hydro_substep_cells_release");
     /* Retain g_substep_dev_{cells,geom_cells,dyn,out} up to GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES
      * across non-decomp steps to avoid per-step raw hipMalloc/hipFree; always freed on
      * error/refused alloc, domain decomposition, and teardown. */
@@ -1755,6 +1756,7 @@ void transport_substep_async_note_fenced(void)
 
 void transport_substep_async_drain(const char *who)
 {
+    transport_substep_kick_drain_dual_streams(who);
     if(!g_transport_substep_async_pending) {return;}
     const char *label = (who && who[0]) ? who : "transport_substep_async_drain";
     hydro_substep_release_fence_checked("tsub_async_drain", label, /*default_stream_only=*/true);
@@ -1769,6 +1771,7 @@ void transport_substep_async_drain(const char *who)
 
 bool hydro_substep_dev_cache_release(void)
 {
+    transport_substep_kick_drain_dual_streams("hydro_substep_dev_cache_release");
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     g_substep_long_ids_valid = false;
     g_substep_long_host_synced = false;
@@ -1835,6 +1838,7 @@ static void tsub_prune_scratch_free_unfenced(void);
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
 static int hydro_substep_drop_idle_pool_checked(const char *tag)
 {
+    transport_substep_kick_drain_dual_streams(tag ? tag : "hydro_substep_drop_idle_pool");
     std::string fence_label, recover_label;
     try {
         fence_label.assign(tag ? tag : "hydro_substep_drop_idle_pool");
@@ -2249,6 +2253,19 @@ void hydro_substep_dev_cache_get_kick_views(int *n_csr_rows_out, int **dev_activ
     if(dev_cells_packed_out){*dev_cells_packed_out= 0;}
 #endif
 }
+
+#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+void hydro_substep_dev_cache_get_csr_views(const int64_t **offsets_out,
+                                           const int64_t **pair_starts_out,
+                                           const int **neighbors_out,
+                                           int *csr_rows_out)
+{
+    if(offsets_out)     {*offsets_out     = g_substep_dev_csr_active ? transport_substep_device_offsets() : nullptr;}
+    if(pair_starts_out) {*pair_starts_out = g_substep_dev_csr_active ? g_substep_dev_pair_starts : nullptr;}
+    if(neighbors_out)   {*neighbors_out   = g_substep_dev_csr_active ? transport_substep_device_neighbors() : nullptr;}
+    if(csr_rows_out)    {*csr_rows_out    = g_substep_dev_csr_active ? g_substep_dev_csr_rows : 0;}
+}
+#endif
 
 int hydro_substep_dev_staging_is_warm(int n_act, int64_t n_pairs)
 {
@@ -4513,13 +4530,15 @@ int hydro_substep_dev_cache_pack_ghosts_device(const int *d_slots, char *d_buf, 
 #endif
 }
 
-int hydro_substep_dev_cache_unpack_ghosts_device(const int *d_slots, const char *d_buf, int n,
-                                                 size_t rb, const int *h_slots, int class_id)
+int hydro_substep_dev_cache_unpack_ghosts_device_on_exec(const Kokkos::DefaultExecutionSpace &exec_in,
+                                                         const int *d_slots, const char *d_buf, int n,
+                                                         size_t rb, const int *h_slots, int class_id)
 {
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
     if(n == -2) {
         /* Drain any prior async device unpack reading d_recv_buf before MPI_Irecv overwrites it.
          * Also flush any deferred boundary publish before a host fallback or fence. */
+        transport_substep_kick_drain_dual_streams("tsub_ghost_unpack_drain");
 #ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
         if(g_substep_pending_pub_count > 0) {
             try {
@@ -4580,7 +4599,7 @@ int hydro_substep_dev_cache_unpack_ghosts_device(const int *d_slots, const char 
             return 0;
         }
     }
-    Kokkos::DefaultExecutionSpace exec;
+    const Kokkos::DefaultExecutionSpace &exec = exec_in;
     struct transport_substep_cell_compact *cells = g_substep_dev_cells;
     const struct transport_substep_direct_ghost_wire_rec *d_wire =
         (const struct transport_substep_direct_ghost_wire_rec *)d_buf;
@@ -4650,9 +4669,16 @@ int hydro_substep_dev_cache_unpack_ghosts_device(const int *d_slots, const char 
     g_substep_host_ghosts_stale   = 1;
     return 1;
 #else
-    (void)d_slots; (void)d_buf; (void)n; (void)rb; (void)h_slots; (void)class_id;
+    (void)exec_in; (void)d_slots; (void)d_buf; (void)n; (void)rb; (void)h_slots; (void)class_id;
     return 0;
 #endif
+}
+
+int hydro_substep_dev_cache_unpack_ghosts_device(const int *d_slots, const char *d_buf, int n,
+                                                 size_t rb, const int *h_slots, int class_id)
+{
+    return hydro_substep_dev_cache_unpack_ghosts_device_on_exec(Kokkos::DefaultExecutionSpace(),
+                                                                d_slots, d_buf, n, rb, h_slots, class_id);
 }
 
 void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
@@ -9427,6 +9453,7 @@ void hydro_substep_cached_launch_slice(const Kokkos::DefaultExecutionSpace &exec
                                        TransportLongRowSlice long_rows)
 {
     if(count <= 0) {return;}
+    transport_substep_kick_join_to_default_exec(exec);
 #ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
     if(g_substep_pending_pub_count > 0) {
         hydro_substep_dev_cache_flush_pending_boundary_publish(exec);

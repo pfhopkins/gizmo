@@ -3647,7 +3647,12 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     int async_ghost_completed = 0;
     if(ghost_refresh_stride_plan_has_pending_async()) {
         const double t_async_ov0 = my_second();
-        async_ghost_completed = ghost_refresh_stride_plan_finish_async(&transport_record);
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+        async_ghost_completed = transport_substep_kick_dual_stream_finish_async(&transport_record);
+#endif
+        if(!async_ghost_completed) {
+            async_ghost_completed = ghost_refresh_stride_plan_finish_async(&transport_record);
+        }
         /* Credit the overlapped GPU interior flux+kick window executed concurrently with
          * async ghost exchange so the adaptive placement timer does not undercount GPU work. */
         if(async_ghost_completed && !g_substep_run_on_host) {

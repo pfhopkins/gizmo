@@ -56,7 +56,17 @@ void hydro_substep_dev_cache_set_pending_boundary_publish(
     const struct transport_substep_kick_ghost_export *buf, int count, int slots);
 void hydro_substep_dev_cache_clear_pending_boundary_publish(void);
 void hydro_substep_dev_cache_flush_pending_boundary_publish(const Kokkos::DefaultExecutionSpace &exec);
+void hydro_substep_dev_cache_get_csr_views(const int64_t **offsets_out,
+                                           const int64_t **pair_starts_out,
+                                           const int **neighbors_out,
+                                           int *csr_rows_out);
+int  hydro_substep_dev_cache_unpack_ghosts_device_on_exec(const Kokkos::DefaultExecutionSpace &exec,
+                                                          const int *d_slots, const char *d_buf, int n,
+                                                          size_t rb, const int *h_slots, int class_id);
 #endif
+void transport_substep_kick_join_to_default_exec(const Kokkos::DefaultExecutionSpace &def_exec);
+void transport_substep_kick_drain_dual_streams(const char *who);
+int  transport_substep_kick_dual_stream_finish_async(const struct ghost_compact_record *rec);
 int hydro_substep_dev_staging_is_warm(int n_act, int64_t n_pairs);
 
 using GhostStrideUnpackOnExecFn = int (*)(const Kokkos::DefaultExecutionSpace &exec,
