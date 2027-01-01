@@ -2183,44 +2183,6 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     long long heaviest_rank_bytes = 0;
     size_t staging_bytes = 0;
     int short_local = 0, short_any = 0;
-    /* Pre-probe async pack state: when single-round GPU-direct import pack is locally eligible,
-     * launch pack_device + same-node D2H + recv-iota BEFORE MPI_Allreduce(probe_mine) so GPU
-     * work overlaps the global barrier. Shared staging vectors are reused directly in Round 0. */
-    static std::vector<int> s_fwd_pin_sdisp, s_fwd_pin_rdisp;
-    static std::vector<GxHybridCopyRun> s_fwd_send_runs, s_fwd_recv_runs;
-    bool prepack_in_flight = false;
-    bool prepack_stage_send_pin = false;
-    bool prepack_hybrid_send_pin = false;
-    size_t prepack_hybrid_send_bytes = 0;
-    bool prepack_recv_iota_done = false;
-    int prepack_recv_base = 0;
-    long long prepack_carried_send = 0;
-    long long prepack_carried_recv = 0;
-    auto drain_prepack_discard = [&]() {
-        if(!prepack_in_flight && !prepack_recv_iota_done) {return;}
-        const bool had_pack = prepack_in_flight;
-        prepack_in_flight = false;
-        prepack_stage_send_pin = false;
-        prepack_hybrid_send_pin = false;
-        prepack_hybrid_send_bytes = 0;
-        prepack_recv_iota_done = false;
-        try {
-            Kokkos::DefaultExecutionSpace{}.fence("gx_fwd_prepack_discard");
-        } catch(...) {
-            try {gizmo_gpu_fence_device();}
-            catch(...) {
-                gizmo_fatal_hard_exit_reviewed(90009003,
-                    "gx_pack_and_forward_particle_exchange: prepack discard fence failed",
-                    __FILE__, __LINE__, __FUNCTION__);
-            }
-        }
-        win_fenced = true;
-        if(had_pack) {(void)gx_pack_finish_deferred_after_fence();}
-    };
-    struct PrepackDiscardGuard {
-        decltype(drain_prepack_discard) &fn;
-        ~PrepackDiscardGuard() {fn();}
-    } prepack_guard{drain_prepack_discard};
     if(!(agreed_one_round && rec != NULL && !piggyback_home)) {
     /* Fast-path exact 1-round check using each rank's actual sparse neighbor counts
        (send_count/recv_count), rather than assuming every rank talks to all NTask peers
@@ -2230,20 +2192,11 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
        rounds to 1 round and saves an extra MPI_Allreduce on the common 1-round path. */
     long long longest_run = 0, carried_send = 0, carried_recv = 0;
     int active_send_peers = 0, active_recv_peers = 0;
-    bool send_disp_compact = true, recv_disp_compact = true;
     for(int t = 0; t < NTask; t++) {
         if(send_count[t] > longest_run) {longest_run = send_count[t];}
         if(recv_count[t] > longest_run) {longest_run = recv_count[t];}
-        if(send_count[t] > 0) {
-            if(send_disp[t] != carried_send) {send_disp_compact = false;}
-            carried_send += send_count[t];
-            active_send_peers++;
-        }
-        if(recv_count[t] > 0) {
-            if(recv_disp[t] != carried_recv) {recv_disp_compact = false;}
-            carried_recv += recv_count[t];
-            active_recv_peers++;
-        }
+        if(send_count[t] > 0) {carried_send += send_count[t]; active_send_peers++;}
+        if(recv_count[t] > 0) {carried_recv += recv_count[t]; active_recv_peers++;}
     }
     auto compute_staging_bytes = [&](long long s_slots_raw, long long r_slots_raw) -> size_t {
         const size_t s_slots = (size_t) (s_slots_raw > 0 ? s_slots_raw : 1);
@@ -2273,123 +2226,6 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
         gizmo_request_controlled_stop(90009004, "gx_pack_and_forward_particle_exchange: no memory for the import provenance",
                                       __FILE__, __LINE__, __FUNCTION__);
     }
-    /* Overlap single-round GPU-direct import pack + same-node D2H + recv-iota underneath
-     * MPI_Allreduce(probe_mine). Uses the exact Round-0 gpu_direct_elig + pinned/hybrid rules. */
-    const bool prepack_elig = (rec != nullptr && piggyback_home && win_capable && !host_compact
-        && local_exchange_ok && !home_out_missing && gizmo_controlled_stop_local_reason() == NULL
-        && one_round_tight == 0 && send_count[ThisTask] == 0 && recv_count[ThisTask] == 0
-        && device_send_home != nullptr && send_disp_compact && carried_send > 0
-        && carried_send == total_send_slots && carried_send <= INT_MAX
-        && (size_t)carried_send * rec_wire_bytes <= (size_t)GIZMO_LET_WINDOW_BYTES
-        && (rec->native_hydro || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, carried_send + carried_recv))
-        && rec->pack_device(nullptr, nullptr, 0, rec_wire_bytes) != 0);
-    if(prepack_elig) {
-        const size_t rb = rec_wire_bytes;
-        const size_t sbytes = (size_t)carried_send * rb;
-        char *const d_sbuf_pre = (char *)win.send[0];
-        const bool discrete_pin_pre = !gizmo_gpu_memory_is_host_coherent() && !gizmo_gpu_is_host_backend();
-        bool stage_pre = discrete_pin_pre && sbytes <= GX_PLAN_HOST_STAGE_MAX_BYTES
-            && gx_ensure_pin_small(g_forward_mpi_bufs.pin_send_buf, g_forward_mpi_bufs.pin_send_cap,
-                                   sbytes, "gx_fwd_pin_send") != 0;
-        bool hybrid_pre = false;
-        size_t hybrid_pre_bytes = 0;
-        if(discrete_pin_pre && !stage_pre && gizmo_use_intranode_xpmem_pin()) {
-            try {
-                s_fwd_pin_sdisp.assign((size_t)NTask, -1);
-                s_fwd_send_runs.clear();
-                int pin_slots = 0;
-                for(int t = 0; t < NTask; ++t) {
-                    const int sc = send_count[t];
-                    if(sc <= 0 || !gizmo_peer_is_same_node(t)) {continue;}
-                    s_fwd_pin_sdisp[(size_t)t] = pin_slots;
-                    gx_hybrid_append_run(s_fwd_send_runs, (size_t)send_disp[t] * rb,
-                                         (size_t)pin_slots * rb, (size_t)sc * rb);
-                    pin_slots += sc;
-                }
-                const size_t sb = (size_t)pin_slots * rb;
-                if(sb > 0 && sb <= GX_PLAN_FORWARD_XPMEM_CAP_BYTES
-                   && gx_ensure_pin_fixed(g_forward_mpi_bufs.pin_xpmem_send,
-                                          g_forward_mpi_bufs.pin_xpmem_send_cap,
-                                          sb, GX_PLAN_FORWARD_XPMEM_CAP_BYTES, "gx_fwd_xpmem_send") != 0) {
-                    hybrid_pre = true;
-                    hybrid_pre_bytes = sb;
-                }
-            } catch(...) {hybrid_pre = false;}
-        }
-        const bool can_pre_iota = (carried_recv > 0 && carried_recv <= INT_MAX && recv_target_slots == NULL
-            && recv_disp_compact && (size_t)carried_recv * rb <= (size_t)GIZMO_LET_WINDOW_BYTES
-            && rec->unpack_device(nullptr, nullptr, 0, rb, nullptr, -1) != 0
-            && gx_ensure_dev_slots(g_forward_mpi_bufs.d_recv_slots, g_forward_mpi_bufs.d_recv_slots_cap,
-                                   (size_t)carried_recv * sizeof(int), "gx_fwd_dev_ridx"));
-        int pack_rc = -1;
-        bool pack_fenced_recover = false;
-        try {
-            const bool inline_tail = rec->pack_writes_home_tail && (rb >= home_off + sizeof(int));
-            if(!inline_tail) {
-                gx_wire_home_tail_write(d_sbuf_pre, const_cast<int *>(device_send_home),
-                                        (int)carried_send, rb, home_off, sender_locals);
-            }
-            const GxPackFenceDeferScope defer_fence(true);
-            pack_rc = rec->pack_device(const_cast<int *>(device_send_home), d_sbuf_pre, (int)carried_send, rb);
-            if(pack_rc > 0) {
-                const Kokkos::DefaultExecutionSpace exec;
-                using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-                if(stage_pre) {
-                    Kokkos::deep_copy(exec,
-                        Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_forward_mpi_bufs.pin_send_buf, sbytes),
-                        Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_sbuf_pre, sbytes));
-                } else if(hybrid_pre) {
-                    gx_hybrid_copy_d2h(exec, g_forward_mpi_bufs.pin_xpmem_send, d_sbuf_pre, s_fwd_send_runs);
-                }
-                prepack_in_flight = true;
-                prepack_stage_send_pin = stage_pre;
-                prepack_hybrid_send_pin = hybrid_pre;
-                prepack_hybrid_send_bytes = hybrid_pre_bytes;
-                prepack_carried_send = carried_send;
-                /* Overlap recv slot iota on the same stream (d_recv_slots already reserved before pack). */
-                if(can_pre_iota) {
-                    const int pre_base = (int)(dst_P - P);
-                    if(gizmo_gpu_fill_iota(g_forward_mpi_bufs.d_recv_slots, (int)carried_recv,
-                                           pre_base, /*fence=*/false) != 0) {
-                        prepack_recv_iota_done = true;
-                        prepack_recv_base = pre_base;
-                        prepack_carried_recv = carried_recv;
-                    }
-                }
-            }
-        } catch(...) {
-            try {gizmo_gpu_fence_device();}
-            catch(...) {
-                gizmo_fatal_hard_exit_reviewed(90009003,
-                    "gx_pack_and_forward_particle_exchange: prepack recovery fence failed",
-                    __FILE__, __LINE__, __FUNCTION__);
-            }
-            pack_fenced_recover = true;
-            win_fenced = true;
-            (void)gx_pack_finish_deferred_after_fence();
-            prepack_in_flight = false;
-            prepack_recv_iota_done = false;
-            pack_rc = -1;
-        }
-        if(pack_rc <= 0 && !pack_fenced_recover && g_gx_deferred_pack_fn != nullptr) {
-            try {gizmo_gpu_fence_device();}
-            catch(...) {
-                gizmo_fatal_hard_exit_reviewed(90009003,
-                    "gx_pack_and_forward_particle_exchange: prepack decline drain failed",
-                    __FILE__, __LINE__, __FUNCTION__);
-            }
-            win_fenced = true;
-            (void)gx_pack_finish_deferred_after_fence();
-        }
-        if(pack_rc < 0) {
-            local_exchange_ok = false;
-            if(gizmo_controlled_stop_local_reason() == NULL) {
-                gizmo_request_controlled_stop(90009001,
-                    "gx_pack_and_forward_particle_exchange: pre-probe device pack failed",
-                    __FILE__, __LINE__, __FUNCTION__);
-            }
-        }
-    }
     const long long stop_local = (home_out_missing
                                   || (fold_stop_poll_site && gizmo_controlled_stop_local_reason() != NULL)) ? 1 : 0;
     long long probe_mine[6] = {longest_run, wire_slots * (long long)slot_bytes, one_round_tight,
@@ -2397,7 +2233,6 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     long long probe_most[6] = {0, 0, 0, 0, 0, 0};
     MPI_Allreduce(probe_mine, probe_most, 6, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
     if(probe_most[5] != 0) {
-        drain_prepack_discard();
         /* The caller's poll, folded: every rank sees the same flag and drains together. */
         gizmo_exit_bad_stop_if_requested(fold_stop_poll_site ? fold_stop_poll_site : "ghost_exchange:forward_probe");
         return 0;
@@ -2405,7 +2240,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     if(piggyback_home && slot_bytes > 0) {
         g_ghost_wb_max_rank_slots = (probe_most[0] == 0) ? 0LL : (probe_most[1] / (long long)slot_bytes);
     }
-    if(probe_most[0] == 0) {drain_prepack_discard(); return 1;}   /* nothing to send or receive on any rank */
+    if(probe_most[0] == 0) {return 1;}   /* nothing to send or receive on any rank */
     window_greedy = (probe_most[4] || full_record) && window_slots > 0
         && (probe_most[1] > (long long)window_bytes || probe_most[2] != 0);
     send_window_slots = recv_window_slots = window_slots;
@@ -2420,7 +2255,6 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
         short_local    = 0;
         short_any      = 0;
     } else {
-        drain_prepack_discard();
         /* Multi-round fallback: budget slots_per_peer against actual active peers (not NTask),
            then verify the resulting first round fits on every rank. */
         const int active_peers = (active_send_peers > active_recv_peers) ? active_send_peers : active_recv_peers;
@@ -2502,7 +2336,6 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     }
 
     static std::vector<int> window_schedule;
-    if(window_greedy || rounds != 1) {drain_prepack_discard();}
     if(window_greedy) {
         try {window_schedule.resize(3 * (size_t)NTask);}
         catch(const std::bad_alloc &) {
@@ -2730,13 +2563,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                         }
                     }
                     bool rslots_ok = false;
-                    if(r == 0 && prepack_recv_iota_done && contig_ok
-                       && slot_base == prepack_recv_base
-                       && (long long)staged_total == prepack_carried_recv
-                       && d_recv_slots == g_forward_mpi_bufs.d_recv_slots) {
-                        prepack_recv_iota_done = false;
-                        rslots_ok = true;
-                    } else if(contig_ok) {
+                    if(contig_ok) {
                         /* Only same-stream device unpack/home kernels read d_recv_slots;
                          * host fallback computes slot_base + dst_h directly. */
                         rslots_ok = (gizmo_gpu_fill_iota(d_recv_slots, staged_total, slot_base, /*fence=*/false) != 0);
@@ -2788,21 +2615,16 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 if(use_dev_send) {use_dev_send = false;}
                 if(use_dev_recv) {use_dev_recv = false;}
             }
-            const bool use_prepack = (r == 0 && prepack_in_flight && gpu_direct_elig && !gpu_host_stage_elig
-                && use_dev_send && piggyback_home && (long long)staged == prepack_carried_send
-                && d_sbuf == (char *)win.send[0]);
-            if(prepack_in_flight && !use_prepack) {drain_prepack_discard();}
             /* Small-payload pinned-host MPI staging on discrete GPU (MPICH_GPU_IPC_ENABLED=0):
              * keeps pack/unpack at full HBM bandwidth while moving <=128 KiB MPI traffic off
              * GTL copy-staging onto host shared-memory MPI. Reserve pinned storage BEFORE any
              * deferred pack launch so pack + D2H share one fence on the default stream. */
             const bool discrete_pin_mpi = gpu_direct_elig && !gizmo_gpu_memory_is_host_coherent()
                 && !gizmo_gpu_is_host_backend();
-            bool stage_send_pin = use_prepack ? prepack_stage_send_pin
-                : (discrete_pin_mpi && use_dev_send && staged > 0
-                   && (size_t)staged * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES
-                   && gx_ensure_pin_small(g_forward_mpi_bufs.pin_send_buf, g_forward_mpi_bufs.pin_send_cap,
-                                          (size_t)staged * rb, "gx_fwd_pin_send") != 0);
+            bool stage_send_pin = discrete_pin_mpi && use_dev_send && staged > 0
+                && (size_t)staged * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES
+                && gx_ensure_pin_small(g_forward_mpi_bufs.pin_send_buf, g_forward_mpi_bufs.pin_send_cap,
+                                       (size_t)staged * rb, "gx_fwd_pin_send") != 0;
             bool stage_recv_pin = discrete_pin_mpi && use_dev_recv && staged_total > 0
                 && (size_t)staged_total * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES
                 && gx_ensure_pin_small(g_forward_mpi_bufs.pin_recv_buf, g_forward_mpi_bufs.pin_recv_cap,
@@ -2810,11 +2632,12 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             /* Hybrid intra-node pinned-XPMEM + inter-node GPUDirect RDMA for >128 KiB forward rounds.
              * Reserve fixed-address pinned windows BEFORE pack_device launches so hipHostMalloc never
              * disrupts GxPackFenceDeferScope. */
-            bool hybrid_send_pin = use_prepack ? prepack_hybrid_send_pin : false;
-            bool hybrid_recv_pin = false;
-            size_t hybrid_send_bytes = use_prepack ? prepack_hybrid_send_bytes : 0;
+            static std::vector<int> s_fwd_pin_sdisp, s_fwd_pin_rdisp;
+            static std::vector<GxHybridCopyRun> s_fwd_send_runs, s_fwd_recv_runs;
+            bool hybrid_send_pin = false, hybrid_recv_pin = false;
+            size_t hybrid_send_bytes = 0;
             if(discrete_pin_mpi && !gpu_host_stage_elig && gizmo_use_intranode_xpmem_pin()) {
-                if(!use_prepack && use_dev_send && !stage_send_pin && staged > 0) {
+                if(use_dev_send && !stage_send_pin && staged > 0) {
                     try {
                         s_fwd_pin_sdisp.assign((size_t)NTask, -1);
                         s_fwd_send_runs.clear();
@@ -2860,49 +2683,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     } catch(...) {hybrid_recv_pin = false;}
                 }
             }
-            if(use_prepack) {
-                /* Pack + optional same-node D2H were launched before MPI_Allreduce(probe_mine);
-                 * fence once and harvest deferred pack error check without re-packing. */
-                prepack_in_flight = false;
-                prepack_stage_send_pin = false;
-                prepack_hybrid_send_pin = false;
-                prepack_hybrid_send_bytes = 0;
-                try {
-                    Kokkos::DefaultExecutionSpace{}.fence("gx_fwd_prepack_ready");
-                    win_fenced = true;
-                    if(!gx_pack_finish_deferred_after_fence() || gizmo_controlled_stop_local_reason() != NULL) {
-                        stage_send_pin = false;
-                        hybrid_send_pin = false;
-                        use_dev_send = false;
-                        pack_aborted = true;
-                        local_exchange_ok = false;
-                        if(gizmo_controlled_stop_local_reason() == NULL) {
-                            gizmo_request_controlled_stop(90009001,
-                                "gx_pack_and_forward_particle_exchange: pre-probe deferred device pack failed",
-                                __FILE__, __LINE__, __FUNCTION__);
-                        }
-                    }
-                } catch(...) {
-                    try {gizmo_gpu_fence_device();}
-                    catch(...) {
-                        gizmo_fatal_hard_exit_reviewed(90009003,
-                            "gx_pack_and_forward_particle_exchange: pre-probe fence recovery failed",
-                            __FILE__, __LINE__, __FUNCTION__);
-                    }
-                    win_fenced = true;
-                    (void)gx_pack_finish_deferred_after_fence();
-                    stage_send_pin = false;
-                    hybrid_send_pin = false;
-                    use_dev_send = false;
-                    pack_aborted = true;
-                    local_exchange_ok = false;
-                    if(gizmo_controlled_stop_local_reason() == NULL) {
-                        gizmo_request_controlled_stop(90009001,
-                            "gx_pack_and_forward_particle_exchange: pre-probe pack fence failed",
-                            __FILE__, __LINE__, __FUNCTION__);
-                    }
-                }
-            } else if(use_dev_send) {
+            if(use_dev_send) {
                 /* The home tail goes in first; either pack_device's own fence (unstaged) or
                  * gx_fwd_pin_send_ready (deferred pinned/hybrid send) completes both before MPI. */
                 const bool defer_fwd_pack_fence = (stage_send_pin || hybrid_send_pin);
@@ -2963,7 +2744,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     win_fenced = true;
                 }
             }
-            if(!use_prepack && (stage_send_pin || hybrid_send_pin)) {
+            if(stage_send_pin || hybrid_send_pin) {
                 try {
                     const Kokkos::DefaultExecutionSpace exec;
                     using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;

@@ -360,16 +360,67 @@ static void pm_nonperiodic_gather_from_slab(fftw_real *dst, const fftw_real *gri
 }
 
 /*! Parallel bounds check that every required local particle lies within [Xmintot, Xmaxtot].
- *  Prints the lowest-index offending particle deterministically and returns 1 if any rank fails. */
-static int pm_nonperiodic_check_bounds(int grnr)
+ *  Fuses 32-bit cell-list overflow check and particle bounds check into ONE MPI_Allreduce.
+ *  When `gpu_mesh_out != nullptr`, also runs rank-local `gpu_pm_mesh_prepare()` before the
+ *  collective so all ranks learn `all_gpu_mesh_out` with zero extra MPI collectives. */
+static int pm_nonperiodic_check_bounds_ex(int grnr, double to_slab_fac, int components,
+                                          std::unique_ptr<GpuPmMesh, decltype(&gpu_pm_mesh_release)> *gpu_mesh_out,
+                                          int *all_gpu_mesh_out)
 {
-  /* Collective 32-bit cell-list representability check: part_sortindex and localfield_offset are int,
-   * so 8*NumPart must fit in INT_MAX on every rank before allocating or filling part[]. */
-  int idx_overflow = (NumPart < 0 || (long long) NumPart > (long long) (INT_MAX / 8)) ? 1 : 0;
-  int any_idx_overflow = 0;
-  MPI_Allreduce(&idx_overflow, &any_idx_overflow, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-  if(any_idx_overflow)
+  const long idx_overflow = (NumPart < 0 || (long long) NumPart > (long long) (INT_MAX / 8)) ? 1L : 0L;
+  long flag = 0;
+  int first_bad = INT_MAX;
+  if(!idx_overflow)
     {
+      if(!gpu_pm_check_bounds(grnr, &flag, &first_bad))
+        {
+          flag = 0;
+          first_bad = INT_MAX;
+          const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:flag) reduction(min:first_bad) if(threaded)
+#endif
+          for(int i = 0; i < NumPart; i++)
+            {
+#ifdef PM_PLACEHIGHRESREGION
+              if(grnr == 0 || (grnr == 1 && pmforce_is_particle_high_res(P[i].Type, P[i].Pos)))
+#endif
+              {
+                for(int j = 0; j < 3; j++)
+                  {
+                    if(P[i].Pos[j] < All.Xmintot[grnr][j] || P[i].Pos[j] > All.Xmaxtot[grnr][j])
+                      {
+                        if(i < first_bad) {first_bad = i;}
+                        flag++;
+                        break;
+                      }
+                  }
+              }
+            }
+        }
+    }
+  if(flag > 0 && first_bad < NumPart)
+    {
+      printf("Particle Id=%llu on task=%d with coordinates (%g|%g|%g) lies outside PM mesh.\nStopping\n",
+             (unsigned long long) P[first_bad].ID, ThisTask,
+             P[first_bad].Pos[0], P[first_bad].Pos[1], P[first_bad].Pos[2]);
+      fflush(stdout);
+    }
+  if(gpu_mesh_out && !idx_overflow && flag == 0)
+    {
+#ifndef DM_SCALARFIELD_SCREENING
+      gpu_mesh_out->reset(gpu_pm_mesh_prepare(GRID, grnr, to_slab_fac, components));
+#else
+      (void) to_slab_fac; (void) components;
+#endif
+    }
+  long loc[3] = {idx_overflow, flag, (gpu_mesh_out && !(*gpu_mesh_out)) ? 1L : 0L};
+  long glob[3] = {0, 0, 0};
+  MPI_Allreduce(loc, glob, 3, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
+  if(all_gpu_mesh_out) {*all_gpu_mesh_out = (gpu_mesh_out && glob[2] == 0) ? 1 : 0;}
+  if(glob[0] > 0)
+    {
+      if(gpu_mesh_out) {gpu_mesh_out->reset();}
       if(idx_overflow)
         {
           char msg[256];
@@ -381,54 +432,22 @@ static int pm_nonperiodic_check_bounds(int grnr)
       gizmo_exit_bad_stop_if_requested("pm_nonperiodic_check_bounds:index_range");
       return 1;
     }
-
-  long flag = 0;
-  int first_bad = INT_MAX;
-  if(!gpu_pm_check_bounds(grnr, &flag, &first_bad))
+  if(glob[1] > 0)
     {
-      flag = 0;
-      first_bad = INT_MAX;
-      const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:flag) reduction(min:first_bad) if(threaded)
-#endif
-      for(int i = 0; i < NumPart; i++)
-        {
-#ifdef PM_PLACEHIGHRESREGION
-          if(grnr == 0 || (grnr == 1 && pmforce_is_particle_high_res(P[i].Type, P[i].Pos)))
-#endif
-          {
-            for(int j = 0; j < 3; j++)
-              {
-                if(P[i].Pos[j] < All.Xmintot[grnr][j] || P[i].Pos[j] > All.Xmaxtot[grnr][j])
-                  {
-                    if(i < first_bad) {first_bad = i;}
-                    flag++;
-                    break;
-                  }
-              }
-          }
-        }
-    }
-  if(flag > 0 && first_bad < NumPart)
-    {
-      printf("Particle Id=%llu on task=%d with coordinates (%g|%g|%g) lies outside PM mesh.\nStopping\n",
-             (unsigned long long) P[first_bad].ID, ThisTask,
-             P[first_bad].Pos[0], P[first_bad].Pos[1], P[first_bad].Pos[2]);
-      fflush(stdout);
-    }
-  long flagsum = 0;
-  MPI_Allreduce(&flag, &flagsum, 1, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
-  if(flagsum > 0)
-    {
+      if(gpu_mesh_out) {gpu_mesh_out->reset();}
       if(ThisTask == 0)
 	{
-	  printf("In total %ld particles were outside allowed range.\n", flagsum);
+	  printf("In total %ld particles were outside allowed range.\n", glob[1]);
 	  fflush(stdout);
 	}
       return 1;
     }
   return 0;
+}
+
+static int pm_nonperiodic_check_bounds(int grnr)
+{
+  return pm_nonperiodic_check_bounds_ex(grnr, 0.0, 0, nullptr, nullptr);
 }
 
 /*! Build the 8-corner CIC cell list `part[0..num_on_grid)` in exact particle order, deduplicate into
@@ -444,7 +463,7 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
                                                 d_fftw_real **localfield_d_data_out,
                                                 int **localfield_first_out, int **localfield_count_out,
                                                 int **localfield_offset_out, int **localfield_recv_out,
-                                                const GpuPmMesh *gpu_mesh = NULL)
+                                                const GpuPmMesh *gpu_mesh = NULL, int all_gpu_mesh = 0)
 {
   const double c0 = All.Corner[grnr][0], c1 = All.Corner[grnr][1], c2 = All.Corner[grnr][2];
   const double u0 = All.UpperCorner[grnr][0], u1 = All.UpperCorner[grnr][1], u2 = All.UpperCorner[grnr][2];
@@ -513,7 +532,9 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
         }
     }
 
-  /* Collective arena preflight for mysort_pmnonperiodic's scratch buffer on non-bbox ranks. */
+  /* Collective arena preflight for mysort_pmnonperiodic's scratch buffer on non-bbox ranks.
+   * Skipped cleanly when all ranks are globally known to use gpu_mesh (sort_need == 0 everywhere). */
+  if(!all_gpu_mesh)
   {
     const size_t sort_need = (gpu_mesh || use_bbox) ? 0 : gizmo_mymalloc_rounded_size((size_t) num_on_grid * sizeof(int));
     const int sort_blocks = (gpu_mesh || use_bbox) ? 0 : 1;
@@ -787,7 +808,9 @@ static void pm_nonperiodic_p2p_plan_init(struct pm_nonperiodic_p2p_plan *pl,
                                          const large_array_offset *localfield_globalindex,
                                          const int *localfield_count,
                                          const int *localfield_offset,
-                                         const int *localfield_recv)
+                                         const int *localfield_recv,
+                                         const int *extra_min_in = NULL,
+                                         int *extra_min_out = NULL)
 {
   pl->active = 0;
   pl->total_recv = 0;
@@ -845,7 +868,19 @@ static void pm_nonperiodic_p2p_plan_init(struct pm_nonperiodic_p2p_plan *pl,
     }
 
   int all_ok = 0;
-  MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if(extra_min_in && extra_min_out)
+    {
+      int pack_in[3] = {ok, extra_min_in[0], extra_min_in[1]};
+      int pack_out[3] = {0, 0, 0};
+      MPI_Allreduce(pack_in, pack_out, 3, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+      all_ok = pack_out[0];
+      extra_min_out[0] = pack_out[1];
+      extra_min_out[1] = pack_out[2];
+    }
+  else
+    {
+      MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    }
   if(!all_ok)
     {
       pm_nonperiodic_p2p_plan_free(pl);
@@ -2281,7 +2316,7 @@ void pm_init_nonperiodic(void)
  *  an additional workspace which is used both in the parallel FFT itself, and
  *  as a buffer for the communication algorithm.
  */
-static void pm_init_nonperiodic_allocate_impl(bool particle_list)
+static void pm_init_nonperiodic_allocate_impl(bool particle_list, int all_gpu_mesh = 0)
 {
   double bytes_tot = 0;
   size_t bytes;
@@ -2293,12 +2328,8 @@ static void pm_init_nonperiodic_allocate_impl(bool particle_list)
     }
 
   /* Caller-side collective OOM preflight (graceful, no MPI_Abort), mirroring pm_init_periodic_allocate.
-   * Called from the inherently-collective pmforce_nonperiodic FFT path, so this is all-rank symmetric:
-   * check the whole per-force PM arena fits the FreeBytes + block table on EVERY rank before any
-   * mymalloc + FFTW-plan deref. On failure, request a soft controlled-stop and drain immediately. The
-   * local if(!ptr) backstops below stay as belt-and-suspenders. */
-  /* particle_list (!gpu_mesh) can differ across ranks if any rank takes host fallback,
-   * so gizmo_alloc_fits_all_ranks MUST remain unconditional for collective lockstep. */
+   * Skipped cleanly when all ranks are globally known to use gpu_mesh (pm_arena_need == 0 everywhere). */
+  if(!all_gpu_mesh)
   {
     size_t b_part       = particle_list ? (size_t) 8 * NumPart * sizeof(struct part_slab_data) : 0;
     size_t b_sortindex  = particle_list ? (size_t) 8 * NumPart * sizeof(int) : 0;
@@ -2671,17 +2702,15 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 
   to_slab_fac = GRID / All.TotalMeshSize[grnr];
 
-  /* first, check whether all particles lie in the allowed region */
+  /* Fuse bounds check + 32-bit overflow + rank-local gpu_pm_mesh_prepare() into ONE collective. */
   const double bounds_start = (ThisTask == 0) ? my_second() : 0;
-  if(pm_nonperiodic_check_bounds(grnr)) {return 1;}
+  std::unique_ptr<GpuPmMesh, decltype(&gpu_pm_mesh_release)> gpu_mesh(NULL, gpu_pm_mesh_release);
+  int all_gpu_mesh = 0;
+  if(pm_nonperiodic_check_bounds_ex(grnr, to_slab_fac, with_tidal ? 9 : 3, &gpu_mesh, &all_gpu_mesh)) {return 1;}
   const double gpu_prep_start = (ThisTask == 0) ? my_second() : 0;
 
-  std::unique_ptr<GpuPmMesh, decltype(&gpu_pm_mesh_release)> gpu_mesh(NULL, gpu_pm_mesh_release);
-#ifndef DM_SCALARFIELD_SCREENING
-  gpu_mesh.reset(gpu_pm_mesh_prepare(GRID, grnr, to_slab_fac, with_tidal ? 9 : 3));
-#endif
   const double alloc_start = (ThisTask == 0) ? my_second() : 0;
-  pm_init_nonperiodic_allocate_impl(!gpu_mesh);
+  pm_init_nonperiodic_allocate_impl(!gpu_mesh, all_gpu_mesh);
   const double alloc_end = (ThisTask == 0) ? my_second() : 0;
   if(ThisTask == 0)
     {
@@ -2703,7 +2732,7 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
                                           &num_on_grid, &num_field_points,
                                           &localfield_globalindex, &localfield_d_data,
                                           &localfield_first, &localfield_count,
-                                          &localfield_offset, &localfield_recv, gpu_mesh.get());
+                                          &localfield_offset, &localfield_recv, gpu_mesh.get(), all_gpu_mesh);
       if(ThisTask == 0) {pm_nonperiodic_prep_split[3] += my_second() - link_start;}
       localfield_data = (fftw_real *) localfield_d_data;
 
@@ -2711,20 +2740,11 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
       if(!gpu_mesh) {pm_nonperiodic_cic_bin(grnr, to_slab_fac, localfield_d_data, num_field_points, num_on_grid);}
       pm_prep_t += my_second() - (skip_type0 ? link_start : pm_prep_start);
 
-      /* exchange counts and build persistent sparse P2P exchange plan (exchanges globalindex ONCE) */
+      /* exchange counts and build persistent sparse P2P exchange plan (exchanges globalindex ONCE).
+       * Fuse sparse rocFFT + half-grid eligibility into p2p_plan_init's MPI_Allreduce (zero extra collectives). */
       pm_phase_t = my_second();
       MPI_Alltoall(localfield_count, 1, MPI_INT, localfield_recv, 1, MPI_INT, MPI_COMM_WORLD);
-      struct pm_nonperiodic_p2p_plan p2p_plan;
-      pm_nonperiodic_p2p_plan_init(&p2p_plan, localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
-
-      /* Device-resident slab path: when rocFFT is available and the sparse P2P plan is active (or NTask==1),
-       * exchange ONLY sparse densities over MPI and scatter directly into rocFFT's device x-slab, avoiding
-       * full-grid host zeroing, host scatter, and pageable 512MB H2D/D2H bounces.
-       * Half-grid invariant check: verify collectively that no rank deposited any CIC cell at x >= GRID/2
-       * (O(NTask) when no rank straddles GRID/2; exact scan on any straddling bucket) and fuse into the
-       * same 2-int MPI_Allreduce as use_sparse_rocfft (zero extra collectives). */
-      const int can_sparse_rocfft = (pm_rocfft_y_slabs && (NTask == 1 || p2p_plan.active)
-                                     && num_field_points >= 0 && num_field_points <= INT_MAX) ? 1 : 0;
+      const int can_sparse_local = (pm_rocfft_y_slabs && num_field_points >= 0 && num_field_points <= INT_MAX) ? 1 : 0;
       int local_half_grid_ok = ((GRID >= 2) && ((GRID & 1) == 0)) ? 1 : 0;
       if(pm_rocfft_y_slabs && local_half_grid_ok)
         {
@@ -2748,14 +2768,18 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
                 }
             }
         }
+      int roc_flags_loc[2] = {can_sparse_local, local_half_grid_ok};
+      int roc_flags_all[2] = {0, 0};
+      struct pm_nonperiodic_p2p_plan p2p_plan;
+      pm_nonperiodic_p2p_plan_init(&p2p_plan, localfield_globalindex, localfield_count, localfield_offset, localfield_recv,
+                                   pm_rocfft_y_slabs ? roc_flags_loc : NULL,
+                                   pm_rocfft_y_slabs ? roc_flags_all : NULL);
+
       int use_sparse_rocfft = 0;
       int use_half_grid_rocfft = 0;
       if(pm_rocfft_y_slabs)
         {
-          int roc_flags_loc[2] = {can_sparse_rocfft, local_half_grid_ok};
-          int roc_flags_all[2] = {0, 0};
-          MPI_Allreduce(roc_flags_loc, roc_flags_all, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-          use_sparse_rocfft = roc_flags_all[0];
+          use_sparse_rocfft = (roc_flags_all[0] && (NTask == 1 || p2p_plan.active)) ? 1 : 0;
           use_half_grid_rocfft = roc_flags_all[1];
           if(!use_half_grid_rocfft && ThisTask == 0)
             {

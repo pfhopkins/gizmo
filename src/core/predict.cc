@@ -229,7 +229,7 @@ static void reconstruct_timebins_host(int prefer_host)
     make_list_of_active_particles(host_active);
 }
 
-void reconstruct_timebins(int prefer_host, bool local_rebuild_needed)
+void reconstruct_timebins_and_poll(int prefer_host, bool local_rebuild_needed, int *mem_ledger_grew_any)
 {
 #ifdef SINK_PARTICLES
     /* Invalidate sink summary cache BEFORE any selective skip so every rank
@@ -274,10 +274,36 @@ void reconstruct_timebins(int prefer_host, bool local_rebuild_needed)
         }
     }
 
-    long long glob_sum;
-    sumup_large_ints(1, &NumForceUpdate, &glob_sum);
-    GlobNumForceUpdate = glob_sum;
-    gizmo_exit_bad_stop_if_requested("predict:reconstruct_timebins_active_list");  /* drain a bad active-list (line ~93) before callers use GlobNumForceUpdate; collective-safe (every call reaches sumup_large_ints above) */
+    /* Fuse NumForceUpdate + local controlled-stop poll (and optional OUTPUT_ADDITIONAL_RUNINFO
+     * memory-ledger growth hint) into one collective MPI_Allreduce. */
+    gizmo_stop_poll_local_drains();
+#ifdef OUTPUT_ADDITIONAL_RUNINFO
+    long long loc_pack[3] = {
+        (long long) NumForceUpdate,
+        (gizmo_controlled_stop_local_reason() != NULL) ? 1LL : 0LL,
+        (mem_ledger_grew_any != nullptr) ? (long long) gizmo_memory_ledger_local_grew_hint() : 0LL
+    };
+    long long glob_pack[3] = {0, 0, 0};
+    MPI_Allreduce(loc_pack, glob_pack, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(mem_ledger_grew_any != nullptr) {*mem_ledger_grew_any = (glob_pack[2] > 0) ? 1 : 0;}
+#else
+    (void) mem_ledger_grew_any;
+    long long loc_pack[2] = {
+        (long long) NumForceUpdate,
+        (gizmo_controlled_stop_local_reason() != NULL) ? 1LL : 0LL
+    };
+    long long glob_pack[2] = {0, 0};
+    MPI_Allreduce(loc_pack, glob_pack, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+#endif
+    GlobNumForceUpdate = glob_pack[0];
+    if(glob_pack[1] > 0) {
+        gizmo_exit_bad_stop_if_requested("predict:reconstruct_timebins_active_list");
+    }
+}
+
+void reconstruct_timebins(int prefer_host, bool local_rebuild_needed)
+{
+    reconstruct_timebins_and_poll(prefer_host, local_rebuild_needed, nullptr);
 }
 
 

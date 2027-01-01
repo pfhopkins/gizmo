@@ -3285,6 +3285,7 @@ extern "C" void gizmo_particle_storage_adaptive_step(long long step_num)
     Kokkos::fence("adaptive_particle_placement_pre");
     (void)nlr_mode_a_hbm_mirror_trim_if_idle();
     (void)hydro_substep_dev_pool_trim_if_idle();
+    (void)source_reach_map_scratch_trim_if_idle();
 #ifdef TRANSPORT_SUBCYCLE
     tsub_hbm_mirror_invalidate();
 #endif
@@ -3481,6 +3482,7 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
         trimmed |= transport_substep_geom_pool_trim_if_idle();
         trimmed |= gpu_let_install_ring_trim_if_idle();
         trimmed |= gpu_ngb_build_scratch_trim_if_idle();
+        trimmed |= source_reach_map_scratch_trim_if_idle();
         trimmed |= gpu_pm_pool_trim_if_idle();
         trimmed |= star_direct_gravity_gpu_trim_if_idle();
         trimmed |= gpu_ngb_csr_trim_if_idle();
@@ -3603,6 +3605,7 @@ static int trim_device_pools_if_idle(void)
     trimmed |= transport_substep_geom_pool_trim_if_idle();
     trimmed |= gpu_let_install_ring_trim_if_idle();
     trimmed |= gpu_ngb_build_scratch_trim_if_idle();
+    trimmed |= source_reach_map_scratch_trim_if_idle();
     trimmed |= gpu_pm_pool_trim_if_idle();
     trimmed |= gpu_ngb_csr_trim_if_idle();
     trimmed |= star_direct_gravity_gpu_trim_if_idle();
@@ -3710,6 +3713,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
             (void) transport_substep_geom_pool_trim_if_idle();
             (void) gpu_let_install_ring_trim_if_idle();
         (void) gpu_ngb_build_scratch_trim_if_idle();
+        (void) source_reach_map_scratch_trim_if_idle();
             (void) gpu_pm_pool_trim_if_idle();
             (void) star_direct_gravity_gpu_trim_if_idle();
         (void) gpu_hmax_gather_trim_if_idle();

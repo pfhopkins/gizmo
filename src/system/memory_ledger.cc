@@ -503,6 +503,41 @@ static void read_self_vm_kb(long long *vmsize_kb, long long *vmrss_kb)
    upper bound rather than a time-coincident node peak. The pool figures are logical requested
    bytes; "commit" is what the OS sees. "kokkos" is a SUPERSET of the pools -- never add it to
    them; its residual against them is neighbour/ghost/scratch plus Kokkos internal caching. */
+#ifdef OUTPUT_ADDITIONAL_RUNINFO
+/* Rank-local baseline updated on every report_memory_ledger_impl() call so
+ * gizmo_memory_ledger_local_grew_hint() provides an exact pigeonhole necessary
+ * condition (with 1.0999 ulp margin) before any node-comm collectives or /proc reads. */
+static double s_ledger_last_rank_base = -1.0;
+static double s_ledger_last_rank_mid  = -1.0;
+static double s_ledger_last_rank_let  = -1.0;
+
+static inline void ledger_read_rank_growth_metrics(double *base_mb, double *mid_mb, double *let_mb)
+{
+    *base_mb = HighMarkBytes / (1024.0 * 1024.0);
+    *mid_mb  = gizmo_kokkos_mem_available()
+        ? (double) gizmo_kokkos_mem_highwater_bytes() / (1024.0 * 1024.0)
+        : (double)(g_family_bytes[GIZMO_MEM_PARTICLE_SOA]
+                   + g_family_bytes[GIZMO_MEM_TREE_NODES]
+                   + g_family_bytes[GIZMO_MEM_STL_TIMEBIN]
+                   + g_family_bytes[GIZMO_MEM_PINNED_HOST]) / (1024.0 * 1024.0);
+    *let_mb  = (double) g_let_wire_highwater / (1024.0 * 1024.0);
+}
+#endif
+
+int gizmo_memory_ledger_local_grew_hint(void)
+{
+#ifndef OUTPUT_ADDITIONAL_RUNINFO
+    return 0;
+#else
+    if(s_ledger_last_rank_base < 0.0) {return 1;}
+    double b = 0.0, m = 0.0, l = 0.0;
+    ledger_read_rank_growth_metrics(&b, &m, &l);
+    return (b > 1.0999 * s_ledger_last_rank_base
+            || m > 1.0999 * s_ledger_last_rank_mid
+            || l > 1.0999 * s_ledger_last_rank_let) ? 1 : 0;
+#endif
+}
+
 static void report_memory_ledger_impl(const char *when, int always)
 {
 #ifndef OUTPUT_ADDITIONAL_RUNINFO
@@ -513,63 +548,77 @@ static void report_memory_ledger_impl(const char *when, int always)
     /* Base arena: size reserved per task vs. the central allocator's high-water use. */
     double base_reserved_mb  = (double) All.WorkingMemoryPoolSize;
     double base_highwater_mb = HighMarkBytes / (1024.0 * 1024.0);
+    {
+        double rb = 0.0, rm = 0.0, rl = 0.0;
+        ledger_read_rank_growth_metrics(&rb, &rm, &rl);
+        s_ledger_last_rank_base = rb;
+        s_ledger_last_rank_mid  = rm;
+        s_ledger_last_rank_let  = rl;
+    }
 
-    /* Sum the Base arena high-water and the per-family byte counters across the tasks
-       sharing this node. Collective on GizmoNodeComm: every task must call
-       report_memory_ledger(). */
-    double node_base_highwater_mb = 0.0;
-    MPI_Reduce(&base_highwater_mb, &node_base_highwater_mb, 1, MPI_DOUBLE, MPI_SUM, 0, GizmoNodeComm);
-    long long node_family_bytes[GIZMO_MEM_NFAMILY];
-    MPI_Reduce(g_family_bytes, node_family_bytes, GIZMO_MEM_NFAMILY, MPI_LONG_LONG, MPI_SUM, 0, GizmoNodeComm);
-
-    /* Kokkos allocation telemetry: a SUPERSET of the UVM families above (all
-       Kokkos-managed memory), reported separately -- never summed with the families. */
-    long long kok_cur = gizmo_kokkos_mem_current_bytes(), kok_hw = gizmo_kokkos_mem_highwater_bytes();
-    long long node_kok_cur = 0, node_kok_hw = 0;
-    MPI_Reduce(&kok_cur, &node_kok_cur, 1, MPI_LONG_LONG, MPI_SUM, 0, GizmoNodeComm);
-    MPI_Reduce(&kok_hw,  &node_kok_hw,  1, MPI_LONG_LONG, MPI_SUM, 0, GizmoNodeComm);
-
-    /* LET wire transient buffers: report the high-water (and failed bytes). */
-    long long let_in[6] = {g_let_wire_highwater, g_let_wire_current, g_let_wire_failed,
-                           g_kept_list_highwater, g_kept_list_current, g_kept_list_refused}, node_let[6] = {0, 0, 0, 0, 0, 0};
-    MPI_Reduce(let_in, node_let, 6, MPI_LONG_LONG, MPI_SUM, 0, GizmoNodeComm);
-
-    /* Label-classified Kokkos buckets (current, bucket x space) -> node sums, so the
-       "Kokkos observed" superset is decomposed into SoA / tree / tree-build scratch /
-       moment scratch / NGL / unclassified, split by memory-space class. */
+    /* Gather all rank-local inputs before fusing GizmoNodeComm reductions (12 -> 4). */
+    const long long kok_cur = gizmo_kokkos_mem_current_bytes(), kok_hw = gizmo_kokkos_mem_highwater_bytes();
     const int NCELL = GIZMO_KOKCELL_COUNT;
-    long long bkt_cur[NCELL], bkt_hw[NCELL], node_bkt[NCELL], node_bkt_hw[NCELL];
+    long long bkt_cur[NCELL], bkt_hw[NCELL];
     gizmo_kokkos_mem_buckets(bkt_cur, bkt_hw);
-    MPI_Reduce(bkt_cur, node_bkt, NCELL, MPI_LONG_LONG, MPI_SUM, 0, GizmoNodeComm);
-    MPI_Reduce(bkt_hw, node_bkt_hw, NCELL, MPI_LONG_LONG, MPI_SUM, 0, GizmoNodeComm);   /* summed rank peaks: transient buckets read 0 when current */
-
-    /* Tree byte breakdown (local vs foreign-LET vs aux) + foreign capacity/used-HW/floor.
-       MB totals sum over the node; the node-count fields take the per-rank MAX (the
-       biggest single rank -- the one that trips force_treeallocate first). */
     double tb_local = 0, tb_foreign = 0, tb_aux = 0;
     long long tb_falloc = 0, tb_fused = 0, tb_ffloor = 0, tb_fceil = 0;
     gizmo_tree_mem_breakdown(&tb_local, &tb_foreign, &tb_aux, &tb_falloc, &tb_fused, &tb_ffloor, &tb_fceil);
-    double tb_mb_in[3] = {tb_local, tb_foreign, tb_aux}, node_tb_mb[3] = {0, 0, 0};
-    long long tb_n_in[4] = {tb_falloc, tb_fused, tb_ffloor, tb_fceil}, node_tb_n[4] = {0, 0, 0, 0};
-    MPI_Reduce(tb_mb_in, node_tb_mb, 3, MPI_DOUBLE,   MPI_SUM, 0, GizmoNodeComm);
-    MPI_Reduce(tb_n_in,  node_tb_n,  4, MPI_LONG_LONG, MPI_MAX, 0, GizmoNodeComm);
-    /* Rank-PAIRED foreign-LET stat: find the node-comm rank with the peak foreign
-       used high-water, then read THAT rank's capacity+floor -- so slack is a single
-       coherent rank, not node-max-capacity vs node-max-used mixed across ranks. */
-    struct { double val; int rank; } fu_in = {(double) tb_fused, GizmoNodeRankOfTask}, fu_out = {0, 0};
-    MPI_Allreduce(&fu_in, &fu_out, 1, MPI_DOUBLE_INT, MPI_MAXLOC, GizmoNodeComm);
-    long long wf_mask[2] = { (GizmoNodeRankOfTask == fu_out.rank) ? tb_falloc : -1LL,
-                             (GizmoNodeRankOfTask == fu_out.rank) ? tb_ffloor : -1LL };
-    long long wf_pair[2] = {0, 0};
-    MPI_Reduce(wf_mask, wf_pair, 2, MPI_LONG_LONG, MPI_MAX, 0, GizmoNodeComm);
-    long long wf_used = (long long) fu_out.val;   /* the peak rank's used high-water */
-
-    /* Byte categories: per-process VIRTUAL/committed and RESIDENT, summed over the node,
-       so the commit-vs-physical gap (e.g. Base reserved 56 GB / resident 33 GB) is visible. */
     long long self_vmsize_kb = 0, self_vmrss_kb = 0;
     read_self_vm_kb(&self_vmsize_kb, &self_vmrss_kb);
-    long long vm_in[2] = {self_vmsize_kb, self_vmrss_kb}, node_vm[2] = {0, 0};
-    MPI_Reduce(vm_in, node_vm, 2, MPI_LONG_LONG, MPI_SUM, 0, GizmoNodeComm);
+
+    /* Collective 1 (node SUM, long long): family + kokkos + let + bkt_cur + bkt_hw + vm. */
+    constexpr int kSumOffKok = GIZMO_MEM_NFAMILY;
+    constexpr int kSumOffLet = kSumOffKok + 2;
+    constexpr int kSumOffBktCur = kSumOffLet + 6;
+    constexpr int kSumOffBktHw = kSumOffBktCur + GIZMO_KOKCELL_COUNT;
+    constexpr int kSumOffVm = kSumOffBktHw + GIZMO_KOKCELL_COUNT;
+    constexpr int kSumLen = kSumOffVm + 2;
+    long long sum_in[kSumLen], sum_out[kSumLen];
+    for(int f = 0; f < GIZMO_MEM_NFAMILY; ++f) {sum_in[f] = g_family_bytes[f];}
+    sum_in[kSumOffKok + 0] = kok_cur;
+    sum_in[kSumOffKok + 1] = kok_hw;
+    sum_in[kSumOffLet + 0] = g_let_wire_highwater;
+    sum_in[kSumOffLet + 1] = g_let_wire_current;
+    sum_in[kSumOffLet + 2] = g_let_wire_failed;
+    sum_in[kSumOffLet + 3] = g_kept_list_highwater;
+    sum_in[kSumOffLet + 4] = g_kept_list_current;
+    sum_in[kSumOffLet + 5] = g_kept_list_refused;
+    for(int c = 0; c < NCELL; ++c) {
+        sum_in[kSumOffBktCur + c] = bkt_cur[c];
+        sum_in[kSumOffBktHw  + c] = bkt_hw[c];
+    }
+    sum_in[kSumOffVm + 0] = self_vmsize_kb;
+    sum_in[kSumOffVm + 1] = self_vmrss_kb;
+    MPI_Reduce(sum_in, sum_out, kSumLen, MPI_LONG_LONG, MPI_SUM, 0, GizmoNodeComm);
+
+    const long long *node_family_bytes = sum_out;
+    const long long node_kok_cur = sum_out[kSumOffKok + 0];
+    const long long node_kok_hw  = sum_out[kSumOffKok + 1];
+    const long long *node_let    = sum_out + kSumOffLet;
+    const long long *node_bkt    = sum_out + kSumOffBktCur;
+    const long long *node_bkt_hw = sum_out + kSumOffBktHw;
+    const long long *node_vm     = sum_out + kSumOffVm;
+
+    /* Collective 2 (node SUM, double[4]): base_highwater_mb + tree MB breakdown. */
+    double dbl_in[4] = {base_highwater_mb, tb_local, tb_foreign, tb_aux}, dbl_out[4] = {0, 0, 0, 0};
+    MPI_Reduce(dbl_in, dbl_out, 4, MPI_DOUBLE, MPI_SUM, 0, GizmoNodeComm);
+    const double node_base_highwater_mb = dbl_out[0];
+    const double *node_tb_mb = dbl_out + 1;
+
+    /* Collective 3 (node MAXLOC): peak foreign-LET rank, then Collective 4 (node MAX): tb_n + wf_mask. */
+    struct { double val; int rank; } fu_in = {(double) tb_fused, GizmoNodeRankOfTask}, fu_out = {0, 0};
+    MPI_Allreduce(&fu_in, &fu_out, 1, MPI_DOUBLE_INT, MPI_MAXLOC, GizmoNodeComm);
+    long long max_in[6] = {
+        tb_falloc, tb_fused, tb_ffloor, tb_fceil,
+        (GizmoNodeRankOfTask == fu_out.rank) ? tb_falloc : -1LL,
+        (GizmoNodeRankOfTask == fu_out.rank) ? tb_ffloor : -1LL
+    };
+    long long max_out[6] = {0, 0, 0, 0, 0, 0};
+    MPI_Reduce(max_in, max_out, 6, MPI_LONG_LONG, MPI_MAX, 0, GizmoNodeComm);
+    const long long *node_tb_n = max_out;
+    const long long *wf_pair   = max_out + 4;
+    long long wf_used = (long long) fu_out.val;   /* the peak rank's used high-water */
 
     /* Growth test, evaluated by every node lead on its OWN node so the history stays continuous
        whichever node ends up being the one reported. Each DISTINCT pool is tracked separately and

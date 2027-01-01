@@ -777,10 +777,10 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
             return 0;
         }
     }
-    const bool want_refit_full_horizon =
-        (need_fresh_let != 0)
-        && ((red_elig_out[2] & (1 << 5)) != 0)
-        && (g_refit_full_horizon_ovf_floor < 0LL || RuntimeMinLETForeignNodes > g_refit_full_horizon_ovf_floor);
+    /* [BLOCKED_ON: OTH-04] Full-horizon refit LET imports ~3.2x more foreign nodes (18.9 vs 5.8 GB/build,
+     * +2.7 GB/rank HBM, +9.3s tree+gravity on 16N CAAR) until active-horizon incremental patching lands. */
+    const bool want_refit_full_horizon = false;
+    (void) g_refit_full_horizon_ovf_floor;
     if(need_fresh_let) {
         tree_lifetime_compute_ex(want_refit_full_horizon);
         force_exchange_pseudodata_issue();

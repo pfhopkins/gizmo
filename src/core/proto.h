@@ -690,6 +690,7 @@ void gizmo_let_wire_reset(void);
 void gizmo_let_wire_note_failed(long long bytes);
 void report_memory_ledger(const char *when);
 void report_memory_ledger_on_growth(const char *when);
+int gizmo_memory_ledger_local_grew_hint(void);
 int gizmo_memory_preflight(void);
 void gizmo_nlr_report_dispatch_thresholds(void);   /* rank 0 prints the resolved neighbour-loop Mode B/D thresholds */
 /* The work a device takes over from the host is chosen by a per-MPI-task count: below it the work stays on the host,
@@ -1350,6 +1351,7 @@ void gizmo_hydro_corridor_end(void);
 size_t sizemax(size_t a, size_t b);
 
 void reconstruct_timebins(int prefer_host = 0, bool local_rebuild_needed = true);
+void reconstruct_timebins_and_poll(int prefer_host = 0, bool local_rebuild_needed = true, int *mem_ledger_grew_any = nullptr);
 bool step_active_timebins_intact_for_skip(int *out_count);
 void step_note_active_mass_mutation(void);
 bool step_active_known_zero_mass_free(void);
