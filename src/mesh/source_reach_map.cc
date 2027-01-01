@@ -499,7 +499,9 @@ template<class T, bool Direct = false> struct SrmBuildBuffer {
     bool reserve(size_t n, const char *label, size_t scratch_bytes = 0)
     {
         if constexpr (!Direct) {
-            if(n <= capacity) {
+            /* Reuse only a live allocation: capacity==0/data==nullptr must still take the
+             * allocation path so callers never receive a null buffer reported as success. */
+            if(data && n <= capacity) {
                 if(scratch_bytes == 0 || gizmo_gpu_let_hbm_fits(scratch_bytes)) {return true;}
                 return false;
             }
@@ -508,7 +510,7 @@ template<class T, bool Direct = false> struct SrmBuildBuffer {
         const size_t added = n > capacity ? n : 0;
         if(added > (SIZE_MAX - scratch_bytes) / sizeof(T) ||
            !gizmo_gpu_let_hbm_fits(added * sizeof(T) + scratch_bytes)) {return false;}
-        if(n <= capacity) {return true;}
+        if(data && n <= capacity) {return true;}
         if constexpr (Direct) {
             /* Retire addresses MPI may still have registered. A new address
              * can be returned immediately until the first send or receive. */
