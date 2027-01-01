@@ -11104,6 +11104,9 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                                 whole_batch_wb_pending = true;
                                 continue;
                             }
+                        } else if(!args.mode_a_stack_tail_enabled && !can_retain_writeback && c0 + n == N
+                                  && !gizmo_controlled_stop_local_reason()) {
+                            Spec::prepare_device_context_end(args, ctx);
                         }
                     }
                     Kokkos::fence("modea_dev_wb");

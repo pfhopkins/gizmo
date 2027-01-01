@@ -944,7 +944,11 @@ static_assert(std::is_trivially_copyable<GradCompactOut>::value, "GradCompactOut
     && !defined(CBE_INTEGRATOR_ON_GAS_MESH) \
     && !defined(TURB_DIFF_DYNAMIC)
 #define GIZMO_GRAD_SMALL_FUSED_SUPPORTED 1
+#if defined(KOKKOS_ENABLE_HIP)
+static constexpr int GIZMO_GRAD_SMALL_FUSED_MAX_ROWS = 4096;
+#else
 static constexpr int GIZMO_GRAD_SMALL_FUSED_MAX_ROWS = 1024;
+#endif
 #else
 #define GIZMO_GRAD_SMALL_FUSED_SUPPORTED 0
 #endif
@@ -1275,10 +1279,10 @@ static bool grad_dev_pool_acquire(int n_act, bool in_place, size_t d_accums_est,
     }
 
 #if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
-    /* Best-effort fixed-cap scratch (<1024 rows) for single-kernel fused
+    /* Best-effort fixed-cap scratch (<GIZMO_GRAD_SMALL_FUSED_MAX_ROWS) for single-kernel fused
      * ordered_small_rows gradients; pre-warm on any in-place acquire (using a
-     * non-trimming HBM check on >=1024 steps) so queued GradFirstSegment is ready
-     * from the very first <1024 step without triggering idle-pool trims. */
+     * non-trimming HBM check on >=GIZMO_GRAD_SMALL_FUSED_MAX_ROWS steps) so queued GradFirstSegment
+     * is ready from the very first small step without triggering idle-pool trims. */
     if(in_place && (g_grad_dev_pool.d_small_in == nullptr || g_grad_dev_pool.d_small_out == nullptr)) {
         size_t need_sin = 0, need_sout = 0;
         grad_small_scratch_bytes(need_sin, need_sout);

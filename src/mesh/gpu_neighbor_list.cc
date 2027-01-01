@@ -6075,8 +6075,10 @@ static inline bool sidx_source_is_exact(const struct SidxRecordSource &) {return
 template <class Exec, bool kStageOnHost, class Source>
 static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, integertime ti_ref,
                               const struct DriftKickTableView &tables, const struct SidxKeyFrame &frame,
-                              int maintained, int presorted, gpu_index_segment_t *seg, struct SidxBuildReport *report)
+                              int maintained, int presorted, gpu_index_segment_t *seg, struct SidxBuildReport *report,
+                              int *async_ghost_meta_dev = nullptr, bool *async_ghost_out = nullptr)
 {
+    if(async_ghost_out) {*async_ghost_out = false;}
     using Mem = typename std::conditional<kStageOnHost, Kokkos::HostSpace, GIZMO_KOKKOS_DEVICE_SPACE>::type;
     using UV = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     const double growth = kernel_radius_drift_max_growth_factor(), kernel_floor = All.MinKernelRadius;
@@ -6084,6 +6086,7 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
     report->refused = 0; report->all_current = 1; report->n_outside = 0; report->n_outside_owned = 0;
     SidxScratch<kStageOnHost> scratch;
     const Exec ex;
+    bool async_fold_in_flight = false;
     try {
         /* Sized from the most members the source can have, so that on the host the index can be staged at its
          * largest possible size BEFORE the build's transients: the arena is a stack, and the transients (above
@@ -6534,13 +6537,11 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
          * counts the build reports are summed over the tiles the same way.  On the device at most one lane per
          * member (a team of TILE_TARGET_SIZE lanes); on the host one lane per team, since the tiles alone keep every thread busy there and a
          * team of host threads would only add a rendezvous per tile. */
-        SidxBuildTally fold_tally;
-        const auto fold = KOKKOS_LAMBDA(const typename Kokkos::TeamPolicy<Exec>::member_type &team, SidxBuildTally &c) {
+        const auto fold_tile = KOKKOS_LAMBDA(const typename Kokkos::TeamPolicy<Exec>::member_type &team, struct SidxTileSummary &sum) {
             const int t = team.league_rank();
             const int k0 = (t < tiles_inside) ? t * TILE_TARGET_SIZE : n_inside + (t - tiles_inside) * TILE_TARGET_SIZE;
             const int k_end = (t < tiles_inside) ? n_inside : num_members;
             const int k1 = (k0 + TILE_TARGET_SIZE < k_end) ? k0 + TILE_TARGET_SIZE : k_end;
-            struct SidxTileSummary sum;
             Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, k0, (k1 > k0) ? k1 : k0), [&](int k, struct SidxTileSummary &b) {
                 const int o = member(k), slot = t * TILE_TARGET_SIZE + (k - k0);
                 struct SidxMember m;
@@ -6564,20 +6565,66 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
                 sidx_box_empty(tile);
                 sidx_union_plain(tile, sum);
                 tile->hw = sum.hw;
+            });
+        };
+        SidxBuildTally fold_tally;
+        const auto fold = KOKKOS_LAMBDA(const typename Kokkos::TeamPolicy<Exec>::member_type &team, SidxBuildTally &c) {
+            struct SidxTileSummary sum;
+            fold_tile(team, sum);
+            Kokkos::single(Kokkos::PerTeam(team), [&]() {
                 c.refused += sum.refused; c.not_current += sum.not_current;
                 if(maintained) {
-                    const double lw = sidx_tile_looseness(*tile);
+                    const double lw = sidx_tile_looseness(tiles(team.league_rank()));
                     if(lw > c.max_looseness) {c.max_looseness = lw;}
                 }
             });
         };
         const int fold_team = Kokkos::SpaceAccessibility<Exec, Kokkos::HostSpace>::accessible ? 1 : TILE_TARGET_SIZE;
-        Kokkos::parallel_reduce("sidx_build_fold", Kokkos::TeamPolicy<Exec>(ex, ntiles, fold_team),
-                                fold, Kokkos::Sum<SidxBuildTally>(fold_tally));
-        gizmo_gpu_check_last_error("sidx_build_fold", ntiles);
-        /* whether every member was already at ti_ref, and any member the fold could not bound */
-        report->all_current = (fold_tally.not_current == 0);
-        if(fold_tally.refused > 0) {report->refused = 1; sidx_segment_free(seg); return SIDX_REFUSED_MEMBER;}
+        /* Non-maintained exact device ghost builds (> SIDX_FUSED_GHOST_MAX_SOURCE) eliminate the
+         * blocking sidx_build_fold parallel_reduce fence by streaming refused/not_current into
+         * g_sidx_ghost_pool.d_small_meta, verified at ngl_build_impl's single terminal fence.
+         * Safety: scratch.mark() == transients guarantees zero SidxScratch-owned transients are
+         * released unfenced below; pooled_members/pooled_keys live in g_sidx_ghost_pool whose
+         * grow/trim paths all fence before freeing, on the same in-order ex. */
+        const bool use_async_ghost_fold = (!kStageOnHost && !maintained && sidx_source_is_exact(src)
+                                           && async_ghost_meta_dev != nullptr && async_ghost_out != nullptr
+                                           && pooled_members != nullptr && (presorted || pooled_keys != nullptr)
+                                           && scratch.mark() == transients);
+        if(use_async_ghost_fold) {
+            const int meta_ntiles = ntiles;
+            const int meta_nnodes = plan.nnodes;
+            int *const meta_d = async_ghost_meta_dev;
+            Kokkos::parallel_for("sidx_ghost_meta_init", Kokkos::RangePolicy<Exec>(ex, 0, 1),
+                KOKKOS_LAMBDA(int) {
+                    meta_d[0] = 0;
+                    meta_d[1] = 0;
+                    meta_d[2] = meta_ntiles;
+                    meta_d[3] = meta_nnodes;
+                });
+            Kokkos::parallel_for("sidx_build_fold_async", Kokkos::TeamPolicy<Exec>(ex, ntiles, fold_team),
+                KOKKOS_LAMBDA(const typename Kokkos::TeamPolicy<Exec>::member_type &team) {
+                    struct SidxTileSummary sum;
+                    fold_tile(team, sum);
+                    Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                        if(sum.refused > 0) {Kokkos::atomic_add(&meta_d[0], sum.refused);}
+                        if(sum.not_current > 0) {Kokkos::atomic_add(&meta_d[1], sum.not_current);}
+                    });
+                });
+            async_fold_in_flight = true;
+            if(gizmo_gpu_check_launch_error("sidx_build_fold_async", ntiles) != 0) {
+                ex.fence("sidx_build_fold_async_err");
+                async_fold_in_flight = false;
+                throw std::runtime_error("sidx_build_fold_async launch failed");
+            }
+            report->all_current = 1;
+        } else {
+            Kokkos::parallel_reduce("sidx_build_fold", Kokkos::TeamPolicy<Exec>(ex, ntiles, fold_team),
+                                    fold, Kokkos::Sum<SidxBuildTally>(fold_tally));
+            gizmo_gpu_check_last_error("sidx_build_fold", ntiles);
+            /* whether every member was already at ti_ref, and any member the fold could not bound */
+            report->all_current = (fold_tally.not_current == 0);
+            if(fold_tally.refused > 0) {report->refused = 1; sidx_segment_free(seg); return SIDX_REFUSED_MEMBER;}
+        }
         /* 5. Build BVH: on device route, build root-at-0 BVH wholly on GPU with 0 host shape work,
          * 0 H2D copies, and 0 fences (1-WG midpoint builder for small ghosts, closed-form complete-tree
          * builder for all maintained owned and large ghost segments, plus LDS-probe fallback).
@@ -6715,6 +6762,7 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
                     loffs.off[L + 1] = loffs.off[L] + (end - beg);
                 }
                 if(loffs.off[nlevels_dev] != nnodes_dev) {
+                    if(async_fold_in_flight) {ex.fence("sidx_bvh_complete_plan_err"); async_fold_in_flight = false;}
                     throw std::runtime_error("index build: complete BVH level count differs from plan");
                 }
                 const bool write_level_nodes = (maintained != 0);
@@ -6817,9 +6865,16 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
             }
             host_side.release_to(0);
         }
-        /* The build's transients (member/key, plus host-shape level/leaf if !dev_bvh_built) go now:
-         * on dev_bvh_built, every transient was last read in sidx_build_fold whose parallel_reduce
-         * already fenced ex synchronously; step 5 touches only kept seg->d_tiles and seg->d_bvh. */
+        /* Release build transients (member/key, plus host-shape level/leaf if !dev_bvh_built):
+         * - On synchronous fold, sidx_build_fold's parallel_reduce already fenced ex before step 5.
+         * - On async_fold_in_flight, scratch.mark() == transients (zero SidxScratch allocations are
+         *   freed here) and pooled_members/pooled_keys remain owned by g_sidx_ghost_pool on the same
+         *   in-order stream (whose grow/trim paths fence before freeing). Guard defensively in case a
+         *   future caller ever allocates from scratch while async_fold_in_flight is live. */
+        if(async_fold_in_flight && scratch.mark() != transients) {
+            ex.fence("sidx_async_scratch_guard");
+            async_fold_in_flight = false;
+        }
         scratch.release_to(transients, /*complete=*/true);
         if(kStageOnHost) {
             if(sidx_alloc_kept(seg, maintained, plan, report)) {return SIDX_ALLOCATION_REFUSED;}
@@ -6848,11 +6903,16 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
         seg->num_pool = nslots;
         seg->source_base = src.base;
         seg->source_count = num_source;
+        if(use_async_ghost_fold && dev_bvh_built && async_ghost_out) {
+            *async_ghost_out = true;
+        }
     } catch(const SidxAllocationRefused &e) {
+        if(async_fold_in_flight) {try {ex.fence("sidx_async_fold_alloc_unwind");} catch(...) {}}
         report->bytes_failed = e.bytes; report->failed_memory = e.memory; report->failed_estimated = e.estimated;
         sidx_segment_free(seg);
         return SIDX_ALLOCATION_REFUSED;
     } catch(const std::exception &e) {
+        if(async_fold_in_flight) {try {ex.fence("sidx_async_fold_err_unwind");} catch(...) {}}
         /* A failure inside the sort (whose own working space Kokkos allocates) or a copy: not known to be
          * memory, so not retried elsewhere.  Its own text says what. */
         snprintf(report->failure, sizeof(report->failure), "%s", e.what());
@@ -6971,9 +7031,11 @@ static int sidx_host_route_fits(const struct SidxParticleSource &src, int mainta
 static int sidx_build_attempt(int route, const struct SidxParticleSource &src, mode_b_radius_policy_t policy,
                               integertime ti_ref, const struct DriftKickTableView &host_tables,
                               const struct SidxKeyFrame &frame, int maintained, int presorted,
-                              gpu_index_segment_t *seg, struct SidxBuildReport *report)
+                              gpu_index_segment_t *seg, struct SidxBuildReport *report,
+                              int *async_ghost_meta_dev = nullptr, bool *async_ghost_out = nullptr)
 {
     *report = SidxBuildReport{};
+    if(async_ghost_out) {*async_ghost_out = false;}
     if(route == SIDX_ROUTE_HOST) {
         return sidx_build_segment<Kokkos::DefaultHostExecutionSpace, true>(src, policy, ti_ref, host_tables, frame,
                                                                            maintained, presorted, seg, report);
@@ -6981,7 +7043,8 @@ static int sidx_build_attempt(int route, const struct SidxParticleSource &src, m
     const struct DriftKickTableView device_tables = g_walk_drift_tables;   /* refreshed when the route was chosen */
     if(!src.exact || (gizmo_particle_storage_device_reads_in_place() && src.P == P)) {
         return sidx_build_segment<Kokkos::DefaultExecutionSpace, false>(src, policy, ti_ref, device_tables, frame,
-                                                                        maintained, presorted, seg, report);
+                                                                        maintained, presorted, seg, report,
+                                                                        async_ghost_meta_dev, async_ghost_out);
     }
     /* the imported particles (the exact source) */
     try {
@@ -7002,8 +7065,10 @@ static int sidx_build_attempt(int route, const struct SidxParticleSource &src, m
  * segment is left invalid and the controlled stop has been requested here, naming the cause. */
 static int sidx_build_segment_now(const struct SidxParticleSource &src, int maintained, int presorted,
                                   mode_b_radius_policy_t radius_policy, const char *caller_label,
-                                  gpu_index_segment_t *seg, struct SidxBuildReport *report)
+                                  gpu_index_segment_t *seg, struct SidxBuildReport *report,
+                                  int *async_ghost_meta_dev = nullptr, bool *async_ghost_out = nullptr)
 {
+    if(async_ghost_out) {*async_ghost_out = false;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
 #if defined(BOX_PERIODIC)
@@ -7045,7 +7110,9 @@ static int sidx_build_segment_now(const struct SidxParticleSource &src, int main
     frame.len = DomainLen;
 #endif
     const int route = sidx_build_route(src, maintained, presorted);
-    int rc = sidx_build_attempt(route, src, radius_policy, ti_ref, host_tables, frame, maintained, presorted, seg, report);
+    bool built_async = false;
+    int rc = sidx_build_attempt(route, src, radius_policy, ti_ref, host_tables, frame, maintained, presorted, seg, report,
+                                async_ghost_meta_dev, async_ghost_out ? &built_async : nullptr);
     /* A device build refused an allocation is tried on the host -- unless what was refused is the segment
      * itself, which every route needs, or the host route has no room, or a stop is already asked. */
     const struct SidxBuildReport first = *report;
@@ -7088,6 +7155,15 @@ static int sidx_build_segment_now(const struct SidxParticleSource &src, int main
     if(report->n_outside_owned > 0) {DomainExtentOutgrownLocal = 1;}
 
     seg->ti_ref = ti_ref;
+    if(built_async && async_ghost_out) {
+        /* Caller publishes seg->valid = 1 only after pending.drain_and_verify() checks
+         * d_small_meta[0..1] (refused, not_current) at the end-of-build fence (P1-6: ti_ref set here). */
+        seg->rows_are_positions = 0;
+        seg->rebuild_needed = 0;
+        seg->valid = 0;
+        *async_ghost_out = true;
+        return SIDX_BUILT;
+    }
     seg->rows_are_positions = report->all_current;
     seg->rebuild_needed = 0;
     seg->valid = 1;
@@ -10789,6 +10865,7 @@ struct NglPendingAsyncGuard {
         raise_async = source.raise_async;
         query_async = source.query_async;
         ghost_pending = source.ghost_pending;
+        ghost_host_ntiles_exact = source.ghost_host_ntiles_exact;
         direct_ghost_check_pending = source.direct_ghost_check_pending;
         status_pinned = source.status_pinned;
         small_meta_pinned = source.small_meta_pinned;
@@ -10802,7 +10879,7 @@ struct NglPendingAsyncGuard {
         caller_label = source.caller_label;
         num_active = source.num_active;
         queries_bad_out = source.queries_bad_out;
-        source.raise_async = source.query_async = source.ghost_pending = false;
+        source.raise_async = source.query_async = source.ghost_pending = source.ghost_host_ntiles_exact = false;
         source.direct_ghost_check_pending = source.status_pinned = source.small_meta_pinned = false;
         source.readbacks_staged = false;
         source.fresh_ghost = {};
@@ -10812,6 +10889,7 @@ struct NglPendingAsyncGuard {
     bool raise_async = false;
     bool query_async = false;
     bool ghost_pending = false;
+    bool ghost_host_ntiles_exact = false;
     bool direct_ghost_check_pending = false;
     bool status_pinned = false;
     bool small_meta_pinned = false;
@@ -10879,6 +10957,7 @@ struct NglPendingAsyncGuard {
             sidx_segment_free(&fresh_ghost);
             ghost_pending = false;
         }
+        ghost_host_ntiles_exact = false;
         direct_ghost_check_pending = false;
         query_async = false;
         readbacks_staged = false;
@@ -10923,7 +11002,7 @@ struct NglPendingAsyncGuard {
 
         if(dev_err || ((had_ghost || had_direct) && !meta_ready)) {
             if(had_raise && own_seg) {own_seg->rebuild_needed = 1;}
-            if(had_ghost) {sidx_segment_free(&fresh_ghost); ghost_pending = false;}
+            if(had_ghost) {sidx_segment_free(&fresh_ghost); ghost_pending = false; ghost_host_ntiles_exact = false;}
             if(gizmo_controlled_stop_local_reason() == NULL) {
                 gizmo_request_controlled_stop(90009001, "ngl_build_impl: deferred GPU stage failed or metadata missing",
                                               __FILE__, __LINE__, __FUNCTION__);
@@ -10932,13 +11011,14 @@ struct NglPendingAsyncGuard {
         }
         if(had_raise && raise_fault != 0) {
             if(own_seg) {own_seg->rebuild_needed = 1;}
-            if(had_ghost) {sidx_segment_free(&fresh_ghost); ghost_pending = false;}
+            if(had_ghost) {sidx_segment_free(&fresh_ghost); ghost_pending = false; ghost_host_ntiles_exact = false;}
             gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
                                           "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
             return 1;
         }
         if(had_ghost || had_direct) {
             ghost_pending = false;
+            ghost_host_ntiles_exact = false;
             if(gh_refused > 0) {
                 if(had_ghost) {sidx_segment_free(&fresh_ghost);}
                 char msg[320];
@@ -10988,6 +11068,7 @@ struct NglPendingAsyncGuard {
                     __FILE__, __LINE__, __FUNCTION__);
             }
             if(ghost_pending) {sidx_segment_free(&fresh_ghost); ghost_pending = false;}
+            ghost_host_ntiles_exact = false;
             if(raise_async) {g_sidx_raise_ws.idx_in_use = 0; raise_async = false;}
             direct_ghost_check_pending = false;
             query_async = false;
@@ -12664,31 +12745,47 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
              * at ngl_build_impl's end-of-build fence (1 launch, 0 intermediate fences). */
             const struct SidxParticleSource src = {P_shared, CellP, ghost_base, ghost_end - ghost_base, ghost_base, type_bitmask, 1, 0};
             if(!callers_array && P_shared == P) {pending.arm_status_clear(Kokkos::DefaultExecutionSpace());}
-            const bool try_fused_ghost = pending.status_pinned
+            const bool can_meta_async = pending.status_pinned
                 && !gizmo_gpu_default_space_is_host()
-                && src.count > 0 && src.count <= SIDX_FUSED_GHOST_MAX_SOURCE
+                && src.count > 0
                 && pending.pin_small_meta();
+            const bool try_fused_ghost = can_meta_async && src.count <= SIDX_FUSED_GHOST_MAX_SOURCE;
             if(try_fused_ghost && sidx_try_build_ghost_small_fused_async(
                     src, radius_policy, t_now, caller_label, &pending.fresh_ghost, g_sidx_ghost_pool.d_small_meta)) {
                 pending.ghost_pending = true;
+                pending.ghost_host_ntiles_exact = false;
             } else {
-                pending.release_small_meta();
+                bool ghost_built_async = false;
                 gpu_index_segment_t fresh;
-                if(sidx_build_segment_now(src, 0, 0, radius_policy, caller_label, &fresh, &report)) {
+                if(sidx_build_segment_now(src, 0, 0, radius_policy, caller_label,
+                                          can_meta_async ? &pending.fresh_ghost : &fresh, &report,
+                                          can_meta_async ? g_sidx_ghost_pool.d_small_meta : nullptr,
+                                          can_meta_async ? &ghost_built_async : nullptr)) {
+                    pending.release_small_meta();
                     ngl_leave_csr_empty(gnl, num_active);
                     return;
                 }
-                if(!fresh.rows_are_positions) {
-                    sidx_segment_free(&fresh);
-                    ngl_stop_empty(gnl, num_active, 7742, __LINE__, "gpu_ngb_list_build (caller '%s'): an imported particle is "
-                                   "not at the time of this search although its import was certified current; neighbour list "
-                                   "left empty", caller_label ? caller_label : "?");
-                    return;
+                if(ghost_built_async) {
+                    pending.ghost_pending = true;
+                    pending.ghost_host_ntiles_exact = true;
+                } else {
+                    if(can_meta_async) {
+                        fresh = pending.fresh_ghost;
+                        pending.fresh_ghost = gpu_index_segment_t{};
+                    }
+                    pending.release_small_meta();
+                    if(!fresh.rows_are_positions) {
+                        sidx_segment_free(&fresh);
+                        ngl_stop_empty(gnl, num_active, 7742, __LINE__, "gpu_ngb_list_build (caller '%s'): an imported particle is "
+                                       "not at the time of this search although its import was certified current; neighbour list "
+                                       "left empty", caller_label ? caller_label : "?");
+                        return;
+                    }
+                    fresh.ghost_provenance_when_built = ghost_provenance_epoch();
+                    *ghost = fresh;
+                    idx->cache_tbm = type_bitmask;
+                    idx->cache_radius_policy = radius_policy;
                 }
-                fresh.ghost_provenance_when_built = ghost_provenance_epoch();
-                *ghost = fresh;
-                idx->cache_tbm = type_bitmask;
-                idx->cache_radius_policy = radius_policy;
             }
         }
     }
@@ -13187,8 +13284,9 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     {
         const bool has_own_seg   = (own_view.ntiles > 0 && own_view.root >= 0);
         const bool has_ghost_seg = (ghost_view.ntiles > 0 && ghost_view.root >= 0);
+        const bool ghost_sliceable = has_ghost_seg && (!pending.ghost_pending || pending.ghost_host_ntiles_exact);
         const int enabled_tiles  = (has_own_seg ? own_view.ntiles : 0)
-                                 + ((has_ghost_seg && !pending.ghost_pending) ? ghost_view.ntiles : 0);
+                                 + (ghost_sliceable ? ghost_view.ntiles : 0);
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
         const int slice_max_rows = (queued_request && queued_request->enable) ? NglSmallTrim::max_rows : 256;
 #else
@@ -13206,12 +13304,13 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 return d;
             };
             const int own_max_d   = has_own_seg   ? max_seg_depth(own_view.ntiles)   : 0;
-            /* Never descend into an async pending ghost BVH (host max_ntiles may exceed actual device ntiles):
-             * walk it unsliced from root 0 (ghost_d = 0 -> 1 slice) while slicing own_view across CUs. */
-            const int ghost_max_d = (!direct_ghost_scan && has_ghost_seg && !pending.ghost_pending) ? max_seg_depth(ghost_view.ntiles) : 0;
+            /* Never descend into a fused async pending ghost BVH where host max_ntiles may exceed
+             * actual device ntiles (walk it unsliced from root 0); async sidx_build_segment builds
+             * have exact host ntiles/bvh_nnodes and slice safely (walk kernels guard on gmeta_chk). */
+            const int ghost_max_d = (!direct_ghost_scan && ghost_sliceable) ? max_seg_depth(ghost_view.ntiles) : 0;
             const int init_d = (num_active <= 256) ? 3 : 2;
             int own_d   = has_own_seg   ? (own_max_d < init_d ? own_max_d : init_d)     : 0;
-            int ghost_d = (!direct_ghost_scan && has_ghost_seg && !pending.ghost_pending) ? (ghost_max_d < init_d ? ghost_max_d : init_d) : 0;
+            int ghost_d = (!direct_ghost_scan && ghost_sliceable) ? (ghost_max_d < init_d ? ghost_max_d : init_d) : 0;
             const int direct_ghost_S = direct_ghost_scan
                 ? ((n_ghost_src <= 256) ? 1 : ((n_ghost_src <= 1024) ? 2 : 4))
                 : 0;

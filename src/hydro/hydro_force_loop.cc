@@ -136,6 +136,7 @@ GHOST_WRITEBACK_BUNDLE_END(hydro_force)
 static int *g_hf_nw_dev  = nullptr;
 static int *g_hf_nw_pin  = nullptr;
 static int  g_hf_nw_dev_dirty = 1;
+static bool g_hf_nw_pin_staged = false;
 static bool g_hf_nw_readback_deferred = false;
 static bool g_hf_nw_deferred_clean_finish = false;
 static int *g_hf_act_dev = nullptr;
@@ -158,13 +159,17 @@ static void hf_settle_need_wakeup(int nw_val, bool clean_finish)
     } else if(clean_finish) {
         g_hf_last_call_had_wakeup = 0;
     }
+    g_hf_nw_pin_staged = false;
     g_hf_nw_readback_deferred = false;
     g_hf_nw_deferred_clean_finish = false;
 }
 
 static void hf_flush_deferred_need_wakeup(void)
 {
-    if(!g_hf_nw_readback_deferred) {return;}
+    if(!g_hf_nw_readback_deferred) {
+        g_hf_nw_pin_staged = false;
+        return;
+    }
     int nw_val = 1;
     const bool clean_finish = g_hf_nw_deferred_clean_finish && !gizmo_controlled_stop_local_reason();
     if(g_hf_nw_pin && g_hf_nw_dev) {
@@ -320,21 +325,27 @@ static void hf_finish_context_wakeup(HydroForceSpec::DeviceContext &ctx, bool al
             nw_val = *ctx.need_wakeup_dev;
             delete[] ctx.need_wakeup_dev;
         } else if(g_hf_nw_pin && ctx.need_wakeup_dev == g_hf_nw_dev) {
-            if(allow_defer && gizmo_mpi_gpu_direct_enabled() != 0 && clean_finish
-               && ghost_writeback_hydro_device_is_active()) {
-                g_hf_nw_readback_deferred = true;
-                g_hf_nw_deferred_clean_finish = clean_finish;
-                ctx.need_wakeup_dev = nullptr;
-                return;
-            }
-            try {
-                Kokkos::deep_copy(
-                    Kokkos::View<int, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_hf_nw_pin),
-                    Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_hf_nw_dev));
+            const bool staged_ready = g_hf_nw_pin_staged && clean_finish;
+            g_hf_nw_pin_staged = false;
+            if(staged_ready) {
                 nw_val = *g_hf_nw_pin;
-            } catch(...) {
-                nw_val = 1;
-                g_hf_nw_dev_dirty = 1;
+            } else {
+                if(allow_defer && gizmo_mpi_gpu_direct_enabled() != 0 && clean_finish
+                   && ghost_writeback_hydro_device_is_active()) {
+                    g_hf_nw_readback_deferred = true;
+                    g_hf_nw_deferred_clean_finish = clean_finish;
+                    ctx.need_wakeup_dev = nullptr;
+                    return;
+                }
+                try {
+                    Kokkos::deep_copy(
+                        Kokkos::View<int, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_hf_nw_pin),
+                        Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_hf_nw_dev));
+                    nw_val = *g_hf_nw_pin;
+                } catch(...) {
+                    nw_val = 1;
+                    g_hf_nw_dev_dirty = 1;
+                }
             }
             if(nw_val != 0 || !clean_finish) {
                 g_hf_nw_dev_dirty = 1;
@@ -352,12 +363,26 @@ static void hf_finish_context_wakeup(HydroForceSpec::DeviceContext &ctx, bool al
     }
 }
 
-void HydroForceSpec::prepare_device_context_end(const neighbor_loop_args& /*args*/,
+void HydroForceSpec::prepare_device_context_end(const neighbor_loop_args& args,
                                                DeviceContext& ctx)
 {
-    // Join the wakeup word to reverse completion, retaining context storage.
-    // MFM can require an additional small-extract launch on zero-wakeup calls.
-    hf_finish_context_wakeup(ctx, true);
+    if(args.mode_a_stack_tail_enabled) {
+        // Join the wakeup word to reverse completion, retaining context storage.
+        // MFM can require an additional small-extract launch on zero-wakeup calls.
+        hf_finish_context_wakeup(ctx, true);
+        return;
+    }
+    // Non-retained final chunk of run_mode_a: piggyback the 4-byte wakeup D2H onto
+    // Kokkos::fence("modea_dev_wb") so cleanup_device_context (both MFM and non-deferred
+    // paths) reads *g_hf_nw_pin with zero extra blocking fence.
+    if(!ctx.host_only && g_hf_nw_pin && ctx.need_wakeup_dev == g_hf_nw_dev
+       && !ctx.populate_failed && !gizmo_controlled_stop_local_reason()) {
+        const Kokkos::DefaultExecutionSpace exec;
+        Kokkos::deep_copy(exec,
+            Kokkos::View<int, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_hf_nw_pin),
+            Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_hf_nw_dev));
+        g_hf_nw_pin_staged = true;
+    }
 }
 
 void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
