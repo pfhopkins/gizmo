@@ -1043,13 +1043,13 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                 vpre_x[i] = vx[i] - dtk_m * a_grav[0] - dv_ng[0];
                 vpre_y[i] = vy[i] - dtk_m * a_grav[1] - dv_ng[1];
                 vpre_z[i] = vz[i] - dtk_m * a_grav[2] - dv_ng[2];
-                if(dti_sub_arr[i] > 0 && dti_sub_arr[i] < cfg.dti_l1) {
-                    const double dtk_sub = cfg.hooks.get_gravkick_factor(
-                        cfg.hooks.user_ctx, i, cfg.ti_end - dti_sub_arr[i] / 2, cfg.ti_end);
-                    const double ex = dtk_m - dtk_sub;
-                    if(!std::isfinite(ex)) {ok_loc = 0; break;}
-                    dtk_ex[i] = ex;
-                }
+            }
+            if(dti_sub_arr[i] > 0 && dti_sub_arr[i] < cfg.dti_l1) {
+                const double dtk_sub = cfg.hooks.get_gravkick_factor(
+                    cfg.hooks.user_ctx, i, cfg.ti_end - dti_sub_arr[i] / 2, cfg.ti_end);
+                const double ex = dtk_m - dtk_sub;
+                if(!std::isfinite(ex)) {ok_loc = 0; break;}
+                dtk_ex[i] = ex;
             }
         }
     }
