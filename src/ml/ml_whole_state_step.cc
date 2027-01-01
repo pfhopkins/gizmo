@@ -574,6 +574,7 @@ struct WsAuditSample {
     double     a_roll[3]  = {0.0, 0.0, 0.0};
     double     dtk_excess = 0.0;
     uint8_t    has_a_roll = 0;
+    uint8_t    pad_a_roll[7] = {0, 0, 0, 0, 0, 0, 0};
 };
 
 struct WsL1AuditGroupSnap {
@@ -797,8 +798,8 @@ struct WsStepState {
     /* Exact fine-substep symplectic closing-kick correction staged at standalone Mode B Item-1
      * and applied immediately after do_second_halfstep_kick() on unchanged t1 topology. */
     bool                      l1_symp_close_pending   = false;
-    long long                 l1_symp_topo_decomps    = 0;
-    long long                 l1_symp_topo_rearranges = 0;
+    long long                 l1_symp_ident_epoch     = 0;
+    long long                 l1_symp_gas_elig_epoch  = 0;
     std::vector<int>          l1_symp_idx;
     std::vector<WsIdentKey>   l1_symp_keys;
     std::vector<Vec3<double>> l1_symp_a_roll;
@@ -908,6 +909,7 @@ struct WsStepState {
     long long    captured_windows[WS_NK_ALL]{};
     long long    cap_open_attempts[WS_NK_ALL]{};
     long long    last_hi_yield_prev_c[WS_NK_ALL]{};
+    long long    hi_yield_cnt[WS_NK_ALL]{};
     long long    captured_rows_submitted[WS_N_OPS_L0][WS_NK_ALL]{};
     long long    last_freeze_rows[WS_N_OPS_L0][WS_NK_ALL]{};
     uint64_t     last_pub_gen[WS_N_OPS_L0][WS_NK_ALL]{};
@@ -1074,6 +1076,8 @@ struct WsStepState {
     long long n_macro_rej_post[WS_NK_ALL]{};
     long long n_macro_audits[WS_NK_ALL]{};
     long long n_ood_demoted_tot = 0;
+    long long n_ood_dem_op[WS_N_OPS_L0]{};
+    long long n_ood_dem_ext = 0;
     long long n_item1_ext_comp_tot = 0;
     double    wall_ro_bins_s  = 0.0;
     double    wall_prop_s     = 0.0;
@@ -1959,10 +1963,9 @@ static inline double ws_row_physical_energy(const particle_data &p, const gas_ce
     out_ekin = 0.5 * m * (vx * vx + vy * vy + vz * vz);
     double e = out_ekin;
 #if defined(EVALPOTENTIAL) || defined(COMPUTE_POTENTIAL_ENERGY) || defined(OUTPUT_POTENTIAL)
-    e += 0.5 * m * ((double)p.Potential + phi_delta_code) * inv_a;
-#else
-    (void)phi_delta_code;
+    e += 0.5 * m * (double)p.Potential * inv_a;
 #endif
+    e += m * phi_delta_code * inv_a;
     if(c != nullptr) {
         e += m * (double)c->InternalEnergy;
 #ifdef MAGNETIC
@@ -3310,10 +3313,6 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
             const double hub_a = All.cf_hubble_a;
             const int    comov = All.ComovingIntegrationOn;
             const double min_u = All.MinEgySpec;
-            const double dtk_open_cl = get_gravkick_factor(t0_step, tmid_step, -1, 0);
-            const double dt_drift_cl = get_drift_factor(t0_step, t1_step, -1, 0);
-            (void)dtk_open_cl;
-            (void)dt_drift_cl;
             GIZMO_GPU_ENSURE_ALL_FRESH();
 
             for(int op = 0; op < WS_N_OPS_L0 && all_ok_loc; ++op) {
@@ -3348,10 +3347,12 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                         }, tile_dem_ext);
                     Kokkos::DefaultExecutionSpace().fence("ws_gpu_extract_done");
                     n_demoted_loc += tile_dem_ext;
+                    g_wss.n_ood_dem_op[op] += tile_dem_ext;
+                    g_wss.n_ood_dem_ext    += tile_dem_ext;
 
                     const double t_gpu0 = MPI_Wtime();
                     g_wss.wall_prop_ext_s += (t_gpu0 - t_ext0);
-                    if(!ml_schema_dag::eval_batch_device(leases[op], d_x, d_y, d_o, (uint64_t)n_tile, 0.75, nullptr)) {
+                    if(!ml_schema_dag::eval_batch_device(leases[op], d_x, d_y, d_o, (uint64_t)n_tile, 0.35, nullptr)) {
                         all_ok_loc = 0;
                         break;
                     }
@@ -3362,11 +3363,12 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
 #if !defined(FREEZE_HYDRO) && !BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE && \
     !defined(BOX_SHEARING) && !defined(BOX_BND_PARTICLES) && !defined(CBE_INTEGRATOR_RAD_OWN_MESH) && \
     !defined(CBE_INTEGRATOR_OWN_MESH) && !defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) && \
-    !defined(SINGLE_STAR_TIMESTEPPING) && !defined(GRAIN_FLUID) && !defined(DM_FUZZY) && \
-    !defined(DM_SIDM) && !defined(GENERAL_RELATIVITY) && !defined(PIC_MHD)
+    !defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && !defined(SINGLE_STAR_TIMESTEPPING) && \
+    !defined(GRAIN_FLUID) && !defined(DM_FUZZY) && !defined(DM_SIDM) && \
+    !defined(GENERAL_RELATIVITY) && !defined(PIC_MHD)
                     if(cls == 0) {
-                        /* Register-only collisionless KDK base kernel (0 stack bytes; exact match to
-                         * ws_eval_macro_base_with_tables for Type != 0 without spilling particle_data/gas_cell_data). */
+                        /* Register-only collisionless KDK base kernel (0 stack bytes; calls shared
+                         * core kick/drift factor helpers without spilling particle_data/gas_cell_data). */
                         Kokkos::parallel_reduce("ws_gpu_decode_base_cl_tile", Kokkos::RangePolicy<int>(0, n_tile),
                             KOKKOS_LAMBDA(const int t, long long &dem) {
                                 if(!d_fok[t]) {return;}
@@ -3387,6 +3389,9 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                                         dv[d] += cv * b.w[m][d];
                                     }
                                 }
+                                const double dil_i       = timestep_dilation_factor(i, kp);
+                                const double dtk_open_cl = get_gravkick_factor_impl(t0_step, tmid_step, dil_i, &tables_dev);
+                                const double dt_drift_cl = get_drift_factor_impl(t0_step, t1_step, dil_i, &tables_dev);
                                 double vx = (double)kp[i].Vel[0];
                                 double vy = (double)kp[i].Vel[1];
                                 double vz = (double)kp[i].Vel[2];
@@ -3464,9 +3469,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                                 particle_data p_base{};
                                 gas_cell_data c_base{};
                                 const bool is_gas_row = (cls == 1 && kc != nullptr && i < ngas);
-                                gas_cell_data c_in{};
-                                if(is_gas_row) {c_in = kc[i];}
-                                ws_eval_macro_base_with_tables(kp[i], c_in, is_gas_row,
+                                ws_eval_macro_base_with_tables(kp[i], is_gas_row ? kc[i] : c_base, is_gas_row,
                                                                t0_step, t1_step, pm_step_base,
                                                                tables_dev, eos_tables_hoist, all_act,
                                                                dtk_pm_open, dtk_pm_rem, p_base, c_base);
@@ -3519,6 +3522,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                     }
                     Kokkos::DefaultExecutionSpace().fence("ws_gpu_decode_base_done");
                     n_demoted_loc += tile_dem_base;
+                    g_wss.n_ood_dem_op[op] += tile_dem_base;
                     g_wss.wall_prop_base_s += (MPI_Wtime() - t_base0);
                 }
             }
@@ -3577,7 +3581,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                     const double t_gpu0 = MPI_Wtime();
                     g_wss.wall_prop_ext_s += (t_gpu0 - t_ext0);
                     if(!gizmo_gpu_copy_to_device_staged(d_x, h_x.data(), (size_t)n_tile * WS_IN_DIM * sizeof(double)) ||
-                       !ml_schema_dag::eval_batch_device(leases[op], d_x, d_y, d_o, (uint64_t)n_tile, 0.75, nullptr) ||
+                       !ml_schema_dag::eval_batch_device(leases[op], d_x, d_y, d_o, (uint64_t)n_tile, 0.35, nullptr) ||
                        !gizmo_gpu_copy_from_device_staged(h_y.data(), d_y, (size_t)n_tile * (size_t)d_out * sizeof(double)) ||
                        !gizmo_gpu_copy_from_device_staged(h_o.data(), d_o, (size_t)n_tile * sizeof(uint8_t))) {
                         all_ok_loc = 0;
@@ -5963,7 +5967,7 @@ static bool ws_run_neural_pot_rollout_collective(
 #endif
         }
     }
-    cfg.ood_pad_frac   = 0.25;
+    cfg.ood_pad_frac   = 0.10;
     cfg.max_da_t0_rms  = 0.08;
     cfg.max_rollout_ms = max_rollout_ms;
     cfg.frame          = live_frame;
@@ -8479,7 +8483,7 @@ static void ws_l1_before_find_timesteps(double dt_disp)
                 const int l1o = ws_l1_op_sub(chosen_regime, cls);
                 ws_l1_sync_gen_counters_sub(l1o, chosen_s, chosen_gen[cls]);
                 if(g_wss.l1_audit_due[l1o][chosen_s] || g_wss.l1_audit_suspended[l1o][chosen_s] ||
-                   (g_wss.l1_audit_signed_n[l1o][chosen_s] == 0LL && g_wss.l1_commits_since_audit[l1o][chosen_s] == 3LL) ||
+                   g_wss.l1_commits_since_audit[l1o][chosen_s] == 3LL ||
                    g_wss.l1_commits_since_audit[l1o][chosen_s] >= 16LL) {
                     shadow_due = true;
                 }
@@ -9272,7 +9276,7 @@ static bool ws_l1_after_drift_apply_item1(void)
          * participation in ml_whole_state_after_closing_kick() never diverges. */
         const bool stage_symp_close = (g_wss.l1_grav_used && g_wss.l1_active_regime == 2);
         if(stage_symp_close) {
-            ghost_exchange_topology_stamp(&g_wss.l1_symp_topo_decomps, &g_wss.l1_symp_topo_rearranges);
+            ghost_exchange_topology_stamp(&g_wss.l1_symp_ident_epoch, &g_wss.l1_symp_gas_elig_epoch);
         }
         for(size_t a = 0; a < n_l1; ++a) {
             if(g_wss.l1_own_state[a] != WS_OWN_ACTIVE) {continue;}
@@ -9732,16 +9736,20 @@ static void ws_emit_summary(const char *tag)
     MPI_Allreduce(loc_l1_ok,  glob_l1_ok,  WS_NL1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(loc_l1_dis, glob_l1_dis, WS_NL1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 
-    long long dem_loc[2] = {g_wss.n_ood_demoted_tot, g_wss.n_item1_ext_comp_tot};
-    long long dem_glob[2]{};
-    MPI_Allreduce(dem_loc, dem_glob, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    long long dem_loc[3 + WS_N_OPS_L0] = {
+        g_wss.n_ood_demoted_tot, g_wss.n_item1_ext_comp_tot, g_wss.n_ood_dem_ext,
+        g_wss.n_ood_dem_op[0], g_wss.n_ood_dem_op[1], g_wss.n_ood_dem_op[2], g_wss.n_ood_dem_op[3]
+    };
+    long long dem_glob[3 + WS_N_OPS_L0]{};
+    MPI_Allreduce(dem_loc, dem_glob, 3 + WS_N_OPS_L0, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 
     if(ThisTask == 0) {
         printf("==================== [ML_WS_STEP] Whole-State Summary (%s, mode=%d) ====================\n",
                tag ? tag : "final", g_ml_whole_state_mode_param);
-        printf("[ML_WS_STEP] readonly_bin_parity: checked_full_steps=%lld total_mismatches=%lld failed=%d ood_demoted=%lld item1_ext_comp=%lld rearrange_survivals=%lld\n",
+        printf("[ML_WS_STEP] readonly_bin_parity: checked_full_steps=%lld total_mismatches=%lld failed=%d ood_demoted=%lld(op=%lld/%lld/%lld/%lld ext=%lld) item1_ext_comp=%lld rearrange_survivals=%lld\n",
                g_wss.parity_checked_steps, g_wss.parity_mismatch_tot, g_wss.parity_failed ? 1 : 0,
-               dem_glob[0], dem_glob[1], g_wss.rearrange_clean_survivals);
+               dem_glob[0], dem_glob[3], dem_glob[4], dem_glob[5], dem_glob[6], dem_glob[2],
+               dem_glob[1], g_wss.rearrange_clean_survivals);
         printf("[ML_WS_STEP] maxrank_overhead_s: ro_bins=%.3f prop=%.3f(ext=%.3f gpu=%.3f base=%.3f) ckpt=%.3f item1=%.3f pm_track=%.3f restore=%.3f capture=%.3f\n",
                max_w[0], max_w[1], max_w[6], max_w[7], max_w[8], max_w[2], max_w[3], max_w[9], max_w[4], max_w[5]);
 #ifdef SUPER_TIMESTEP_DIFFUSION
@@ -10316,8 +10324,8 @@ void ml_whole_state_after_closing_kick(void)
         host_walk_shadow_update_particle(i);
         return true;
     };
-    const bool topo_ok = ws_check_topo_collective(g_wss.l1_symp_topo_decomps,
-                                                  g_wss.l1_symp_topo_rearranges, true);
+    const bool topo_ok = ws_check_topo_collective(g_wss.l1_symp_ident_epoch,
+                                                  g_wss.l1_symp_gas_elig_epoch, true);
     if(topo_ok) {
         int fast_ok_loc = 1;
         if(!g_wss.l1_symp_idx.empty()) {
@@ -11160,8 +11168,8 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
         for(int k_hi = 2; k_hi < WS_NK_ALL; ++k_hi) {
             const int K_hi = WS_K_LIST[k_hi];
             const long long prev_c = g_wss.n_macro_commits[k_hi - 1];
-            const bool retry_ok = (g_wss.cap_open_attempts[k_hi] == 0) ||
-                                  (g_wss.cap_open_attempts[k_hi] < 4 && (prev_c % 16LL) == 4LL);
+            const bool retry_ok = (g_wss.hi_yield_cnt[k_hi] == 0LL) ||
+                                  (g_wss.hi_yield_cnt[k_hi] < 4LL && (prev_c % 16LL) == 4LL);
             if(prev_c >= 4LL && prev_c != g_wss.last_hi_yield_prev_c[k_hi] && retry_ok &&
                dti_top <= TIMEBASE / (integertime)K_hi) {
                 bool k_hi_ready = true;
@@ -11189,6 +11197,7 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
 #endif
                 if(ok_hi && pm_hi) {
                     g_wss.last_hi_yield_prev_c[k_hi] = prev_c;
+                    g_wss.hi_yield_cnt[k_hi]++;
                     return;
                 }
             }

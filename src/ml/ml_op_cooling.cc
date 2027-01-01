@@ -3456,7 +3456,13 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
      * any N_active == 0 early return). Zero collectives run on idle accumulation ticks between
      * scheduled synchronized checks, eliminating recurring collective overhead on large runs. */
     g_cool_ctx.prep_tick++;
-    if(Flag_FullStep != 0 && All.NumCurrentTiStep > 0) {g_cool_ctx.cap_saw_fullstep = 1;}
+    /* Two-state full-step latch: 0 -> 1 on the first post-startup full step (BEFORE cooling_only()
+     * runs and commits that full step's cells), then 1 -> 2 on the next tick AFTER those large-dt
+     * full-step samples are actually in live_cap_samples. */
+    if(g_cool_ctx.cap_saw_fullstep == 1) {g_cool_ctx.cap_saw_fullstep = 2;}
+    if(Flag_FullStep != 0 && All.NumCurrentTiStep > 0 && g_cool_ctx.cap_saw_fullstep == 0) {
+        g_cool_ctx.cap_saw_fullstep = 1;
+    }
     if(g_cool_ctx.cooldown_steps > 0) {g_cool_ctx.cooldown_steps--;}
 
     /* Initialize rank-synchronized global 4x4 (log rho, xi) capture bin edges once on first tick. */
@@ -3635,9 +3641,9 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
     if(kCoolUsesLiveCapture) {
         if(g_cool_ctx.cooldown_steps > 0) {return;}
         if((g_cool_ctx.prep_tick % 4ULL) != 0ULL) {return;}
-        /* Wait until at least one full coarse step has been sampled (or 64 ticks elapsed) so
-         * the live log(dt) feature box spans both fine startup substeps and full coarse steps. */
-        if(!g_cool_ctx.cap_saw_fullstep && g_cool_ctx.prep_tick < 64ULL) {return;}
+        /* Wait until at least one post-startup full coarse step has been captured and committed
+         * (cap_saw_fullstep >= 2, or 64 ticks elapsed) so log(dt) spans fine and coarse steps. */
+        if(g_cool_ctx.cap_saw_fullstep < 2 && g_cool_ctx.prep_tick < 64ULL) {return;}
         int n_cap_loc = (int)g_cool_ctx.live_cap_samples.size(), n_cap_tot = 0;
         MPI_Allreduce(&n_cap_loc, &n_cap_tot, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         const int cap_targ   = std::max(1024, (int)((std::min(16384LL, 4096LL * (long long)std::max(1, NTask)) * 7LL) / 8LL));
