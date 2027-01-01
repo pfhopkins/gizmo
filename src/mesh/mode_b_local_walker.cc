@@ -1939,8 +1939,10 @@ void mode_b_walk_from_start_nodes(const double pos[3],
         if(nl < tree_base || nl >= foreign_start) continue;
         const int nl_off = nl - tree_base;
         if(nl_off >= Numnodestree) {continue;}
-        const int start = hv ? hv->nodes[nl_off].nextnode
-            : sparse_soa ? gpu_gravity_tree_soa()->nextnode[nl_off] : Nodes[nl].u.d.nextnode;
+        ModeBHostNode scratch{};
+        const ModeBHostNode *hnp = mode_b_read_node(hv, sparse_soa, nl_off, scratch);
+        if(!hnp && sparse_soa) {continue;}
+        const int start = hnp ? hnp->nextnode : Nodes[nl].u.d.nextnode;
         mode_b_walk_impl(pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
                          start, /*stop_at_toplevel=*/true,
                          &out, /*topleaf_map=*/nullptr, /*export_out=*/nullptr);
@@ -1975,8 +1977,10 @@ void mode_b_walk_from_start_nodes_raw(const double pos[3],
         if(nl < tree_base || nl >= foreign_start) {complete = false; continue;}
         const int nl_off = nl - tree_base;
         if(nl_off >= Numnodestree) {complete = false; continue;}
-        const int start = hv ? hv->nodes[nl_off].nextnode
-            : sparse_soa ? gpu_gravity_tree_soa()->nextnode[nl_off] : Nodes[nl].u.d.nextnode;
+        ModeBHostNode scratch{};
+        const ModeBHostNode *hnp = mode_b_read_node(hv, sparse_soa, nl_off, scratch);
+        if(!hnp && sparse_soa) {complete = false; continue;}
+        const int start = hnp ? hnp->nextnode : Nodes[nl].u.d.nextnode;
         mode_b_walk_impl(pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
                          start, true, &out, nullptr, nullptr, true, shadow_policy);
         if(prefix_length && k + 1 == prefix_nodes) {prefix_count = out.size() - row_begin;}

@@ -747,6 +747,12 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
     const bool use_omp = (backend == DispatchPath::ModeB_HostWalker) &&
                          gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
                                                  (long long)N * nlr_spec_modeb_omp_work_per_active_v<Spec>);
+    if(N > 0 && gpu_gravity_tree_slabs_are_raw_ipc()) {
+        mode_b_host_tree_ensure_for_host_fallback();
+    } else if(use_omp) {
+        mode_b_host_tree_ensure_for_host_fallback_if_worth((long)N);
+    }
+    if(N > 0 && !mode_b_host_tree_view_if_ready()) {gpu_top_bounds_drain_async();}
     if(use_omp) {
         mode_b_host_walk_lease();   /* the walks below read the node arrays when the host view is absent */
         const int omp_chunk = nlr_modeb_omp_chunk(N, MODEB_OMP_CHUNK_ACTIVE);
@@ -7812,6 +7818,9 @@ static void mode_b_remote_evaluate_into_buffer_impl(
         try {
             queries_per_peer.resize((size_t)nt);
             if(N > 0 && nt > 1) {
+                if((use_envelope || ForeignWire) && gpu_gravity_tree_slabs_are_raw_ipc()) {
+                    mode_b_host_tree_ensure_for_host_fallback();
+                }
                 int aa = cursor;
                 std::vector<int> &pruned_nodes = ws.pruned_nodes;
                 pruned_nodes.clear();
