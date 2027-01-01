@@ -5557,7 +5557,7 @@ bool gpu_motion_apply_top_bounds(const NodeMotionBound *host, int count)
     const bool no_host_tree = (mode_b_host_tree_view_if_ready() == nullptr)
                            && (grav_host_tree_view_if_ready() == nullptr);
     const Kokkos::DefaultExecutionSpace exec;
-    if(no_host_tree && !gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent()
+    if(no_host_tree && gpu_gravity_tree_mirror_canonical() && !gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent()
        && top_pin_dev_ok && top_bounds_ensure_pin(bytes)) {
         try {
             memcpy(g_top_bounds_pin, host, bytes);
