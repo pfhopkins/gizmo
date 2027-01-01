@@ -845,6 +845,16 @@ struct ModeBHostTreeState {
     int valid = 0;
     uint64_t bound_epoch = 1;
 };
+struct ModeBTopTreeCache {
+    std::vector<ModeBHostNode> nodes;
+    long     generation  = -1;
+    uint64_t bound_epoch = 0;
+    int      tree_base   = 0;
+    int      n_top       = 0;
+    int      valid       = 0;
+};
+ModeBTopTreeCache g_top_tree;
+
 ModeBHostTreeState g_host_tree;
 
 static inline void host_tree_bump_bound_epoch(void)
@@ -879,6 +889,7 @@ void mode_b_host_tree_invalidate(bool invalidate_particles)
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
     g_host_tree.valid = 0;
+    g_top_tree.valid = 0;
 }
 
 void mode_b_host_tree_free(void)
@@ -892,6 +903,10 @@ void mode_b_host_tree_free(void)
     g_host_tree.m_nextnode = nullptr;
     g_host_tree.m_father = nullptr;
     g_host_tree.view = {};
+    g_top_tree.valid = 0;
+    g_top_tree.generation = -1;
+    g_top_tree.n_top = 0;
+    std::vector<ModeBHostNode>().swap(g_top_tree.nodes);
     gpu_mode_b_host_tree_free();
     std::vector<ModeBHostNode>().swap(g_host_tree.nodes);
     g_host_tree.nextnode.reset();
@@ -1988,6 +2003,52 @@ void mode_b_walk_from_start_nodes_raw(const double pos[3],
     if(prefix_length && complete) {*prefix_length = prefix_count;}
 }
 
+const ModeBHostNode *mode_b_top_tree_ensure(int *n_top_out)
+{
+    if(n_top_out) { *n_top_out = 0; }
+    if(!force_tree_is_allocated() || All.TreeNodeIndexBase <= 0 || NTopnodes <= 0 || NTopnodes > Numnodestree) {
+        return nullptr;
+    }
+    const long gen = force_treebuild_generation();
+    const uint64_t epoch_now = __atomic_load_n(&g_host_tree.bound_epoch, __ATOMIC_ACQUIRE);
+    if(g_top_tree.valid && g_top_tree.generation == gen && g_top_tree.bound_epoch == epoch_now &&
+       g_top_tree.tree_base == All.TreeNodeIndexBase && g_top_tree.n_top == NTopnodes &&
+       (int)g_top_tree.nodes.size() >= NTopnodes) {
+        if(n_top_out) { *n_top_out = g_top_tree.n_top; }
+        return g_top_tree.nodes.data();
+    }
+    if(!gpu_gravity_tree_slabs_are_raw_ipc()) { return nullptr; }
+#ifdef _OPENMP
+    if(omp_in_parallel()) { return nullptr; }
+#endif
+    /* P1-2: Drain any in-flight async top-bounds kernel BEFORE reading epoch & packing
+     * so we never cache pre-update bounds under a post-update bound_epoch. */
+    gpu_top_bounds_drain_async();
+    const long gen_before = force_treebuild_generation();
+    const uint64_t epoch_before = __atomic_load_n(&g_host_tree.bound_epoch, __ATOMIC_ACQUIRE);
+    const int n_top = NTopnodes;
+    const int tbase = All.TreeNodeIndexBase;
+    if(n_top <= 0 || n_top > Numnodestree || tbase <= 0) { return nullptr; }
+    g_top_tree.valid = 0;
+    try {
+        if((int)g_top_tree.nodes.size() < n_top) { g_top_tree.nodes.resize((size_t)n_top); }
+    } catch(...) {
+        return nullptr;
+    }
+    if(gpu_mode_b_pack_top_nodes(g_top_tree.nodes.data(), n_top) != 0) { return nullptr; }
+    const uint64_t epoch_after = __atomic_load_n(&g_host_tree.bound_epoch, __ATOMIC_ACQUIRE);
+    if(epoch_after != epoch_before || force_treebuild_generation() != gen_before) {
+        return nullptr;
+    }
+    g_top_tree.generation  = gen_before;
+    g_top_tree.bound_epoch = epoch_before;
+    g_top_tree.tree_base   = tbase;
+    g_top_tree.n_top       = n_top;
+    g_top_tree.valid       = 1;
+    if(n_top_out) { *n_top_out = n_top; }
+    return g_top_tree.nodes.data();
+}
+
 int mode_b_oneway_node_overlaps_query(const double pos[3], double h_q, int node_no)
 {
     if(h_q <= 0.0) return 0;
@@ -1999,8 +2060,29 @@ int mode_b_oneway_node_overlaps_query(const double pos[3], double h_q, int node_
     double last_dt_widen = 0.0;
     double node_len = 0.0, node_h = 0.0;
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
-    const bool sparse_soa = !hv && gpu_gravity_tree_host_aos_stale();
     const int off = node_no - tree_base;
+    if(!hv && gpu_gravity_tree_slabs_are_raw_ipc()) {
+        int n_top = 0;
+        const ModeBHostNode *top_nodes = (off >= 0 && off < NTopnodes) ? mode_b_top_tree_ensure(&n_top) : nullptr;
+        if(top_nodes && off < n_top) {
+            const auto &hn = top_nodes[off];
+#ifdef GHOST_WRITE_DETECTOR
+            ModeBHostNode live_chk{};
+            if(gpu_gravity_tree_read_mode_b_node_dev(&live_chk, off) == 0) {
+                if(hn.len < live_chk.len || hn.vmax < live_chk.vmax) {
+                    endrun(90001025);
+                }
+            }
+#endif
+            mode_b_predict_host_node_bounds(hn, node_no, ti_now, /*oneway=*/1, 0u, 1.0,
+                                            &last_ti, &last_dt_widen, &node_len, &node_h);
+            return sphere_aabb_overlap_center_len(pos, hn.center, node_len, h_q);
+        }
+        /* P1-4: Never silently trigger full host-tree pack from inside pruning loop;
+         * returning 1 is strictly conservative (keeps node in export/current set). */
+        return 1;
+    }
+    const bool sparse_soa = !hv && gpu_gravity_tree_host_aos_stale();
     ModeBHostNode scratch;
     if(const auto *hnp = mode_b_read_node(hv, sparse_soa, off, scratch)) {
         const auto &hn = *hnp;

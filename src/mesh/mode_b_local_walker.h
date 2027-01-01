@@ -555,14 +555,35 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
  * residency, arena, drift tables, pool, and tree-count preconditions hold; 0 on CPU/detector). */
 int mode_b_gpu_coop_walk_preconditions_ok(void);
 
-/* S9C: GPU ONEWAY top-tree-only export discovery walk (2-pass count->scan->fill over NTopnodes;
- * never descends into local subtrees or reads P[]/CellP[]). Populates out_off[n_queries+1] and
- * out_leaves[total_exp] with remote top-leaf indices (0..NTopleaves-1) in exact DFS order.
- * Returns 1 on success, 0 on clean pre-walk decline (caller falls back to CPU walk). */
+/* S9C/S10: GPU ONEWAY top-tree-only export discovery walk (64-lane cooperative flat scan for
+ * n_queries <= 2048, top-tree DFS for > 2048; never descends into local subtrees or reads P[]/CellP[]).
+ * Populates out_off[n_queries+1] and out_leaves[total_exp] with remote top-leaf indices (0..NTopleaves-1)
+ * in exact ascending/DFS order. Returns 1 on success, 0 on clean pre-walk decline. */
 int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
                                          int n_queries,
                                          std::vector<int>& out_off,
                                          std::vector<int>& out_leaves);
+
+/* S10 Pillar 3: Generic cooperative GPU candidate walk returning filtered pre-drift local particle
+ * indices to host (supports BOTH ONEWAY and SYMMETRIC via mode_b_coop_walk_query_team +
+ * mode_b_gpu_leaf_accept, with optional start_nodes_flat/n_start_nodes). Used under raw_ipc for
+ * non-fused / SYMMETRIC Mode-B sites so full 70 MiB host-tree materializations drop to 0.
+ * Returns 1 on success, 0 on clean pre-walk decline (caller falls back to CPU walk). */
+int mode_b_gpu_coop_walk_to_host_cands_device(const ModeBDeviceQuery *queries_host,
+                                              int n_queries,
+                                              const int *start_nodes_flat,
+                                              const int *n_start_nodes,
+                                              unsigned int type_mask,
+                                              int search_mode,
+                                              mode_b_radius_policy_t radius_policy,
+                                              double j_reach_scale,
+                                              std::vector<int>& out_off,
+                                              std::vector<int>& out_cands);
+
+/* S10 Pillar 1: Ensure lightweight top-tree-only ModeBHostNode cache (0..NTopnodes-1, ~0.1-2 MiB)
+ * is current for raw_ipc top-node overlap pruning without triggering full host-tree pack.
+ * Returns pointer to cached ModeBHostNode[NTopnodes] or nullptr if unavailable. */
+const ModeBHostNode *mode_b_top_tree_ensure(int *n_top_out = nullptr);
 
 /* Exact one-way overlap test between query sphere (pos, h_q) and a single tree
  * node's widened AABB at All.Ti_Current. Used to prune cached export start-nodes

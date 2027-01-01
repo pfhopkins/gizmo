@@ -743,6 +743,26 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
         if(N > 0) {nlr_prepare_mode_b_particle_shadow<Spec>(N);}
     }
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
+    if(N > 0 && gpu_gravity_tree_slabs_are_raw_ipc() && !mode_b_host_tree_view_if_ready()) {
+        std::vector<ModeBDeviceQuery> q_gpu((size_t)N);
+        for(int aa = 0; aa < N; ++aa) {
+            const int i = args.active_list[aa];
+            q_gpu[(size_t)aa].pos[0] = (double)args.P[i].Pos[0];
+            q_gpu[(size_t)aa].pos[1] = (double)args.P[i].Pos[1];
+            q_gpu[(size_t)aa].pos[2] = (double)args.P[i].Pos[2];
+            q_gpu[(size_t)aa].h_search = radii[aa];
+        }
+        std::vector<int> c_off, c_ids;
+        if(mode_b_gpu_coop_walk_to_host_cands_device(
+               q_gpu.data(), N, nullptr, nullptr, neighbor_type_mask, Spec::search_mode,
+               nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale, c_off, c_ids)) {
+            for(int aa = 0; aa < N; ++aa) {
+                const int lo = c_off[(size_t)aa], hi = c_off[(size_t)aa + 1u];
+                per_active_cands[aa].assign(c_ids.begin() + lo, c_ids.begin() + hi);
+            }
+            return;
+        }
+    }
     /* Thread the tree walk above the work threshold; below it stays serial. */
     const bool use_omp = (backend == DispatchPath::ModeB_HostWalker) &&
                          gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
@@ -858,6 +878,25 @@ static void collect_candidates_for_remote_queries(
         if(K > 0) {nlr_prepare_mode_b_particle_shadow<Spec>(K);}
     }
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
+    if(K > 0 && gpu_gravity_tree_slabs_are_raw_ipc() && !mode_b_host_tree_view_if_ready()) {
+        std::vector<ModeBDeviceQuery> q_gpu((size_t)K);
+        for(int k = 0; k < K; ++k) {
+            q_gpu[(size_t)k].pos[0] = (double)peer_actives[k].pos[0];
+            q_gpu[(size_t)k].pos[1] = (double)peer_actives[k].pos[1];
+            q_gpu[(size_t)k].pos[2] = (double)peer_actives[k].pos[2];
+            q_gpu[(size_t)k].h_search = (double)peer_actives[k].h_search;
+        }
+        std::vector<int> c_off, c_ids;
+        if(mode_b_gpu_coop_walk_to_host_cands_device(
+               q_gpu.data(), K, peer_nodelist_flat.data(), peer_nnodes.data(), neighbor_type_mask,
+               Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale, c_off, c_ids)) {
+            for(int k = 0; k < K; ++k) {
+                const int lo = c_off[(size_t)k], hi = c_off[(size_t)k + 1u];
+                per_query_cands[k].assign(c_ids.begin() + lo, c_ids.begin() + hi);
+            }
+            return;
+        }
+    }
     /* Thread the received-query tree walk above the work threshold; brute
      * below-threshold stays serial (byte-identical). */
     const bool use_omp = (backend == DispatchPath::ModeB_HostWalker) &&
@@ -2778,6 +2817,14 @@ static inline size_t mode_b_coop_min_per_q()
     return (size_t)std::max(64.0, std::ceil(2.0 * std::max(16.0, (double)All.DesNumNgb)));
 }
 
+/* S10 Pillar 2: under raw_ipc, lower cooperative GPU Mode-B walk floor from 256 -> 1 so
+ * small-N batches (1..255) never force a 70 MiB full host-tree pack (Claude P2-1/P2-2). */
+template <typename Spec>
+static inline int nlr_spec_modeb_coop_min_n()
+{
+    return gpu_gravity_tree_slabs_are_raw_ipc() ? 1 : nlr_spec_modeb_fused_min_n<Spec>();
+}
+
 template <typename Spec>
 static bool evaluate_pairs_mode_b_device_fused_coop_walk(
     const typename Spec::DeviceContext& ctx,
@@ -2821,7 +2868,7 @@ static bool evaluate_pairs_mode_b_device_fused_coop_walk(
         constexpr size_t kMaxCacheCopyRaw = 4194304u;
         if(gizmo_gpu_memory_is_host_coherent() || gizmo_gpu_default_space_is_host() ||
            !gizmo_particle_storage_is_device_resident() || ctx.P != P ||
-           N < nlr_spec_modeb_fused_min_n<Spec>() ||
+           N < nlr_spec_modeb_coop_min_n<Spec>() ||
            !actives || !accums || !queries_host ||
            !nlr_spec_mode_b_device_eval_allowed<Spec>(ctx)) {
             return false;
@@ -2873,9 +2920,10 @@ static bool evaluate_pairs_mode_b_device_fused_coop_walk(
 
         static size_t s_coop_est_per_q = 64u;
         const size_t min_per_q = mode_b_coop_min_per_q();
-        const size_t est_per_q = std::max(min_per_q, s_coop_est_per_q);
-        size_t call_raw_cap = std::min(kMaxRaw, std::max<size_t>(256u, (size_t)N * est_per_q));
         const double env_s = (env_radius_scale > 1.0) ? env_radius_scale : 1.0;
+        const double env_vol = std::min(4.0, env_s * env_s * env_s);
+        const size_t est_per_q = (size_t)std::ceil((double)std::max(min_per_q, s_coop_est_per_q) * env_vol);
+        size_t call_raw_cap = std::min(kMaxRaw, std::max<size_t>(256u, (size_t)N * est_per_q));
         const double want_inl_d = 2.0 * std::max(16.0, (double)All.DesNumNgb) * env_s * env_s * env_s;
         size_t est_inl_cap = 64u;
         while(est_inl_cap < 512u && (double)est_inl_cap < want_inl_d) { est_inl_cap <<= 1; }
@@ -2935,7 +2983,9 @@ static bool evaluate_pairs_mode_b_device_fused_coop_walk(
                 le_total_b, le_out_b, accums, cs, copy_cache_back, cache_off_out, cache_cands_out,
                 local_epoch_io, &hdr_status, &needed_raw);
             if(ok) {
-                if(needed_raw > 0u) {
+                /* P1-8: Only update shared per-query estimator for N >= 64 so a single dense tiny-N
+                 * outlier cannot inflate subsequent large-N call_raw_cap allocations. */
+                if(needed_raw > 0u && N >= 64) {
                     const size_t obs_per_q = (needed_raw + (size_t)N - 1u) / (size_t)N;
                     const size_t target_per_q = std::min<size_t>(2048u, obs_per_q + (obs_per_q >> 2) + 8u);
                     if(target_per_q > s_coop_est_per_q) {
@@ -2949,9 +2999,11 @@ static bool evaluate_pairs_mode_b_device_fused_coop_walk(
             }
             if(attempt == 0 && hdr_status == kModeBHdrDeclinedPreDrift &&
                needed_raw > call_raw_cap && needed_raw <= kMaxRaw) {
-                const size_t obs_per_q = (needed_raw + (size_t)N - 1u) / (size_t)N;
-                const size_t target_per_q = std::min<size_t>(2048u, obs_per_q + (obs_per_q >> 2) + 8u);
-                if(target_per_q > s_coop_est_per_q) { s_coop_est_per_q = target_per_q; }
+                if(N >= 64) {
+                    const size_t obs_per_q = (needed_raw + (size_t)N - 1u) / (size_t)N;
+                    const size_t target_per_q = std::min<size_t>(2048u, obs_per_q + (obs_per_q >> 2) + 8u);
+                    if(target_per_q > s_coop_est_per_q) { s_coop_est_per_q = target_per_q; }
+                }
                 call_raw_cap = std::min(kMaxRaw, needed_raw + (needed_raw >> 3) + 64u);
                 continue;
             }
@@ -4517,7 +4569,7 @@ static void run_mode_b_local(const neighbor_loop_args& args, const double *radii
         !gizmo_gpu_default_space_is_host() &&
         !gizmo_gpu_memory_is_host_coherent() &&
         ctx.P == P &&
-        N >= nlr_spec_modeb_fused_min_n<Spec>() &&
+        N >= nlr_spec_modeb_coop_min_n<Spec>() &&
 #ifdef _OPENMP
         !omp_in_parallel() && omp_get_level() == 0 &&
 #endif
@@ -4544,28 +4596,51 @@ static void run_mode_b_local(const neighbor_loop_args& args, const double *radii
             }
         }
         if(num_local > 0 && !fused_done) {
-            if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
-                nlr_prepare_mode_b_particle_shadow<Spec>(N);
+            bool gpu_raw_done = false;
+            if(N > 0 && gpu_gravity_tree_slabs_are_raw_ipc() && !mode_b_host_tree_view_if_ready()) {
+                std::vector<ModeBDeviceQuery> q_gpu((size_t)N);
+                for(int aa = 0; aa < N; ++aa) {
+                    const int i = args.active_list[aa];
+                    q_gpu[(size_t)aa].pos[0] = (double)args.P[i].Pos[0];
+                    q_gpu[(size_t)aa].pos[1] = (double)args.P[i].Pos[1];
+                    q_gpu[(size_t)aa].pos[2] = (double)args.P[i].Pos[2];
+                    q_gpu[(size_t)aa].h_search = radii[aa];
+                }
+                std::vector<int> c_off, c_ids;
+                if(mode_b_gpu_coop_walk_to_host_cands_device(
+                       q_gpu.data(), N, nullptr, nullptr, modeb_type_mask, Spec::search_mode,
+                       rpol, jscale, c_off, c_ids)) {
+                    for(int aa = 0; aa < N; ++aa) {
+                        const int lo = c_off[(size_t)aa], hi = c_off[(size_t)aa + 1u];
+                        cand_modeB[aa].assign(c_ids.begin() + lo, c_ids.begin() + hi);
+                    }
+                    gpu_raw_done = true;
+                }
             }
-            const bool use_omp = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
-                                                         (long long)N * nlr_spec_modeb_omp_work_per_active_v<Spec>);
-            if(N > 0 && gpu_gravity_tree_slabs_are_raw_ipc()) {
-                mode_b_host_tree_ensure_for_host_fallback();
-            } else if(use_omp) {
-                mode_b_host_tree_ensure_for_host_fallback_if_worth((long)N);
-            }
-            const int omp_chunk = nlr_modeb_omp_chunk(N, MODEB_OMP_CHUNK_ACTIVE);
+            if(!gpu_raw_done) {
+                if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
+                    nlr_prepare_mode_b_particle_shadow<Spec>(N);
+                }
+                const bool use_omp = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
+                                                             (long long)N * nlr_spec_modeb_omp_work_per_active_v<Spec>);
+                if(N > 0 && gpu_gravity_tree_slabs_are_raw_ipc()) {
+                    mode_b_host_tree_ensure_for_host_fallback();
+                } else if(use_omp) {
+                    mode_b_host_tree_ensure_for_host_fallback_if_worth((long)N);
+                }
+                const int omp_chunk = nlr_modeb_omp_chunk(N, MODEB_OMP_CHUNK_ACTIVE);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, omp_chunk) if(use_omp)
 #endif
-            for(int aa = 0; aa < N; aa++) {
-                const int i = args.active_list[aa];
-                const double h_q = radii[aa];
-                if(h_q <= 0) continue;
-                std::vector<int>& cands = cand_modeB[aa];
-                cands.reserve(64);
-                double pos_arr[3] = {(double)args.P[i].Pos[0], (double)args.P[i].Pos[1], (double)args.P[i].Pos[2]};
-                mode_b_local_neighbor_walk_raw(pos_arr, h_q, modeb_type_mask, Spec::search_mode, rpol, cands, jscale);
+                for(int aa = 0; aa < N; aa++) {
+                    const int i = args.active_list[aa];
+                    const double h_q = radii[aa];
+                    if(h_q <= 0) continue;
+                    std::vector<int>& cands = cand_modeB[aa];
+                    cands.reserve(64);
+                    double pos_arr[3] = {(double)args.P[i].Pos[0], (double)args.P[i].Pos[1], (double)args.P[i].Pos[2]};
+                    mode_b_local_neighbor_walk_raw(pos_arr, h_q, modeb_type_mask, Spec::search_mode, rpol, cands, jscale);
+                }
             }
             size_t total_raw = 0;
             std::vector<int> raw_off((size_t)N + 1u, 0);
@@ -5069,6 +5144,31 @@ static bool mode_b_native_prepare_peer(
                 }
                 if(any_nonzero_nodes) {
                     const int n_missing = (int)missing.size();
+                    bool gpu_missing_ok = false;
+                    if(raw_prefix_nodes == nullptr && gpu_gravity_tree_slabs_are_raw_ipc() && !mode_b_host_tree_view_if_ready()) {
+                        std::vector<ModeBDeviceQuery> q_gpu((size_t)n_missing);
+                        for(int mi = 0; mi < n_missing; ++mi) {
+                            const auto &active = missing_actives[(size_t)mi];
+                            q_gpu[(size_t)mi].pos[0] = (double)active.pos[0];
+                            q_gpu[(size_t)mi].pos[1] = (double)active.pos[1];
+                            q_gpu[(size_t)mi].pos[2] = (double)active.pos[2];
+                            q_gpu[(size_t)mi].h_search = (missing_counts[(size_t)mi] > 0)
+                                ? complete_raw_radii[(size_t)missing[(size_t)mi]] : 0.0;
+                        }
+                        std::vector<int> c_off, c_ids;
+                        if(mode_b_gpu_coop_walk_to_host_cands_device(
+                               q_gpu.data(), n_missing, missing_nodes.data(), missing_counts.data(),
+                               type_mask, Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                               nlr_spec_symmetric_j_radius_scale<Spec>(), c_off, c_ids)) {
+                            for(int mi = 0; mi < n_missing; ++mi) {
+                                if(missing_counts[(size_t)mi] == 0) { continue; }
+                                const int lo = c_off[(size_t)mi], hi = c_off[(size_t)mi + 1u];
+                                candidates[(size_t)mi].assign(c_ids.begin() + lo, c_ids.begin() + hi);
+                            }
+                            gpu_missing_ok = true;
+                        }
+                    }
+                    if(!gpu_missing_ok) {
                     mode_b_host_tree_ensure_for_host_fallback_if_worth((long)n_missing);
                     const bool use_omp_raw = (n_missing >= 2) &&
                         gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
@@ -5112,6 +5212,7 @@ static bool mode_b_native_prepare_peer(
                         }
                     }
                     if(walk_failed.load(std::memory_order_relaxed)) {return false;}
+                    }
                 }
             }
         }
@@ -5274,7 +5375,7 @@ struct NlrPeerAnswerHostWalk {
             !gizmo_gpu_default_space_is_host() &&
             !gizmo_gpu_memory_is_host_coherent() &&
             ctx.P == P &&
-            fused_admission_count >= nlr_spec_modeb_fused_min_n<Spec>() &&
+            fused_admission_count >= nlr_spec_modeb_coop_min_n<Spec>() &&
             (peer_cache == nullptr || peer_cache->n_entries == 0u) &&
 #ifdef _OPENMP
             !omp_in_parallel() && omp_get_level() == 0 &&
@@ -5345,6 +5446,27 @@ struct NlrPeerAnswerHostWalk {
                 const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
                 const mode_b_radius_policy_t rpol = nlr_spec_modeb_sym_step_cache_policy_v<Spec>;
                 if(!have_raw_valid) {
+                    bool gpu_peer_done = false;
+                    if(K > 0 && gpu_gravity_tree_slabs_are_raw_ipc() && !mode_b_host_tree_view_if_ready()) {
+                        std::vector<ModeBDeviceQuery> q_gpu((size_t)K);
+                        for(int k = 0; k < K; ++k) {
+                            q_gpu[(size_t)k].pos[0] = (double)peer_actives[k].pos[0];
+                            q_gpu[(size_t)k].pos[1] = (double)peer_actives[k].pos[1];
+                            q_gpu[(size_t)k].pos[2] = (double)peer_actives[k].pos[2];
+                            q_gpu[(size_t)k].h_search = (double)peer_actives[k].h_search;
+                        }
+                        std::vector<int> c_off, c_ids;
+                        if(mode_b_gpu_coop_walk_to_host_cands_device(
+                               q_gpu.data(), K, peer_nodelist_flat.data(), peer_nnodes.data(),
+                               neighbor_type_mask, Spec::search_mode, rpol, jscale, c_off, c_ids)) {
+                            for(int k = 0; k < K; ++k) {
+                                const int lo = c_off[(size_t)k], hi = c_off[(size_t)k + 1u];
+                                cand_peer_raw[k].assign(c_ids.begin() + lo, c_ids.begin() + hi);
+                            }
+                            gpu_peer_done = true;
+                        }
+                    }
+                    if(!gpu_peer_done) {
                     if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
                         nlr_prepare_mode_b_particle_shadow<Spec>(K);
                     }
@@ -5375,6 +5497,7 @@ struct NlrPeerAnswerHostWalk {
                             mode_b_local_neighbor_walk_raw(pos_arr, h_q, neighbor_type_mask,
                                                            Spec::search_mode, rpol, cands, jscale);
                         }
+                    }
                     }
                 }
                 size_t total_raw = 0;
@@ -7271,7 +7394,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
         !gizmo_gpu_memory_is_host_coherent() &&
         ctx.P == P &&
         nt > 1 &&
-        n_miss >= nlr_spec_modeb_fused_min_n<Spec>() &&
+        n_miss >= nlr_spec_modeb_coop_min_n<Spec>() &&
 #ifdef _OPENMP
         !omp_in_parallel() && omp_get_level() == 0 &&
 #endif
@@ -7315,6 +7438,32 @@ static void mode_b_remote_evaluate_into_buffer_impl(
             csr_rec_off.assign(n_miss + 1, 0);
             csr_recs.clear();
             csr_nodes.clear();
+        }
+        if(!do_exports && n_miss > 0 && gpu_gravity_tree_slabs_are_raw_ipc() && !mode_b_host_tree_view_if_ready()) {
+            std::vector<ModeBDeviceQuery> &q_gpu = ws.q_dev;
+            if(q_gpu.size() != (size_t)n_miss) {
+                q_gpu.resize((size_t)n_miss);
+                for(int mi = 0; mi < n_miss; ++mi) {
+                    const int aa = use_cache ? miss_to_aa[mi] : mi;
+                    q_gpu[(size_t)mi].pos[0] = (double)actives[aa].pos[0];
+                    q_gpu[(size_t)mi].pos[1] = (double)actives[aa].pos[1];
+                    q_gpu[(size_t)mi].pos[2] = (double)actives[aa].pos[2];
+                    q_gpu[(size_t)mi].h_search = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
+                }
+            }
+            std::vector<int> c_off, c_ids;
+            if(mode_b_gpu_coop_walk_to_host_cands_device(
+                   q_gpu.data(), n_miss, nullptr, nullptr, neighbor_type_mask, Spec::search_mode,
+                   nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale, c_off, c_ids)) {
+                if(flat_self_cands.empty()) { flat_self_cands.resize(1); }
+                for(size_t t = 1; t < flat_self_cands.size(); ++t) { flat_self_cands[t].clear(); }
+                flat_self_cands[0].swap(c_ids);
+                for(int mi = 0; mi < n_miss; ++mi) {
+                    const int lo = c_off[(size_t)mi], hi = c_off[(size_t)mi + 1u];
+                    flat_self_refs[mi] = SelfCandRef{0, (size_t)lo, hi - lo};
+                }
+                return;
+            }
         }
         const bool use_omp_self = (n_miss >= 2) &&
                                   gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
@@ -7517,16 +7666,21 @@ static void mode_b_remote_evaluate_into_buffer_impl(
             for(auto &v : flat_self_cands) {v.clear();}
             flat_self_refs.assign(n_miss, SelfCandRef{0, 0, 0});
             csr_rec_off.assign(n_miss + 1, 0);
+            bool gpu_oneway_self_done = false;
 #if !defined(GHOST_WRITE_DETECTOR) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
-            if constexpr (Spec::search_mode == MODE_B_SEARCH_ONEWAY &&
-                          nlr_spec_modeb_fused_filter_eval_eligible_v<Spec>) {
-                const size_t min_per_q_self = mode_b_coop_min_per_q();
-                const size_t est_self_b = (size_t)n_miss * min_per_q_self * 10u + (size_t)n_miss * 512u;
-                if(try_fused_self && ctx.P == P &&
-                   nlr_spec_mode_b_device_eval_allowed<Spec>(ctx) &&
-                   mode_b_gpu_coop_walk_preconditions_ok() &&
-                   (size_t)n_miss * min_per_q_self <= kModeBCoopMaxRaw &&
-                   gizmo_device_has_room(est_self_b, 0.5)) {
+            if constexpr (Spec::search_mode == MODE_B_SEARCH_ONEWAY) {
+                const bool want_fused_defer =
+                    nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> &&
+                    try_fused_self && ctx.P == P &&
+                    nlr_spec_mode_b_device_eval_allowed<Spec>(ctx) &&
+                    mode_b_gpu_coop_walk_preconditions_ok() &&
+                    ((size_t)n_miss * mode_b_coop_min_per_q() <= kModeBCoopMaxRaw) &&
+                    gizmo_device_has_room((size_t)n_miss * mode_b_coop_min_per_q() * 10u + (size_t)n_miss * 512u, 0.5);
+                const bool want_raw_ipc_nonfused =
+                    !want_fused_defer &&
+                    gpu_gravity_tree_slabs_are_raw_ipc() && !mode_b_host_tree_view_if_ready() &&
+                    mode_b_gpu_coop_walk_preconditions_ok();
+                if(want_fused_defer || want_raw_ipc_nonfused) {
                     std::vector<ModeBDeviceQuery> &q_exp = ws.q_dev;
                     q_exp.resize((size_t)n_miss);
 #ifdef _OPENMP
@@ -7609,12 +7763,33 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                             }
                         }
                         csr_rec_off[n_miss] = (int)csr_recs.size();
-                        self_cands_deferred_to_gpu_walk = true;
+                        if(want_fused_defer) {
+                            self_cands_deferred_to_gpu_walk = true;
+                        } else {
+                            /* Non-fused ONEWAY under raw_ipc (e.g., AgsDensitySpec): collect local
+                             * candidates on GPU too so we never trigger full host-tree pack. */
+                            std::vector<int> c_off, c_ids;
+                            if(mode_b_gpu_coop_walk_to_host_cands_device(
+                                   q_exp.data(), n_miss, nullptr, nullptr, neighbor_type_mask,
+                                   Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale, c_off, c_ids)) {
+                                if(flat_self_cands.empty()) { flat_self_cands.resize(1); }
+                                for(size_t t = 1; t < flat_self_cands.size(); ++t) { flat_self_cands[t].clear(); }
+                                flat_self_cands[0].swap(c_ids);
+                                for(int mi = 0; mi < n_miss; ++mi) {
+                                    const int lo = c_off[(size_t)mi], hi = c_off[(size_t)mi + 1u];
+                                    flat_self_refs[mi] = SelfCandRef{0, (size_t)lo, hi - lo};
+                                }
+                                gpu_oneway_self_done = true;
+                            } else {
+                                run_cpu_self_walk_multi(/*do_exports=*/false);
+                                gpu_oneway_self_done = true;
+                            }
+                        }
                     }
                 }
             }
 #endif
-            if(!self_cands_deferred_to_gpu_walk) {
+            if(!self_cands_deferred_to_gpu_walk && !gpu_oneway_self_done) {
                 run_cpu_self_walk_multi(/*do_exports=*/true);
             }
         } else {
@@ -8451,7 +8626,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
             queries_per_peer.resize((size_t)nt);
             if(N > 0 && nt > 1) {
                 if((use_envelope || ForeignWire) && gpu_gravity_tree_slabs_are_raw_ipc()) {
-                    mode_b_host_tree_ensure_for_host_fallback();
+                    (void)mode_b_top_tree_ensure();
                 }
                 int aa = cursor;
                 std::vector<int> &pruned_nodes = ws.pruned_nodes;
