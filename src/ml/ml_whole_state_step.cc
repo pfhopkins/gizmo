@@ -6317,7 +6317,7 @@ static void ws_l1_open_capture_slots(double dt_disp)
                               g_wss.wall_item1_s + g_wss.wall_restore_s + g_wss.wall_capture_s +
                               g_wss.wall_pm_track_s;
     const double exio_non_ml_loc = DMAX(0.0, (MPI_Wtime() - g_wss.t_register_wtime) - snap_delta - ml_tot_loc);
-    const double steady_cap_loc = DMAX(0.0, g_wss.wall_capture_s - g_wss.wall_cap_boot_s);
+    const double steady_cap_loc = DMAX(0.0, g_wss.wall_capture_s - std::min(g_wss.wall_cap_boot_s, 1.50));
     double cap_t_loc[3] = {g_wss.wall_l1_capture_s, exio_non_ml_loc, steady_cap_loc};
     double cap_t_glob[3]{};
     MPI_Allreduce(cap_t_loc, cap_t_glob, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
@@ -8179,7 +8179,7 @@ static void ws_l1_before_find_timesteps(double dt_disp)
                               g_wss.wall_item1_s + g_wss.wall_restore_s + g_wss.wall_capture_s +
                               g_wss.wall_pm_track_s;
     const double exio_non_ml_loc = DMAX(0.0, (MPI_Wtime() - g_wss.t_register_wtime) - snap_delta - ml_tot_loc);
-    const double steady_cap_loc = DMAX(0.0, g_wss.wall_capture_s - g_wss.wall_cap_boot_s);
+    const double steady_cap_loc = DMAX(0.0, g_wss.wall_capture_s - std::min(g_wss.wall_cap_boot_s, 1.50));
     double cap_t_loc[3] = {g_wss.wall_l1_capture_s, exio_non_ml_loc, steady_cap_loc};
     double cap_t_glob[3]{};
     MPI_Allreduce(cap_t_loc, cap_t_glob, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
@@ -11671,7 +11671,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                                         g_wss.wall_item1_s + g_wss.wall_restore_s + g_wss.wall_capture_s +
                                         g_wss.wall_pm_track_s;
                 const double exio_non_ml_p = DMAX(0.0, (MPI_Wtime() - g_wss.t_register_wtime) - snap_delta_p - ml_tot_p);
-                const double steady_cap_p = DMAX(0.0, g_wss.wall_capture_s - g_wss.wall_cap_boot_s);
+                const double steady_cap_p = DMAX(0.0, g_wss.wall_capture_s - std::min(g_wss.wall_cap_boot_s, 1.50));
                 double cap_t_p_loc[3] = {g_wss.wall_pot_seed_s, exio_non_ml_p, steady_cap_p};
                 double cap_t_p_glob[3]{};
                 MPI_Allreduce(cap_t_p_loc, cap_t_p_glob, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);

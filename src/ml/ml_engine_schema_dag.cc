@@ -435,6 +435,7 @@ struct SchemaSlotState {
     bool           train_lat_measured  = false;
     bool           freeze_lat_measured = false;
     bool           split_lat_measured  = false;
+    bool           split_lat_discounted = false;
     bool           last_freeze_was_split = false;
     double         est_split_ms        = 0.15;
     double         est_stage_ms[4]     = {0.05, 0.25, 0.12, 0.05}; /* FREEZE, TRAIN(per-step), VALIDATE, PUBLISH */
@@ -6165,8 +6166,9 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                 can = false;
                 if(sl.freeze_sub == FreezeSubstate::SplitTH && sl.split_lat_measured &&
                    q_hard_ms >= 1.00 && ++sl.cost_refusals >= 64) {
-                    sl.est_split_ms  = std::max(0.15, 0.5 * sl.est_split_ms);
-                    sl.cost_refusals = 0;
+                    sl.est_split_ms        = std::max(0.15, 0.5 * sl.est_split_ms);
+                    sl.split_lat_discounted = true;
+                    sl.cost_refusals       = 0;
                 }
             }
         } else if(check_budget && est > q_hard_ms) {
@@ -6205,10 +6207,12 @@ void report_quantum_latency_ms(int gslot, int stage, int steps_done, double gpu_
     SchemaSlotState &sl = g_slots[static_cast<size_t>(gslot)];
     if(stage == ML_DAG_FREEZE && steps_done <= 0) {
         if(sl.last_freeze_was_split) {
-            sl.est_split_ms = sl.split_lat_measured
-                            ? (0.70 * sl.est_split_ms + 0.30 * std::max(0.15, gpu_ms))
-                            : std::max(0.15, gpu_ms);
-            sl.split_lat_measured = true;
+            const double meas_ms = std::max(0.15, gpu_ms);
+            sl.est_split_ms = (sl.split_lat_measured && !sl.split_lat_discounted)
+                            ? (0.70 * sl.est_split_ms + 0.30 * meas_ms)
+                            : meas_ms;
+            sl.split_lat_measured   = true;
+            sl.split_lat_discounted = false;
             sl.last_freeze_was_split = false;
         }
         sl.cost_refusals = 0;
