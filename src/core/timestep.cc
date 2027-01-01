@@ -34,7 +34,7 @@
 static void dedner_host_fastest_wavespeed(double *fastwavespeed_out, double *fastwavedecay_out);
 #endif
 
-#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR)
 /* Fused 5*K-double commutative reduction for nuclear-zoom special-particle state:
  * [0..3K-1]: xyz (MAX), [3K..4K-1]: special_particle_mass (MAX), [4K..5K-1]: accreted_mass (SUM).
  * Single contiguous MPI_Datatype (count=1) prevents MPI from splitting a record across callbacks. */
@@ -85,6 +85,82 @@ static void nuclear_zoom_allreduce(const double *loc_buf, double *glob_buf)
                                        __FILE__, __LINE__, __FUNCTION__);
     }
     MPI_Allreduce(loc_buf, glob_buf, 1, reduction.type, reduction.op, MPI_COMM_WORLD);
+}
+#endif
+
+/* Fused 26-double commutative reduction for full-sync displacement + Dedner wavespeed:
+ * [0..17]: SUM (v[6], mnm[6], count[6]), [18..23]: MIN (min_mass[6]), [24..25]: MAX (wavespeed, wavedecay). */
+struct DispDednerReduction {
+    MPI_Datatype type = MPI_DATATYPE_NULL;
+    MPI_Op op = MPI_OP_NULL;
+};
+static void disp_dedner_reduce_op(void *in, void *inout, int *len, MPI_Datatype *)
+{
+    constexpr int N = 26;
+    const double *src = static_cast<const double *>(in);
+    double *dst = static_cast<double *>(inout);
+    for(int r = 0; r < *len; ++r, src += N, dst += N) {
+        for(int j = 0; j < 18; ++j) {dst[j] += src[j];}
+        for(int j = 18; j < 24; ++j) {if(src[j] < dst[j]) {dst[j] = src[j];}}
+        for(int j = 24; j < 26; ++j) {if(src[j] > dst[j]) {dst[j] = src[j];}}
+    }
+}
+static int disp_dedner_reduction_release(MPI_Comm, int, void *value, void *)
+{
+    auto &r = *static_cast<DispDednerReduction *>(value);
+    const int op_rc = MPI_Op_free(&r.op);
+    const int ty_rc = MPI_Type_free(&r.type);
+    return op_rc == MPI_SUCCESS ? ty_rc : op_rc;
+}
+static void disp_dedner_allreduce(const double loc_buf[26], double glob_buf[26])
+{
+    static DispDednerReduction reduction;
+    static const bool registered = [] {
+        int initialized = 0, finalized = 0;
+        MPI_Initialized(&initialized);
+        MPI_Finalized(&finalized);
+        int key = MPI_KEYVAL_INVALID;
+        return initialized && !finalized &&
+               MPI_Type_contiguous(26, MPI_DOUBLE, &reduction.type) == MPI_SUCCESS &&
+               MPI_Type_commit(&reduction.type) == MPI_SUCCESS &&
+               MPI_Op_create(disp_dedner_reduce_op, 1, &reduction.op) == MPI_SUCCESS &&
+               MPI_Comm_create_keyval(MPI_COMM_NULL_COPY_FN, disp_dedner_reduction_release, &key, nullptr) == MPI_SUCCESS &&
+               MPI_Comm_set_attr(MPI_COMM_SELF, key, &reduction) == MPI_SUCCESS &&
+               MPI_Comm_free_keyval(&key) == MPI_SUCCESS;
+    }();
+    if(!registered || reduction.op == MPI_OP_NULL) {
+        gizmo_fatal_hard_exit_reviewed(90002006, "disp-dedner reduction outside its MPI lifetime or registration failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    MPI_Allreduce(loc_buf, glob_buf, 1, reduction.type, reduction.op, MPI_COMM_WORLD);
+}
+static void find_dt_displacement_constraint_impl(double hfac, bool fused_dedner);
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
+static void apply_nuclear_zoom_global_state(const double *glob_zoom,
+                                            const int special_particle_active_with_this_index[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM],
+                                            double special_particle_mass_local[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM])
+{
+    constexpr int K = SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;
+    for(int k = 0; k < K; k++) {
+        const double x0 = glob_zoom[3 * k + 0];
+        const double x1 = glob_zoom[3 * k + 1];
+        const double x2 = glob_zoom[3 * k + 2];
+        const double mass_to_sum_global_k = glob_zoom[4 * K + k];
+        double mass_global_k = glob_zoom[3 * K + k];
+        if(x0 > -1.e10) {
+            All.SpecialParticle_Position_ForRefinement[k] = {x0, x1, x2};
+            if(special_particle_active_with_this_index[k] >= 0) {
+                P[special_particle_active_with_this_index[k]].Mass += mass_to_sum_global_k;
+                host_walk_shadow_update_particle(special_particle_active_with_this_index[k]);
+                special_particle_mass_local[k] += mass_to_sum_global_k;
+            }
+            All.Mass_Accreted_By_SpecialParticle[k] = 0;
+            mass_global_k += mass_to_sum_global_k;
+        }
+        if(mass_global_k > 0) {
+            All.Mass_of_SpecialParticle[k] = mass_global_k;
+        }
+    }
 }
 #endif
 
@@ -191,7 +267,13 @@ TimestepBinEntry host_timestep_proposal(int i, integertime min_step, integertime
  *  half-timestep is carried out, as well as at the end of the simulation. In between, the half-step kick that
  *  ends the previous timestep and the half-step kick for the new timestep are combined into one operation.
  */
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR)
+static integertime process_wake_ups(double *zoom_buf,
+                                    const int special_particle_active_with_this_index[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM],
+                                    double special_particle_mass_local[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM]);
+#else
 static integertime process_wake_ups();
+#endif
 
 integertime find_timesteps(void)
 {
@@ -206,12 +288,13 @@ integertime find_timesteps(void)
     for(i=0;i<SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;i++) {special_particle_active_with_this_index[i] = -1; xyz_local[i][0]=xyz_local[i][1]=xyz_local[i][2] = -MAX_REAL_NUMBER;}
 #endif
 
-    if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin || dt_displacement == 0)
-        find_dt_displacement_constraint(All.cf_hubble_a * All.cf_atime * All.cf_atime);
-
+    const bool need_disp = (All.HighestActiveTimeBin == All.HighestOccupiedTimeBin || dt_displacement == 0);
 #ifdef DIVBCLEANING_DEDNER
-    /* need to calculate the global fastest wave speed to manage the damping terms stably */
-    if((All.HighestActiveTimeBin == All.HighestOccupiedTimeBin)||(All.FastestWaveSpeed == 0))
+    const bool need_dedner = ((All.HighestActiveTimeBin == All.HighestOccupiedTimeBin) || (All.FastestWaveSpeed == 0));
+    if(need_disp) {
+        find_dt_displacement_constraint_impl(All.cf_hubble_a * All.cf_atime * All.cf_atime, need_dedner && All.ComovingIntegrationOn);
+    }
+    if(need_dedner && !(need_disp && All.ComovingIntegrationOn))
     {
         double fastwavespeed = 0.0;
         double fastwavedecay = 0.0;
@@ -226,6 +309,9 @@ integertime find_timesteps(void)
         All.FastestWaveSpeed = glob_wave[0];
         All.FastestWaveDecay = glob_wave[1];
     }
+#else
+    if(need_disp)
+        find_dt_displacement_constraint(All.cf_hubble_a * All.cf_atime * All.cf_atime);
 #endif
 
     StepActiveDeviceView active;
@@ -411,10 +497,9 @@ integertime find_timesteps(void)
     }
 
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
+    double loc_zoom[5 * SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM];
     {
         constexpr int K = SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;
-        double loc_zoom[5 * K];
-        double glob_zoom[5 * K];
         for(int k = 0; k < K; k++) {
             loc_zoom[3 * k + 0] = xyz_local[k][0];
             loc_zoom[3 * k + 1] = xyz_local[k][1];
@@ -422,29 +507,13 @@ integertime find_timesteps(void)
             loc_zoom[3 * K + k] = special_particle_mass_local[k];
             loc_zoom[4 * K + k] = All.Mass_Accreted_By_SpecialParticle[k];
         }
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
+        double glob_zoom[5 * K];
         nuclear_zoom_allreduce(loc_zoom, glob_zoom);
-        for(int k = 0; k < K; k++) {
-            xyz_global[k][0] = glob_zoom[3 * k + 0];
-            xyz_global[k][1] = glob_zoom[3 * k + 1];
-            xyz_global[k][2] = glob_zoom[3 * k + 2];
-            const double mass_to_sum_global_k = glob_zoom[4 * K + k];
-            double mass_global_k = glob_zoom[3 * K + k];
-            if(xyz_global[k][0] > -1.e10) { // this indicates that the special particle was active on one task
-                All.SpecialParticle_Position_ForRefinement[k] = {xyz_global[k][0], xyz_global[k][1], xyz_global[k][2]};
-                if(special_particle_active_with_this_index[k] >= 0) {
-                    P[special_particle_active_with_this_index[k]].Mass += mass_to_sum_global_k;
-                    host_walk_shadow_update_particle(special_particle_active_with_this_index[k]);
-                    special_particle_mass_local[k] += mass_to_sum_global_k;
-                }
-                All.Mass_Accreted_By_SpecialParticle[k] = 0;
-                mass_global_k += mass_to_sum_global_k;
-            }
-            special_particle_mass_global[k] = mass_global_k;
-            if(special_particle_mass_global[k] > 0) {
-                All.Mass_of_SpecialParticle[k] = special_particle_mass_global[k];
-            }
-        }
+        apply_nuclear_zoom_global_state(glob_zoom, special_particle_active_with_this_index, special_particle_mass_local);
+#endif
     }
+    (void)xyz_global; (void)special_particle_mass_global;
 #endif
 
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
@@ -470,7 +539,11 @@ integertime find_timesteps(void)
     }
 #endif
 
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR)
+    const integertime next_kick = process_wake_ups(loc_zoom, special_particle_active_with_this_index, special_particle_mass_local);
+#else
     const integertime next_kick = process_wake_ups();
+#endif
 #ifdef SINK_PARTICLES
     {
         long long active_nongas_glob = -1;
@@ -525,6 +598,11 @@ double cosmic_ray_transport_dt(int p, int k_CRegy, double L_particle)
  */
 void find_dt_displacement_constraint(double hfac /*!<  should be  a^2*H(a)  */ )
 {
+    find_dt_displacement_constraint_impl(hfac, false);
+}
+
+static void find_dt_displacement_constraint_impl(double hfac, bool fused_dedner)
+{
     int i, type;
     long long count_sum[6];
     double v[6], v_sum[6], mim[6], mnm[6], min_mass[6], mean_mass[6];
@@ -559,22 +637,45 @@ void find_dt_displacement_constraint(double hfac /*!<  should be  a^2*H(a)  */ )
                 }
             }
         }
-        /* Fuse v[6], mnm[6], count[6] SUM collectives into 1 MPI_Allreduce (counts <= 2^53 exact in IEEE-754 double). */
-        double sum_loc[18], sum_glob[18];
+        /* Fuse v[6], mnm[6], count[6] SUM + mim[6] MIN + optional Dedner wavespeed MAX into 1 MPI_Allreduce. */
+        double pack_loc[26], pack_glob[26];
         for(type = 0; type < 6; type++)
         {
-            sum_loc[type]      = v[type];
-            sum_loc[6 + type]  = mnm[type];
-            sum_loc[12 + type] = (double) count_ll[type];
+            pack_loc[type]      = v[type];
+            pack_loc[6 + type]  = mnm[type];
+            pack_loc[12 + type] = (double) count_ll[type];
+            pack_loc[18 + type] = mim[type];
         }
-        MPI_Allreduce(sum_loc, sum_glob, 18, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(mim, min_mass, 6, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        pack_loc[24] = 0.0;
+        pack_loc[25] = 0.0;
+#ifdef DIVBCLEANING_DEDNER
+        if(fused_dedner)
+        {
+            double fastwavespeed = 0.0, fastwavedecay = 0.0;
+            if(!gizmo_gpu_dedner_fastest_wavespeed(&fastwavespeed, &fastwavedecay)) {
+                dedner_host_fastest_wavespeed(&fastwavespeed, &fastwavedecay);
+            }
+            pack_loc[24] = fastwavespeed;
+            pack_loc[25] = fastwavedecay;
+        }
+#else
+        (void)fused_dedner;
+#endif
+        disp_dedner_allreduce(pack_loc, pack_glob);
         for(type = 0; type < 6; type++)
         {
-            v_sum[type]     = sum_glob[type];
-            mean_mass[type] = sum_glob[6 + type];
-            count_sum[type] = llround(sum_glob[12 + type]);
+            v_sum[type]     = pack_glob[type];
+            mean_mass[type] = pack_glob[6 + type];
+            count_sum[type] = llround(pack_glob[12 + type]);
+            min_mass[type]  = pack_glob[18 + type];
         }
+#ifdef DIVBCLEANING_DEDNER
+        if(fused_dedner)
+        {
+            All.FastestWaveSpeed = pack_glob[24];
+            All.FastestWaveDecay = pack_glob[25];
+        }
+#endif
         if(mean_mass[0] > 0) {v_sum[0] /= mean_mass[0];} /* for gas use a weighted average to deal with extreme cell-mass difference situations */
 
 #ifdef GALSF
@@ -719,14 +820,25 @@ integertime step_local_next_kick(void)
     return next;
 }
 
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR)
+static integertime process_wake_ups(double *zoom_buf,
+                                    const int special_particle_active_with_this_index[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM],
+                                    double special_particle_mass_local[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM])
+#else
 static integertime process_wake_ups()
+#endif
 {
     ghost_writeback_finish_wakeup_prezeroed_gpu_async();
     WokenParticles.clear();
     step_reset_wakeups();
 #ifdef FORCE_EQUAL_TIMESTEPS
     StepControlReduction next{0, {-step_local_next_kick(), 0, 0}, 0};
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR)
+    gizmo_reduce_step_control_with_zoom(next, zoom_buf);
+    apply_nuclear_zoom_global_state(zoom_buf, special_particle_active_with_this_index, special_particle_mass_local);
+#else
     gizmo_reduce_step_control(next);
+#endif
     return -next.max[0];
 #else
     int floor = TIMEBINS;
@@ -734,7 +846,12 @@ static integertime process_wake_ups()
         if(TimeBinActive[b] && TimeBinCount[b] > 0) {floor = b; break;}
     }
     StepControlReduction wake{0, {-step_local_next_kick(), NeedToWakeupParticles_local, -floor}, 0};
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR)
+    gizmo_reduce_step_control_with_zoom(wake, zoom_buf);
+    apply_nuclear_zoom_global_state(zoom_buf, special_particle_active_with_this_index, special_particle_mass_local);
+#else
     gizmo_reduce_step_control(wake);
+#endif
     const integertime ti_next_kick_global = -wake.max[0];
     if(wake.stop != 0 || gizmo_controlled_stop_code() != 0 || gizmo_controlled_stop_local_reason() != NULL) {
         NeedToWakeupParticles = 0;

@@ -2708,9 +2708,12 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
         int *mask = g_cool_sc.d_mask;
         int *packed_ids = g_cool_sc.d_ids;
         int *packed_cnt = g_cool_sc.d_cnt;
+        constexpr bool pin_dev_ok =
+            Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+        int *h_cnt_out = pin_dev_ok ? g_cool_sc.h_cnt : nullptr;
         auto *d_p = g_cool_sc.d_p;
         auto *d_c = g_cool_sc.d_c;
-        constexpr int kFusedMaxActive = 1024;
+        constexpr int kFusedMaxActive = 4096;
         try {
             if(!gizmo_gpu_default_space_is_host() && active.count <= kFusedMaxActive) {
                 const int team_sz = (active.count <= 64) ? 64 : 256;
@@ -2771,9 +2774,14 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
                             run_before += tile_tot;
                             team.team_barrier();
                         }
-                        if(t == 0) {*packed_cnt = run_before;}
+                        if(t == 0) {
+                            *packed_cnt = run_before;
+                            if(h_cnt_out) {*h_cnt_out = run_before;}
+                        }
                     });
-                Kokkos::deep_copy(exec, PinCnt(g_cool_sc.h_cnt), DevCnt(packed_cnt));
+                if constexpr (!pin_dev_ok) {
+                    Kokkos::deep_copy(exec, PinCnt(g_cool_sc.h_cnt), DevCnt(packed_cnt));
+                }
                 Kokkos::deep_copy(exec, PinP(g_cool_sc.h_p, (size_t)reserve_rows), DevP(d_p, (size_t)reserve_rows));
                 Kokkos::deep_copy(exec, PinC(g_cool_sc.h_c, (size_t)reserve_rows), DevC(d_c, (size_t)reserve_rows));
 #if (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)) && defined(RADTRANSFER) && !defined(RT_COMOVING)
@@ -2812,10 +2820,15 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
                         }
                         if(final && keep) {packed_ids[count] = i;}
                         count += keep;
-                        if(final && k == active.count - 1) {*packed_cnt = count;}
+                        if(final && k == active.count - 1) {
+                            *packed_cnt = count;
+                            if(h_cnt_out) {*h_cnt_out = count;}
+                        }
                     });
                 (void)mask;
-                Kokkos::deep_copy(exec, PinCnt(g_cool_sc.h_cnt), DevCnt(packed_cnt));
+                if constexpr (!pin_dev_ok) {
+                    Kokkos::deep_copy(exec, PinCnt(g_cool_sc.h_cnt), DevCnt(packed_cnt));
+                }
                 submit_gather(reserve_rows, kp, kc);
                 exec.fence("cool_sc_gather");
                 g_cool_sc.scatter_pending = false;
@@ -2961,16 +2974,20 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
         auto *kp = phase.p;
         auto *kc = phase.cell;
         const int *d_ids = g_cool_sc.d_ids;
-        auto *d_p = g_cool_sc.d_p;
-        auto *d_c = g_cool_sc.d_c;
+        constexpr bool pin_dev_ok =
+            Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+        const auto *src_p = pin_dev_ok ? hp : g_cool_sc.d_p;
+        const auto *src_c = pin_dev_ok ? hc : g_cool_sc.d_c;
         try {
-            Kokkos::deep_copy(exec, DevP(d_p, (size_t)n_elig), PinP(hp, (size_t)n_elig));
-            Kokkos::deep_copy(exec, DevC(d_c, (size_t)n_elig), PinC(hc, (size_t)n_elig));
+            if constexpr (!pin_dev_ok) {
+                Kokkos::deep_copy(exec, DevP(g_cool_sc.d_p, (size_t)n_elig), PinP(hp, (size_t)n_elig));
+                Kokkos::deep_copy(exec, DevC(g_cool_sc.d_c, (size_t)n_elig), PinC(hc, (size_t)n_elig));
+            }
             Kokkos::parallel_for("cool_sc_scatter", Kokkos::RangePolicy<>(exec, 0, n_elig),
                 KOKKOS_LAMBDA(const int j) {
                     const int i = d_ids[j];
-                    kp[i] = d_p[j];
-                    kc[i] = d_c[j];
+                    kp[i] = src_p[j];
+                    kc[i] = src_c[j];
                 });
             if(need_shadow_sync) {
                 exec.fence("cool_sc_scatter");

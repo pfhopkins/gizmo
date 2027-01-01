@@ -1795,6 +1795,9 @@ struct StepControlReduction {
     long long stop;
 };
 void gizmo_reduce_step_control(StepControlReduction &values);
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
+void gizmo_reduce_step_control_with_zoom(StepControlReduction &values, double *zoom_buf);
+#endif
 integertime step_local_next_kick(void);
 int particles_woken_last(const int **idx);
 void set_units_sfr(void);

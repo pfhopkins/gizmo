@@ -183,6 +183,77 @@ void gizmo_reduce_step_control(StepControlReduction &values)
     ControlledStop_GlobalCode = values.stop;
 }
 
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
+struct StepControlWithZoomHandles {
+    MPI_Datatype type = MPI_DATATYPE_NULL;
+    MPI_Op op = MPI_OP_NULL;
+};
+static int step_control_zoom_release(MPI_Comm, int, void *value, void *)
+{
+    auto &h = *static_cast<StepControlWithZoomHandles *>(value);
+    const int op_rc = MPI_Op_free(&h.op);
+    const int ty_rc = MPI_Type_free(&h.type);
+    return op_rc == MPI_SUCCESS ? ty_rc : op_rc;
+}
+void gizmo_reduce_step_control_with_zoom(StepControlReduction &values, double *zoom_buf)
+{
+    constexpr int K = SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;
+    constexpr int N = 5 * K;
+    struct StepControlWithZoom {
+        StepControlReduction ctrl;
+        double zoom[N];
+    };
+    static StepControlWithZoomHandles handles;
+    static const bool registered = [] {
+        int initialized = 0, finalized = 0;
+        MPI_Initialized(&initialized);
+        MPI_Finalized(&finalized);
+        if(!initialized || finalized) {return false;}
+        int blocklens[2] = {5, N};
+        MPI_Aint displs[2] = {
+            (MPI_Aint)offsetof(StepControlWithZoom, ctrl),
+            (MPI_Aint)offsetof(StepControlWithZoom, zoom)
+        };
+        MPI_Datatype types[2] = {MPI_LONG_LONG, MPI_DOUBLE};
+        MPI_Datatype raw_type = MPI_DATATYPE_NULL;
+        if(MPI_Type_create_struct(2, blocklens, displs, types, &raw_type) != MPI_SUCCESS) {return false;}
+        const int rsz_rc = MPI_Type_create_resized(raw_type, 0, (MPI_Aint)sizeof(StepControlWithZoom), &handles.type);
+        MPI_Type_free(&raw_type);
+        if(rsz_rc != MPI_SUCCESS || MPI_Type_commit(&handles.type) != MPI_SUCCESS) {return false;}
+        const int op_rc = MPI_Op_create([](void *in, void *inout, int *len, MPI_Datatype *) {
+            const auto *src = static_cast<const StepControlWithZoom *>(in);
+            auto *dst = static_cast<StepControlWithZoom *>(inout);
+            for(int i = 0; i < *len; ++i) {
+                dst[i].ctrl.sum += src[i].ctrl.sum;
+                for(int j = 0; j < 3; ++j) {dst[i].ctrl.max[j] = std::max(dst[i].ctrl.max[j], src[i].ctrl.max[j]);}
+                dst[i].ctrl.stop = std::max(dst[i].ctrl.stop, src[i].ctrl.stop);
+                for(int j = 0; j < 4 * K; ++j) {
+                    if(src[i].zoom[j] > dst[i].zoom[j]) {dst[i].zoom[j] = src[i].zoom[j];}
+                }
+                for(int j = 4 * K; j < N; ++j) {dst[i].zoom[j] += src[i].zoom[j];}
+            }
+        }, 1, &handles.op);
+        if(op_rc != MPI_SUCCESS) {return false;}
+        int key = MPI_KEYVAL_INVALID;
+        return MPI_Comm_create_keyval(MPI_COMM_NULL_COPY_FN, step_control_zoom_release, &key, nullptr) == MPI_SUCCESS &&
+               MPI_Comm_set_attr(MPI_COMM_SELF, key, &handles) == MPI_SUCCESS &&
+               MPI_Comm_free_keyval(&key) == MPI_SUCCESS;
+    }();
+    if(!registered || handles.op == MPI_OP_NULL) {
+        gizmo_fatal_hard_exit_reviewed(90002007, "step-control zoom reduction registration failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    StepControlWithZoom pack{};
+    pack.ctrl = values;
+    pack.ctrl.stop = ControlledStop_LocalCode.load();
+    memcpy(pack.zoom, zoom_buf, (size_t)N * sizeof(double));
+    MPI_Allreduce(MPI_IN_PLACE, &pack, 1, handles.type, handles.op, MPI_COMM_WORLD);
+    values = pack.ctrl;
+    memcpy(zoom_buf, pack.zoom, (size_t)N * sizeof(double));
+    ControlledStop_GlobalCode = values.stop;
+}
+#endif
+
 #if defined(TRANSPORT_SUBCYCLE) && !defined(KETJU_REGULARIZATION) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES)
 struct StepControlWithTransportReduction {
     StepControlReduction ctrl;

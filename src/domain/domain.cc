@@ -1471,6 +1471,12 @@ static void domain_init_grav_band_work_total(const double *pre_glob_pack = NULL)
     }
 }
 #endif
+static std::vector<double> g_last_fresh_task_share; /*!< per-quantity max task share (bq/tot_q) from last fresh baseline bounds */
+static int g_last_fresh_task_nq = 0;
+static int g_last_fresh_task_base_q = 0;
+static int g_last_fresh_task_sub_q = 0;
+static int g_last_fresh_task_cool_q = 0;
+static int g_last_fresh_task_grav_q = 0;
 
 /* Cached per-particle topleaf index populated by domain_sumCost() and consumed by Pass 4
  * flagging, domain_countToGo(), and domain_exchange() Pass 1 (avoiding 3 redundant O(NumPart)
@@ -3014,6 +3020,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 particle_total_cost = (float *) mymalloc("particle_total_cost", NumPart * sizeof(float));
                 particle_hydro_cost = (float *) mymalloc("particle_hydro_cost", NumPart * sizeof(float));
                 domain_no_work_recorded = 1;
+                g_last_fresh_task_share.clear();
+                g_last_fresh_task_nq = 0;
                 domain_stellar_prior_scale = 0;
                 if(ThisTask == 0) {PRINT_STATUS(" ..no work recorded yet: costs from the a-priori estimate");}
                 gravcost = gascost = 0;
@@ -3361,6 +3369,12 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                      * min(max_seg_q, 1.05 * g_last_fresh_grav_floor[b] * tot_q) (or single-leaf segment)
                      * and decline fast_cand1 if any refinable segment exceeds max(seg_share_limit, 1.10 * fresh_floor). */
                     const int grav_q_start = base_q_fast + has_sub_fast + has_cool_fast;
+                    const bool have_fresh_task = (g_last_fresh_task_share.size() == (size_t) n_q_fast
+                                                  && g_last_fresh_task_nq == n_q_fast
+                                                  && g_last_fresh_task_base_q == base_q_fast
+                                                  && g_last_fresh_task_sub_q == has_sub_fast
+                                                  && g_last_fresh_task_cool_q == has_cool_fast
+                                                  && g_last_fresh_task_grav_q == has_grav_fast);
                     fast_floor_q.assign((size_t) n_q_fast, 0.0);
                     std::vector<double> max_seg_q((size_t) n_q_fast, 0.0);
                     std::vector<double> max_single_leaf_q((size_t) n_q_fast, 0.0);
@@ -3387,10 +3401,21 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                             {
                                 const int gb = q - grav_q_start;
                                 const double fresh_fl = (gb >= 0 && gb < DOMAIN_MAX_GRAV_BANDS) ? g_last_fresh_grav_floor[gb] : 0.0;
-                                if(fresh_fl > 0.0 && 1.10 * fresh_fl > lim) {lim = 1.10 * fresh_fl;}
+                                const double fresh_tf = have_fresh_task ? g_last_fresh_task_share[(size_t) q] : 0.0;
+                                const double ref_fl = DMAX(fresh_fl, fresh_tf);
+                                if(ref_fl > 0.0 && 1.25 * ref_fl > lim) {lim = 1.25 * ref_fl;}
                             }
 #endif
                             if(sh > lim) {seg_share_ok = 0;}
+                        }
+                    }
+                    for(int q = 0; q < grav_q_start; q++)
+                    {
+                        if(have_fresh_task && g_last_fresh_task_share[(size_t) q] > 0.0 && tot_q[(size_t) q] > 0.0)
+                        {
+                            const double fair_q = fast_floor_q[(size_t) q];
+                            const double fresh_t = DMIN(1.10 * fair_q, g_last_fresh_task_share[(size_t) q] * tot_q[(size_t) q]);
+                            if(fresh_t > fast_floor_q[(size_t) q]) {fast_floor_q[(size_t) q] = fresh_t;}
                         }
                     }
                     for(int q = grav_q_start; q < n_q_fast; q++)
@@ -3402,10 +3427,16 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                         const double fresh_fl = (gb >= 0 && gb < DOMAIN_MAX_GRAV_BANDS) ? g_last_fresh_grav_floor[gb] : 0.0;
                         if(fresh_fl > 0.0 && tot_q[(size_t) q] > 0.0)
                         {
-                            const double cap_fl = DMIN(max_seg_q[(size_t) q], 1.05 * fresh_fl * tot_q[(size_t) q]);
+                            const double cap_fl = DMIN(max_seg_q[(size_t) q], 1.10 * fresh_fl * tot_q[(size_t) q]);
                             if(cap_fl > fl) {fl = cap_fl;}
                         }
 #endif
+                        if(have_fresh_task && g_last_fresh_task_share[(size_t) q] > 0.0 && tot_q[(size_t) q] > 0.0)
+                        {
+                            const double max_allowed = 1.35 * DMAX(tot_q[(size_t) q] / (double) NTask, max_seg_q[(size_t) q]);
+                            const double fresh_t = DMIN(max_allowed, g_last_fresh_task_share[(size_t) q] * tot_q[(size_t) q]);
+                            if(fresh_t > fl) {fl = fresh_t;}
+                        }
                         fast_floor_q[(size_t) q] = fl;
                     }
                     if(seg_share_ok)
@@ -4477,6 +4508,7 @@ static void domain_keep_owners_baseline_bounds(int n_quantities, int base_quanti
     if(nblk < 1) {nblk = 1;}
     if(nblk > n_quantities && n_quantities > 0) {nblk = n_quantities;}
     std::vector<double> thr_hold((size_t) nblk * (size_t) NTask, 0.0);
+    std::vector<double> fresh_share((size_t) n_quantities, 0.0);
 
 #ifdef _OPENMP
 #pragma omp parallel num_threads(nblk) if(threaded && nblk > 1)
@@ -4518,6 +4550,7 @@ static void domain_keep_owners_baseline_bounds(int n_quantities, int base_quanti
             }
             double bq = 0.0;
             for(int t = 0; t < NTask; t++) {if(task_hold[(size_t) t] > bq) {bq = task_hold[(size_t) t];}}
+            fresh_share[(size_t) q] = (tot_q > 0.0) ? (bq / tot_q) : 0.0;
             const double fair_q = (NTask > 0) ? (tot_q / (double) NTask) : tot_q;
             double b_tol = DMAX(bq, fair_q * fair_share_floor);
             if(q == 1 && (double) DomainMaxPartLocal > bq && b_tol > (double) DomainMaxPartLocal) {b_tol = (double) DomainMaxPartLocal;}
@@ -4525,6 +4558,20 @@ static void domain_keep_owners_baseline_bounds(int n_quantities, int base_quanti
             bound[(size_t) q] = b_tol;
             roundoff[(size_t) q] = 1.0e-9 * b_tol + 1.0e-12 * tot_q;
         }
+    }
+#ifdef SUBFIND
+    const bool record_fresh = (GrNr < 0) && (fair_share_floor == DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR);
+#else
+    const bool record_fresh = (fair_share_floor == DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR);
+#endif
+    if(record_fresh)
+    {
+        g_last_fresh_task_share = std::move(fresh_share);
+        g_last_fresh_task_nq = n_quantities;
+        g_last_fresh_task_base_q = base_quantities;
+        g_last_fresh_task_sub_q = has_subcycle;
+        g_last_fresh_task_cool_q = has_cooling;
+        g_last_fresh_task_grav_q = has_grav;
     }
 }
 
@@ -7730,6 +7777,8 @@ static int domain_compute_particle_costs(void)
         /* Nothing has been recorded yet: weight each particle by the a-priori estimate of its work, (1 + multiplier) times
            the bare gravity floor, and count active gas cells at that floor for the gas queue. */
         domain_no_work_recorded = 1;
+        g_last_fresh_task_share.clear();
+        g_last_fresh_task_nq = 0;
         domain_stellar_prior_scale = 0;
         if(ThisTask == 0) {PRINT_STATUS(" ..no work recorded yet: costs from the a-priori estimate");}
         gravcost = gascost = 0;
