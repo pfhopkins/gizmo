@@ -692,13 +692,15 @@ static bool build_shape_at_level(const SchemaOpSpec &spec, ShapeLadderLevel lvl,
             if(layers[i].kind == ml_schema::LayerKind::Affine ||
                layers[i].kind == ml_schema::LayerKind::Fourier ||
                layers[i].kind == ml_schema::LayerKind::FourierDamped ||
-               layers[i].kind == ml_schema::LayerKind::AsinhRadial) {
+               layers[i].kind == ml_schema::LayerKind::AsinhRadial ||
+               layers[i].kind == ml_schema::LayerKind::MultiAsinhRadial) {
                 continue;
             }
             if(layers[i + 1].kind == ml_schema::LayerKind::Affine ||
                layers[i + 1].kind == ml_schema::LayerKind::Fourier ||
                layers[i + 1].kind == ml_schema::LayerKind::FourierDamped ||
-               layers[i + 1].kind == ml_schema::LayerKind::AsinhRadial) {
+               layers[i + 1].kind == ml_schema::LayerKind::AsinhRadial ||
+               layers[i + 1].kind == ml_schema::LayerKind::MultiAsinhRadial) {
                 continue;
             }
             if(layers[i].output > min_h) {layers[i].output = min_h;}
@@ -707,7 +709,8 @@ static bool build_shape_at_level(const SchemaOpSpec &spec, ShapeLadderLevel lvl,
         for(size_t i = 0; i + 1 < layers.size(); i++) {
             if(layers[i + 1].kind == ml_schema::LayerKind::Fourier ||
                layers[i + 1].kind == ml_schema::LayerKind::FourierDamped ||
-               layers[i + 1].kind == ml_schema::LayerKind::AsinhRadial) {
+               layers[i + 1].kind == ml_schema::LayerKind::AsinhRadial ||
+               layers[i + 1].kind == ml_schema::LayerKind::MultiAsinhRadial) {
                 continue;
             }
             layers[i + 1].input = layers[i].output;
@@ -728,6 +731,8 @@ static bool build_shape_at_level(const SchemaOpSpec &spec, ShapeLadderLevel lvl,
     for(const auto &ls : layers) {
         if(ls.kind == ml_schema::LayerKind::Affine) {
             base_aux += 2ULL * ls.input;
+        } else if(ls.kind == ml_schema::LayerKind::MultiAsinhRadial) {
+            base_aux += 4ULL * ls.frequencies;
         }
     }
     if(spec.standardize_outputs) {
@@ -1959,6 +1964,186 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
             }
         });
 
+    /* Data-driven MultiAsinhRadial anchor discovery strictly on GPU training rows:
+     * Anchor 0 captures the global |g|^2-weighted centroid & outer scale; anchors 1..M-1 run
+     * deterministic |g|^2-weighted furthest-point seeding + 4 Lloyd steps so multi-halo/cluster
+     * and single-cusp potentials both get well-conditioned local C-infinity coordinate frames. */
+    const bool has_lead_multi_asinh = (!keep_warm_aux && sv.layers.count > 0 &&
+                                       sv.layers.data[0].spec.kind == ml_schema::LayerKind::MultiAsinhRadial &&
+                                       work_aux != nullptr &&
+                                       sv.layers.data[0].aux_offset + 4ULL * sv.layers.data[0].spec.frequencies <= sv.auxiliary);
+    if(has_lead_multi_asinh) {
+        const uint64_t mar_off = sv.layers.data[0].aux_offset;
+        const uint64_t n_anc   = sv.layers.data[0].spec.frequencies;
+        const bool use_grad_w  = (sv.spec.head == ml_schema::Head::Potential && sv.spec.gradient_targets >= 3ULL);
+        const uint64_t g_off   = D_in + sv.spec.value_targets;
+        Kokkos::parallel_for("ml_split_multi_asinh",
+            Kokkos::RangePolicy<ExecSpace>(bg_exec, 0, 1),
+            KOKKOS_LAMBDA(const int64_t) {
+                const uint64_t nt = d_rcpt->n_train < max_rows ? d_rcpt->n_train : max_rows;
+                if(nt == 0ULL) {
+                    for(uint64_t m = 0; m < n_anc; m++) {
+                        work_aux[mar_off + 4ULL * m + 0ULL] = 0.0;
+                        work_aux[mar_off + 4ULL * m + 1ULL] = 0.0;
+                        work_aux[mar_off + 4ULL * m + 2ULL] = 0.0;
+                        work_aux[mar_off + 4ULL * m + 3ULL] = 1.0;
+                    }
+                    return;
+                }
+                auto row_wt = [&](uint64_t r) -> double {
+                    const double *row = dst_train + r * stride;
+                    double w = row[stride - 1ULL];
+                    if(!(w > 0.0) || !(w == w)) {w = 1.0;}
+                    if(use_grad_w) {
+                        const double gx = row[g_off + 0ULL], gy = row[g_off + 1ULL], gz = row[g_off + 2ULL];
+                        const double g2 = gx * gx + gy * gy + gz * gz;
+                        if(g2 == g2 && g2 >= 0.0) {w *= (g2 + 1.0e-12);}
+                    }
+                    return (w > 0.0 && w == w) ? w : 1.0e-12;
+                };
+
+                double c0[3] = {0.0, 0.0, 0.0};
+                double wsum  = 0.0;
+                uint64_t best_r0 = 0ULL;
+                double best_w0   = -1.0;
+                for(uint64_t r = 0; r < nt; r++) {
+                    const double *row = dst_train + r * stride;
+                    const double w    = row_wt(r);
+                    wsum += w;
+                    c0[0] += w * row[0]; c0[1] += w * row[1]; c0[2] += w * row[2];
+                    if(w > best_w0) {best_w0 = w; best_r0 = r;}
+                }
+                if(wsum > 0.0) {c0[0] /= wsum; c0[1] /= wsum; c0[2] /= wsum;}
+
+                double r2_wsum = 0.0, r_span = 0.0;
+                for(uint64_t r = 0; r < nt; r++) {
+                    const double *row = dst_train + r * stride;
+                    const double dx = row[0] - c0[0], dy = row[1] - c0[1], dz = row[2] - c0[2];
+                    const double d2 = dx * dx + dy * dy + dz * dz;
+                    const double d1 = ::sqrt(d2);
+                    if(d1 > r_span) {r_span = d1;}
+                    r2_wsum += row_wt(r) * d2;
+                }
+                const double s_floor = (1.0e-6 * r_span > 1.0e-12) ? (1.0e-6 * r_span) : 1.0e-12;
+                const double s_ceil  = (r_span > 1.0) ? r_span : 1.0;
+                double s_glob = (wsum > 0.0 && r2_wsum > 0.0) ? ::sqrt(r2_wsum / wsum) : s_ceil;
+                if(s_glob < s_floor) {s_glob = s_floor;}
+                if(s_glob > s_ceil)  {s_glob = s_ceil;}
+
+                work_aux[mar_off + 0ULL] = c0[0];
+                work_aux[mar_off + 1ULL] = c0[1];
+                work_aux[mar_off + 2ULL] = c0[2];
+                work_aux[mar_off + 3ULL] = 1.0 / s_glob;
+                if(n_anc <= 1ULL) {return;}
+
+                const uint64_t K = n_anc - 1ULL;
+                double cen[16][3];
+                for(uint64_t k = 0; k < K; k++) {
+                    cen[k][0] = c0[0]; cen[k][1] = c0[1]; cen[k][2] = c0[2];
+                }
+                /* Seed k=0 at deepest |g|^2 well; seed k=1..K-1 via weighted furthest-point */
+                {
+                    const double *row = dst_train + best_r0 * stride;
+                    cen[0][0] = row[0]; cen[0][1] = row[1]; cen[0][2] = row[2];
+                }
+                for(uint64_t k = 1; k < K; k++) {
+                    uint64_t best_r = k % nt;
+                    double best_sc  = -1.0;
+                    for(uint64_t r = 0; r < nt; r++) {
+                        const double *row = dst_train + r * stride;
+                        double min_d2 = 1.0e300;
+                        for(uint64_t j = 0; j < k; j++) {
+                            const double dx = row[0] - cen[j][0];
+                            const double dy = row[1] - cen[j][1];
+                            const double dz = row[2] - cen[j][2];
+                            const double d2 = dx * dx + dy * dy + dz * dz;
+                            if(d2 < min_d2) {min_d2 = d2;}
+                        }
+                        const double sc = row_wt(r) * min_d2;
+                        if(sc > best_sc) {best_sc = sc; best_r = r;}
+                    }
+                    const double *row = dst_train + best_r * stride;
+                    cen[k][0] = row[0]; cen[k][1] = row[1]; cen[k][2] = row[2];
+                }
+                /* 4 iterations of |g|^2-weighted Lloyd refinement */
+                double sum_x[16][3], w_k[16];
+                for(int it = 0; it < 4; it++) {
+                    for(uint64_t k = 0; k < K; k++) {
+                        sum_x[k][0] = 0.0; sum_x[k][1] = 0.0; sum_x[k][2] = 0.0;
+                        w_k[k] = 0.0;
+                    }
+                    for(uint64_t r = 0; r < nt; r++) {
+                        const double *row = dst_train + r * stride;
+                        uint64_t best_k = 0ULL;
+                        double min_d2   = 1.0e300;
+                        for(uint64_t k = 0; k < K; k++) {
+                            const double dx = row[0] - cen[k][0];
+                            const double dy = row[1] - cen[k][1];
+                            const double dz = row[2] - cen[k][2];
+                            const double d2 = dx * dx + dy * dy + dz * dz;
+                            if(d2 < min_d2) {min_d2 = d2; best_k = k;}
+                        }
+                        const double w = row_wt(r);
+                        w_k[best_k] += w;
+                        sum_x[best_k][0] += w * row[0];
+                        sum_x[best_k][1] += w * row[1];
+                        sum_x[best_k][2] += w * row[2];
+                    }
+                    for(uint64_t k = 0; k < K; k++) {
+                        if(w_k[k] > 0.0) {
+                            cen[k][0] = sum_x[k][0] / w_k[k];
+                            cen[k][1] = sum_x[k][1] / w_k[k];
+                            cen[k][2] = sum_x[k][2] / w_k[k];
+                        }
+                    }
+                }
+                /* Per-cluster local RMS scale with nearest-anchor fallback for singleton clusters */
+                double r2_k[16];
+                uint64_t cnt_k[16];
+                for(uint64_t k = 0; k < K; k++) {w_k[k] = 0.0; r2_k[k] = 0.0; cnt_k[k] = 0ULL;}
+                for(uint64_t r = 0; r < nt; r++) {
+                    const double *row = dst_train + r * stride;
+                    uint64_t best_k = 0ULL;
+                    double min_d2   = 1.0e300;
+                    for(uint64_t k = 0; k < K; k++) {
+                        const double dx = row[0] - cen[k][0];
+                        const double dy = row[1] - cen[k][1];
+                        const double dz = row[2] - cen[k][2];
+                        const double d2 = dx * dx + dy * dy + dz * dz;
+                        if(d2 < min_d2) {min_d2 = d2; best_k = k;}
+                    }
+                    const double w = row_wt(r);
+                    w_k[best_k]  += w;
+                    r2_k[best_k] += w * min_d2;
+                    cnt_k[best_k]++;
+                }
+                for(uint64_t k = 0; k < K; k++) {
+                    double sk = 0.0;
+                    if(cnt_k[k] >= 2ULL && w_k[k] > 0.0 && r2_k[k] > 0.0) {
+                        sk = ::sqrt(r2_k[k] / w_k[k]);
+                    } else {
+                        double nn2 = 1.0e300;
+                        for(uint64_t j = 0; j < K; j++) {
+                            if(j == k) {continue;}
+                            const double dx = cen[k][0] - cen[j][0];
+                            const double dy = cen[k][1] - cen[j][1];
+                            const double dz = cen[k][2] - cen[j][2];
+                            const double d2 = dx * dx + dy * dy + dz * dz;
+                            if(d2 > 0.0 && d2 < nn2) {nn2 = d2;}
+                        }
+                        sk = (nn2 < 1.0e299) ? (0.5 * ::sqrt(nn2)) : s_glob;
+                    }
+                    if(!(sk > s_floor) || !(sk == sk)) {sk = s_floor;}
+                    if(sk > s_ceil) {sk = s_ceil;}
+                    const uint64_t m = k + 1ULL;
+                    work_aux[mar_off + 4ULL * m + 0ULL] = cen[k][0];
+                    work_aux[mar_off + 4ULL * m + 1ULL] = cen[k][1];
+                    work_aux[mar_off + 4ULL * m + 2ULL] = cen[k][2];
+                    work_aux[mar_off + 4ULL * m + 3ULL] = 1.0 / sk;
+                }
+            });
+    }
+
     /* Per-output target standardization (mean, std, active) computed strictly on GPU training rows:
      * - Head::Vector / SymmetricTensor: [y_mean[0..D_out-1], y_std[0..D_out-1], y_active[0..D_out-1]]
      *   Zero-variance/padded columns get active=0 (loss weight 0) while preserving physical mean_o.
@@ -2314,6 +2499,19 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                     for(int o = 0; o < 4; o++) {tape_b[bi][off_out + (uint64_t)o] = q[o];}
                                 }
                             });
+                        } else if(L.spec.kind == ml_schema::LayerKind::MultiAsinhRadial && d_aux) {
+                            const double *anc_base = d_aux + L.aux_offset;
+                            const uint64_t n_anc   = L.spec.frequencies;
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_anc),
+                                [&](const uint64_t m) {
+                                    const double *anc = anc_base + 4ULL * m;
+                                    for(uint64_t bi = 0; bi < nb; bi++) {
+                                        const double xv[3] = {tape_b[bi][off_in + 0], tape_b[bi][off_in + 1], tape_b[bi][off_in + 2]};
+                                        double q[4], J[4][3];
+                                        ml_schema::math::asinh_radial_shifted_3to4(xv, anc, anc[3], q, J);
+                                        for(int o = 0; o < 4; o++) {tape_b[bi][off_out + 4ULL * m + (uint64_t)o] = q[o];}
+                                    }
+                                });
                         } else if(L.spec.kind == ml_schema::LayerKind::Fourier ||
                                   L.spec.kind == ml_schema::LayerKind::FourierDamped) {
                             const bool damped = (L.spec.kind == ml_schema::LayerKind::FourierDamped);
@@ -2403,7 +2601,8 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                             }
                             continue;
                         }
-                        if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
+                        if(L.spec.kind == ml_schema::LayerKind::AsinhRadial ||
+                           L.spec.kind == ml_schema::LayerKind::MultiAsinhRadial) {
                             continue;
                         }
                         if(L.spec.kind == ml_schema::LayerKind::Fourier ||
@@ -2600,6 +2799,26 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                     }
                                 }
                             });
+                        } else if(L.spec.kind == ml_schema::LayerKind::MultiAsinhRadial && d_aux) {
+                            const double *anc_base = d_aux + L.aux_offset;
+                            const uint64_t n_anc   = L.spec.frequencies;
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_anc),
+                                [&](const uint64_t m) {
+                                    const double *anc  = anc_base + 4ULL * m;
+                                    const double xv[3] = {tape[off_in + 0], tape[off_in + 1], tape[off_in + 2]};
+                                    double q[4], J[4][3];
+                                    ml_schema::math::asinh_radial_shifted_3to4(xv, anc, anc[3], q, J);
+                                    for(int o = 0; o < 4; o++) {
+                                        const uint64_t out_idx = 4ULL * m + (uint64_t)o;
+                                        tape[off_out + out_idx] = q[o];
+                                        for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                            const uint64_t c_off = (1ULL + dr) * tape_scalar_el;
+                                            double dq = 0.0;
+                                            for(int j = 0; j < 3; j++) {dq += J[o][j] * tape[c_off + off_in + (uint64_t)j];}
+                                            tape[c_off + off_out + out_idx] = dq;
+                                        }
+                                    }
+                                });
                         } else if(L.spec.kind == ml_schema::LayerKind::Fourier ||
                                   L.spec.kind == ml_schema::LayerKind::FourierDamped) {
                             const bool damped = (L.spec.kind == ml_schema::LayerKind::FourierDamped);
@@ -2719,7 +2938,8 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                             }
                             continue;
                         }
-                        if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
+                        if(L.spec.kind == ml_schema::LayerKind::AsinhRadial ||
+                           L.spec.kind == ml_schema::LayerKind::MultiAsinhRadial) {
                             continue;
                         }
                         if(L.spec.kind == ml_schema::LayerKind::Fourier ||
@@ -3090,6 +3310,27 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                                 }
                             }
                         });
+                    } else if(L.spec.kind == ml_schema::LayerKind::MultiAsinhRadial && d_aux) {
+                        const double *anc_base = d_aux + L.aux_offset;
+                        const uint64_t n_anc   = L.spec.frequencies;
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_anc),
+                            [&](const uint64_t m) {
+                                const double *anc  = anc_base + 4ULL * m;
+                                const double xv[3] = {cur[0], cur[1], cur[2]};
+                                double q[4], J[4][3];
+                                ml_schema::math::asinh_radial_shifted_3to4(xv, anc, anc[3], q, J);
+                                for(int o = 0; o < 4; o++) {
+                                    const uint64_t out_idx = 4ULL * m + (uint64_t)o;
+                                    nxt[out_idx] = q[o];
+                                    if(is_potential) {
+                                        for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                            double dq = 0.0;
+                                            for(int j = 0; j < 3; j++) {dq += J[o][j] * cur[(1ULL + dr) * mw + (uint64_t)j];}
+                                            nxt[(1ULL + dr) * mw + out_idx] = dq;
+                                        }
+                                    }
+                                }
+                            });
                     } else if(L.spec.kind == ml_schema::LayerKind::Fourier ||
                               L.spec.kind == ml_schema::LayerKind::FourierDamped) {
                         const bool damped = (L.spec.kind == ml_schema::LayerKind::FourierDamped);
@@ -4309,11 +4550,12 @@ bool init_runtime_collective(MPI_Comm world_comm, int legacy_n_ops,
             char lstr[32]{};
             for(uint64_t l = 0; l < sv.layers.count && l + 1 < sizeof(lstr); l++) {
                 const auto lk = sv.layers.data[l].spec.kind;
-                lstr[l] = (lk == ml_schema::LayerKind::Affine)        ? 'A' :
-                          (lk == ml_schema::LayerKind::AsinhRadial)   ? 'S' :
-                          (lk == ml_schema::LayerKind::Fourier)       ? 'F' :
-                          (lk == ml_schema::LayerKind::FourierDamped) ? 'G' :
-                          (lk == ml_schema::LayerKind::Residual)      ? 'R' : 'D';
+                lstr[l] = (lk == ml_schema::LayerKind::Affine)           ? 'A' :
+                          (lk == ml_schema::LayerKind::AsinhRadial)      ? 'S' :
+                          (lk == ml_schema::LayerKind::MultiAsinhRadial) ? 'M' :
+                          (lk == ml_schema::LayerKind::Fourier)          ? 'F' :
+                          (lk == ml_schema::LayerKind::FourierDamped)    ? 'G' :
+                          (lk == ml_schema::LayerKind::Residual)         ? 'R' : 'D';
             }
             const auto m_dev = compute_slot_peak_memory(sv, op.spec, op.agreed_n_global_target, true, false);
             printf("ML_ENGINE_SCHEMA op_init: op=%zu name=%s ladder=%d deferred=%d n_target=%llu "
@@ -6585,6 +6827,19 @@ bool eval_batch_device(const SchemaModelLease &lease,
                                 for(int o = 0; o < 4; o++) {nxt[bi][o] = q[o];}
                             }
                         });
+                    } else if(L.spec.kind == ml_schema::LayerKind::MultiAsinhRadial && d_aux) {
+                        const double *anc_base = d_aux + L.aux_offset;
+                        const uint64_t n_anc   = L.spec.frequencies;
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_anc),
+                            [&](const uint64_t m) {
+                                const double *anc = anc_base + 4ULL * m;
+                                for(uint64_t bi = 0; bi < nb; bi++) {
+                                    const double xv[3] = {cur[bi][0], cur[bi][1], cur[bi][2]};
+                                    double q[4], J[4][3];
+                                    ml_schema::math::asinh_radial_shifted_3to4(xv, anc, anc[3], q, J);
+                                    for(int o = 0; o < 4; o++) {nxt[bi][4ULL * m + (uint64_t)o] = q[o];}
+                                }
+                            });
                     } else if(L.spec.kind == ml_schema::LayerKind::Fourier ||
                               L.spec.kind == ml_schema::LayerKind::FourierDamped) {
                         const bool damped = (L.spec.kind == ml_schema::LayerKind::FourierDamped);
@@ -6674,7 +6929,7 @@ bool eval_batch_device(const SchemaModelLease &lease,
 namespace {
 
 struct FastPotLayerDesc {
-    int kind;    /* 0=Affine, 1=Dense, 2=Residual, 3=Fourier */
+    int kind;    /* 0=Affine, 1=Dense, 2=Residual, 3=Fourier, 4=AsinhRadial, 5=FourierDamped, 6=MultiAsinhRadial */
     int act;     /* ml_schema::Activation */
     int in_dim;
     int out_dim;
@@ -6736,6 +6991,11 @@ static bool try_eval_potential_fast_reverse_device(
         } else if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
             if(l != 0 || L.spec.input != 3ULL || L.spec.output != 4ULL) {return false;}
             meta.L[l].kind = 4;
+        } else if(L.spec.kind == ml_schema::LayerKind::MultiAsinhRadial) {
+            if(l != 0 || !lease.d_aux || L.spec.input != 3ULL ||
+               L.spec.frequencies < 1ULL || L.spec.output != 4ULL * L.spec.frequencies ||
+               L.aux_offset + 4ULL * L.spec.frequencies > sv.auxiliary) {return false;}
+            meta.L[l].kind = 6;
         } else {
             return false;
         }
@@ -6856,6 +7116,16 @@ static bool try_eval_potential_fast_reverse_device(
                     double q[4], J[4][3];
                     ml_schema::math::asinh_radial_3to4(xv, q, J);
                     for(int o = 0; o < 4; o++) {act_val[l + 1][o] = q[o];}
+                } else if(L.kind == 6) {
+                    const double xv[3] = {act_val[l][0], act_val[l][1], act_val[l][2]};
+                    const int n_anc = L.out_dim / 4;
+                    const double *anc_base = aux_p + L.aux_off;
+                    for(int m = 0; m < n_anc; m++) {
+                        const double *anc = anc_base + 4 * m;
+                        double q[4], J[4][3];
+                        ml_schema::math::asinh_radial_shifted_3to4(xv, anc, anc[3], q, J);
+                        for(int o = 0; o < 4; o++) {act_val[l + 1][4 * m + o] = q[o];}
+                    }
                 } else if(L.kind == 3 || L.kind == 5) {
                     const bool damped = (L.kind == 5);
                     for(int o = 0; o < L.out_dim; o++) {
@@ -6904,6 +7174,21 @@ static bool try_eval_potential_fast_reverse_device(
                         double s = 0.0;
                         for(int o = 0; o < 4; o++) {s += g_cur[o] * J[o][j];}
                         g_nxt[j] = s;
+                    }
+                } else if(L.kind == 6) {
+                    const double xv[3] = {act_val[l][0], act_val[l][1], act_val[l][2]};
+                    const int n_anc = L.out_dim / 4;
+                    const double *anc_base = aux_p + L.aux_off;
+                    g_nxt[0] = 0.0; g_nxt[1] = 0.0; g_nxt[2] = 0.0;
+                    for(int m = 0; m < n_anc; m++) {
+                        const double *anc = anc_base + 4 * m;
+                        double q[4], J[4][3];
+                        ml_schema::math::asinh_radial_shifted_3to4(xv, anc, anc[3], q, J);
+                        for(int j = 0; j < 3; j++) {
+                            double s = 0.0;
+                            for(int o = 0; o < 4; o++) {s += g_cur[4 * m + o] * J[o][j];}
+                            g_nxt[j] += s;
+                        }
                     }
                 } else if(L.kind == 3 || L.kind == 5) {
                     for(int k = 0; k < L.in_dim; k++) {g_nxt[k] = 0.0;}
@@ -7102,6 +7387,25 @@ bool eval_potential_batch_device(const SchemaModelLease &lease,
                                 }
                             }
                         });
+                    } else if(L.spec.kind == ml_schema::LayerKind::MultiAsinhRadial && d_aux) {
+                        const double *anc_base = d_aux + L.aux_offset;
+                        const uint64_t n_anc   = L.spec.frequencies;
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_anc),
+                            [&](const uint64_t m) {
+                                const double *anc  = anc_base + 4ULL * m;
+                                const double xv[3] = {cur[0], cur[1], cur[2]};
+                                double q[4], J[4][3];
+                                ml_schema::math::asinh_radial_shifted_3to4(xv, anc, anc[3], q, J);
+                                for(int o = 0; o < 4; o++) {
+                                    const uint64_t out_idx = 4ULL * m + (uint64_t)o;
+                                    nxt[out_idx] = q[o];
+                                    for(uint64_t dr = 0; dr < d_deriv; dr++) {
+                                        double dq = 0.0;
+                                        for(int j = 0; j < 3; j++) {dq += J[o][j] * cur[(1ULL + dr) * mw + (uint64_t)j];}
+                                        nxt[(1ULL + dr) * mw + out_idx] = dq;
+                                    }
+                                }
+                            });
                     } else if(L.spec.kind == ml_schema::LayerKind::Fourier ||
                               L.spec.kind == ml_schema::LayerKind::FourierDamped) {
                         const bool damped = (L.spec.kind == ml_schema::LayerKind::FourierDamped);
@@ -8217,6 +8521,152 @@ bool self_test_phase41_all(MPI_Comm comm)
         }
     }
     if(!all_ok(ok, "test6_head_potential")) {return false;}
+
+    /* Test 7: MultiAsinhRadial(M=4) Head::Potential on 4-halo separated Plummer box */
+    {
+        finalize_transport_collective(comm, false);
+        reset_all_for_test();
+        SchemaOpSpec mspec{};
+        std::snprintf(mspec.name, sizeof(mspec.name), "t21_pot_multi_plummer");
+        mspec.shape_spec.input             = 3;
+        mspec.shape_spec.output            = 1;
+        mspec.shape_spec.value_targets     = 0;
+        mspec.shape_spec.gradient_targets  = 3;
+        mspec.shape_spec.head              = ml_schema::Head::Potential;
+        mspec.shape_spec.derivative_order  = 1;
+        mspec.shape_spec.derivative_inputs = 3;
+        mspec.shape_spec.schema            = 709;
+        mspec.shape_spec.units             = 1;
+        mspec.shape_spec.context           = 1;
+        mspec.standardize_outputs          = true;
+        mspec.layers = {
+            {ml_schema::LayerKind::MultiAsinhRadial, ml_schema::Activation::Linear, 3,  20, 5},
+            {ml_schema::LayerKind::Dense,            ml_schema::Activation::Silu,   20, 32, 0},
+            {ml_schema::LayerKind::Residual,         ml_schema::Activation::Silu,   32, 32, 0},
+            {ml_schema::LayerKind::Dense,            ml_schema::Activation::Linear, 32, 1,  0}
+        };
+        mspec.n_global_target  = 512;
+        mspec.n_slots          = 1;
+        mspec.n_strata         = 1;
+        mspec.holdout_fraction = 0.20;
+        mspec.learning_rate    = 0.008;
+        mspec.grad_clip_norm   = 5.0;
+        mspec.gate_tol_med     = 0.10;
+        mspec.gate_tol_p95     = 0.25;
+        mspec.gate_tol_max     = 1.00;
+        const int mop = register_schema_operator(mspec, comm);
+        if(mop < 0 || !init_runtime_collective(comm, 0, 0.0, 1.0e-3, 1ULL, 0)) {ok = 0;}
+        else {
+            const double hc[4][3] = {
+                {-4.0, -3.0,  2.0},
+                { 4.5, -2.5, -3.0},
+                {-3.5,  4.0, -2.5},
+                { 3.0,  3.5,  3.5}
+            };
+            const double a_soft = 0.25;
+            auto eval_4halo = [&](double x, double y, double z, double a_out[3]) {
+                a_out[0] = a_out[1] = a_out[2] = 0.0;
+                for(int h = 0; h < 4; h++) {
+                    const double dx = x - hc[h][0], dy = y - hc[h][1], dz = z - hc[h][2];
+                    const double r2 = dx * dx + dy * dy + dz * dz + a_soft * a_soft;
+                    const double inv3 = -2.0 / (r2 * std::sqrt(r2));
+                    a_out[0] += inv3 * dx; a_out[1] += inv3 * dy; a_out[2] += inv3 * dz;
+                }
+            };
+            const uint64_t nr = 512, stride = 7;
+            Kokkos::View<double*, ExecSpace> d_vals("t7_v", nr * stride);
+            Kokkos::View<ml_freeze::RowMeta*, ExecSpace> d_fm("t7_m", nr);
+            auto h_vals = Kokkos::create_mirror_view(d_vals);
+            auto h_fm   = Kokkos::create_mirror_view(d_fm);
+            for(uint64_t r = 0; r < nr; r++) {
+                const uint64_t gid = static_cast<uint64_t>(rank) * nr + r + 1ULL;
+                const int h = static_cast<int>(gid % 4ULL);
+                const double t1 = static_cast<double>((gid * 2654435761ULL) & 0xFFFFULL) / 65536.0;
+                const double t2 = static_cast<double>((gid * 2246822519ULL) & 0xFFFFULL) / 65536.0;
+                const double t3 = static_cast<double>((gid * 3266489917ULL) & 0xFFFFULL) / 65536.0;
+                const double rad = 0.08 + 1.2 * t1;
+                const double u = 2.0 * t2 - 1.0;
+                const double phi = 6.283185307179586 * t3;
+                const double s = std::sqrt(std::max(0.0, 1.0 - u * u));
+                const double x = hc[h][0] + rad * s * std::cos(phi);
+                const double y = hc[h][1] + rad * s * std::sin(phi);
+                const double z = hc[h][2] + rad * u;
+                double a_t[3]; eval_4halo(x, y, z, a_t);
+                double *row = h_vals.data() + r * stride;
+                row[0] = x; row[1] = y; row[2] = z;
+                row[3] = a_t[0]; row[4] = a_t[1]; row[5] = a_t[2];
+                row[6] = 1.0;
+                ml_freeze::RowMeta fm{};
+                fm.observation = {1ULL, static_cast<uint64_t>(rank), r + 1ULL};
+                fm.group       = {1ULL, 1ULL, static_cast<uint64_t>(rank), r + 1ULL};
+                fm.route       = 0ULL;
+                fm.flags       = ml_freeze::Eligible;
+                fm.weight      = 1.0;
+                h_fm(r)        = fm;
+            }
+            Kokkos::deep_copy(d_vals, h_vals);
+            Kokkos::deep_copy(d_fm, h_fm);
+            if(!submit_samples_device(mop, 0, d_vals.data(), d_fm.data(), nr, nr, 1ULL)) {ok = 0;}
+            ExecSpace().fence("t7_sub");
+            for(int it = 0; it < 12; it++) {progress_transport_and_staging();}
+            if(rank == 0) {
+                if(!trigger_freeze_attempt(mop, 0, 480, 1ULL, false)) {ok = 0;}
+                for(int it = 0; it < 1200 && g_slots[0].dag_active; it++) {
+                    bool qe = false; int qg = -1, qs = -1;
+                    (void)dispatch_one_quantum(0, 8, true, nullptr, nullptr, nullptr, qe, qg, qs);
+                }
+                if(!g_slots[0].has_staged_cand) {ok = 0;}
+            }
+            int npub = 0;
+            for(int pt = 0; pt < 64 && npub == 0; pt++) {
+                npub += collective_publish_schema_slots(comm, 1ULL, true);
+            }
+            if(npub != 1) {ok = 0;}
+            SchemaModelLease pl{};
+            if(!acquire_lease(mop, 0, pl)) {ok = 0;}
+            else {
+                /* Verify exact curl-free conservation -(Phi(x+e*h)-Phi(x-e*h))/(2h) == a_pred
+                 * AND accuracy inside two distinct halos (halo 0 & halo 2). */
+                const double eps = 1.0e-6;
+                const double qpts[2][3] = {
+                    {hc[0][0] + 0.20, hc[0][1] - 0.15, hc[0][2] + 0.12},
+                    {hc[2][0] - 0.18, hc[2][1] + 0.22, hc[2][2] - 0.10}
+                };
+                for(int qp = 0; qp < 2; qp++) {
+                    Kokkos::View<double*, ExecSpace> q_in("t7_qin", 7 * 3);
+                    Kokkos::View<double*, ExecSpace> q_phi("t7_qphi", 7);
+                    Kokkos::View<double*, ExecSpace> q_acc("t7_qacc", 7 * 3);
+                    Kokkos::View<uint8_t*, ExecSpace> q_ood("t7_qood", 7);
+                    auto h_qin = Kokkos::create_mirror_view(q_in);
+                    for(int k = 0; k < 3; k++) {h_qin(k) = qpts[qp][k];}
+                    for(int d = 0; d < 3; d++) {
+                        for(int k = 0; k < 3; k++) {
+                            h_qin((1 + 2 * d) * 3 + k)     = qpts[qp][k] + ((k == d) ? eps : 0.0);
+                            h_qin((1 + 2 * d + 1) * 3 + k) = qpts[qp][k] - ((k == d) ? eps : 0.0);
+                        }
+                    }
+                    Kokkos::deep_copy(q_in, h_qin);
+                    if(!eval_potential_batch_device(pl, q_in.data(), q_phi.data(), q_acc.data(), q_ood.data(), 7, 0.1)) {ok = 0;}
+                    ExecSpace().fence("t7_eval");
+                    auto h_phi = Kokkos::create_mirror_view_and_copy(HostSpace(), q_phi);
+                    auto h_acc = Kokkos::create_mirror_view_and_copy(HostSpace(), q_acc);
+                    auto h_ood = Kokkos::create_mirror_view_and_copy(HostSpace(), q_ood);
+                    for(int i = 0; i < 7; i++) {if(h_ood(i) != 1u) {ok = 0;}}
+                    double a_true[3]; eval_4halo(qpts[qp][0], qpts[qp][1], qpts[qp][2], a_true);
+                    double err_sq = 0.0, ref_sq = 0.0;
+                    for(int d = 0; d < 3; d++) {
+                        const double a_fd = -(h_phi(1 + 2 * d) - h_phi(1 + 2 * d + 1)) / (2.0 * eps);
+                        if(std::fabs(a_fd - h_acc(d)) > 1.0e-5) {ok = 0;}
+                        err_sq += (h_acc(d) - a_true[d]) * (h_acc(d) - a_true[d]);
+                        ref_sq += a_true[d] * a_true[d];
+                    }
+                    if(std::sqrt(err_sq / std::max(1.0e-30, ref_sq)) > 0.25) {ok = 0;}
+                }
+                (void)release_lease(pl);
+            }
+        }
+    }
+    if(!all_ok(ok, "test7_multi_asinh_potential")) {return false;}
 
     /* Healthy two-phase drain + zero live transport requests verification */
     finalize_transport_collective(comm, false);

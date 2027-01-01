@@ -17,7 +17,7 @@ namespace ml_schema {
 using Count = std::uint64_t;
 template<class T> struct Span { T *data = nullptr; Count count = 0; };
 enum class Status { Ready, Invalid, Overflow, NeedsPreparation, Corrupt, Incompatible };
-enum class LayerKind : std::uint32_t { Dense, Residual, Fourier, Affine, AsinhRadial, FourierDamped };
+enum class LayerKind : std::uint32_t { Dense, Residual, Fourier, Affine, AsinhRadial, FourierDamped, MultiAsinhRadial };
 enum class Activation : std::uint32_t { Linear, Tanh, Silu, GeluTanh };
 enum class Head : std::uint32_t { Vector, Potential, SymmetricTensor };
 struct LayerSpec {
@@ -418,6 +418,17 @@ GIZMO_ML_SCHEMA_INLINE void asinh_radial_3to4(const double x[3], double q[4], do
             J[k][j] = ((k == j) ? f : 0.0) + g * x[k] * x[j];
         }
         J[3][k] = x[k] * inv1pu2;
+    }
+}
+// C-infinity shifted & locally scaled radial-log embedding (3 -> 4 per anchor):
+//   u = inv_s * (x - c),  q = asinh_radial_3to4(u),  dq/dx = inv_s * dq/du.
+GIZMO_ML_SCHEMA_INLINE void asinh_radial_shifted_3to4(
+    const double x[3], const double c[3], double inv_s, double q[4], double J[4][3])
+{
+    const double u[3] = {(x[0] - c[0]) * inv_s, (x[1] - c[1]) * inv_s, (x[2] - c[2]) * inv_s};
+    asinh_radial_3to4(u, q, J);
+    for(int o = 0; o < 4; ++o) {
+        for(int j = 0; j < 3; ++j) {J[o][j] *= inv_s;}
     }
 }
 GIZMO_ML_SCHEMA_INLINE void unary_direction_tile(Derivatives a, const double *input_derivatives,

@@ -434,24 +434,22 @@ static inline double ml_phase_max_cap_ms(int phase_id)
     /* Adaptive ceiling (always further clamped by ml_phase_p10_frac() * measured p10 idle duration
      * and halved immediately with exponential backoff on any real window overrun):
      * - DOMAIN: 160.0 ms ceiling for long host domain decomposition phases.
-     * - TREEBUILD: 120.0 ms total window ceiling (always clamped to <= 0.45 * p10_ms, while allowing
-     *   multiple <= 32 ms non-blocking quanta inside long host LET packing windows without stalling
-     *   let_exchange device syncs).
+     * - TREEBUILD: 32.0 ms ceiling so host LET packing windows never spill into device syncs.
      * - COOLING, GHOST: 48.0 ms ceiling.
-     * - TREEWAIT, NLR_WAIT: 4.0 ms ceiling for bimodal MPI wait loops so rare long waits cannot
-     *   launch multi-millisecond quanta that overrun subsequent short waits.
+     * - TREEWAIT, NLR_WAIT: 0.50 ms ceiling for bimodal MPI wait loops so background quanta
+     *   never contend with foreground GPU treewalk/gravity kernels across ranks.
      * - TIMESTEP/EXPLICIT: locked at 0.10 ms because helper call sites lack paired window ends. */
     if(phase_id == ML_IDLE_PHASE_DOMAIN) {
         return 160.00;
     }
     if(phase_id == ML_IDLE_PHASE_TREEBUILD) {
-        return 120.00;
+        return 32.00;
     }
     if(phase_id == ML_IDLE_PHASE_COOLING || phase_id == ML_IDLE_PHASE_GHOST) {
         return 48.00;
     }
     if(phase_id == ML_IDLE_PHASE_TREEWAIT || phase_id == ML_IDLE_PHASE_NLR_WAIT) {
-        return 4.00;
+        return 0.50;
     }
     return 0.10;
 }

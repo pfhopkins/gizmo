@@ -91,6 +91,7 @@ static constexpr int WS_N_L1_REGIMES = 3; /* 0=fallback linear, 1=direct gravity
 static constexpr int WS_N_OPS_L1 = WS_N_L1_REGIMES * WS_N_CLASSES; /* 4..9: base, gdir, gmult x (cl, gas) */
 static constexpr int WS_OP_L1_POT = WS_N_OPS_L0 + WS_N_OPS_L1;     /* 10: Head::Potential residual */
 static constexpr int WS_N_OPS = WS_OP_L1_POT + 1; /* 11 ops; 14 + 30 + 1 = 45 slots (+2 cool = 47 <= 48) */
+static constexpr long long WS_L1_POT_N_TARGET = 4096LL;
 static constexpr int WS_OUT_DIM_CL = 8; /* 4 (dx) + 4 (dv) */
 #ifdef MAGNETIC
 static constexpr int WS_OUT_DIM_GAS = 13; /* 4 (dx) + 4 (dv) + 1 (dxi) + 4 (dB) */
@@ -3610,12 +3611,12 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                 const int cls   = op % WS_N_CLASSES;
                 const int d_out = (cls == 0) ? WS_OUT_DIM_CL : WS_OUT_DIM_GAS;
                 const int n_cls = (int)idx_vec.size();
+                const WsKinScales ks_host = ws_pack_kin_scales();
 
                 for(int base = 0; base < n_cls && all_ok_loc; base += WS_TILE_N) {
                     const int n_tile = std::min(WS_TILE_N, n_cls - base);
                     const double t_ext0 = MPI_Wtime();
                     long long tile_dem_ext = 0;
-                    const WsKinScales ks_host = ws_pack_kin_scales();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:tile_dem_ext)
 #endif
@@ -4371,6 +4372,7 @@ static void ws_open_capture_slots(double dt_disp)
 
         slot.rows.clear();
         slot.rows.reserve(uniq_cand.size());
+        const WsKinScales ks_cap0 = ws_pack_kin_scales();
         for(int i : uniq_cand) {
             const int st_i = ws_particle_stratum(i, dti_top);
             if(K == 1 && (st_i % WS_N_STRATA_CLASS) == 0) {continue;}
@@ -4389,7 +4391,7 @@ static void ws_open_capture_slots(double dt_disp)
                 dti_i = g_wss.h_ro_ti[(size_t)i];
             }
             if(!ws_extract_features(i, P, CellP, dti_macro, dti_i,
-                                    ws_pack_kin_scales(),
+                                    ks_cap0,
                                     rec.x_in, rec.basis)) {
                 continue;
             }
@@ -5627,7 +5629,7 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
         if(dz > ext_v[5]) {ext_v[5] = dz; ext_a[5] = a;}
         if(std::isfinite(r) && r > ext_v[6]) {ext_v[6] = r; ext_a[6] = a;}
     }
-    const int loc_target = std::max(64, 4096 / std::max(1, NTask));
+    const int loc_target = std::max(64, (int)(WS_L1_POT_N_TARGET / (long long)std::max(1, NTask)));
     int n_pop = 0;
     for(int b = 0; b < kNBins; ++b) {if(bin_cnt[b] > 0) {n_pop++;}}
 
@@ -5731,11 +5733,15 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
     g_wss.l1_pot_rows_submitted += np_glob;
     g_wss.l1_pot_accum_rows     += np_glob;
     /* Accumulate >= 1024 rows across substeps on mid-step retrains (preventing narrow single-substep
-     * overfitting when a full-hierarchy model already exists); cold-start and full-step seeds freeze at >= 64. */
-    const long long min_freeze_rows = (precomputed_x0 == nullptr && g_wss.l1_pot_last_pub_gen > 0ULL &&
-                                       g_wss.l1_pot_frame_active.valid &&
-                                       g_wss.l1_pot_frame_active_is_full)
-                                    ? 1024LL : 64LL;
+     * overfitting when a full-hierarchy model already exists), >= 512 on non-full-step cold starts
+     * (clamped for small boxes), and >= 64 on full-step seeds. */
+    const long long cold_substep_min =
+        std::min<long long>(512LL, std::max<long long>(64LL, (long long)(All.TotNumPart / 4)));
+    const long long min_freeze_rows = (precomputed_x0 != nullptr) ? 64LL
+                                    : ((g_wss.l1_pot_last_pub_gen > 0ULL &&
+                                        g_wss.l1_pot_frame_active.valid &&
+                                        g_wss.l1_pot_frame_active_is_full)
+                                       ? 1024LL : cold_substep_min);
     if(g_wss.l1_pot_accum_rows >= min_freeze_rows) {
         /* Use Engine 1's clean monotonic request token (custom_req_tok = 0ULL); frame identity is bound
          * via pool_context_hash = fhash, and trigger status is MPI_LOR-synced across all ranks. */
@@ -6636,6 +6642,7 @@ static void ws_l1_open_capture_slots(double dt_disp)
         g_wss.l1_cap_suppressed_backoff[s] = false;
         slot.rows.clear();
         slot.rows.reserve(uniq_a.size());
+        const WsKinScales ks_cap1 = ws_pack_kin_scales();
         for(int a : uniq_a) {
             const int i = g_wss.l1_ro_idx[(size_t)a];
             const integertime dti_i = (g_wss.l1_ro_ti[(size_t)a] > 0) ? g_wss.l1_ro_ti[(size_t)a] : dti_dom_s;
@@ -6650,7 +6657,7 @@ static void ws_l1_open_capture_slots(double dt_disp)
             rec.stratum  = is_gas * WS_N_STRATA_L1 + jb;
             rec.has_cell = is_gas;
             if(!ws_extract_features(i, P, CellP, dti_l1, dti_i,
-                                    ws_pack_kin_scales(),
+                                    ks_cap1,
                                     rec.x_in, rec.basis)) {continue;}
             particle_data p_base{};
             gas_cell_data c_base{};
@@ -9534,7 +9541,9 @@ static bool ws_l1_after_drift_apply_item1(void)
                     const int l1o = ws_l1_op_sub(g_wss.l1_active_regime, cls);
                     ws_l1_sync_gen_counters_sub(l1o, s, g_wss.l1_active_gen[cls]);
                     g_wss.l1_commits_since_audit[l1o][s]++;
-                    if(g_wss.l1_commits_since_audit[l1o][s] >= 16LL) {g_wss.l1_audit_due[l1o][s] = true;}
+                    const long long audit_due_thr =
+                        (WS_L1_S_LIST[s] >= 16 && g_wss.l1_audit_signed_n[l1o][s] == 0) ? 1LL : 16LL;
+                    if(g_wss.l1_commits_since_audit[l1o][s] >= audit_due_thr) {g_wss.l1_audit_due[l1o][s] = true;}
                     if(g_wss.l1_commits_since_audit[l1o][s] >= 32LL) {g_wss.l1_audit_suspended[l1o][s] = true;}
                 }
             }
@@ -9968,7 +9977,7 @@ void ml_whole_state_step_register(void)
             pspec.shape_spec.derivative_inputs = 3ULL;
             pspec.shape_spec.value_targets     = 0ULL;
             pspec.shape_spec.gradient_targets  = 3ULL;
-            pspec.shape_spec.schema            = 287ULL;
+            pspec.shape_spec.schema            = 288ULL;
             pspec.shape_spec.units             = 1ULL;
             pspec.shape_spec.context           = 1ULL;
             pspec.shape_spec.extra_auxiliary   = 4ULL;
@@ -9976,16 +9985,16 @@ void ml_whole_state_step_register(void)
              * ws_submit_live_neural_pot_samples with uniform row weights; relative-magnitude scaling
              * lives directly in the Head::Potential Huber loss without output re-standardization. */
             pspec.standardize_outputs          = false;
-            /* C-infinity AsinhRadial(3->4) + 1/w-damped F3 + H=48 SiLU ResNet (3793 <= 5120 params,
-             * 30.3 KB shmem, fast-reverse<64,8> GPU kernel without F4 high-frequency gradient ringing). */
+            /* Data-driven C-infinity MultiAsinhRadial(3->48, M=12: 1 global + 11 local |g|^2-weighted
+             * cluster/cusp anchors) + H=48 SiLU ResNet (4753 <= 5120 params, 52 <= 256 aux,
+             * 38.4 KB shmem in fast-reverse<64,8> GPU kernel). */
             pspec.layers = {
-                {ml_schema::LayerKind::AsinhRadial,   ml_schema::Activation::Linear, 3ULL,  4ULL,  0ULL},
-                {ml_schema::LayerKind::FourierDamped, ml_schema::Activation::Linear, 4ULL,  28ULL, 3ULL},
-                {ml_schema::LayerKind::Dense,         ml_schema::Activation::Silu,   28ULL, 48ULL, 0ULL},
-                {ml_schema::LayerKind::Residual,      ml_schema::Activation::Silu,   48ULL, 48ULL, 0ULL},
-                {ml_schema::LayerKind::Dense,         ml_schema::Activation::Linear, 48ULL, 1ULL,  0ULL}
+                {ml_schema::LayerKind::MultiAsinhRadial, ml_schema::Activation::Linear, 3ULL,  48ULL, 12ULL},
+                {ml_schema::LayerKind::Dense,            ml_schema::Activation::Silu,   48ULL, 48ULL, 0ULL},
+                {ml_schema::LayerKind::Residual,         ml_schema::Activation::Silu,   48ULL, 48ULL, 0ULL},
+                {ml_schema::LayerKind::Dense,            ml_schema::Activation::Linear, 48ULL, 1ULL,  0ULL}
             };
-            pspec.n_global_target    = 4096;
+            pspec.n_global_target    = (uint64_t)WS_L1_POT_N_TARGET;
             pspec.n_slots            = 1;
             pspec.n_strata           = 1;
             pspec.topology_invariant = 1;
@@ -12523,7 +12532,7 @@ bool ml_whole_state_step_end(void)
                     if(n_all_s > 0 && n_act_sh > 0) {
                         for(int a = 0; a < n_act_sh; ++a) {
                             const int i = ActiveParticleList[(size_t)a];
-                            if(i < 0 || i >= NumPart || P[i].Ti_current != All.Ti_Current) {continue;}
+                            if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0) || P[i].Ti_current != All.Ti_Current) {continue;}
                             const WsIdentKey pk{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
                                                 (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
                             WsAuditSample q{}; q.key = pk;
@@ -12729,7 +12738,7 @@ bool ml_whole_state_step_end(void)
                                 /* Prefer a cohort sized to the potential operator's 4096-row target
                                  * (clamped to TotNumPart/4 for small boxes) before overwriting a full frame. */
                                 const long long pot_retrain_floor =
-                                    std::min<long long>(4096LL, std::max<long long>(64LL, (long long)(All.TotNumPart / 4)));
+                                    std::min<long long>(WS_L1_POT_N_TARGET, std::max<long long>(64LL, (long long)(All.TotNumPart / 4)));
                                 g_wss.l1_pot_retrain_min_n  = std::max(g_wss.l1_pot_retrain_min_n, pot_retrain_floor);
                                 ws_l1_bind_pot_context(as, 0ULL, true);
                                 for(int cls = 0; cls < WS_N_CLASSES; ++cls) {

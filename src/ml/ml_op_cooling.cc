@@ -3470,18 +3470,23 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
     if(g_cool_ctx.cap_saw_fullstep == 1) {g_cool_ctx.cap_saw_fullstep = 2;}
     if(Flag_FullStep != 0) {
         const int hi_bin = All.HighestActiveTimeBin;
-        if(All.NumCurrentTiStep == 0) {
-            g_cool_ctx.cap_prev_full_bin = hi_bin;
-        } else if(g_cool_ctx.cap_saw_fullstep == 0) {
-            if(g_cool_ctx.cap_prev_full_bin >= 0 && hi_bin <= g_cool_ctx.cap_prev_full_bin) {
-                g_cool_ctx.cap_saw_fullstep = 1;
-            } else if(g_cool_ctx.cap_prev_full_bin >= 0 && ticks_since_reset < wait_fallback &&
-                      !g_cool_ctx.published_sa &&
-                      !g_cool_ctx.async_slot[0].pending && !g_cool_ctx.async_slot[2].pending) {
-                g_cool_ctx.live_cap_samples.clear();
-                for(int b = 0; b < ML_COOL_STRATA_N; b++) {g_cool_ctx.cap_bin_cnt[b] = 0;}
+        if(hi_bin > 0 && All.TimeStep > 0.0) {
+            if(All.NumCurrentTiStep == 0) {
+                g_cool_ctx.cap_prev_full_bin = hi_bin;
+            } else if(g_cool_ctx.cap_saw_fullstep == 0) {
+                const bool multi_bin_ready = (LowestOccupiedTimeBinGlobal > 0 &&
+                                              hi_bin > LowestOccupiedTimeBinGlobal);
+                if((g_cool_ctx.cap_prev_full_bin > 0 && hi_bin <= g_cool_ctx.cap_prev_full_bin) ||
+                   (g_cool_ctx.cap_prev_full_bin < 0 && multi_bin_ready)) {
+                    g_cool_ctx.cap_saw_fullstep = 1;
+                } else if(g_cool_ctx.cap_prev_full_bin > 0 && ticks_since_reset < wait_fallback &&
+                          !g_cool_ctx.published_sa &&
+                          !g_cool_ctx.async_slot[0].pending && !g_cool_ctx.async_slot[2].pending) {
+                    g_cool_ctx.live_cap_samples.clear();
+                    for(int b = 0; b < ML_COOL_STRATA_N; b++) {g_cool_ctx.cap_bin_cnt[b] = 0;}
+                }
+                g_cool_ctx.cap_prev_full_bin = hi_bin;
             }
-            g_cool_ctx.cap_prev_full_bin = hi_bin;
         }
     }
     if(g_cool_ctx.cooldown_steps > 0) {g_cool_ctx.cooldown_steps--;}
