@@ -2770,10 +2770,8 @@ static bool evaluate_pairs_mode_b_device_leased(const typename Spec::DeviceConte
 }
 
 /* S9B-2: Cooperative GPU Mode-B tree walk + 1-fence fused drift/re-check/eval/cache-copyback,
- * with 1x GPU grow-and-retry on clean pre-drift capacity decline (kModeBHdrDeclinedPreDrift)
- * before falling back to CPU walk. */
-static size_t g_modeb_coop_est_per_q = 64u;
-
+ * with per-Spec decaying capacity estimate and 1x GPU grow-and-retry on clean pre-drift
+ * capacity decline (kModeBHdrDeclinedPreDrift) before falling back to CPU walk. */
 template <typename Spec>
 static bool evaluate_pairs_mode_b_device_fused_coop_walk(
     const typename Spec::DeviceContext& ctx,
@@ -2867,14 +2865,20 @@ static bool evaluate_pairs_mode_b_device_fused_coop_walk(
             le_out_b         = total_b - off_le_radii;
         }
 
+        static size_t s_coop_est_per_q = 64u;
         const size_t min_per_q = (size_t)std::max(64.0, std::ceil(2.0 * std::max(16.0, (double)All.DesNumNgb)));
-        const size_t est_per_q = std::max(min_per_q, g_modeb_coop_est_per_q);
+        const size_t est_per_q = std::max(min_per_q, s_coop_est_per_q);
         size_t call_raw_cap = std::min(kMaxRaw, std::max<size_t>(256u, (size_t)N * est_per_q));
+        const double env_s = (env_radius_scale > 1.0) ? env_radius_scale : 1.0;
+        const double want_inl_d = 2.0 * std::max(16.0, (double)All.DesNumNgb) * env_s * env_s * env_s;
+        size_t est_inl_cap = 64u;
+        while(est_inl_cap < 512u && (double)est_inl_cap < want_inl_d) { est_inl_cap <<= 1; }
+        const size_t est_inl_b = std::min<size_t>(64ULL << 20, (size_t)N * est_inl_cap * sizeof(int));
 
         for(int attempt = 0; attempt < 2; ++attempt) {
             const bool need_grow = (g_mode_b_eval_pool.in_use || total_b > ModeBDeviceEvalPool::kRetainCapBytes ||
                                     total_b > g_mode_b_eval_pool.cap || !g_mode_b_eval_pool.buf);
-            const size_t est_filter_b = call_raw_cap * 10u + (size_t)N * 320u;
+            const size_t est_filter_b = call_raw_cap * 10u + (size_t)N * 320u + est_inl_b;
             if(need_grow && !gizmo_device_has_room(total_b + est_filter_b, 0.5)) { return false; }
 
             bool from_pool = false;
@@ -2928,7 +2932,12 @@ static bool evaluate_pairs_mode_b_device_fused_coop_walk(
                 if(needed_raw > 0u) {
                     const size_t obs_per_q = (needed_raw + (size_t)N - 1u) / (size_t)N;
                     const size_t target_per_q = std::min<size_t>(2048u, obs_per_q + (obs_per_q >> 2) + 8u);
-                    if(target_per_q > g_modeb_coop_est_per_q) { g_modeb_coop_est_per_q = target_per_q; }
+                    if(target_per_q > s_coop_est_per_q) {
+                        s_coop_est_per_q = target_per_q;
+                    } else if(target_per_q < s_coop_est_per_q) {
+                        /* Gentle decay prevents a one-off dense clump from permanently inflating cap (P2 #10). */
+                        s_coop_est_per_q = std::max(min_per_q, (3u * s_coop_est_per_q + target_per_q) / 4u);
+                    }
                 }
                 return true;
             }
@@ -2936,7 +2945,7 @@ static bool evaluate_pairs_mode_b_device_fused_coop_walk(
                needed_raw > call_raw_cap && needed_raw <= kMaxRaw) {
                 const size_t obs_per_q = (needed_raw + (size_t)N - 1u) / (size_t)N;
                 const size_t target_per_q = std::min<size_t>(2048u, obs_per_q + (obs_per_q >> 2) + 8u);
-                if(target_per_q > g_modeb_coop_est_per_q) { g_modeb_coop_est_per_q = target_per_q; }
+                if(target_per_q > s_coop_est_per_q) { s_coop_est_per_q = target_per_q; }
                 call_raw_cap = std::min(kMaxRaw, needed_raw + (needed_raw >> 3) + 64u);
                 continue;
             }

@@ -914,6 +914,10 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
     if(h_q <= 0.0) { return 0; }
 
     const bool use_sub = (start_nodes != nullptr && n_start > 0);
+    if(use_sub && n_start > NODELISTLENGTH) {
+        if(tid == 0) { Kokkos::atomic_store(&d_hdr[3], 2); }
+        return -1;
+    }
     const int n_entries = use_sub ? n_start : 1;
     const double qx = q.pos[0], qy = q.pos[1], qz = q.pos[2];
 
@@ -921,7 +925,7 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
     int entry_k = 0;
     int no = -1;
     bool entry_started = false;
-    integertime last_widen_ti = ti_now;
+    integertime last_widen_ti = -1;
     double last_widen_dt = 0.0;
     int total_acc = 0;
 
@@ -976,7 +980,9 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
                         double len_eff = (double)tree.node_len[kn];
                         if(tree.node_vmax && tree.node_ti && tree.drift_tables_ok) {
                             const integertime nti = tree.node_ti[kn];
-                            if(nti != tree.ti_now) {
+                            /* Strictly match motion_bound_widening (core/timestep_functions.h:330):
+                             * widen iff 0 <= nti < ti_now; negative sentinels or nti >= ti_now yield 0. */
+                            if(nti >= 0 && nti < tree.ti_now) {
                                 if(nti != last_widen_ti) {
                                     last_widen_dt = get_drift_factor_impl(nti, tree.ti_now, 1.0, &tree.drift_tables);
                                     last_widen_ti = nti;
@@ -1051,6 +1057,9 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
                 });
             team.team_barrier();
             total_acc += s_meta[3];
+            /* Barrier before lane 0 starts the next DFS batch and resets s_meta[0..3]
+             * (required on CUDA independent thread scheduling, P1 #3). */
+            team.team_barrier();
         }
         if(done != 0) { break; }
     }
@@ -1102,7 +1111,7 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
     auto &pool = g_modeb_filter_pool;
     if(pool.closed || pool.in_use) { return 0; }
     const int num_local = ghost_get_num_local();
-    if(num_local <= 0) { return 0; }
+    if(num_local <= 0 || Numnodestree <= 0) { return 0; }
 
     GIZMO_GPU_ENSURE_ALL_FRESH();
     struct GxDeviceTreeView tree{};
@@ -1282,7 +1291,15 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
         Kokkos::parallel_for("modeb_coop_scatter_and_refill",
             WalkPol(exec, n_queries, kTeamSize).set_scratch_size(0, Kokkos::PerTeam(shmem_b)),
             KOKKOS_LAMBDA(const TeamMember &team) {
-                if(d_hdr[3] != 0) { return; }
+                ScratchI s_buf(team.team_scratch(0), kLdsInts);
+                int *s_leaf = s_buf.data();
+                int *s_acc  = s_leaf + kTeamSize;
+                int *s_meta = s_acc + kTeamSize;
+                /* Broadcast global header status through LDS so all lanes branch uniformly
+                 * even if another team atomically sets d_hdr[3] concurrently (P2 #5). */
+                if(team.team_rank() == 0) { s_meta[0] = Kokkos::atomic_load(&d_hdr[3]); }
+                team.team_barrier();
+                if(s_meta[0] != 0) { return; }
                 const int aa = team.league_rank();
                 const int raw_lo = d_ro_raw[aa];
                 const int raw_hi = d_ro_raw[aa + 1];
@@ -1293,10 +1310,6 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
                     Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 0, cnt),
                         [&](const int r) { d_leaves[raw_lo + r] = src[r]; });
                 } else {
-                    ScratchI s_buf(team.team_scratch(0), kLdsInts);
-                    int *s_leaf = s_buf.data();
-                    int *s_acc  = s_leaf + kTeamSize;
-                    int *s_meta = s_acc + kTeamSize;
                     const int *sn = d_pnl ? (d_pnl + (size_t)aa * (size_t)NODELISTLENGTH) : nullptr;
                     const int ns  = d_pnn ? d_pnn[aa] : 0;
                     const int rcnt = mode_b_coop_walk_query_team(
@@ -1309,7 +1322,9 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
                     }
                 }
                 team.team_barrier();
-                if(d_hdr[3] != 0) { return; }
+                if(team.team_rank() == 0) { s_meta[0] = Kokkos::atomic_load(&d_hdr[3]); }
+                team.team_barrier();
+                if(s_meta[0] != 0) { return; }
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 0, cnt),
                     [&](const int r) {
                         const int k = raw_lo + r;
