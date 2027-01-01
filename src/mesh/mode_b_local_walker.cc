@@ -899,10 +899,12 @@ void mode_b_host_tree_free(void)
     g_host_tree.next_capacity = g_host_tree.father_capacity = 0;
 }
 
-void mode_b_host_tree_build(void)
+static void mode_b_host_tree_build_impl(bool bump_epoch)
 {
-    host_tree_bump_bound_epoch();
-    nlr_mode_b_sym_step_cache_invalidate();
+    if(bump_epoch) {
+        host_tree_bump_bound_epoch();
+        nlr_mode_b_sym_step_cache_invalidate();
+    }
     if(!gpu_tree_node_arrays_on_device() && !gpu_tree_storage_on_device() && !gpu_gravity_tree_host_aos_stale()) {return;}
     if(!force_tree_is_allocated() || !Nodes_base || !Extnodes_base || !Nextnode || !Father ||
        Numnodestree <= 0 || All.TreeNodeIndexBase <= 0 || All.TreeParticleSlots <= 0 || NTopleaves < 0)
@@ -1027,19 +1029,32 @@ static unsigned long long g_mode_b_lazy_materializations = 0;
 
 unsigned long long mode_b_host_tree_lazy_materializations(void) {return g_mode_b_lazy_materializations;}
 
+void mode_b_host_tree_build(void)
+{
+    mode_b_host_tree_build_impl(/*bump_epoch=*/true);
+}
+
 void mode_b_host_tree_ensure_for_host_fallback(void)
 {
     if(mode_b_host_tree_view_if_ready() != nullptr) {return;}
 #ifdef _OPENMP
     if(omp_in_parallel()) {return;}
 #endif
-    mode_b_host_tree_build();
+    /* Pure lazy materialization of the already-current GPU tree: do NOT bump bound_epoch
+     * or invalidate nlr_mode_b_sym_step_cache (mutations already bump bound_epoch). */
+    mode_b_host_tree_build_impl(/*bump_epoch=*/false);
     if(mode_b_host_tree_view_if_ready()) {++g_mode_b_lazy_materializations;}
 }
 
 void mode_b_host_tree_ensure_for_host_fallback_if_worth(long work_count)
 {
-    if(work_count >= MODE_B_HOST_PACK_MIN_QUERIES) {mode_b_host_tree_ensure_for_host_fallback();}
+    /* Correctness guard for device-only raw-IPC tree slabs: sparse host fallback walks
+     * (mode_b_walk_from_start_nodes / sparse_soa SoA nextnode read) dereference
+     * gpu_gravity_tree_soa()->nextnode directly when hv == nullptr, which faults on
+     * raw-IPC slabs unless the host view is materialized. */
+    if(work_count >= MODE_B_HOST_PACK_MIN_QUERIES || (work_count > 0 && gpu_gravity_tree_slabs_are_raw_ipc())) {
+        mode_b_host_tree_ensure_for_host_fallback();
+    }
 }
 
 static inline const ModeBHostNode *mode_b_read_node(const ModeBHostTreeView *view,

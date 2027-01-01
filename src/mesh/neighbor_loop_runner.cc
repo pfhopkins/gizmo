@@ -857,6 +857,9 @@ static void collect_candidates_for_remote_queries(
     const bool use_omp = (backend == DispatchPath::ModeB_HostWalker) &&
                          gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
                                                  (long long)K * nlr_spec_modeb_omp_work_per_active_v<Spec>);
+    if(K > 0 && gpu_gravity_tree_slabs_are_raw_ipc()) {
+        mode_b_host_tree_ensure_for_host_fallback();
+    }
     if(use_omp) {
         mode_b_host_tree_ensure_for_host_fallback_if_worth((long)K);
         if(!mode_b_host_tree_view_if_ready()) {gpu_top_bounds_drain_async();}
@@ -2643,7 +2646,7 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
                     memcpy(hp + (off_le_stop - off_le_pidx), &h_le_stop_packed, sizeof(unsigned long long));
                     Kokkos::deep_copy(exec,
                                       Kokkos::View<unsigned char*, Dev, Mem>(base + off_le_pidx, le_total_b),
-                                      Kokkos::View<const unsigned char*, Kokkos::HostSpace, Mem>(hp, le_total_b));
+                                      Kokkos::View<const unsigned char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Mem>(hp, le_total_b));
                 } else {
                     Kokkos::deep_copy(exec, Kokkos::View<int*, Dev, Mem>(d_le_pidx, (size_t)N),
                                       Kokkos::View<const int*, Kokkos::HostSpace, Mem>(local_epoch_io->particle_idx, (size_t)N));
@@ -2678,7 +2681,7 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
                 if(le_pin_raw) {
                     auto *hp = static_cast<unsigned char *>(le_pin_raw);
                     Kokkos::deep_copy(exec,
-                                      Kokkos::View<unsigned char*, Kokkos::HostSpace, Mem>(hp + (off_le_radii - off_le_pidx), le_out_b),
+                                      Kokkos::View<unsigned char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Mem>(hp + (off_le_radii - off_le_pidx), le_out_b),
                                       Kokkos::View<const unsigned char*, Dev, Mem>(base + off_le_radii, le_out_b));
                 } else {
                     Kokkos::deep_copy(exec, Kokkos::View<double*, Kokkos::HostSpace, Mem>(local_epoch_io->radii, (size_t)N),
@@ -2709,7 +2712,7 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
             Kokkos::deep_copy(exec, Kokkos::View<int*, Kokkos::HostSpace, Mem>(cache_cands_out->data(), n_raw_v),
                               Kokkos::View<const int*, Dev, Mem>(d_cands_ptr, n_raw_v));
         }
-        Kokkos::deep_copy(exec, Kokkos::View<int*, Kokkos::HostSpace, Mem>(lease.h_hdr, 4u),
+        Kokkos::deep_copy(exec, Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Mem>(lease.h_hdr, 4u),
                           Kokkos::View<const int*, Dev, Mem>(d_hdr_ptr, 4u));
         exec.fence("modeb_fused_filter_eval_done");
         eval_ok = (gizmo_gpu_check_last_error("modeb_fused_filter_eval", N, 0) == 0);
@@ -4175,7 +4178,11 @@ static void run_mode_b_local(const neighbor_loop_args& args, const double *radii
             }
             const bool use_omp = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
                                                          (long long)N * nlr_spec_modeb_omp_work_per_active_v<Spec>);
-            if(use_omp) { mode_b_host_tree_ensure_for_host_fallback_if_worth((long)N); }
+            if(N > 0 && gpu_gravity_tree_slabs_are_raw_ipc()) {
+                mode_b_host_tree_ensure_for_host_fallback();
+            } else if(use_omp) {
+                mode_b_host_tree_ensure_for_host_fallback_if_worth((long)N);
+            }
             const int omp_chunk = nlr_modeb_omp_chunk(N, MODEB_OMP_CHUNK_ACTIVE);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, omp_chunk) if(use_omp)
@@ -4923,7 +4930,11 @@ struct NlrPeerAnswerHostWalk {
                     }
                     const bool use_omp = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
                                                                  (long long)K * nlr_spec_modeb_omp_work_per_active_v<Spec>);
-                    if(use_omp) { mode_b_host_tree_ensure_for_host_fallback_if_worth((long)K); }
+                    if(K > 0 && gpu_gravity_tree_slabs_are_raw_ipc()) {
+                        mode_b_host_tree_ensure_for_host_fallback();
+                    } else if(use_omp) {
+                        mode_b_host_tree_ensure_for_host_fallback_if_worth((long)K);
+                    }
                     const int omp_chunk = nlr_modeb_omp_chunk(K, MODEB_OMP_CHUNK_RECV);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, omp_chunk) if(use_omp)
@@ -6876,6 +6887,9 @@ static void mode_b_remote_evaluate_into_buffer_impl(
             const bool use_omp_self = (n_miss >= 2) &&
                                       gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
                                                               (long long)n_miss * nlr_spec_modeb_omp_work_per_active_v<Spec>);
+            if(n_miss > 0 && gpu_gravity_tree_slabs_are_raw_ipc()) {
+                mode_b_host_tree_ensure_for_host_fallback();
+            }
             if(use_omp_self) {
                 const int omp_chunk = nlr_modeb_omp_chunk(n_miss, MODEB_OMP_CHUNK_ACTIVE);
                 std::vector<AaMeta> &meta = ws.meta;

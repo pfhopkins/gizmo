@@ -509,8 +509,9 @@ int mode_b_gpu_filter_drift_enqueue_device(const ModeBDeviceQuery *queries_host,
         }
         /* Zero the 16-byte device header via async pinned H2D DMA instead of a
          * Kokkos scalar-fill kernel launch (~7,680 launches saved on M13). */
+        using HPi = Kokkos::View<const int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, UV>;
         pool.h_hdr[0] = 0; pool.h_hdr[1] = 0; pool.h_hdr[2] = 0; pool.h_hdr[3] = 0;
-        Kokkos::deep_copy(exec, DI(d_hdr, 4u), HI(pool.h_hdr, 4u));
+        Kokkos::deep_copy(exec, DI(d_hdr, 4u), HPi(pool.h_hdr, 4u));
         pool.stale_bits_dirty = true;
 
         const double growth_fac = kernel_radius_drift_max_growth_factor();
@@ -764,13 +765,14 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host, int n_q
             using Dev = GIZMO_KOKKOS_DEVICE_SPACE;
             using UV  = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
             using HIm = Kokkos::View<int*, Kokkos::HostSpace, UV>;
+            using HPm = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, UV>;
             using DI  = Kokkos::View<const int*, Dev, UV>;
             bool dev_ok = false;
             try {
                 out_row_off.resize((size_t)n_queries + 1u);
                 Kokkos::deep_copy(exec, HIm(out_row_off.data(), (size_t)n_queries + 1u),
                                   DI(lease.d_off, (size_t)n_queries + 1u));
-                Kokkos::deep_copy(exec, HIm(lease.h_hdr, 4u), DI(lease.d_hdr, 4u));
+                Kokkos::deep_copy(exec, HPm(lease.h_hdr, 4u), DI(lease.d_hdr, 4u));
                 exec.fence("modeb_raw_fused_hdr");
                 dev_ok = (gizmo_gpu_check_last_error("modeb_raw_fused_hdr", n_queries, 0) == 0);
                 if(dev_ok && lease.h_hdr[3] == 0 && lease.h_hdr[1] >= 0 && (size_t)lease.h_hdr[1] <= n_raw &&
@@ -1543,17 +1545,32 @@ double sidx_tile_looseness_atomic(sfc_tile_t *tile)
  * Eliminates per-step Kokkos::fence + 4 hipMalloc/hipFree + 3 pageable deep_copy fences across
  * thousands of small/medium active steps while staying strictly stream-ordered on the default
  * execution instance. Reclaimed in gpu_ngb_build_scratch_trim_if_idle / gpu_ngb_build_scratch_release. */
-/* Device+pinned 48-byte tally for single-fence fused sidx_build_members_keys. */
+/* Device+pinned 56-byte tally for single-fence fused sidx_build_members_keys(_dense). */
 struct SidxFusedKeyTally {
     int num_members;
     int refused;
     int outside;
     int outside_owned;
+    int non_member;
+    int _pad;
     uint64_t hi_and;
     uint64_t hi_or;
     uint64_t lo_and;
     uint64_t lo_or;
 };
+static_assert(std::is_trivially_copyable_v<SidxFusedKeyTally>, "SidxFusedKeyTally must stay trivially copyable");
+
+#ifdef OTH_P0_SCOREBOARD
+static void sidx_record_dense_stats(bool hit)
+{
+    static unsigned long long s_hits = 0, s_fallbacks = 0;
+    if(hit) {++s_hits;} else {++s_fallbacks;}
+    const unsigned long long tot = s_hits + s_fallbacks;
+    if(ThisTask == 0 && (tot == 1 || (!hit && s_fallbacks == 1) || (tot % 512 == 0))) {
+        printf("[SIDX_DENSE] rank=0 hits=%llu fallbacks=%llu\n", s_hits, s_fallbacks);
+    }
+}
+#endif
 
 struct SidxGhostDevPool {
     sfc_tile_t        *d_tiles          = nullptr;
@@ -6185,82 +6202,127 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
                     pooled_keys ? pooled_keys : (Morton128 *)scratch.take(bound.keys, "ngl_sidx_build_keys"), n_mem);
                 SidxFusedKeyTally *const d_tally = g_sidx_ghost_pool.d_key_tally;
                 SidxFusedKeyTally *const h_tally = g_sidx_ghost_pool.h_key_tally_pin;
-                *h_tally = {0, 0, 0, 0, ~(uint64_t)0, 0u, ~(uint64_t)0, 0u};
                 using UmDevT = Kokkos::View<SidxFusedKeyTally *, GIZMO_KOKKOS_DEVICE_SPACE, UV>;
                 using UmPinT = Kokkos::View<SidxFusedKeyTally *, GIZMO_KOKKOS_PINNED_HOST_SPACE, UV>;
-                Kokkos::deep_copy(ex, UmDevT(d_tally, 1), UmPinT(h_tally, 1));
-                Kokkos::parallel_scan("sidx_build_members_keys", Kokkos::RangePolicy<Exec>(ex, 0, num_source),
-                    KOKKOS_LAMBDA(int o, int &acc, const bool final) {
-                        const bool is_mem = (src.is_member(o) != 0);
-                        int out_flag = 0;
-                        int out_own_flag = 0;
-                        if(is_mem) {
-                            if(final && acc < member_capacity) {
-                                member(acc) = o;
-                                double center[3], hw = 0.0, image[3], box_hw;
-                                int current = 0, folds_up = 0, folds_down = 0;
-                                if(src.position(o, ti_ref, tables, center, &hw, &current)) {
-                                    Kokkos::atomic_inc(&d_tally->refused);
-                                    key(acc).hi = 0; key(acc).lo = 0;
-                                } else {
-                                    sidx_member_image(center, hw, image, &box_hw, &folds_up, &folds_down);
-                                    const Morton128 mk = sidx_member_key(image, frame);
-                                    key(acc) = mk;
-                                    const uint64_t ha = Kokkos::atomic_load(&d_tally->hi_and);
-                                    if((ha & mk.hi) != ha) {Kokkos::atomic_fetch_and(&d_tally->hi_and, mk.hi);}
-                                    const uint64_t ho = Kokkos::atomic_load(&d_tally->hi_or);
-                                    if((ho | mk.hi) != ho) {Kokkos::atomic_fetch_or(&d_tally->hi_or, mk.hi);}
-                                    const uint64_t la = Kokkos::atomic_load(&d_tally->lo_and);
-                                    if((la & mk.lo) != la) {Kokkos::atomic_fetch_and(&d_tally->lo_and, mk.lo);}
-                                    const uint64_t lo = Kokkos::atomic_load(&d_tally->lo_or);
-                                    if((lo | mk.lo) != lo) {Kokkos::atomic_fetch_or(&d_tally->lo_or, mk.lo);}
-                                    if(mk.hi & SIDX_KEY_OUTSIDE) {
-                                        out_flag = 1;
-                                        if(src.is_owned(o)) {out_own_flag = 1;}
-                                    }
-                                }
-                            }
-                            acc++;
+                const auto record_member_key = KOKKOS_LAMBDA(int o, int dst, int &out_flag, int &out_own_flag) {
+                    member(dst) = o;
+                    double center[3], hw = 0.0, image[3], box_hw;
+                    int current = 0, folds_up = 0, folds_down = 0;
+                    if(src.position(o, ti_ref, tables, center, &hw, &current)) {
+                        Kokkos::atomic_inc(&d_tally->refused);
+                        key(dst).hi = 0; key(dst).lo = 0;
+                    } else {
+                        sidx_member_image(center, hw, image, &box_hw, &folds_up, &folds_down);
+                        const Morton128 mk = sidx_member_key(image, frame);
+                        key(dst) = mk;
+                        const uint64_t ha = Kokkos::atomic_load(&d_tally->hi_and);
+                        if((ha & mk.hi) != ha) {Kokkos::atomic_fetch_and(&d_tally->hi_and, mk.hi);}
+                        const uint64_t ho = Kokkos::atomic_load(&d_tally->hi_or);
+                        if((ho | mk.hi) != ho) {Kokkos::atomic_fetch_or(&d_tally->hi_or, mk.hi);}
+                        const uint64_t la = Kokkos::atomic_load(&d_tally->lo_and);
+                        if((la & mk.lo) != la) {Kokkos::atomic_fetch_and(&d_tally->lo_and, mk.lo);}
+                        const uint64_t lo = Kokkos::atomic_load(&d_tally->lo_or);
+                        if((lo | mk.lo) != lo) {Kokkos::atomic_fetch_or(&d_tally->lo_or, mk.lo);}
+                        if(mk.hi & SIDX_KEY_OUTSIDE) {
+                            out_flag = 1;
+                            if(src.is_owned(o)) {out_own_flag = 1;}
                         }
-                        if(final) {
+                    }
+                };
+                const auto flush_outside_ballot = KOKKOS_LAMBDA(int out_flag, int out_own_flag) {
 #if defined(__HIP_DEVICE_COMPILE__)
-                            const unsigned long long out_m = (unsigned long long)__ballot(out_flag != 0);
-                            if(out_m && ((int)__lane_id() == (__ffsll(out_m) - 1))) {
-                                Kokkos::atomic_add(&d_tally->outside, (int)__popcll(out_m));
-                            }
-                            const unsigned long long own_m = (unsigned long long)__ballot(out_own_flag != 0);
-                            if(own_m && ((int)__lane_id() == (__ffsll(own_m) - 1))) {
-                                Kokkos::atomic_add(&d_tally->outside_owned, (int)__popcll(own_m));
-                            }
+                    const unsigned long long out_m = (unsigned long long)__ballot(out_flag != 0);
+                    if(out_m && ((int)__lane_id() == (__ffsll(out_m) - 1))) {
+                        Kokkos::atomic_add(&d_tally->outside, (int)__popcll(out_m));
+                    }
+                    const unsigned long long own_m = (unsigned long long)__ballot(out_own_flag != 0);
+                    if(own_m && ((int)__lane_id() == (__ffsll(own_m) - 1))) {
+                        Kokkos::atomic_add(&d_tally->outside_owned, (int)__popcll(own_m));
+                    }
 #elif defined(__CUDA_ARCH__)
-                            const unsigned active = __activemask();
-                            const unsigned out_m = __ballot_sync(active, out_flag != 0);
-                            if(out_m && (((int)threadIdx.x & 31) == (__ffs((int)out_m) - 1))) {
-                                Kokkos::atomic_add(&d_tally->outside, (int)__popc(out_m));
-                            }
-                            const unsigned own_m = __ballot_sync(active, out_own_flag != 0);
-                            if(own_m && (((int)threadIdx.x & 31) == (__ffs((int)own_m) - 1))) {
-                                Kokkos::atomic_add(&d_tally->outside_owned, (int)__popc(own_m));
-                            }
+                    const unsigned active = __activemask();
+                    const unsigned out_m = __ballot_sync(active, out_flag != 0);
+                    if(out_m && (((int)threadIdx.x & 31) == (__ffs((int)out_m) - 1))) {
+                        Kokkos::atomic_add(&d_tally->outside, (int)__popc(out_m));
+                    }
+                    const unsigned own_m = __ballot_sync(active, out_own_flag != 0);
+                    if(own_m && (((int)threadIdx.x & 31) == (__ffs((int)own_m) - 1))) {
+                        Kokkos::atomic_add(&d_tally->outside_owned, (int)__popc(own_m));
+                    }
 #else
-                            if(out_flag) {Kokkos::atomic_inc(&d_tally->outside);}
-                            if(out_own_flag) {Kokkos::atomic_inc(&d_tally->outside_owned);}
+                    if(out_flag) {Kokkos::atomic_inc(&d_tally->outside);}
+                    if(out_own_flag) {Kokkos::atomic_inc(&d_tally->outside_owned);}
 #endif
-                            if(o == num_source - 1) {d_tally->num_members = acc;}
-                        }
-                    });
-                Kokkos::deep_copy(ex, UmPinT(h_tally, 1), UmDevT(d_tally, 1));
-                ex.fence("sidx_build_members_keys");
-                gizmo_gpu_check_last_error("sidx_build_members_keys", num_source);
-                num_members = h_tally->num_members;
-                keys_tally.refused = h_tally->refused;
-                keys_tally.outside = h_tally->outside;
-                keys_tally.outside_owned = h_tally->outside_owned;
-                keys_tally.hi_and = h_tally->hi_and;
-                keys_tally.hi_or  = h_tally->hi_or;
-                keys_tally.lo_and = h_tally->lo_and;
-                keys_tally.lo_or  = h_tally->lo_or;
-                fused_members_keys_done = true;
+                };
+                /* S8: 1-pass optimistic parallel_for for exact non-maintained ghost segments
+                 * (> 4 * TILE_TARGET_SIZE) when sized to full source count (avoids 2-pass
+                 * parallel_scan & doubles P[] bandwidth). Any non-member falls back cleanly. */
+                if(!maintained && sidx_source_is_exact(src)
+                   && (count_skipped || members_bound == num_source)
+                   && member_capacity >= num_source) {
+                    *h_tally = {0, 0, 0, 0, 0, 0, ~(uint64_t)0, 0u, ~(uint64_t)0, 0u};
+                    Kokkos::deep_copy(ex, UmDevT(d_tally, 1), UmPinT(h_tally, 1));
+                    Kokkos::parallel_for("sidx_build_members_keys_dense", Kokkos::RangePolicy<Exec>(ex, 0, num_source),
+                        KOKKOS_LAMBDA(int o) {
+                            int out_flag = 0;
+                            int out_own_flag = 0;
+                            if(src.is_member(o) != 0) {
+                                record_member_key(o, o, out_flag, out_own_flag);
+                            } else {
+                                Kokkos::atomic_inc(&d_tally->non_member);
+                            }
+                            flush_outside_ballot(out_flag, out_own_flag);
+                        });
+                    Kokkos::deep_copy(ex, UmPinT(h_tally, 1), UmDevT(d_tally, 1));
+                    ex.fence("sidx_build_members_keys_dense");
+                    gizmo_gpu_check_last_error("sidx_build_members_keys_dense", num_source);
+                    if(h_tally->non_member == 0) {
+                        num_members = num_source;
+                        keys_tally.refused = h_tally->refused;
+                        keys_tally.outside = h_tally->outside;
+                        keys_tally.outside_owned = h_tally->outside_owned;
+                        keys_tally.hi_and = h_tally->hi_and;
+                        keys_tally.hi_or  = h_tally->hi_or;
+                        keys_tally.lo_and = h_tally->lo_and;
+                        keys_tally.lo_or  = h_tally->lo_or;
+                        fused_members_keys_done = true;
+                    }
+#ifdef OTH_P0_SCOREBOARD
+                    sidx_record_dense_stats(fused_members_keys_done);
+#endif
+                }
+                if(!fused_members_keys_done) {
+                    *h_tally = {0, 0, 0, 0, 0, 0, ~(uint64_t)0, 0u, ~(uint64_t)0, 0u};
+                    Kokkos::deep_copy(ex, UmDevT(d_tally, 1), UmPinT(h_tally, 1));
+                    Kokkos::parallel_scan("sidx_build_members_keys", Kokkos::RangePolicy<Exec>(ex, 0, num_source),
+                        KOKKOS_LAMBDA(int o, int &acc, const bool final) {
+                            const bool is_mem = (src.is_member(o) != 0);
+                            int out_flag = 0;
+                            int out_own_flag = 0;
+                            if(is_mem) {
+                                if(final && acc < member_capacity) {
+                                    record_member_key(o, acc, out_flag, out_own_flag);
+                                }
+                                acc++;
+                            }
+                            if(final) {
+                                flush_outside_ballot(out_flag, out_own_flag);
+                                if(o == num_source - 1) {d_tally->num_members = acc;}
+                            }
+                        });
+                    Kokkos::deep_copy(ex, UmPinT(h_tally, 1), UmDevT(d_tally, 1));
+                    ex.fence("sidx_build_members_keys");
+                    gizmo_gpu_check_last_error("sidx_build_members_keys", num_source);
+                    num_members = h_tally->num_members;
+                    keys_tally.refused = h_tally->refused;
+                    keys_tally.outside = h_tally->outside;
+                    keys_tally.outside_owned = h_tally->outside_owned;
+                    keys_tally.hi_and = h_tally->hi_and;
+                    keys_tally.hi_or  = h_tally->hi_or;
+                    keys_tally.lo_and = h_tally->lo_and;
+                    keys_tally.lo_or  = h_tally->lo_or;
+                    fused_members_keys_done = true;
+                }
             }
         }
         if(!fused_members_keys_done) {
