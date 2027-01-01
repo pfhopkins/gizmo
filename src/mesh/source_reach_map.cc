@@ -1306,8 +1306,9 @@ enum SrmDeviceListDecline : unsigned {
     SRM_DEC_DEADLINE    = 1u << 10,
     SRM_DEC_WIDE        = 1u << 11,
     SRM_DEC_MASK_BITS   = (1u << 16) - 1u,
-    SRM_DEC_VOTE_OK_FAIL  = 1u << 28,
-    SRM_DEC_VOTE_HAS_ABORT = 1u << 29,
+    SRM_DEC_VOTE_OK_ZERO   = 1u << 28,
+    SRM_DEC_VOTE_OK_ONE    = 1u << 29,
+    SRM_DEC_VOTE_HAS_ABORT = 1u << 30,
 };
 
 struct SrmDeviceListTiming {
@@ -3637,7 +3638,8 @@ void build_now(int usable, bool try_contributions = false, bool allow_seed = fal
     bool dev_vote_has_abort = false;
     if(device_backend) {
         unsigned vote_bits = (local_decline & SRM_DEC_MASK_BITS)
-                           | ((ok < 2) ? SRM_DEC_VOTE_OK_FAIL : 0u)
+                           | ((ok <= 0) ? SRM_DEC_VOTE_OK_ZERO : 0u)
+                           | ((ok == 1) ? SRM_DEC_VOTE_OK_ONE : 0u)
                            | (!aborted_ids.empty() ? SRM_DEC_VOTE_HAS_ABORT : 0u);
         unsigned vote_out = 0u;
         MPI_Allreduce(&vote_bits, &vote_out, 1, MPI_UNSIGNED, MPI_BOR, MPI_COMM_WORLD);
@@ -3646,7 +3648,8 @@ void build_now(int usable, bool try_contributions = false, bool allow_seed = fal
         device_lists = (dec_mask == 0u);
         if(device_lists) {
             dev_vote_fused = true;
-            dev_vote_ok_all = (vote_out & SRM_DEC_VOTE_OK_FAIL) ? 0 : 2;
+            dev_vote_ok_all = (vote_out & SRM_DEC_VOTE_OK_ZERO) ? 0
+                            : ((vote_out & SRM_DEC_VOTE_OK_ONE) ? 1 : 2);
             dev_vote_has_abort = (vote_out & SRM_DEC_VOTE_HAS_ABORT) != 0u;
         }
     }
@@ -3772,8 +3775,10 @@ void build_now(int usable, bool try_contributions = false, bool allow_seed = fal
         try {
             if(ab_total > (long long) INT_MAX) {ok = 0;}
             else if(ab_total > 0) {ab_all.resize((size_t) ab_total);}
+        } catch(const std::bad_alloc &) {ok = 0;}
+        try {
             direct_local = (ok == 2) && device_recv.allocate((int) (recv_bytes / sizeof(SourceReachEntry)));
-        } catch(const std::bad_alloc &) {ok = 0; direct_local = 0;}
+        } catch(const std::bad_alloc &) {direct_local = 0;}
         int dvote_in[3] = {ok, direct_local, -local_active_peers};
         int dvote_out[3] = {0, 0, 0};
         MPI_Allreduce(dvote_in, dvote_out, 3, MPI_INT, MPI_MIN, MPI_COMM_WORLD);

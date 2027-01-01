@@ -297,8 +297,8 @@ void rt_ir_trad_gas_eval(const struct rt_ir_gas_cell_state &st, double Trad, int
         double r_fe1 = 0.8e4 * inv_Trad; r_fe1 *= r_fe1; r_fe1 *= r_fe1;
         double r_fe2 = Trad * (1.0 / 0.7e6); r_fe2 *= r_fe2;
         const double x_hm = 8760. * inv_Trad;
-        /* 0x1.3948b5324e1e2p-58 == exp(-40.0) in IEEE-754 double (exact on CPU and device). */
-        constexpr double kExpNeg40 = 0x1.3948b5324e1e2p-58;
+        /* 0x1.39792499b1a24p-58 == exp(-40.0) in IEEE-754 double (exact on CPU and device). */
+        constexpr double kExpNeg40 = 0x1.39792499b1a24p-58;
         const double exp_hm = (x_hm >= 40.0) ? kExpNeg40 : rt_dust_exp(-x_hm);
         tc->Trad_eval = Trad;
         tc->inv_Trad = inv_Trad;

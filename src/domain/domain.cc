@@ -1448,43 +1448,47 @@ static void domain_init_grav_band_work_total(const double *pre_glob_pack = NULL)
 
     uint64_t grav_mask = persist_hyst ? g_prev_grav_band_mask : 0ULL;
     /* Hold multi-band gravity constraints inactive on DOMAIN_TIMEBINS!=1 until zero-churn
-     * keeping and gravity balancing decouple: 4 extra hard gravity-band floors cut zero-churn
-     * skips in half (62->30) and doubled full treebuilds (36->80) on 16N CAAR (6258848). */
-    (void)domain_no_work_recorded;
-    (void)glob_grav;
-    GravBandsActive = 0;
-    for(int b = 0; b < DOMAIN_MAX_GRAV_BANDS; b++) {
-        g_last_fresh_grav_floor[b] = 0.0;
-        GravBandMaxBin[b] = TIMEBINS - 1;
-        GravBandNormFactor[b] = 0.0;
-    }
-    if(persist_hyst) {g_prev_grav_band_mask = 0ULL;}
-    GravBandWorkTotal = 0.0;
-    GravBandWorkNormFactor = 0.0;
-    NumGravBands = 0;
-    for(int b = 0; b < TIMEBINS; b++) {GravBandForBin[b] = 0;}
-    return;
-    /* GravWork already accumulates across steps, so pass ref_bin = GravWorkRefBin for the
-     * fine-bin particle-count guard while selecting bands on raw accumulated work shares,
-     * and cap sub-threshold ultra-fine contamination at 25% of cumulative band work so a
-     * handful of tiny-bin sinks/core particles cannot create a 4x indivisible band-0 floor. */
-    domain_select_cumulative_bands(glob_grav, GravWorkRefBin, AllTimeBinCountGlobal, DOMAIN_MAX_GRAV_BANDS,
-                                   /*raw_single_band=*/true, &grav_mask,
-                                   &GravBandWorkTotal, &GravBandWorkNormFactor, &NumGravBands,
-                                   GravBandMaxBin, GravBandNormFactor, GravBandForBin,
-                                   /*use_freq_scale=*/false,
-                                   /*max_subthresh_cum_frac=*/0.25);
-    if(GravBandWorkTotal > 0.0 && GravBandWorkNormFactor > 0.0 && NumGravBands > 1)
+     * keeping and gravity balancing decouple: extra hard gravity-band floors suppress
+     * zero-churn skips and force repeated full treebuilds. */
+    constexpr bool kEnableGravBands = false;
+    if constexpr (kEnableGravBands)
     {
-        GravBandsActive = 1;
-        if(persist_hyst) {g_prev_grav_band_mask = grav_mask;}
+        /* GravWork already accumulates across steps, so pass ref_bin = GravWorkRefBin for the
+         * fine-bin particle-count guard while selecting bands on raw accumulated work shares,
+         * and cap sub-threshold ultra-fine contamination at 25% of cumulative band work so a
+         * handful of tiny-bin sinks/core particles cannot create a 4x indivisible band-0 floor. */
+        domain_select_cumulative_bands(glob_grav, GravWorkRefBin, AllTimeBinCountGlobal, DOMAIN_MAX_GRAV_BANDS,
+                                       /*raw_single_band=*/true, &grav_mask,
+                                       &GravBandWorkTotal, &GravBandWorkNormFactor, &NumGravBands,
+                                       GravBandMaxBin, GravBandNormFactor, GravBandForBin,
+                                       /*use_freq_scale=*/false,
+                                       /*max_subthresh_cum_frac=*/0.25);
+        if(GravBandWorkTotal > 0.0 && GravBandWorkNormFactor > 0.0 && NumGravBands > 1)
+        {
+            GravBandsActive = 1;
+            if(persist_hyst) {g_prev_grav_band_mask = grav_mask;}
+        }
+        else
+        {
+            GravBandsActive = 0;
+            for(int b = 0; b < DOMAIN_MAX_GRAV_BANDS; b++) {g_last_fresh_grav_floor[b] = 0.0;}
+            if(persist_hyst) {g_prev_grav_band_mask = grav_mask;}
+            NumGravBands = 0;
+        }
     }
     else
     {
         GravBandsActive = 0;
-        for(int b = 0; b < DOMAIN_MAX_GRAV_BANDS; b++) {g_last_fresh_grav_floor[b] = 0.0;}
-        if(persist_hyst) {g_prev_grav_band_mask = grav_mask;}
+        for(int b = 0; b < DOMAIN_MAX_GRAV_BANDS; b++) {
+            g_last_fresh_grav_floor[b] = 0.0;
+            GravBandMaxBin[b] = TIMEBINS - 1;
+            GravBandNormFactor[b] = 0.0;
+        }
+        if(persist_hyst) {g_prev_grav_band_mask = 0ULL;}
+        GravBandWorkTotal = 0.0;
+        GravBandWorkNormFactor = 0.0;
         NumGravBands = 0;
+        for(int b = 0; b < TIMEBINS; b++) {GravBandForBin[b] = 0;}
     }
 }
 #endif
@@ -3224,14 +3228,13 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             {
                 /* Append 1 sentinel slot (seg_gpu_ok ? 0.0 : 1.0) so seg_gpu_all_ok and seg_raw
                  * reduce in a single hierarchical multi-NIC collective with persistent buffer. */
-                seg_raw.resize(seg_raw_len);
+                seg_raw.assign(seg_raw_len, 0.0);
                 if(gpu_leaves_dev_ok)
                 {
                     seg_gpu_ok = gpu_domain_sumcost_reduce_to_segments(
                         NTopleaves, n_segments_light,
                         fast_prev_start.data(), fast_prev_end.data(),
                         nsub_fast, ncool_fast, ngrav_fast, seg_raw.data(), ntb_fast);
-                    if(seg_gpu_ok) {seg_raw.back() = 0.0;}
                 }
             }
             catch(const std::bad_alloc &)
