@@ -2710,20 +2710,19 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
         int *packed_cnt = g_cool_sc.d_cnt;
         auto *d_p = g_cool_sc.d_p;
         auto *d_c = g_cool_sc.d_c;
-        constexpr int kFusedMaxActive = 512;
+        constexpr int kFusedMaxActive = COOL_SCOPED_MAX_CAP;
         try {
             if(!gizmo_gpu_default_space_is_host() && active.count <= kFusedMaxActive) {
                 const int team_sz = (active.count <= 64) ? 64 : 256;
                 using ScTeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
                 using ScTeamMem = ScTeamPolicy::member_type;
-                const size_t shmem_b = (size_t)(team_sz + 1) * sizeof(int);
+                const size_t shmem_b = (size_t)(2 * team_sz) * sizeof(int);
                 const int act_n = active.count;
                 Kokkos::parallel_for("cool_sc_elig_gather",
                     ScTeamPolicy(exec, 1, team_sz).set_scratch_size(0, Kokkos::PerTeam(shmem_b)),
                     KOKKOS_LAMBDA(const ScTeamMem &team) {
-                        int *s_mem = (int *) team.team_shmem().get_shmem(shmem_b);
-                        int *s_flag = s_mem;
-                        int *s_tile_tot = s_mem + team_sz;
+                        int *s_a = (int *) team.team_shmem().get_shmem(shmem_b);
+                        int *s_b = s_a + team.team_size();
                         const int t = team.team_rank();
                         const int tsz = team.team_size();
                         int run_before = 0;
@@ -2749,28 +2748,27 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
                                     if(ok_cell) {elig = 1;}
                                 }
                             }
-                            s_flag[t] = elig;
+                            int *src = s_a;
+                            int *dst = s_b;
+                            src[t] = elig;
                             team.team_barrier();
-                            const int tile_n = ((act_n - base) < tsz) ? (act_n - base) : tsz;
-                            if(t == 0) {
-                                int off = 0;
-                                for(int j = 0; j < tile_n; j++) {
-                                    const int f = s_flag[j];
-                                    s_flag[j] = off;
-                                    off += f;
-                                }
-                                *s_tile_tot = off;
+                            for(int off = 1; off < tsz; off <<= 1) {
+                                const int v = src[t];
+                                dst[t] = (t >= off) ? (v + src[t - off]) : v;
+                                team.team_barrier();
+                                int *tmp = src; src = dst; dst = tmp;
                             }
-                            team.team_barrier();
+                            const int excl = (t > 0) ? src[t - 1] : 0;
+                            const int tile_tot = src[tsz - 1];
                             if(elig) {
-                                const int slot = run_before + s_flag[t];
+                                const int slot = run_before + excl;
                                 packed_ids[slot] = i;
                                 if(slot < reserve_rows) {
                                     d_p[slot] = kp[i];
                                     d_c[slot] = kc[i];
                                 }
                             }
-                            run_before += *s_tile_tot;
+                            run_before += tile_tot;
                             team.team_barrier();
                         }
                         if(t == 0) {*packed_cnt = run_before;}

@@ -511,8 +511,9 @@ static integertime g_tree_lifetime_dti = 0;
 static int g_tree_lifetime_valid = 0;     /* computed for the current tree */
 static double g_tree_lifetime_drift = 0;   /* undilated drift factor over that horizon, from now */
 static uint64_t g_tree_horizon_bin_mask = ~0ULL; /* bitmask of timebins covered by this tree's LET receiver cover (~0ULL = all bins) */
+static long g_refit_full_horizon_ovf_gen = -1;   /* treebuild gen where a full-horizon refit LET overflowed (latch to avoid repeat overflow) */
 
-void tree_lifetime_compute(void)
+static void tree_lifetime_compute_ex(bool force_full_horizon)
 {
     g_tree_lifetime_valid = 1;
     g_tree_horizon_bin_mask = ~0ULL;
@@ -551,7 +552,7 @@ void tree_lifetime_compute(void)
      * up to B always count, while currently active particles count only once B >= max_aligned_bin.
      * Any rare woken particle that later opens an omitted subtree is caught and patched in place by
      * let_patch_shortfalls() (with full-horizon rebuild fallback). */
-    if(building_gravity_tree && !g_let_force_full_horizon && All.Ti_Current > 0)
+    if(building_gravity_tree && !g_let_force_full_horizon && !force_full_horizon && All.Ti_Current > 0)
     {
         int max_aligned_bin = -1;
         long long active_total = 0;
@@ -601,6 +602,8 @@ void tree_lifetime_compute(void)
     else {g_tree_lifetime_dti = (integertime) (pad_factor * trigger_interval);}
     if(g_tree_lifetime_dti > 0) {g_tree_lifetime_drift = get_drift_factor_undilated(All.Ti_Current, All.Ti_Current + g_tree_lifetime_dti);}
 }
+
+void tree_lifetime_compute(void) {tree_lifetime_compute_ex(false);}
 
 void tree_lifetime_ensure(void) {if(!g_tree_lifetime_valid) {tree_lifetime_compute();}}
 integertime tree_lifetime_dti(void) {return g_tree_lifetime_dti;}
@@ -774,8 +777,12 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
             return 0;
         }
     }
+    const bool want_refit_full_horizon =
+        (need_fresh_let != 0)
+        && ((red_elig_out[2] & (1 << 5)) != 0)
+        && (g_refit_full_horizon_ovf_gen != g_force_treebuild_generation);
     if(need_fresh_let) {
-        tree_lifetime_compute();
+        tree_lifetime_compute_ex(want_refit_full_horizon);
         force_exchange_pseudodata_issue();
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
         if(NTask > 1) {fresh_let_status = let_run_exchange(&foreign_needed, /*native_eligible=*/1);}
@@ -804,7 +811,9 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
         return 0;
     }
     if(fail_any[1]) {
-        /* LET direct refresh or fresh LET overflow declined cleanly; fall back to full force_treebuild. */
+        /* LET direct refresh or fresh LET overflow declined cleanly; fall back to full force_treebuild.
+         * Latch overflow on full-horizon refit so subsequent steps on this generation do not repeat it. */
+        if(want_refit_full_horizon) {g_refit_full_horizon_ovf_gen = g_force_treebuild_generation;}
         refit_diag_fail_let++;
         log_refit_diag(false);
         return 0;

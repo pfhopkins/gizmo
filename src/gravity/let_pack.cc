@@ -5317,16 +5317,41 @@ static std::unordered_set<int> g_let_rearranged_parents;
 static std::unordered_set<int> g_let_mass_dirty_slots;
 static std::unordered_set<int> g_let_mass_dirty_ancestors;
 static std::vector<struct GpuLetPatchDeferredKick> g_let_patch_deferred_kicks;
-static bool g_let_rearrange_overflow = false;
+static bool g_let_direct_rearrange_overflow = false;
+static bool g_let_patch_mass_overflow = false;
 static bool g_let_patch_slots_rearranged = false;
 static bool g_let_moments_refreshed_since_export = false;
 static bool g_let_moments_refreshed_untracked = false;
 static bool g_let_stale_was_tracked = false;
 static uint64_t g_let_unverified_rearrange_epoch = 0;
 
+/* Clear mass-only and moment-refresh shortfall-patch provenance after a successful
+ * direct LET refresh. Precondition: force_tree_try_refit_device() has already run
+ * gpu_moment_refresh_ex() on local nodes and let_try_refresh_direct() has overwritten
+ * all foreign slots [0..foreign_needed) from the freshly updated tree and particles.
+ * Structural slot-rearrange provenance (g_let_direct_rearrange_overflow,
+ * g_let_patch_slots_rearranged, g_let_rearranged_slots/parents) is deliberately
+ * preserved until the next full LET exchange so ZC-rearranged non-exported buckets
+ * cannot be mis-patched by a later let_patch_shortfalls(). */
+static void let_clear_mass_dirty_after_direct_refresh(void)
+{
+    if(!g_let_mass_dirty_slots.empty()) {
+        if(g_let_mass_dirty_slots.bucket_count() > 2048) {std::unordered_set<int>().swap(g_let_mass_dirty_slots);}
+        else {g_let_mass_dirty_slots.clear();}
+    }
+    if(!g_let_mass_dirty_ancestors.empty()) {
+        if(g_let_mass_dirty_ancestors.bucket_count() > 2048) {std::unordered_set<int>().swap(g_let_mass_dirty_ancestors);}
+        else {g_let_mass_dirty_ancestors.clear();}
+    }
+    g_let_patch_mass_overflow = false;
+    g_let_moments_refreshed_since_export = false;
+    g_let_moments_refreshed_untracked = false;
+    g_let_stale_was_tracked = false;
+}
+
 extern "C" void let_note_particle_slots_rearranged(void)
 {
-    g_let_rearrange_overflow = true;
+    g_let_direct_rearrange_overflow = true;
     g_let_patch_slots_rearranged = true;
     ++g_let_unverified_rearrange_epoch;
     let_invalidate_direct_refresh();
@@ -5358,12 +5383,12 @@ extern "C" void let_note_moments_refreshed(void)
 
 extern "C" uint64_t let_unverified_rearrange_epoch(void)
 {
-    return g_let_rearrange_overflow ? UINT64_MAX : g_let_unverified_rearrange_epoch;
+    return g_let_direct_rearrange_overflow ? UINT64_MAX : g_let_unverified_rearrange_epoch;
 }
 
 extern "C" void let_note_zc_rearrange_verified(void)
 {
-    if(!g_let_rearrange_overflow)
+    if(!g_let_direct_rearrange_overflow)
     {
         g_let_unverified_rearrange_epoch = 0;
     }
@@ -5372,11 +5397,11 @@ extern "C" void let_note_zc_rearrange_verified(void)
 extern "C" void let_note_particle_slot_rearranged(int slot, int parent_node)
 {
     ++g_let_unverified_rearrange_epoch;
-    if(g_let_rearrange_overflow) {return;}
+    if(g_let_direct_rearrange_overflow) {return;}
     if(g_let_rearranged_slots.size() >= LET_REARRANGE_DIRTY_CAP
        || g_let_rearranged_parents.size() >= LET_REARRANGE_DIRTY_CAP)
     {
-        g_let_rearrange_overflow = true;
+        g_let_direct_rearrange_overflow = true;
         return;
     }
     try
@@ -5386,23 +5411,23 @@ extern "C" void let_note_particle_slot_rearranged(int slot, int parent_node)
     }
     catch(const std::bad_alloc &)
     {
-        g_let_rearrange_overflow = true;
+        g_let_direct_rearrange_overflow = true;
     }
 }
 
 extern "C" void let_note_particle_slot_dirty_from_father(int slot)
 {
     ++g_let_unverified_rearrange_epoch;
-    if(g_let_rearrange_overflow) {return;}
+    if(g_let_direct_rearrange_overflow) {return;}
     if(!Father || slot < 0 || slot >= All.TreeParticleSlots)
     {
-        g_let_rearrange_overflow = true;
+        g_let_direct_rearrange_overflow = true;
         return;
     }
     const int pno = Father[slot];
     if(pno < All.TreeNodeIndexBase || pno >= All.TreeNodeIndexBase + MaxNodes)
     {
-        g_let_rearrange_overflow = true;
+        g_let_direct_rearrange_overflow = true;
         return;
     }
     let_note_particle_slot_rearranged(slot, pno);
@@ -5410,11 +5435,11 @@ extern "C" void let_note_particle_slot_dirty_from_father(int slot)
 
 static void let_note_mass_dirty_entry(int slot, int ancestor_node)
 {
-    if(g_let_rearrange_overflow) {return;}
+    if(g_let_patch_mass_overflow || g_let_direct_rearrange_overflow) {return;}
     if(g_let_mass_dirty_slots.size() >= LET_REARRANGE_DIRTY_CAP
        || g_let_mass_dirty_ancestors.size() >= LET_REARRANGE_DIRTY_CAP)
     {
-        g_let_rearrange_overflow = true;
+        g_let_patch_mass_overflow = true;
         return;
     }
     try
@@ -5424,29 +5449,36 @@ static void let_note_mass_dirty_entry(int slot, int ancestor_node)
     }
     catch(const std::bad_alloc &)
     {
-        g_let_rearrange_overflow = true;
+        g_let_patch_mass_overflow = true;
     }
 }
 
 extern "C" void let_note_particle_chain_dirty_from_father(int slot)
 {
+    /* Mass-only in-place mutations (sink accretion/radiation/swallow, SNe mass zeroing)
+     * do not move particle slots or alter Father[] topology; direct LET refresh repacks
+     * updated particle masses and refreshed node moments on GPU, so do not bump
+     * g_let_unverified_rearrange_epoch except under KETJU_REGULARIZATION (which tracks
+     * KetjuTreeMass separately). Type conversions call let_note_particle_slot_dirty_from_father. */
+#ifdef KETJU_REGULARIZATION
     ++g_let_unverified_rearrange_epoch;
+#endif
     g_let_stale_was_tracked = true;
-    if(g_let_rearrange_overflow) {return;}
+    if(g_let_patch_mass_overflow || g_let_direct_rearrange_overflow) {return;}
     if(!Father || slot < 0 || slot >= All.TreeParticleSlots)
     {
-        g_let_rearrange_overflow = true;
+        g_let_patch_mass_overflow = true;
         return;
     }
     const int tbase = All.TreeNodeIndexBase;
     const int pno = Father[slot];
     if(pno < tbase || pno >= tbase + MaxNodes)
     {
-        g_let_rearrange_overflow = true;
+        g_let_patch_mass_overflow = true;
         return;
     }
     let_note_mass_dirty_entry(slot, pno);
-    if(g_let_rearrange_overflow) {return;}
+    if(g_let_patch_mass_overflow || g_let_direct_rearrange_overflow) {return;}
     const bool use_dev = (gpu_gravity_tree_slabs_are_raw_ipc() != 0)
                       || (gpu_gravity_tree_host_aos_stale() != 0 && gpu_gravity_tree_mirror_canonical() != 0);
     if(use_dev)
@@ -5455,31 +5487,31 @@ extern "C" void let_note_particle_chain_dirty_from_father(int slot)
         int n_chain = 0;
         if(gpu_tree_walk_chain_read_dev(pno, chain, 128, &n_chain) != 0 || n_chain <= 0 || n_chain >= 128)
         {
-            g_let_rearrange_overflow = true;
+            g_let_patch_mass_overflow = true;
             return;
         }
         for(int k = 0; k < n_chain; k++)
         {
             let_note_mass_dirty_entry(-1, chain[k].no);
-            if(g_let_rearrange_overflow) {return;}
+            if(g_let_patch_mass_overflow || g_let_direct_rearrange_overflow) {return;}
         }
         return;
     }
     if(!Nodes)
     {
-        g_let_rearrange_overflow = true;
+        g_let_patch_mass_overflow = true;
         return;
     }
     int cur = Nodes[pno].u.d.father;
     for(int guard = 0; guard < 128 && cur >= tbase && cur < tbase + MaxNodes; guard++)
     {
         let_note_mass_dirty_entry(-1, cur);
-        if(g_let_rearrange_overflow) {return;}
+        if(g_let_patch_mass_overflow || g_let_direct_rearrange_overflow) {return;}
         const int next = Nodes[cur].u.d.father;
         if(next == cur) {break;}
         cur = next;
     }
-    if(cur >= tbase && cur < tbase + MaxNodes) {g_let_rearrange_overflow = true;}
+    if(cur >= tbase && cur < tbase + MaxNodes) {g_let_patch_mass_overflow = true;}
 }
 
 /* Records one parallel decode task takes at a time. */
@@ -9580,7 +9612,8 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
         else {g_let_mass_dirty_ancestors.clear();}
     }
     g_let_patch_deferred_kicks.clear();
-    g_let_rearrange_overflow = false;
+    g_let_direct_rearrange_overflow = false;
+    g_let_patch_mass_overflow = false;
     g_let_patch_slots_rearranged = false;
     g_let_moments_refreshed_since_export = false;
     g_let_moments_refreshed_untracked = false;
@@ -10563,7 +10596,7 @@ int let_can_refresh_direct_ex(int npart, int live_nodes, long expected_gen, uint
         if(reason_out) {*reason_out = 1;}
         return 0;
     }
-    if(g_let_rearrange_overflow || g_let_unverified_rearrange_epoch != 0ULL) {
+    if(g_let_direct_rearrange_overflow || g_let_unverified_rearrange_epoch != 0ULL) {
         if(reason_out) {*reason_out = 2;}
         return 0;
     }
@@ -10691,6 +10724,7 @@ int let_try_refresh_direct(long long *foreign_needed_out)
         let_ketju_invalidate_foreign_index();
 #endif
     }
+    let_clear_mass_dirty_after_direct_refresh();
     if(foreign_needed_out) {*foreign_needed_out = g_let_recv_refresh.foreign_needed;}
     return 1;
 }
@@ -10892,7 +10926,7 @@ static int let_patch_emit_internal_child_from_record(int c, const struct NODE &n
                                                      unsigned int *decline_mask_out = nullptr)
 {
     if(c < All.TreeNodeIndexBase || c >= All.TreeNodeIndexBase + MaxNodes) {return 0;}
-    const bool patch_rearr_overflow = g_let_rearrange_overflow || g_let_patch_slots_rearranged;
+    const bool patch_rearr_overflow = g_let_direct_rearrange_overflow || g_let_patch_mass_overflow || g_let_patch_slots_rearranged;
     if(g_let_moments_refreshed_since_export
        && (g_let_moments_refreshed_untracked || patch_rearr_overflow
            || g_let_rearranged_parents.count(c) != 0 || g_let_mass_dirty_ancestors.count(c) != 0))
@@ -11264,7 +11298,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
             std::vector<int> parent_nos;
             std::unordered_set<int> parent_seen;
             parent_nos.reserve((size_t) req_rtot);
-            const bool patch_rearr_overflow = g_let_rearrange_overflow || g_let_patch_slots_rearranged;
+            const bool patch_rearr_overflow = g_let_direct_rearrange_overflow || g_let_patch_mass_overflow || g_let_patch_slots_rearranged;
             for(int q = 0; q < req_rtot && sender_ok; q++)
             {
                 const struct LETPatchRequest &req = req_rbuf[(size_t) q];
@@ -11351,7 +11385,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
             }
         }
 
-        const bool patch_rearr_overflow = g_let_rearrange_overflow || g_let_patch_slots_rearranged;
+        const bool patch_rearr_overflow = g_let_direct_rearrange_overflow || g_let_patch_mass_overflow || g_let_patch_slots_rearranged;
         for(int r = 0; r < NTask && sender_ok; r++)
         {
             for(int q = 0; q < req_rcnt[(size_t) r] && sender_ok; q++)
