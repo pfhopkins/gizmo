@@ -561,12 +561,9 @@ struct WsL1ProvGroup {
     std::vector<WsIdentKey> keys; /* deduplicated local reservoir, <= WS_L1_PROV_PER_GROUP */
 };
 
-/* Live audit comparison state: compares rolled-back ML endpoint against exact pure-native replay at t_1,
- * checking both global invariants (energy, canonical momentum) and a local matched-ID particle sample. */
 struct WsSympKey {
     WsIdentKey ident{};
     uint64_t   vbits[3] = {0ULL, 0ULL, 0ULL};
-    uint64_t   mbits    = 0ULL;
 };
 
 static inline WsSympKey ws_make_symp_key(const particle_data &p)
@@ -593,9 +590,6 @@ static inline WsSympKey ws_make_symp_key(const particle_data &p)
         k.vbits[0] = k.vbits[1] = k.vbits[2] = 0ULL;
     }
 #endif
-    const double raw_m = (double)p.Mass;
-    const double md    = (raw_m == 0.0) ? 0.0 : raw_m;
-    std::memcpy(&k.mbits, &md, sizeof(uint64_t));
     return k;
 }
 
@@ -606,16 +600,18 @@ static inline bool ws_symp_key_less(const WsSympKey &a, const WsSympKey &b)
     for(int d = 0; d < 3; ++d) {
         if(a.vbits[d] != b.vbits[d]) {return a.vbits[d] < b.vbits[d];}
     }
-    return a.mbits < b.mbits;
+    return false;
 }
 
 static inline bool ws_symp_key_eq(const WsSympKey &a, const WsSympKey &b)
 {
     return ws_ident_eq(a.ident, b.ident) &&
            a.vbits[0] == b.vbits[0] && a.vbits[1] == b.vbits[1] &&
-           a.vbits[2] == b.vbits[2] && a.mbits == b.mbits;
+           a.vbits[2] == b.vbits[2];
 }
 
+/* Live audit comparison state: compares rolled-back ML endpoint against exact pure-native replay at t_1,
+ * checking both global invariants (energy, canonical momentum) and a local matched-ID particle sample. */
 struct WsAuditSample {
     WsIdentKey key{};
     int32_t    has_cell = 0;
@@ -1131,8 +1127,6 @@ struct WsStepState {
     long long n_macro_rej_post[WS_NK_ALL]{};
     long long n_macro_audits[WS_NK_ALL]{};
     long long n_ood_demoted_tot = 0;
-    long long n_ood_dem_op[WS_N_OPS_L0]{};
-    long long n_ood_dem_ext = 0;
     long long n_item1_ext_comp_tot = 0;
     double    wall_ro_bins_s  = 0.0;
     double    wall_prop_s     = 0.0;
@@ -3464,8 +3458,6 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                         }, tile_dem_ext);
                     Kokkos::DefaultExecutionSpace().fence("ws_gpu_extract_done");
                     n_demoted_loc += tile_dem_ext;
-                    g_wss.n_ood_dem_op[op] += tile_dem_ext;
-                    g_wss.n_ood_dem_ext    += tile_dem_ext;
 
                     const double t_gpu0 = MPI_Wtime();
                     g_wss.wall_prop_ext_s += (t_gpu0 - t_ext0);
@@ -3570,7 +3562,6 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                     }
                     Kokkos::DefaultExecutionSpace().fence("ws_gpu_decode_base_done");
                     n_demoted_loc += tile_dem_base;
-                    g_wss.n_ood_dem_op[op] += tile_dem_base;
                     g_wss.wall_prop_base_s += (MPI_Wtime() - t_base0);
                 }
             }
@@ -3627,8 +3618,6 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                         }
                     }
                     n_demoted_loc += tile_dem_ext;
-                    g_wss.n_ood_dem_op[op] += tile_dem_ext;
-                    g_wss.n_ood_dem_ext    += tile_dem_ext;
                     const double t_gpu0 = MPI_Wtime();
                     g_wss.wall_prop_ext_s += (t_gpu0 - t_ext0);
                     if(!gizmo_gpu_copy_to_device_staged(d_x, h_x.data(), (size_t)n_tile * WS_IN_DIM * sizeof(double)) ||
@@ -3699,7 +3688,6 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                         }
                     }
                     n_demoted_loc += tile_dem_base;
-                    g_wss.n_ood_dem_op[op] += tile_dem_base;
                     g_wss.wall_prop_base_s += (MPI_Wtime() - t_base0);
                 }
             }
@@ -4847,6 +4835,9 @@ static inline bool ws_symp_close_eligible(const particle_data &p)
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
     if(CBE_INTEGRATOR_RAD_DOES_TYPE(p.Type)) {return false;}
 #endif
+#ifdef KETJU_REGULARIZATION
+    if(p.KetjuIntegrated != 0) {return false;}
+#endif
     return true;
 }
 
@@ -5313,10 +5304,51 @@ static inline bool ws_extract_grav_sr_part(const particle_data &p, const gas_cel
     return std::isfinite(aout[0]) && std::isfinite(aout[1]) && std::isfinite(aout[2]);
 }
 
+static inline bool ws_eval_symp_close_dv(const particle_data &p, const double ar[3],
+                                         double dtk_ex, integertime t0_win, integertime t1_win,
+                                         double dv_out[3])
+{
+    if(!ws_symp_close_eligible(p) || !std::isfinite(dtk_ex)) {return false;}
+    double a_nat[3];
+    if(!ws_extract_grav_sr_part(p, nullptr, a_nat)) {return false;}
+    const double da[3] = {a_nat[0] - ar[0], a_nat[1] - ar[1], a_nat[2] - ar[2]};
+#ifdef BOX_SHEARING
+    {
+        const integertime dti_m = (t1_win > t0_win) ? (t1_win - t0_win) : p.dt_step;
+        const integertime t_mid = t1_win - dti_m / 2;
+        const double dil   = timestep_dilation_factor(0, &p);
+        const double dtk_m = get_gravkick_factor(t_mid, t1_win, -1, 0) * dil;
+        const double dt_m  = (double)dti_m * unit_integertime_in_physical(0, const_cast<particle_data *>(&p));
+        const double omega = BOX_SHEARING_OMEGA_BOX_CENTER;
+        if(dtk_m > 0.0 && dt_m > 0.0 && omega != 0.0) {
+            const double dtk_s = dtk_m - dtk_ex;
+            const double dt_s  = dt_m * (dtk_s / dtk_m);
+            const int ph = BOX_SHEARING_PHI_COORDINATE;
+            const int zc = 3 - ph;
+            /* Canonical shearing-box Boris response to da = a_nat - a_roll at zero velocity. */
+            double cm_x = 0.0, cm_p = 0.0, cs_x = 0.0, cs_p = 0.0;
+            shearing_sheet_coriolis_boris_accel(0.0, 0.0, da[0], da[ph], dt_m, omega, &cm_x, &cm_p);
+            shearing_sheet_coriolis_boris_accel(0.0, 0.0, da[0], da[ph], dt_s, omega, &cs_x, &cs_p);
+            dv_out[0]  = dtk_s * (da[0]  + cs_x) - dtk_m * (da[0]  + cm_x);
+            dv_out[ph] = dtk_s * (da[ph] + cs_p) - dtk_m * (da[ph] + cm_p);
+            dv_out[zc] = -dtk_ex * da[zc];
+            return std::isfinite(dv_out[0]) && std::isfinite(dv_out[1]) && std::isfinite(dv_out[2]);
+        }
+    }
+#else
+    (void)t0_win;
+    (void)t1_win;
+#endif
+    dv_out[0] = -dtk_ex * da[0];
+    dv_out[1] = -dtk_ex * da[1];
+    dv_out[2] = -dtk_ex * da[2];
+    return std::isfinite(dv_out[0]) && std::isfinite(dv_out[1]) && std::isfinite(dv_out[2]);
+}
+
 /* Pure on-the-fly ML direct live (Pos, GravAccel) sampling for Head::Potential (WS_OP_L1_POT).
  * Runs strictly O(N_active) on promoted L1 particles, computes live Galilean |a|^2-weighted
  * center x0_a2, scale-covariant acceleration-weighted geometric radius r_a2 & unweighted RMS a0,
- * stratifies across 8 empirical log-radius bins with 1/(|g| + 0.1) weighting + 7 bbox extrema,
+ * stratifies across 8 empirical log-radius bins with uniform row weights + 7 bbox extrema,
  * and queues idle-GPU training immediately (collective-safe for 0-particle ranks). */
 static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx, integertime ref_dti_ceil,
                                               const double *precomputed_x0 = nullptr)
@@ -9775,21 +9807,16 @@ static void ws_emit_summary(const char *tag)
     MPI_Allreduce(loc_l1_ok,  glob_l1_ok,  WS_NL1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(loc_l1_dis, glob_l1_dis, WS_NL1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 
-    static_assert(WS_N_OPS_L0 == 4, "dem_loc expects 4 L0 operators");
-    long long dem_loc[3 + WS_N_OPS_L0] = {
-        g_wss.n_ood_demoted_tot, g_wss.n_item1_ext_comp_tot, g_wss.n_ood_dem_ext,
-        g_wss.n_ood_dem_op[0], g_wss.n_ood_dem_op[1], g_wss.n_ood_dem_op[2], g_wss.n_ood_dem_op[3]
-    };
-    long long dem_glob[3 + WS_N_OPS_L0]{};
-    MPI_Allreduce(dem_loc, dem_glob, 3 + WS_N_OPS_L0, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    long long dem_loc[2] = {g_wss.n_ood_demoted_tot, g_wss.n_item1_ext_comp_tot};
+    long long dem_glob[2]{};
+    MPI_Allreduce(dem_loc, dem_glob, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 
     if(ThisTask == 0) {
         printf("==================== [ML_WS_STEP] Whole-State Summary (%s, mode=%d) ====================\n",
                tag ? tag : "final", g_ml_whole_state_mode_param);
-        printf("[ML_WS_STEP] readonly_bin_parity: checked_full_steps=%lld total_mismatches=%lld failed=%d ood_demoted=%lld(op_incl_ext=%lld/%lld/%lld/%lld ext=%lld) item1_ext_comp=%lld rearrange_survivals=%lld\n",
+        printf("[ML_WS_STEP] readonly_bin_parity: checked_full_steps=%lld total_mismatches=%lld failed=%d ood_demoted=%lld item1_ext_comp=%lld rearrange_survivals=%lld\n",
                g_wss.parity_checked_steps, g_wss.parity_mismatch_tot, g_wss.parity_failed ? 1 : 0,
-               dem_glob[0], dem_glob[3], dem_glob[4], dem_glob[5], dem_glob[6], dem_glob[2],
-               dem_glob[1], g_wss.rearrange_clean_survivals);
+               dem_glob[0], dem_glob[1], g_wss.rearrange_clean_survivals);
         printf("[ML_WS_STEP] maxrank_overhead_s: ro_bins=%.3f prop=%.3f(ext=%.3f gpu=%.3f base=%.3f) ckpt=%.3f item1=%.3f pm_track=%.3f restore=%.3f capture=%.3f\n",
                max_w[0], max_w[1], max_w[6], max_w[7], max_w[8], max_w[2], max_w[3], max_w[9], max_w[4], max_w[5]);
 #ifdef SUPER_TIMESTEP_DIFFUSION
@@ -9919,8 +9946,8 @@ void ml_whole_state_step_register(void)
             pspec.shape_spec.context           = 1ULL;
             pspec.shape_spec.extra_auxiliary   = 4ULL;
             /* Targets g = a / a0 are already normalized by exact unweighted cohort RMS a0 in
-             * ws_submit_live_neural_pot_samples; disable weighted g_rms output re-standardization
-             * so relative-accuracy row weights never collapse g_rms or clip inner-cusp gradients. */
+             * ws_submit_live_neural_pot_samples with uniform row weights; relative-magnitude scaling
+             * lives directly in the Head::Potential Huber loss without output re-standardization. */
             pspec.standardize_outputs          = false;
             /* C-infinity AsinhRadial(3->4) + 1/w-damped F3 + H=48 SiLU ResNet (3793 <= 5120 params,
              * 30.3 KB shmem, fast-reverse<64,8> GPU kernel without F4 high-frequency gradient ringing). */
@@ -10339,49 +10366,6 @@ void ml_whole_state_on_controlled_stop(void)
         ws_l1_release_context_only();
     }
 }
-static inline bool ws_eval_symp_close_dv(const particle_data &p, const double ar[3],
-                                         double dtk_ex, integertime t0_win, integertime t1_win,
-                                         double dv_out[3])
-{
-    if(!ws_symp_close_eligible(p) || !std::isfinite(dtk_ex)) {return false;}
-    double a_nat[3];
-    if(!ws_extract_grav_sr_part(p, nullptr, a_nat)) {return false;}
-    const double da[3] = {a_nat[0] - ar[0], a_nat[1] - ar[1], a_nat[2] - ar[2]};
-#ifdef BOX_SHEARING
-    {
-        const integertime dti_m = (t1_win > t0_win) ? (t1_win - t0_win) : p.dt_step;
-        const integertime t_mid = t1_win - dti_m / 2;
-        const double dil   = timestep_dilation_factor(0, &p);
-        const double dtk_m = get_gravkick_factor(t_mid, t1_win, -1, 0) * dil;
-        const double dt_m  = (double)dti_m * unit_integertime_in_physical(0, const_cast<particle_data *>(&p));
-        const double omega = BOX_SHEARING_OMEGA_BOX_CENTER;
-        if(dtk_m > 0.0 && dt_m > 0.0 && omega != 0.0) {
-            const double dtk_s = dtk_m - dtk_ex;
-            const double dt_s  = dt_m * (dtk_s / dtk_m);
-            const int ph = BOX_SHEARING_PHI_COORDINATE;
-            const int zc = 3 - ph;
-            const double tm = omega * dt_m, dm = 1.0 + tm * tm;
-            const double ts = omega * dt_s, ds = 1.0 + ts * ts;
-            const double dv_m0 = dtk_m * ((1.0 / dm) * da[0] + (tm / dm) * da[ph]);
-            const double dv_mp = dtk_m * (-(tm / dm) * da[0] + (1.0 / dm) * da[ph]);
-            const double dv_s0 = dtk_s * ((1.0 / ds) * da[0] + (ts / ds) * da[ph]);
-            const double dv_sp = dtk_s * (-(ts / ds) * da[0] + (1.0 / ds) * da[ph]);
-            dv_out[0]  = dv_s0 - dv_m0;
-            dv_out[ph] = dv_sp - dv_mp;
-            dv_out[zc] = -dtk_ex * da[zc];
-            return std::isfinite(dv_out[0]) && std::isfinite(dv_out[1]) && std::isfinite(dv_out[2]);
-        }
-    }
-#else
-    (void)t0_win;
-    (void)t1_win;
-#endif
-    dv_out[0] = -dtk_ex * da[0];
-    dv_out[1] = -dtk_ex * da[1];
-    dv_out[2] = -dtk_ex * da[2];
-    return std::isfinite(dv_out[0]) && std::isfinite(dv_out[1]) && std::isfinite(dv_out[2]);
-}
-
 bool ml_whole_state_has_pending_symp_close(void) {return g_wss.l1_symp_close_pending;}
 void ml_whole_state_before_closing_kick(void)
 {
@@ -10439,8 +10423,8 @@ void ml_whole_state_before_closing_kick(void)
          * between endpoint commit and closing kick at t1: pre-screen ActiveParticleList with a compact
          * global Bloom filter (capped at 128 KB / 1,048,576 bits via Allreduce-OR, scaling near
          * O(n_glob_e) for typical cohorts and degrading cleanly to ActiveParticleList if saturated).
-         * Keys combine (ID, child, gen, type) with bit-exact post-commit Vel/Mass (invariant across
-         * domain exchange) to disambiguate spawned-particle ID collisions under strict exact coverage. */
+         * Keys combine (ID, child, gen, type) with bit-exact post-commit Vel (invariant across
+         * domain exchange and pre-kick stellar mass loss) to disambiguate ID collisions under exact coverage. */
         long long n_loc_e = (long long)g_wss.l1_symp_keys.size(), n_glob_e = 0;
         MPI_Allreduce(&n_loc_e, &n_glob_e, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         if(n_glob_e > 0) {
@@ -10466,8 +10450,7 @@ void ml_whole_state_before_closing_kick(void)
                            ^ ((uint64_t)(uint32_t)k.ident.type * 0x94D049BB133111EBULL)
                            ^ (k.vbits[0] * 0xD6E8FEB86659FD93ULL)
                            ^ (k.vbits[1] * 0xA5A3564E27F8862DULL)
-                           ^ (k.vbits[2] * 0x5851F42D4C957F2DULL)
-                           ^ (k.mbits    * 0x14057B7EF767814FULL);
+                           ^ (k.vbits[2] * 0x5851F42D4C957F2DULL);
                 h ^= (h >> 30); h *= 0xBF58476D1CE4E5B9ULL;
                 h ^= (h >> 27); h *= 0x94D049BB133111EBULL;
                 h ^= (h >> 31);
@@ -10546,7 +10529,7 @@ void ml_whole_state_before_closing_kick(void)
                     std::sort(recv_e.begin(), recv_e.end(), [](const WsSympEntry &a, const WsSympEntry &b) {
                         return ws_symp_key_less(a.key, b.key);
                     });
-                    /* Enforce exact uniqueness of (ID, child, gen, type, Vel, Mass) keys collectively. */
+                    /* Enforce exact uniqueness of (ID, child, gen, type, Vel) keys collectively. */
                     std::vector<WsSympEntry> uniq_e;
                     int ok2_loc = 1;
                     try {
