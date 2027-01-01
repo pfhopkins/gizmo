@@ -7907,6 +7907,9 @@ bool gpu_pm_batched_host_acquire(size_t halo_send_bytes, size_t halo_recv_bytes,
 {
     out = {};
     if(g_pm_pool.batched_in_use) {return false;}
+    constexpr size_t kBatchedPinRetainCap = 256ULL * 1024ULL * 1024ULL;
+    const size_t total_req = halo_send_bytes + halo_recv_bytes + send_multi_bytes + recv_multi_bytes;
+    if(total_req > kBatchedPinRetainCap) {return false;}
     g_pm_pool.batched_in_use = true;
     out.leased = true;
     auto grow_slot = [](void *&pool_ptr, size_t &pool_cap, bool &pool_pin,
@@ -8445,12 +8448,8 @@ void gpu_pm_mesh_readout(const GpuPmMesh *mesh, const void *field, int ncomp, in
     auto *values = static_cast<fftw_real *>(mesh->field);
     const size_t n_elems = (size_t) mesh->count * (size_t) ncomp;
     if(field_is_pinned && n_elems > 0) {
-        try {
-            Kokkos::deep_copy(PmExec(), PmDeviceView<fftw_real>(values, n_elems),
-                              PmHostView<const fftw_real>(static_cast<const fftw_real *>(field), n_elems));
-        } catch(...) {
-            if(!gizmo_gpu_copy_to_device_staged(values, field, n_elems * sizeof(fftw_real))) {return;}
-        }
+        Kokkos::deep_copy(PmExec(), PmDeviceView<fftw_real>(values, n_elems),
+                          PmHostView<const fftw_real>(static_cast<const fftw_real *>(field), n_elems));
     } else {
         if(!gizmo_gpu_copy_to_device_staged(values, field, n_elems * sizeof(fftw_real))) {return;}
     }

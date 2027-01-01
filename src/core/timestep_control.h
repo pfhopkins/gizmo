@@ -40,7 +40,6 @@ static inline long long step_active_nongas_count_est(void)
 void step_transport_timestep_bounds(const StepActiveDeviceView &active, double &min_transport, double &max_hydro);
 bool step_try_peek_drift_transport_bounds(double &min_transport, double &max_hydro);
 #endif
-bool step_active_timebins_intact_for_skip(int *out_count);
 
 
 // The device updates the MPI-facing counters independently of the legacy links.

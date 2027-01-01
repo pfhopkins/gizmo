@@ -2389,6 +2389,14 @@ bool step_active_timebins_intact_for_skip(int *out_count)
        || gizmo_controlled_stop_local_reason()) {
         return false;
     }
+    long long bin_tot = 0, bin_gas = 0;
+    for(int b = 0; b < TIMEBINS; ++b) {
+        bin_tot += TimeBinCount[b];
+        bin_gas += TimeBinCountGas[b];
+    }
+    if(bin_tot != (long long)NumPart || bin_gas != (long long)N_gas) {
+        return false;
+    }
     *out_count = current_kick.count;
     return true;
 }

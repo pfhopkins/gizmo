@@ -1495,7 +1495,7 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
   fftw_real *send_multi = NULL;
   fftw_real *recv_multi = NULL;
   bool halo_recv_pinned = false, halo_send_pinned = false;
-  bool send_multi_pinned = false, recv_multi_pinned = false;
+  bool send_multi_pinned = false;
   GpuPmBatchedHostBufs leased_bufs{};
   MPI_Request *halo_reqs = NULL;
   MPI_Request *extra_reqs = NULL;
@@ -1515,7 +1515,6 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
           send_multi = (fftw_real *) leased_bufs.send_multi;
           send_multi_pinned = leased_bufs.send_multi_pin;
           recv_multi = (fftw_real *) leased_bufs.recv_multi;
-          recv_multi_pinned = leased_bufs.recv_multi_pin;
         }
       else
         {
@@ -1696,7 +1695,6 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
   if(!leased_bufs.leased) {free(send_multi);}
   *recv_multi_out = recv_multi;
   if(leased_bufs_out) {*leased_bufs_out = leased_bufs;}
-  (void) recv_multi_pinned;
   return 1;
 }
 
@@ -2299,26 +2297,28 @@ static void pm_init_nonperiodic_allocate_impl(bool particle_list)
    * check the whole per-force PM arena fits the FreeBytes + block table on EVERY rank before any
    * mymalloc + FFTW-plan deref. On failure, request a soft controlled-stop and drain immediately. The
    * local if(!ptr) backstops below stay as belt-and-suspenders. */
-  if(particle_list)
-    {
-      size_t b_part       = (size_t) 8 * NumPart * sizeof(struct part_slab_data);
-      size_t b_sortindex  = (size_t) 8 * NumPart * sizeof(int);
-      size_t pm_arena_need = gizmo_mymalloc_rounded_size(b_part)
-                           + gizmo_mymalloc_rounded_size(b_sortindex);
-      if(!gizmo_alloc_fits_all_ranks(pm_arena_need, 2))
-        {
-          char pm_oom[512];
-          snprintf(pm_oom, sizeof(pm_oom),
-                   "pm_init_nonperiodic_allocate: PM per-force arena preflight failed (OOM): "
-                   "part=%g MB, part_sortindex=%g MB"
-                   ", total rounded=%g MB, blocks=%d",
-                   b_part / (1024.0 * 1024.0), b_sortindex / (1024.0 * 1024.0),
-                   (double) pm_arena_need / (1024.0 * 1024.0), 2);
-          gizmo_request_controlled_stop(90000093, pm_oom, __FILE__, __LINE__, __FUNCTION__);
-          gizmo_exit_bad_stop_if_requested("pm_init_nonperiodic_allocate");
-          return;
-        }
-    }
+  /* particle_list (!gpu_mesh) can differ across ranks if any rank takes host fallback,
+   * so gizmo_alloc_fits_all_ranks MUST remain unconditional for collective lockstep. */
+  {
+    size_t b_part       = particle_list ? (size_t) 8 * NumPart * sizeof(struct part_slab_data) : 0;
+    size_t b_sortindex  = particle_list ? (size_t) 8 * NumPart * sizeof(int) : 0;
+    size_t pm_arena_need = (particle_list ? gizmo_mymalloc_rounded_size(b_part)
+                                          + gizmo_mymalloc_rounded_size(b_sortindex) : 0);
+    int    pm_arena_blocks = particle_list ? 2 : 0;
+    if(!gizmo_alloc_fits_all_ranks(pm_arena_need, pm_arena_blocks))
+      {
+        char pm_oom[512];
+        snprintf(pm_oom, sizeof(pm_oom),
+                 "pm_init_nonperiodic_allocate: PM per-force arena preflight failed (OOM): "
+                 "part=%g MB, part_sortindex=%g MB"
+                 ", total rounded=%g MB, blocks=%d",
+                 b_part / (1024.0 * 1024.0), b_sortindex / (1024.0 * 1024.0),
+                 (double) pm_arena_need / (1024.0 * 1024.0), pm_arena_blocks);
+        gizmo_request_controlled_stop(90000093, pm_oom, __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("pm_init_nonperiodic_allocate");
+        return;
+      }
+  }
 
   bytes = maxfftsize * sizeof(d_fftw_real);
   const bool grid_already_ready = (bytes > 0)
