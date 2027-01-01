@@ -434,8 +434,9 @@ static inline double ml_phase_max_cap_ms(int phase_id)
     /* Adaptive ceiling (always further clamped by ml_phase_p10_frac() * measured p10 idle duration
      * and halved immediately with exponential backoff on any real window overrun):
      * - DOMAIN: 160.0 ms ceiling for long host domain decomposition phases.
-     * - TREEBUILD: 32.0 ms ceiling so multi-tick bursts harvest long host LET packing without
-     *   leaving long un-preemptible GPU kernels running into let_exchange device syncs.
+     * - TREEBUILD: 120.0 ms total window ceiling (automatically <= 18-22 ms on short treebuilds via
+     *   0.45 * p10_ms, while allowing multiple <= 32 ms non-blocking quanta inside 300-600 ms host
+     *   LET packing windows without stalling let_exchange device syncs).
      * - COOLING, GHOST: 48.0 ms ceiling.
      * - TREEWAIT, NLR_WAIT: 4.0 ms ceiling for bimodal MPI wait loops so rare long waits cannot
      *   launch multi-millisecond quanta that overrun subsequent short waits.
@@ -444,7 +445,7 @@ static inline double ml_phase_max_cap_ms(int phase_id)
         return 160.00;
     }
     if(phase_id == ML_IDLE_PHASE_TREEBUILD) {
-        return 32.00;
+        return 120.00;
     }
     if(phase_id == ML_IDLE_PHASE_COOLING || phase_id == ML_IDLE_PHASE_GHOST) {
         return 48.00;
@@ -465,7 +466,8 @@ static inline void ml_phase_step_cap_toward_p10(int phase_id, double max_cap, do
     const double p10_allow = std::min(eff_ceil, ml_phase_p10_frac() * ml_phase_p10_ms(phase_id));
     if(p10_allow > g_phase_cap_ms[phase_id]) {
         const bool clean_long_host =
-            (phase_id == ML_IDLE_PHASE_DOMAIN || phase_id == ML_IDLE_PHASE_TREEBUILD) &&
+            (phase_id == ML_IDLE_PHASE_DOMAIN || phase_id == ML_IDLE_PHASE_TREEBUILD ||
+             ((phase_id == ML_IDLE_PHASE_COOLING || phase_id == ML_IDLE_PHASE_GHOST) && p10_allow >= 10.0)) &&
             g_phase_overrun_cap_ms[phase_id] <= 0.0 && g_phase_overrun_backoff[phase_id] == 0;
         const double step_target = clean_long_host
             ? std::max(growth_mult * g_phase_cap_ms[phase_id], 0.50 * p10_allow)

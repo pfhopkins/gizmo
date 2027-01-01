@@ -617,6 +617,8 @@ struct MlOpCoolingCtx {
     double                    live_cap_audit_bin_se[ML_COOL_STRATA_N][3] = {{0.0}};
     long long                 live_cap_audit_bin_cnt[ML_COOL_STRATA_N]   = {0};
     uint64_t                  prep_tick = 0ULL; /* All-rank synchronized invocation counter */
+    uint64_t                  cap_reset_tick = 0ULL;
+    double                    cap_prev_full_dt = 0.0;
     int                       cap_saw_fullstep = 0;
     int                       cap_grid_init = 0;
     double                    cap_rho_lo = -10.0, cap_rho_hi = 10.0;
@@ -2028,7 +2030,9 @@ void ml_op_cooling_reset_published(void)
     g_cool_ctx.cooldown_steps = 0;
     g_cool_ctx.prev_loc_tot   = 0;
     g_cool_ctx.prev_loc_ood   = 0;
-    g_cool_ctx.cap_grid_init  = 0;
+    g_cool_ctx.cap_grid_init    = 0;
+    g_cool_ctx.cap_reset_tick   = g_cool_ctx.prep_tick;
+    g_cool_ctx.cap_prev_full_dt = 0.0;
     g_cool_ctx.cap_saw_fullstep = 0;
     for(int q = 0; q < 4; q++) {g_cool_ctx.live_cap_audit_se[q] = 0.0;}
     for(int q = 0; q < 3; q++) {g_cool_ctx.live_cap_audit_cnt[q] = 0;}
@@ -3045,6 +3049,7 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
     g_cool_ctx.live_cap_audit_mode = 0;
     g_cool_ctx.live_cap_ood_mode   = 0;
     if(!ml_op_cooling_wants_live_capture() || n_active <= 0) {return false;}
+    if(!(All.TimeStep > 0.0)) {return false;}
     /* While initial training slot 0 is already queued/training, capture on coarse/large steps
      * (n_active >= 4096) or every 16th tiny step instead of copying on every 16-cell sync point! */
     if(!g_cool_ctx.published_sa && g_cool_ctx.async_slot[0].pending &&
@@ -3456,12 +3461,23 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
      * any N_active == 0 early return). Zero collectives run on idle accumulation ticks between
      * scheduled synchronized checks, eliminating recurring collective overhead on large runs. */
     g_cool_ctx.prep_tick++;
-    /* Two-state full-step latch: 0 -> 1 on the first post-startup full step (BEFORE cooling_only()
-     * runs and commits that full step's cells), then 1 -> 2 on the next tick AFTER those large-dt
-     * full-step samples are actually in live_cap_samples. */
+    /* Two-state full-step latch: ignore zero-timestep and geometrically doubling startup-ramp steps
+     * (All.TimeStep > 1.5 * cap_prev_full_dt), flushing stale tiny-dt startup samples so the initial
+     * submission captures stabilized post-startup full-step dt; 0 -> 1 before cooling_only() commits
+     * the stabilized full step, then 1 -> 2 on the next tick once those samples are committed. */
     if(g_cool_ctx.cap_saw_fullstep == 1) {g_cool_ctx.cap_saw_fullstep = 2;}
-    if(Flag_FullStep != 0 && All.NumCurrentTiStep > 0 && g_cool_ctx.cap_saw_fullstep == 0) {
-        g_cool_ctx.cap_saw_fullstep = 1;
+    if(Flag_FullStep != 0 && All.NumCurrentTiStep > 0 && All.TimeStep > 0.0) {
+        if(g_cool_ctx.cap_saw_fullstep == 0) {
+            if(g_cool_ctx.cap_prev_full_dt > 0.0 && All.TimeStep <= 1.5 * g_cool_ctx.cap_prev_full_dt) {
+                g_cool_ctx.cap_saw_fullstep = 1;
+            } else if(g_cool_ctx.cap_prev_full_dt > 0.0 && !g_cool_ctx.published_sa &&
+                      !g_cool_ctx.async_slot[0].pending && !g_cool_ctx.async_slot[2].pending) {
+                /* Flush geometrically ramping startup samples so OOD box tracks steady-state dt. */
+                g_cool_ctx.live_cap_samples.clear();
+                for(int b = 0; b < ML_COOL_STRATA_N; b++) {g_cool_ctx.cap_bin_cnt[b] = 0;}
+            }
+        }
+        g_cool_ctx.cap_prev_full_dt = All.TimeStep;
     }
     if(g_cool_ctx.cooldown_steps > 0) {g_cool_ctx.cooldown_steps--;}
 
@@ -3641,9 +3657,11 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
     if(kCoolUsesLiveCapture) {
         if(g_cool_ctx.cooldown_steps > 0) {return;}
         if((g_cool_ctx.prep_tick % 4ULL) != 0ULL) {return;}
-        /* Wait until at least one post-startup full coarse step has been captured and committed
-         * (cap_saw_fullstep >= 2, or 64 ticks elapsed) so log(dt) spans fine and coarse steps. */
-        if(g_cool_ctx.cap_saw_fullstep < 2 && g_cool_ctx.prep_tick < 64ULL) {return;}
+        /* Wait until at least one stabilized post-startup full coarse step has been captured and
+         * committed (cap_saw_fullstep >= 2, or 128 ticks elapsed since init/reset). */
+        const uint64_t ticks_since_reset = (g_cool_ctx.prep_tick >= g_cool_ctx.cap_reset_tick)
+                                         ? (g_cool_ctx.prep_tick - g_cool_ctx.cap_reset_tick) : 0ULL;
+        if(g_cool_ctx.cap_saw_fullstep < 2 && ticks_since_reset < 128ULL) {return;}
         int n_cap_loc = (int)g_cool_ctx.live_cap_samples.size(), n_cap_tot = 0;
         MPI_Allreduce(&n_cap_loc, &n_cap_tot, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         const int cap_targ   = std::max(1024, (int)((std::min(16384LL, 4096LL * (long long)std::max(1, NTask)) * 7LL) / 8LL));

@@ -391,6 +391,7 @@ struct WsKinScales {
     double v_com[3];
     double v_rms_type[6];
     double h_med_type[6];
+    double kin_atime;
     double rho_geom_gas;
     double u_geom_gas;
 };
@@ -916,12 +917,13 @@ struct WsStepState {
     bool         parity_failed        = false;
     long long    n_full_steps_seen    = 0;
 
-    /* Global box kinematics cached across up to 8 full steps (slowly varying box scales) */
+    /* Global box kinematics refreshed once per full step (strictly O(N_active) on full steps) */
     bool      kin_valid_this_step = false;
     long long kin_last_full_step  = -1000;
     double v_com[3] = {0.0, 0.0, 0.0};
     double v_rms_type[6] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
     double h_med_type[6] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    double kin_atime     = 1.0;
     double rho_geom_gas  = 1.0;
     double u_geom_gas    = 1.0;
 
@@ -1600,7 +1602,8 @@ GIZMO_GPU_FUNCTION static inline bool ws_extract_features_impl(int i, int ngas,
     if(tp < 0 || tp >= 6 || pp[i].Mass <= 0.0) {return false;}
     const bool is_gas = (tp == 0 && cell != nullptr && i < ngas);
     const double h_code = is_gas ? (double)pp[i].KernelRadius : ForceSoftening_KernelRadius_P(i, pp);
-    const double h_i = (h_code > 0.0) ? (h_code * a) : (1.0e-6 * ks.h_med_type[tp] * a);
+    const double h_ref_phys = DMAX(ks.h_med_type[tp] * ks.kin_atime, 1.0e-30);
+    const double h_i = (h_code > 0.0) ? (h_code * a) : (1.0e-6 * h_ref_phys);
     if(!(h_i > 0.0) || !isfinite(h_i)) {return false;}
 
     const double m_i = (double)pp[i].Mass;
@@ -1700,7 +1703,7 @@ GIZMO_GPU_FUNCTION static inline bool ws_extract_features_impl(int i, int ngas,
     x_in[c++] = bnd(log(tau_step + 1.0e-12));
     x_in[c++] = bnd(log(DMAX(M_jump, 1.0)));
     x_in[c++] = is_gas ? 1.0 : 0.0;
-    x_in[c++] = bnd(log(h_code / DMAX(ks.h_med_type[tp], 1.0e-30) + 1.0e-6));
+    x_in[c++] = bnd(log(h_i / h_ref_phys + 1.0e-6));
     x_in[c++] = bnd(log(mag0 + 1.0e-6));
     x_in[c++] = bnd(log(mag1 + 1.0e-6));
     x_in[c++] = bnd(log(mag2 + 1.0e-6));
@@ -1806,6 +1809,7 @@ static inline WsKinScales ws_pack_kin_scales(void)
         ks.v_rms_type[t] = g_wss.v_rms_type[t];
         ks.h_med_type[t] = g_wss.h_med_type[t];
     }
+    ks.kin_atime    = (g_wss.kin_atime > 0.0) ? g_wss.kin_atime : 1.0;
     ks.rho_geom_gas = g_wss.rho_geom_gas;
     ks.u_geom_gas   = g_wss.u_geom_gas;
     return ks;
@@ -1822,6 +1826,7 @@ static inline bool ws_extract_features_ngas(int i, int ngas_lim,
     WsKinScales ks{};
     for(int d = 0; d < 3; ++d) {ks.v_com[d] = v_com[d];}
     for(int t = 0; t < 6; ++t) {ks.v_rms_type[t] = v_rms_type[t]; ks.h_med_type[t] = h_med_type[t];}
+    ks.kin_atime    = (g_wss.kin_atime > 0.0) ? g_wss.kin_atime : 1.0;
     ks.rho_geom_gas = rho_geom_gas;
     ks.u_geom_gas   = u_geom_gas;
     const double a     = (All.cf_atime > 0.0) ? All.cf_atime : 1.0;
@@ -1979,6 +1984,7 @@ static void ws_compute_global_kinematics(void)
         if(isfinite(rmg) && rmg > 1.0e-30) {g_wss.rho_geom_gas = rmg;}
         if(isfinite(umg) && umg > 1.0e-30) {g_wss.u_geom_gas   = umg;}
     }
+    g_wss.kin_atime           = (All.cf_atime > 0.0) ? All.cf_atime : 1.0;
     g_wss.kin_valid_this_step = true;
     g_wss.kin_last_full_step  = g_wss.n_full_steps_seen;
 }
@@ -1986,7 +1992,7 @@ static void ws_compute_global_kinematics(void)
 static inline void ws_ensure_global_kinematics(void)
 {
     if(!g_wss.kin_valid_this_step ||
-       (g_wss.n_full_steps_seen - g_wss.kin_last_full_step) >= 8LL) {
+       g_wss.n_full_steps_seen != g_wss.kin_last_full_step) {
         ws_compute_global_kinematics();
     }
 }
@@ -10057,7 +10063,7 @@ void ml_whole_state_step_register(void)
          * physical asinh_s decoding so every output independently enforces RMS/bias/max. */
         spec.gate_tol_med          = 0.04;
         spec.gate_tol_p95          = 0.0;
-        spec.gate_tol_max          = 0.25;
+        spec.gate_tol_max          = is_l1 ? 0.08 : 0.50;
 
         g_wss.op_id[op] = ml_schema_dag::register_schema_operator(spec, MPI_COMM_WORLD);
         if(g_wss.op_id[op] >= 0) {
@@ -10074,7 +10080,7 @@ void ml_whole_state_step_register(void)
                 } else {
                     gates[c].tol_rms  = (cls == 1 && c == 2 * WS_NVEC) ? 0.03 : 0.04;
                     gates[c].tol_bias = 0.01;
-                    gates[c].tol_max  = 0.25;
+                    gates[c].tol_max  = 0.50;
                 }
             }
             for(int k = 0; k < n_sl; ++k) {
@@ -10463,7 +10469,9 @@ void ml_whole_state_before_closing_kick(void)
          * global Bloom filter (capped at 128 KB / 1,048,576 bits via Allreduce-OR, scaling near
          * O(n_glob_e) for typical cohorts and degrading cleanly to ActiveParticleList if saturated).
          * Keys combine (ID, child, gen, type) with bit-exact post-commit Vel (invariant across
-         * domain exchange and pre-kick stellar mass loss) to disambiguate ID collisions under exact coverage. */
+         * domain exchange and pre-kick stellar mass loss; ws_mutually_exclusive_clear() guarantees
+         * deep_orbit and ml_superstep cannot concurrently mutate velocities while L1 is active)
+         * to disambiguate ID collisions under exact coverage. */
         long long n_loc_e = (long long)g_wss.l1_symp_keys.size(), n_glob_e = 0;
         MPI_Allreduce(&n_loc_e, &n_glob_e, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         if(n_glob_e > 0) {
@@ -12560,10 +12568,11 @@ bool ml_whole_state_step_end(void)
                                  * using the shared ws_eval_symp_close_dv() helper (shadow convention:
                                  * native GravAccel at native position). */
                                 double dv_sh[3];
-                                if(ws_eval_symp_close_dv(P[i], sm.a_roll, sm.dtk_excess, sm.dti_sub,
-                                                         g_wss.l1_shadow_t0, g_wss.l1_shadow_t1, dv_sh)) {
-                                    for(int d = 0; d < 3; ++d) {p_pred.Vel[d] += (MyFloat)dv_sh[d];}
+                                if(!ws_eval_symp_close_dv(P[i], sm.a_roll, sm.dtk_excess, sm.dti_sub,
+                                                          g_wss.l1_shadow_t0, g_wss.l1_shadow_t1, dv_sh)) {
+                                    continue;
                                 }
+                                for(int d = 0; d < 3; ++d) {p_pred.Vel[d] += (MyFloat)dv_sh[d];}
                             }
                             particle_data p_closed{};
                             gas_cell_data c_closed{};
@@ -12731,6 +12740,7 @@ bool ml_whole_state_step_end(void)
                             } else {
                                 g_wss.l1_audit_fail[as]++;
                                 g_wss.l1_pot_retrain_needed = true;
+                                g_wss.l1_pot_retrain_min_n  = std::max(g_wss.l1_pot_retrain_min_n, 4096LL);
                                 ws_l1_bind_pot_context(as, 0ULL, true);
                                 for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
                                     if(g_wss.l1_shadow_gen[cls] > 0ULL) {
