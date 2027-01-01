@@ -426,22 +426,25 @@ static double ml_phase_p10_ms(int phase_id)
 
 static inline double ml_phase_p10_frac(void)
 {
-    return g_bg_stream.low_priority_active ? 0.55 : 0.25;
+    return g_bg_stream.low_priority_active ? 0.45 : 0.25;
 }
 
 static inline double ml_phase_max_cap_ms(int phase_id)
 {
     /* Adaptive ceiling (always further clamped by ml_phase_p10_frac() * measured p10 idle duration
      * and halved immediately with exponential backoff on any real window overrun):
-     * - DOMAIN, TREEBUILD: 220.0 ms ceiling (matched to long host domain/tree phases;
-     *   TREEBUILD closes before device node unpack in let_pack.cc, or at forcetree.cc on
-     *   early exits where leaf-chain frees defer when busy).
+     * - DOMAIN: 160.0 ms ceiling for long host domain decomposition phases.
+     * - TREEBUILD: 32.0 ms ceiling so multi-tick bursts harvest long host LET packing without
+     *   leaving long un-preemptible GPU kernels running into let_exchange device syncs.
      * - COOLING, GHOST: 48.0 ms ceiling.
-     * - TREEWAIT, NLR_WAIT: 2.0 ms ceiling for bimodal MPI wait loops so rare long waits cannot
+     * - TREEWAIT, NLR_WAIT: 4.0 ms ceiling for bimodal MPI wait loops so rare long waits cannot
      *   launch multi-millisecond quanta that overrun subsequent short waits.
      * - TIMESTEP/EXPLICIT: locked at 0.10 ms because helper call sites lack paired window ends. */
-    if(phase_id == ML_IDLE_PHASE_DOMAIN || phase_id == ML_IDLE_PHASE_TREEBUILD) {
-        return 220.00;
+    if(phase_id == ML_IDLE_PHASE_DOMAIN) {
+        return 160.00;
+    }
+    if(phase_id == ML_IDLE_PHASE_TREEBUILD) {
+        return 32.00;
     }
     if(phase_id == ML_IDLE_PHASE_COOLING || phase_id == ML_IDLE_PHASE_GHOST) {
         return 48.00;

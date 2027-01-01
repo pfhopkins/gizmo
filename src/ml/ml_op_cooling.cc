@@ -617,6 +617,7 @@ struct MlOpCoolingCtx {
     double                    live_cap_audit_bin_se[ML_COOL_STRATA_N][3] = {{0.0}};
     long long                 live_cap_audit_bin_cnt[ML_COOL_STRATA_N]   = {0};
     uint64_t                  prep_tick = 0ULL; /* All-rank synchronized invocation counter */
+    int                       cap_saw_fullstep = 0;
     int                       cap_grid_init = 0;
     double                    cap_rho_lo = -10.0, cap_rho_hi = 10.0;
     double                    cap_xi_lo  = -2.0,  cap_xi_hi  = 16.0;
@@ -2028,6 +2029,7 @@ void ml_op_cooling_reset_published(void)
     g_cool_ctx.prev_loc_tot   = 0;
     g_cool_ctx.prev_loc_ood   = 0;
     g_cool_ctx.cap_grid_init  = 0;
+    g_cool_ctx.cap_saw_fullstep = 0;
     for(int q = 0; q < 4; q++) {g_cool_ctx.live_cap_audit_se[q] = 0.0;}
     for(int q = 0; q < 3; q++) {g_cool_ctx.live_cap_audit_cnt[q] = 0;}
     for(int b = 0; b < ML_COOL_STRATA_N; b++) {
@@ -2959,9 +2961,9 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     const int owner_rank = ml_schema_dag::get_schema_slot_owner(g_cool_ctx.schema_op_id, target_schema_slot);
     int sub_ok = 0;
     if(ThisTask == owner_rank) {
-        /* Fast initial publish (384 steps, matching legacy cooling) followed by higher-step
-         * ping-pong shadow refinement (1024 steps) on the alternating slot while deployed live. */
-        const int total_steps = g_cool_ctx.published_sa ? 1024 : 384;
+        /* Initial schema cooling publish (768 steps) followed by higher-step ping-pong
+         * shadow refinement (1024 steps) on the alternating slot while deployed live. */
+        const int total_steps = g_cool_ctx.published_sa ? 1024 : 768;
         if(ml_schema_dag::trigger_freeze_attempt(g_cool_ctx.schema_op_id, target_schema_slot,
                                                  total_steps, topo_epoch, /*warm_start=*/false,
                                                  static_cast<uint64_t>(req_tok))) {
@@ -3454,6 +3456,7 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
      * any N_active == 0 early return). Zero collectives run on idle accumulation ticks between
      * scheduled synchronized checks, eliminating recurring collective overhead on large runs. */
     g_cool_ctx.prep_tick++;
+    if(Flag_FullStep != 0 && All.NumCurrentTiStep > 0) {g_cool_ctx.cap_saw_fullstep = 1;}
     if(g_cool_ctx.cooldown_steps > 0) {g_cool_ctx.cooldown_steps--;}
 
     /* Initialize rank-synchronized global 4x4 (log rho, xi) capture bin edges once on first tick. */
@@ -3632,6 +3635,9 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
     if(kCoolUsesLiveCapture) {
         if(g_cool_ctx.cooldown_steps > 0) {return;}
         if((g_cool_ctx.prep_tick % 4ULL) != 0ULL) {return;}
+        /* Wait until at least one full coarse step has been sampled (or 64 ticks elapsed) so
+         * the live log(dt) feature box spans both fine startup substeps and full coarse steps. */
+        if(!g_cool_ctx.cap_saw_fullstep && g_cool_ctx.prep_tick < 64ULL) {return;}
         int n_cap_loc = (int)g_cool_ctx.live_cap_samples.size(), n_cap_tot = 0;
         MPI_Allreduce(&n_cap_loc, &n_cap_tot, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         const int cap_targ   = std::max(1024, (int)((std::min(16384LL, 4096LL * (long long)std::max(1, NTask)) * 7LL) / 8LL));
@@ -6468,7 +6474,7 @@ bool ml_op_cooling_register_schema_full_output(int n_aux_all, MPI_Comm comm)
     spec.n_strata           = ML_COOL_STRATA_N;
     spec.topology_invariant = 1;
     spec.priority           = 9.1;
-    spec.learning_rate      = 0.003;
+    spec.learning_rate      = 0.005;
     spec.weight_decay       = 1.0e-5;
     spec.grad_clip_norm     = 10.0;
     spec.huber_delta        = 2.0;

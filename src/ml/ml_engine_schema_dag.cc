@@ -5681,12 +5681,12 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
             const int rem = std::max(1, sl.train_steps_total - sl.train_steps_done);
             if(check_budget) {
                 /* Keep single-dispatch GPU training bursts <= 2 ms on short phases (preventing SM/HBM
-                 * contention with GPU treebuild/hydro), scaling proportionally up to 180 ms (<= 75% of
-                 * conservative p10-derived q_budget_ms, <= 2048 steps) ONLY inside verified host-only
+                 * contention with GPU treebuild/hydro), scaling proportionally up to 60 ms (<= 70% of
+                 * conservative p10-derived q_budget_ms, <= 512 steps) ONLY inside verified host-only
                  * phases (DOMAIN / TREEBUILD with q_budget_ms >= 8 ms). */
                 const bool allow_long_burst = long_idle_host_phase && sl.train_lat_measured && (q_budget_ms >= 8.00);
                 const double kMaxSchemaSingleLaunchMs =
-                    allow_long_burst ? std::min(180.00, 0.75 * q_budget_ms) : 2.00;
+                    allow_long_burst ? std::min(60.00, 0.70 * q_budget_ms) : 2.00;
                 const double eff_budget_ms = std::min(q_budget_ms, kMaxSchemaSingleLaunchMs);
                 const double eff_hard_ms   = std::min(q_hard_ms,   kMaxSchemaSingleLaunchMs);
                 const double per_step = std::max(0.02, sl.est_stage_ms[ML_DAG_TRAIN_QUANTUM]);
@@ -5701,7 +5701,7 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                         sl.cost_refusals = 0;
                     }
                 } else {
-                    const int max_q = sl.train_lat_measured ? (allow_long_burst ? 2048 : 64) : 1;
+                    const int max_q = sl.train_lat_measured ? (allow_long_burst ? 512 : 64) : 1;
                     q_steps = std::min(rem, std::min(fit, max_q));
                     est     = per_step * static_cast<double>(q_steps);
                 }

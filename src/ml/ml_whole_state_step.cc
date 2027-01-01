@@ -573,6 +573,7 @@ struct WsAuditSample {
     double     v_scale = 1.0;
     double     a_roll[3]  = {0.0, 0.0, 0.0};
     double     dtk_excess = 0.0;
+    uint8_t    has_a_roll = 0;
 };
 
 struct WsL1AuditGroupSnap {
@@ -906,6 +907,7 @@ struct WsStepState {
     long long    preimage_discard_stratum[WS_NK_ALL][WS_N_STRATA]{};
     long long    captured_windows[WS_NK_ALL]{};
     long long    cap_open_attempts[WS_NK_ALL]{};
+    long long    last_hi_yield_prev_c[WS_NK_ALL]{};
     long long    captured_rows_submitted[WS_N_OPS_L0][WS_NK_ALL]{};
     long long    last_freeze_rows[WS_N_OPS_L0][WS_NK_ALL]{};
     uint64_t     last_pub_gen[WS_N_OPS_L0][WS_NK_ALL]{};
@@ -3308,6 +3310,10 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
             const double hub_a = All.cf_hubble_a;
             const int    comov = All.ComovingIntegrationOn;
             const double min_u = All.MinEgySpec;
+            const double dtk_open_cl = get_gravkick_factor(t0_step, tmid_step, -1, 0);
+            const double dt_drift_cl = get_drift_factor(t0_step, t1_step, -1, 0);
+            (void)dtk_open_cl;
+            (void)dt_drift_cl;
             GIZMO_GPU_ENSURE_ALL_FRESH();
 
             for(int op = 0; op < WS_N_OPS_L0 && all_ok_loc; ++op) {
@@ -3345,7 +3351,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
 
                     const double t_gpu0 = MPI_Wtime();
                     g_wss.wall_prop_ext_s += (t_gpu0 - t_ext0);
-                    if(!ml_schema_dag::eval_batch_device(leases[op], d_x, d_y, d_o, (uint64_t)n_tile, 0.35, nullptr)) {
+                    if(!ml_schema_dag::eval_batch_device(leases[op], d_x, d_y, d_o, (uint64_t)n_tile, 0.75, nullptr)) {
                         all_ok_loc = 0;
                         break;
                     }
@@ -3353,83 +3359,164 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                     g_wss.wall_prop_gpu_s += (t_base0 - t_gpu0);
 
                     long long tile_dem_base = 0;
-                    Kokkos::parallel_reduce("ws_gpu_decode_base_tile", Kokkos::RangePolicy<int>(0, n_tile),
-                        KOKKOS_LAMBDA(const int t, long long &dem) {
-                            if(!d_fok[t]) {return;}
-                            const int i = d_idx[t];
-                            if(!d_o[t]) {
-                                pm[i] = WS_OWN_NONE;
-                                dem++;
-                                return;
-                            }
-                            const double *yo = d_y + (size_t)t * (size_t)d_out;
-                            const WsBasis b  = d_bas[t];
-                            double dx[3] = {0.0, 0.0, 0.0}, dv[3] = {0.0, 0.0, 0.0};
-                            for(int m = 0; m < WS_NVEC; ++m) {
-                                const double cx = ws_asinh_decode(yo[m]);
-                                const double cv = ws_asinh_decode(yo[WS_NVEC + m]);
-                                for(int d = 0; d < 3; ++d) {
-                                    dx[d] += cx * b.w[m][d];
-                                    dv[d] += cv * b.w[m][d];
+#if !defined(FREEZE_HYDRO) && !BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE && \
+    !defined(BOX_SHEARING) && !defined(BOX_BND_PARTICLES) && !defined(CBE_INTEGRATOR_RAD_OWN_MESH) && \
+    !defined(CBE_INTEGRATOR_OWN_MESH) && !defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) && \
+    !defined(SINGLE_STAR_TIMESTEPPING) && !defined(GRAIN_FLUID) && !defined(DM_FUZZY) && \
+    !defined(DM_SIDM) && !defined(GENERAL_RELATIVITY) && !defined(PIC_MHD)
+                    if(cls == 0) {
+                        /* Register-only collisionless KDK base kernel (0 stack bytes; exact match to
+                         * ws_eval_macro_base_with_tables for Type != 0 without spilling particle_data/gas_cell_data). */
+                        Kokkos::parallel_reduce("ws_gpu_decode_base_cl_tile", Kokkos::RangePolicy<int>(0, n_tile),
+                            KOKKOS_LAMBDA(const int t, long long &dem) {
+                                if(!d_fok[t]) {return;}
+                                const int i = d_idx[t];
+                                if(!d_o[t] || kp[i].Type == 0 || !(kp[i].Mass > 0.0) || !isfinite((double)kp[i].Mass)) {
+                                    pm[i] = WS_OWN_NONE;
+                                    dem++;
+                                    return;
                                 }
-                            }
-                            int all_act[TIMEBINS];
-                            for(int bk = 0; bk < TIMEBINS; ++bk) {all_act[bk] = 1;}
-                            particle_data p_base{};
-                            gas_cell_data c_base{};
-                            const bool is_gas_row = (cls == 1 && kc != nullptr && i < ngas);
-                            gas_cell_data c_in{};
-                            if(is_gas_row) {c_in = kc[i];}
-                            ws_eval_macro_base_with_tables(kp[i], c_in, is_gas_row,
-                                                           t0_step, t1_step, pm_step_base,
-                                                           tables_dev, eos_tables_hoist, all_act,
-                                                           dtk_pm_open, dtk_pm_rem, p_base, c_base);
-                            WsResidual r_loc{};
-                            bool row_ok = true;
-                            for(int d = 0; d < 3; ++d) {
-                                const double xt = (double)p_base.Pos[d] + dx[d] * b.h_i;
-                                const double vt = (double)p_base.Vel[d] + dv[d] * b.v_sig;
-                                if(!isfinite(xt) || !isfinite(vt)) {row_ok = false; break;}
-                                r_loc.x_tgt[d] = xt;
-                                r_loc.v_tgt[d] = vt;
-                            }
-                            if(row_ok && is_gas_row) {
-                                const double dxi = ws_asinh_decode(yo[2 * WS_NVEC]);
-                                if(!isfinite(dxi) || fabs(dxi) > 1.5) {
-                                    row_ok = false;
-                                } else {
-                                    const double ut = (double)c_base.InternalEnergy * exp(dxi);
-                                    if(!isfinite(ut) || ut <= min_u) {
-                                        row_ok = false;
-                                    } else {
-                                        r_loc.u_tgt = ut;
-#ifdef MAGNETIC
-                                        double dB[3] = {0.0, 0.0, 0.0};
-                                        for(int m = 0; m < WS_NVEC; ++m) {
-                                            const double cb = ws_asinh_decode(yo[2 * WS_NVEC + 1 + m]);
-                                            for(int d = 0; d < 3; ++d) {dB[d] += cb * b.w[m][d];}
-                                        }
-                                        for(int d = 0; d < 3; ++d) {
-                                            const double bt = (double)c_base.B[d] + dB[d] * b.b_scale;
-                                            if(!isfinite(bt)) {row_ok = false; break;}
-                                            r_loc.B_tgt[d] = bt;
-                                        }
-#endif
+                                const double *yo = d_y + (size_t)t * (size_t)d_out;
+                                const WsBasis b  = d_bas[t];
+                                double dx[3] = {0.0, 0.0, 0.0}, dv[3] = {0.0, 0.0, 0.0};
+                                for(int m = 0; m < WS_NVEC; ++m) {
+                                    const double cx = ws_asinh_decode(yo[m]);
+                                    const double cv = ws_asinh_decode(yo[WS_NVEC + m]);
+                                    for(int d = 0; d < 3; ++d) {
+                                        dx[d] += cx * b.w[m][d];
+                                        dv[d] += cv * b.w[m][d];
                                     }
                                 }
-                            } else if(row_ok) {
-                                r_loc.u_tgt = 0.0;
-#ifdef MAGNETIC
-                                for(int d = 0; d < 3; ++d) {r_loc.B_tgt[d] = 0.0;}
+                                double vx = (double)kp[i].Vel[0];
+                                double vy = (double)kp[i].Vel[1];
+                                double vz = (double)kp[i].Vel[2];
+#ifdef PMGRID
+                                if(pm_step_base > 0 && dtk_pm_open != 0.0) {
+                                    vx += (double)kp[i].GravPM[0] * dtk_pm_open;
+                                    vy += (double)kp[i].GravPM[1] * dtk_pm_open;
+                                    vz += (double)kp[i].GravPM[2] * dtk_pm_open;
+                                }
 #endif
-                            }
-                            if(row_ok) {
-                                yres[i] = r_loc;
-                            } else {
-                                pm[i] = WS_OWN_NONE;
-                                dem++;
-                            }
-                        }, tile_dem_base);
+                                vx += (double)kp[i].GravAccel[0] * dtk_open_cl;
+                                vy += (double)kp[i].GravAccel[1] * dtk_open_cl;
+                                vz += (double)kp[i].GravAccel[2] * dtk_open_cl;
+                                double px = (double)kp[i].Pos[0] + vx * dt_drift_cl;
+                                double py = (double)kp[i].Pos[1] + vy * dt_drift_cl;
+                                double pz = (double)kp[i].Pos[2] + vz * dt_drift_cl;
+#if (NUMDIMS == 1)
+                                py = 0.0; pz = 0.0;
+#elif (NUMDIMS == 2)
+                                pz = 0.0;
+#endif
+#ifdef PMGRID
+                                if(pm_step_base > 0 && pm_step_base < dti_macro && dtk_pm_rem != 0.0) {
+                                    vx += (double)kp[i].GravPM[0] * dtk_pm_rem;
+                                    vy += (double)kp[i].GravPM[1] * dtk_pm_rem;
+                                    vz += (double)kp[i].GravPM[2] * dtk_pm_rem;
+                                }
+#endif
+                                WsResidual r_loc{};
+                                r_loc.x_tgt[0] = px + dx[0] * b.h_i;
+                                r_loc.x_tgt[1] = py + dx[1] * b.h_i;
+                                r_loc.x_tgt[2] = pz + dx[2] * b.h_i;
+                                r_loc.v_tgt[0] = vx + dv[0] * b.v_sig;
+                                r_loc.v_tgt[1] = vy + dv[1] * b.v_sig;
+                                r_loc.v_tgt[2] = vz + dv[2] * b.v_sig;
+                                r_loc.u_tgt    = 0.0;
+#ifdef MAGNETIC
+                                r_loc.B_tgt[0] = 0.0; r_loc.B_tgt[1] = 0.0; r_loc.B_tgt[2] = 0.0;
+#endif
+                                const bool row_ok =
+                                    isfinite(r_loc.x_tgt[0]) && isfinite(r_loc.x_tgt[1]) && isfinite(r_loc.x_tgt[2]) &&
+                                    isfinite(r_loc.v_tgt[0]) && isfinite(r_loc.v_tgt[1]) && isfinite(r_loc.v_tgt[2]);
+                                if(row_ok) {
+                                    yres[i] = r_loc;
+                                } else {
+                                    pm[i] = WS_OWN_NONE;
+                                    dem++;
+                                }
+                            }, tile_dem_base);
+                    } else
+#endif
+                    {
+                        Kokkos::parallel_reduce("ws_gpu_decode_base_tile", Kokkos::RangePolicy<int>(0, n_tile),
+                            KOKKOS_LAMBDA(const int t, long long &dem) {
+                                if(!d_fok[t]) {return;}
+                                const int i = d_idx[t];
+                                if(!d_o[t]) {
+                                    pm[i] = WS_OWN_NONE;
+                                    dem++;
+                                    return;
+                                }
+                                const double *yo = d_y + (size_t)t * (size_t)d_out;
+                                const WsBasis b  = d_bas[t];
+                                double dx[3] = {0.0, 0.0, 0.0}, dv[3] = {0.0, 0.0, 0.0};
+                                for(int m = 0; m < WS_NVEC; ++m) {
+                                    const double cx = ws_asinh_decode(yo[m]);
+                                    const double cv = ws_asinh_decode(yo[WS_NVEC + m]);
+                                    for(int d = 0; d < 3; ++d) {
+                                        dx[d] += cx * b.w[m][d];
+                                        dv[d] += cv * b.w[m][d];
+                                    }
+                                }
+                                int all_act[TIMEBINS];
+                                for(int bk = 0; bk < TIMEBINS; ++bk) {all_act[bk] = 1;}
+                                particle_data p_base{};
+                                gas_cell_data c_base{};
+                                const bool is_gas_row = (cls == 1 && kc != nullptr && i < ngas);
+                                gas_cell_data c_in{};
+                                if(is_gas_row) {c_in = kc[i];}
+                                ws_eval_macro_base_with_tables(kp[i], c_in, is_gas_row,
+                                                               t0_step, t1_step, pm_step_base,
+                                                               tables_dev, eos_tables_hoist, all_act,
+                                                               dtk_pm_open, dtk_pm_rem, p_base, c_base);
+                                WsResidual r_loc{};
+                                bool row_ok = true;
+                                for(int d = 0; d < 3; ++d) {
+                                    const double xt = (double)p_base.Pos[d] + dx[d] * b.h_i;
+                                    const double vt = (double)p_base.Vel[d] + dv[d] * b.v_sig;
+                                    if(!isfinite(xt) || !isfinite(vt)) {row_ok = false; break;}
+                                    r_loc.x_tgt[d] = xt;
+                                    r_loc.v_tgt[d] = vt;
+                                }
+                                if(row_ok && is_gas_row) {
+                                    const double dxi = ws_asinh_decode(yo[2 * WS_NVEC]);
+                                    if(!isfinite(dxi) || fabs(dxi) > 1.5) {
+                                        row_ok = false;
+                                    } else {
+                                        const double ut = (double)c_base.InternalEnergy * exp(dxi);
+                                        if(!isfinite(ut) || ut <= min_u) {
+                                            row_ok = false;
+                                        } else {
+                                            r_loc.u_tgt = ut;
+#ifdef MAGNETIC
+                                            double dB[3] = {0.0, 0.0, 0.0};
+                                            for(int m = 0; m < WS_NVEC; ++m) {
+                                                const double cb = ws_asinh_decode(yo[2 * WS_NVEC + 1 + m]);
+                                                for(int d = 0; d < 3; ++d) {dB[d] += cb * b.w[m][d];}
+                                            }
+                                            for(int d = 0; d < 3; ++d) {
+                                                const double bt = (double)c_base.B[d] + dB[d] * b.b_scale;
+                                                if(!isfinite(bt)) {row_ok = false; break;}
+                                                r_loc.B_tgt[d] = bt;
+                                            }
+#endif
+                                        }
+                                    }
+                                } else if(row_ok) {
+                                    r_loc.u_tgt = 0.0;
+#ifdef MAGNETIC
+                                    for(int d = 0; d < 3; ++d) {r_loc.B_tgt[d] = 0.0;}
+#endif
+                                }
+                                if(row_ok) {
+                                    yres[i] = r_loc;
+                                } else {
+                                    pm[i] = WS_OWN_NONE;
+                                    dem++;
+                                }
+                            }, tile_dem_base);
+                    }
                     Kokkos::DefaultExecutionSpace().fence("ws_gpu_decode_base_done");
                     n_demoted_loc += tile_dem_base;
                     g_wss.wall_prop_base_s += (MPI_Wtime() - t_base0);
@@ -3490,7 +3577,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                     const double t_gpu0 = MPI_Wtime();
                     g_wss.wall_prop_ext_s += (t_gpu0 - t_ext0);
                     if(!gizmo_gpu_copy_to_device_staged(d_x, h_x.data(), (size_t)n_tile * WS_IN_DIM * sizeof(double)) ||
-                       !ml_schema_dag::eval_batch_device(leases[op], d_x, d_y, d_o, (uint64_t)n_tile, 0.35, nullptr) ||
+                       !ml_schema_dag::eval_batch_device(leases[op], d_x, d_y, d_o, (uint64_t)n_tile, 0.75, nullptr) ||
                        !gizmo_gpu_copy_from_device_staged(h_y.data(), d_y, (size_t)n_tile * (size_t)d_out * sizeof(double)) ||
                        !gizmo_gpu_copy_from_device_staged(h_o.data(), d_o, (size_t)n_tile * sizeof(uint8_t))) {
                         all_ok_loc = 0;
@@ -5876,7 +5963,7 @@ static bool ws_run_neural_pot_rollout_collective(
 #endif
         }
     }
-    cfg.ood_pad_frac   = 0.10;
+    cfg.ood_pad_frac   = 0.25;
     cfg.max_da_t0_rms  = 0.08;
     cfg.max_rollout_ms = max_rollout_ms;
     cfg.frame          = live_frame;
@@ -7920,12 +8007,14 @@ static void ws_l1_capture_shadow_samples_and_ledger(int chosen_s, int chosen_reg
                 const int tp = (p0.Type >= 0 && p0.Type < 6) ? p0.Type : 0;
                 sm.h_scale = DMAX((double)p0.KernelRadius, DMAX(g_wss.h_med_type[tp], 1.0e-30));
                 sm.v_scale = DMAX(g_wss.v_rms_type[tp], 1.0e-30);
-                if(!is_gas && ws_symp_close_eligible(p0) && g_wss.l1_grav_used &&
-                   a < g_wss.l1_grav_a_roll.size() && a < g_wss.l1_grav_dtk_excess.size()) {
+                if(g_wss.l1_grav_used && a < g_wss.l1_grav_a_roll.size()) {
                     sm.a_roll[0]  = g_wss.l1_grav_a_roll[a][0];
                     sm.a_roll[1]  = g_wss.l1_grav_a_roll[a][1];
                     sm.a_roll[2]  = g_wss.l1_grav_a_roll[a][2];
-                    sm.dtk_excess = g_wss.l1_grav_dtk_excess[a];
+                    sm.has_a_roll = 1u;
+                    if(!is_gas && ws_symp_close_eligible(p0) && a < g_wss.l1_grav_dtk_excess.size()) {
+                        sm.dtk_excess = g_wss.l1_grav_dtk_excess[a];
+                    }
                 }
                 g_wss.l1_shadow_samples.push_back(sm);
             }
@@ -8390,7 +8479,7 @@ static void ws_l1_before_find_timesteps(double dt_disp)
                 const int l1o = ws_l1_op_sub(chosen_regime, cls);
                 ws_l1_sync_gen_counters_sub(l1o, chosen_s, chosen_gen[cls]);
                 if(g_wss.l1_audit_due[l1o][chosen_s] || g_wss.l1_audit_suspended[l1o][chosen_s] ||
-                   g_wss.l1_commits_since_audit[l1o][chosen_s] == 3LL ||
+                   (g_wss.l1_audit_signed_n[l1o][chosen_s] == 0LL && g_wss.l1_commits_since_audit[l1o][chosen_s] == 3LL) ||
                    g_wss.l1_commits_since_audit[l1o][chosen_s] >= 16LL) {
                     shadow_due = true;
                 }
@@ -11063,14 +11152,30 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
     const bool pm_synced_t0   = g_wss.pm_synced_at_t0;
     const integertime ti_pm_nat = g_wss.ti_pm_nat_at_t0;
 
-    /* Scale-free K=8 and K=16 pure-native capture unlock: once K=4 (or K=8) has committed >=4 times
-     * on a sufficiently long run, yield a single aligned pure-native capture window so higher K can
-     * train without being permanently starved by K=4/K=8 deployments. */
+    /* Scale-free K=4, K=8, and K=16 pure-native capture unlock: once K_{k-1} has committed >=4 times
+     * on a sufficiently long run, yield an aligned pure-native capture window when higher K is not yet
+     * certified across present top-bin classes (initial attempt + bounded retries every 16 commits),
+     * preventing higher K from being permanently starved by lower-K deployments. */
     if(g_ml_whole_state_mode_param == 2 && pm_synced_t0) {
-        for(int k_hi = 3; k_hi < WS_NK_ALL; ++k_hi) {
+        for(int k_hi = 2; k_hi < WS_NK_ALL; ++k_hi) {
             const int K_hi = WS_K_LIST[k_hi];
-            if(g_wss.n_macro_commits[k_hi - 1] >= 4 && g_wss.cap_open_attempts[k_hi] == 0 &&
+            const long long prev_c = g_wss.n_macro_commits[k_hi - 1];
+            const bool retry_ok = (g_wss.cap_open_attempts[k_hi] == 0) ||
+                                  (g_wss.cap_open_attempts[k_hi] < 4 && (prev_c % 16LL) == 4LL);
+            if(prev_c >= 4LL && prev_c != g_wss.last_hi_yield_prev_c[k_hi] && retry_ok &&
                dti_top <= TIMEBASE / (integertime)K_hi) {
+                bool k_hi_ready = true;
+                for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+                    const bool cls_present = (cls == 1) ? (All.TotN_gas > 0) : (All.TotNumPart > All.TotN_gas);
+                    if(!cls_present) {continue;}
+                    const int sl_top = ws_op_slot_for_k(cls, k_hi);
+                    uint64_t gen = 0, cm = 0, tok = 0;
+                    const bool have = (g_wss.op_id[cls] >= 0 && sl_top >= 0) &&
+                                      ml_schema_dag::get_slot_published_info(g_wss.op_id[cls], sl_top, gen, cm, tok) &&
+                                      gen > 0 && !ws_slot_is_retired(cls, k_hi, gen) && ((cm & 1ULL) == 1ULL);
+                    if(!have) {k_hi_ready = false; break;}
+                }
+                if(k_hi_ready) {continue;}
                 const integertime dti_hi = (integertime)K_hi * dti_top;
                 const integertime t1_hi  = t0 + dti_hi;
                 const bool ok_hi = ((t0 % dti_hi) == 0) &&
@@ -11082,7 +11187,10 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
 #else
                 const bool pm_hi = true;
 #endif
-                if(ok_hi && pm_hi) {return;}
+                if(ok_hi && pm_hi) {
+                    g_wss.last_hi_yield_prev_c[k_hi] = prev_c;
+                    return;
+                }
             }
         }
     }
@@ -12326,10 +12434,22 @@ bool ml_whole_state_step_end(void)
                             dL_loc[0]    += (lr0 - ln0); dL_loc[1] += (lr1 - ln1); dL_loc[2] += (lr2 - ln2);
                             rL_abs_loc   += mi_nat * sqrt(rxn*rxn + ryn*ryn + rzn*rzn) * sqrt(v_nat2);
 
+                            double a_mid[3] = {
+                                (double)P[i].GravAccel[0],
+                                (double)P[i].GravAccel[1],
+                                (double)P[i].GravAccel[2]
+                            };
+                            if(sm.has_a_roll) {
+                                double a_nat_sr[3];
+                                if(ws_extract_grav_sr_part(P[i], has_cell ? &CellP[i] : nullptr, a_nat_sr)) {
+                                    for(int d = 0; d < 3; ++d) {
+                                        const double am = a_mid[d] + 0.5 * (sm.a_roll[d] - a_nat_sr[d]);
+                                        if(std::isfinite(am)) {a_mid[d] = am;}
+                                    }
+                                }
+                            }
                             const double phi_delta_code =
-                                -((double)P[i].GravAccel[0] * (-d0) +
-                                  (double)P[i].GravAccel[1] * (-d1) +
-                                  (double)P[i].GravAccel[2] * (-d2));
+                                -(a_mid[0] * (-d0) + a_mid[1] * (-d1) + a_mid[2] * (-d2));
                             double ekin_n = 0.0, ekin_r = 0.0;
                             e_nat_loc     += ws_row_physical_energy(P[i], has_cell ? &CellP[i] : nullptr,
                                                                     inv_a_sh, a3inv_sh, 0.0, ekin_n);
