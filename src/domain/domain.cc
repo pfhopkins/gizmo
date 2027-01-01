@@ -1305,6 +1305,7 @@ static float    *domainWorkGravBins = NULL; /* [g_grav_bands_filled * NTopleaves
 static float    *g_grav_band_cost_buf = NULL;
 static size_t    g_grav_band_cost_cap = 0;
 static int       NumGravBands = 0;
+static double    g_last_fresh_grav_floor[DOMAIN_MAX_GRAV_BANDS] = {0.0};
 static int       g_grav_bands_filled = 0;
 static int         GravBandMaxBin[DOMAIN_MAX_GRAV_BANDS];
 static double      GravBandNormFactor[DOMAIN_MAX_GRAV_BANDS];
@@ -1340,6 +1341,7 @@ static void domain_init_grav_band_work_total(const double *pre_glob_pack = NULL)
     if(domain_no_work_recorded)
     {
         GravBandsActive = 0;
+        for(int b = 0; b < DOMAIN_MAX_GRAV_BANDS; b++) {g_last_fresh_grav_floor[b] = 0.0;}
         if(persist_hyst) {g_prev_grav_band_mask = 0ULL;}
         GravBandWorkTotal = 0.0;
         GravBandWorkNormFactor = 0.0;
@@ -1463,6 +1465,7 @@ static void domain_init_grav_band_work_total(const double *pre_glob_pack = NULL)
     else
     {
         GravBandsActive = 0;
+        for(int b = 0; b < DOMAIN_MAX_GRAV_BANDS; b++) {g_last_fresh_grav_floor[b] = 0.0;}
         if(persist_hyst) {g_prev_grav_band_mask = grav_mask;}
         NumGravBands = 0;
     }
@@ -3325,7 +3328,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 int fast_cand1_from_incumbent = 0;
                 const int zc_incumbent_elig_all = zc_incumbent_elig_all_fused;
                 int fast_solve_ok = 1;
-                std::vector<double> fast_seg_tbl, fast_bound, fast_roundoff, fast_prev_bytes;
+                std::vector<double> fast_seg_tbl, fast_bound, fast_roundoff, fast_prev_bytes, fast_floor_q;
                 std::vector<int> fast_cand1_owner, per_task_inst;
                 double fast_c1_solve_s = 0.0;
                 try
@@ -3353,32 +3356,59 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                     /* Exact conservative upper bound on domain_largest_refinable_leaf_share():
                      * every refinable leaf (count > DOMAIN_COST_REFINE_MIN_COUNT) sits inside a segment
                      * whose count > DOMAIN_COST_REFINE_MIN_COUNT and whose share >= leaf share.
-                     * Exclude GravBand columns (q >= grav_q_start) from this coarse segment-vs-leaf proxy:
-                     * central dense gravity bins concentrate into small unrefinable BH leaves (count <= MIN_COUNT)
-                     * whose enclosing segment has share ~2-3% > seg_share_limit even when zero refinable leaves exist. */
+                     * Non-GravBand columns (q < grav_q_start) keep strict fair-share (tot_q/NTask) and
+                     * seg_share_limit. GravBand columns (q >= grav_q_start) cap any floor elevation at
+                     * min(max_seg_q, 1.05 * g_last_fresh_grav_floor[b] * tot_q) (or single-leaf segment)
+                     * and decline fast_cand1 if any refinable segment exceeds max(seg_share_limit, 1.10 * fresh_floor). */
                     const int grav_q_start = base_q_fast + has_sub_fast + has_cool_fast;
-                    std::vector<double> seg_floor_q((size_t) n_q_fast, 0.0);
-                    for(int q = 0; q < n_q_fast; q++) {seg_floor_q[(size_t) q] = tot_q[(size_t) q] / (double) NTask;}
-                    double max_seg_share = 0.0;
+                    fast_floor_q.assign((size_t) n_q_fast, 0.0);
+                    std::vector<double> max_seg_q((size_t) n_q_fast, 0.0);
+                    std::vector<double> max_single_leaf_q((size_t) n_q_fast, 0.0);
+                    for(int q = 0; q < n_q_fast; q++) {fast_floor_q[(size_t) q] = tot_q[(size_t) q] / (double) NTask;}
+                    const double seg_share_limit = 0.99 * (LIGHT_REPARTITION_LEAF_SHARE_LIMIT / (double) NTask);
+                    int seg_share_ok = 1;
                     for(int s = 0; s < n_segments_light; s++)
                     {
                         const double *row = fast_seg_tbl.data() + (size_t) s * (size_t) n_q_fast;
-                        for(int q = 0; q < n_q_fast; q++)
+                        const bool single_leaf = (fast_prev_start[(size_t) s] == fast_prev_end[(size_t) s]);
+                        for(int q = grav_q_start; q < n_q_fast; q++)
                         {
-                            if(row[q] > seg_floor_q[(size_t) q]) {seg_floor_q[(size_t) q] = row[q];}
+                            if(row[q] > max_seg_q[(size_t) q]) {max_seg_q[(size_t) q] = row[q];}
+                            if(single_leaf && row[q] > max_single_leaf_q[(size_t) q]) {max_single_leaf_q[(size_t) q] = row[q];}
                         }
                         if(row[1] <= (double) DOMAIN_COST_REFINE_MIN_COUNT) {continue;}
-                        for(int q = 0; q < grav_q_start; q++)
+                        for(int q = 0; q < n_q_fast; q++)
                         {
-                            if(tot_q[(size_t) q] > 0.0)
+                            if(tot_q[(size_t) q] <= 0.0) {continue;}
+                            const double sh = row[q] / tot_q[(size_t) q];
+                            double lim = seg_share_limit;
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                            if(q >= grav_q_start)
                             {
-                                const double sh = row[q] / tot_q[(size_t) q];
-                                if(sh > max_seg_share) {max_seg_share = sh;}
+                                const int gb = q - grav_q_start;
+                                const double fresh_fl = (gb >= 0 && gb < DOMAIN_MAX_GRAV_BANDS) ? g_last_fresh_grav_floor[gb] : 0.0;
+                                if(fresh_fl > 0.0 && 1.10 * fresh_fl > lim) {lim = 1.10 * fresh_fl;}
                             }
+#endif
+                            if(sh > lim) {seg_share_ok = 0;}
                         }
                     }
-                    const double seg_share_limit = 0.99 * (LIGHT_REPARTITION_LEAF_SHARE_LIMIT / (double) NTask);
-                    if(max_seg_share <= seg_share_limit)
+                    for(int q = grav_q_start; q < n_q_fast; q++)
+                    {
+                        double fl = fast_floor_q[(size_t) q];
+                        if(max_single_leaf_q[(size_t) q] > fl) {fl = max_single_leaf_q[(size_t) q];}
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                        const int gb = q - grav_q_start;
+                        const double fresh_fl = (gb >= 0 && gb < DOMAIN_MAX_GRAV_BANDS) ? g_last_fresh_grav_floor[gb] : 0.0;
+                        if(fresh_fl > 0.0 && tot_q[(size_t) q] > 0.0)
+                        {
+                            const double cap_fl = DMIN(max_seg_q[(size_t) q], 1.05 * fresh_fl * tot_q[(size_t) q]);
+                            if(cap_fl > fl) {fl = cap_fl;}
+                        }
+#endif
+                        fast_floor_q[(size_t) q] = fl;
+                    }
+                    if(seg_share_ok)
                     {
                         if(zc_incumbent_elig_all)
                         {
@@ -3386,7 +3416,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                             std::vector<double> inc_th((size_t) NTask, 0.0);
                             for(int q = 0; q < n_q_fast; q++)
                             {
-                                if(seg_floor_q[(size_t) q] <= 0.0) {continue;}
+                                if(fast_floor_q[(size_t) q] <= 0.0) {continue;}
                                 std::fill(inc_th.begin(), inc_th.end(), 0.0);
                                 for(int s = 0; s < n_segments_light; s++)
                                 {
@@ -3395,7 +3425,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                                 }
                                 double mx = 0.0;
                                 for(int t = 0; t < NTask; t++) {if(inc_th[(size_t) t] > mx) {mx = inc_th[(size_t) t];}}
-                                const double ratio = mx / seg_floor_q[(size_t) q];
+                                const double ratio = mx / fast_floor_q[(size_t) q];
                                 if(ratio > inc_max_imbal) {inc_max_imbal = ratio;}
                             }
                             if(inc_max_imbal <= kZeroChurnIncumbentImbal
@@ -3414,7 +3444,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                         fast_roundoff.resize((size_t) n_q_fast, 0.0);
                         for(int q = 0; q < n_q_fast; q++)
                         {
-                            const double fair_q = seg_floor_q[(size_t) q];
+                            const double fair_q = fast_floor_q[(size_t) q];
                             double b_tol = fair_q * DOMAIN_KEEP_OWNERS_INCUMBENT_FLOOR;
                             if(q == 1 && b_tol > (double) DomainMaxPartLocal) {b_tol = (double) DomainMaxPartLocal;}
                             if(q == 3 && b_tol > (double) DomainMaxGasLocal)  {b_tol = (double) DomainMaxGasLocal;}
@@ -3542,15 +3572,14 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                             {
                                 std::fill(th.begin(), th.end(), 0.0);
                                 double tot = 0.0;
-                                double seg_max = 0.0;
                                 for(int s = 0; s < n_segments_light; s++)
                                 {
                                     const double val = fast_seg_tbl[(size_t) s * (size_t) n_q_fast + (size_t) q];
                                     tot += val;
-                                    if(val > seg_max) {seg_max = val;}
                                     th[(size_t) fast_cand1_owner[(size_t) s]] += val;
                                 }
-                                const double floor_eval = DMAX(tot / (double) NTask, seg_max);
+                                const double floor_eval = ((size_t) q < fast_floor_q.size() && fast_floor_q[(size_t) q] > 0.0)
+                                    ? fast_floor_q[(size_t) q] : (tot / (double) NTask);
                                 if(floor_eval <= 0.0) {continue;}
                                 double mx = 0.0;
                                 for(int t = 0; t < NTask; t++) {if(th[(size_t) t] > mx) {mx = th[(size_t) t];}}
@@ -10966,6 +10995,16 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
           quantity_denom[q] = quantity_total[q] + 1.0e-30;
           avoidable_share[q] = 1 - quantity_floor[q];
       }
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+      if(GravBandsActive)
+      {
+          const int grav_off = base_quantities + n_sub_q + n_cool_q;
+          for(int b = 0; b < n_grav_q && b < DOMAIN_MAX_GRAV_BANDS; b++)
+          {
+              g_last_fresh_grav_floor[b] = quantity_floor[grav_off + b];
+          }
+      }
+#endif
       auto score_qty = [&](int q, double v) {
           return (v / quantity_denom[q] - quantity_floor[q]) / avoidable_share[q];
       };
