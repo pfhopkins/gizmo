@@ -113,13 +113,14 @@ struct RolloutOutput {
 };
 
 struct RolloutDiag {
-    uint64_t ood_rejects       = 0ULL;
-    uint64_t nonfinite_rejects = 0ULL;
-    uint64_t boris_det_rejects = 0ULL;
-    bool     da_t0_rejected    = false;
-    bool     budget_deferred   = false;
-    int64_t  launches_planned  = 0;
-    double   da_t0_rms         = 0.0; /* RMS |a_theta(x0) - a_nat(x0)| / |a_nat(x0)| */
+    uint64_t ood_rejects          = 0ULL;
+    uint64_t nonfinite_rejects    = 0ULL;
+    uint64_t boris_det_rejects    = 0ULL;
+    bool     da_t0_rejected       = false;
+    bool     budget_deferred      = false;
+    bool     substep_unrepresentable = false;
+    int64_t  launches_planned     = 0;
+    double   da_t0_rms            = 0.0; /* RMS |a_theta(x0) - a_nat(x0)| / |a_nat(x0)| */
 };
 
 /* Pure on-the-fly ML symplectic KDK / Hermite rollout calling ONLY Head::Potential

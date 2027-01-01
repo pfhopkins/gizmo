@@ -350,6 +350,7 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
     std::vector<double> sub_px, sub_py, sub_pz, sub_ax, sub_ay, sub_az;
     JerkScratch jerk_sc;
     int n_bin_expected = 0;
+    int unrep_loc = 0;
     bool any_hermite_loc = false;
     if(pre_ok_loc && n_loc > 0) {
         try {
@@ -375,6 +376,7 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                             int64_t p = std::max<int64_t>((int64_t)S, 1LL);
                             while(p < r && p <= (cfg.dti_l1 / 4) && (cfg.dti_l1 % (p * 2)) == 0) {p *= 2;}
                             if(p < r) {
+                                unrep_loc = 1;
                                 pre_ok_loc = 0;
                                 break;
                             }
@@ -384,6 +386,7 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                     const int64_t dti_sub_i = (n_sub_i > 0 && (cfg.dti_l1 % n_sub_i) == 0)
                                             ? (cfg.dti_l1 / n_sub_i) : 0;
                     if(dti_sub_i < 2 || (dti_sub_i & 1) != 0) {
+                        unrep_loc = 1;
                         pre_ok_loc = 0;
                         break;
                     }
@@ -417,9 +420,11 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
             pre_ok_loc = 0;
         }
     }
-    int pre_ok_all = 0;
-    MPI_Allreduce(&pre_ok_loc, &pre_ok_all, 1, MPI_INT, MPI_LAND, comm);
-    if(!pre_ok_all) {return false;}
+    int pre_loc_arr[2] = {pre_ok_loc ? 0 : 1, unrep_loc};
+    int pre_glob_arr[2] = {0, 0};
+    MPI_Allreduce(pre_loc_arr, pre_glob_arr, 2, MPI_INT, MPI_MAX, comm);
+    if(pre_glob_arr[1] != 0) {diag.substep_unrepresentable = true;}
+    if(pre_glob_arr[0] != 0) {return false;}
 
     /* Compute exact planned synchronous GPU launches across ranks (including +2 initial Hermite
      * jerk force evaluations and exact union of Hermite endpoint ticks). */
