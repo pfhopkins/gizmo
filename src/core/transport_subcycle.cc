@@ -130,6 +130,7 @@ extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct ga
 extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int, int overlap_c_max = -1);
 extern int  transport_substep_kick_prepare_round(int, int, int, const struct transport_substep_pair_geom *, int64_t);
 extern int  transport_substep_kick_hbm_flush_and_release(struct particle_data *, struct gas_cell_data *);
+extern int  transport_substep_kick_dual_stream_finish_async(const struct ghost_compact_record *);
 extern int  transport_substep_kick_hbm_try_pack_ghost(int, char *, size_t);
 extern void transport_substep_kick_hbm_ensure_host_export(void);
 #ifdef TRANSPORT_SUBSTEP_KICK_INPLACE_GPU
