@@ -573,8 +573,6 @@ struct WsAuditSample {
     double     v_scale = 1.0;
     double     a_roll[3]  = {0.0, 0.0, 0.0};
     double     dtk_excess = 0.0;
-    uint8_t    has_a_roll = 0;
-    uint8_t    pad_a_roll[7] = {0, 0, 0, 0, 0, 0, 0};
 };
 
 struct WsL1AuditGroupSnap {
@@ -2563,6 +2561,30 @@ static bool ws_restore_rollback_ckpt(uint64_t expected_serial)
     return true;
 }
 
+GIZMO_GPU_FUNCTION static inline bool ws_decode_pos_vel_residual(
+                                           const double *yo, const WsBasis &b,
+                                           const particle_data &p_base,
+                                           WsResidual &r_loc)
+{
+    double dx[3] = {0.0, 0.0, 0.0}, dv[3] = {0.0, 0.0, 0.0};
+    for(int m = 0; m < WS_NVEC; ++m) {
+        const double cx = ws_asinh_decode(yo[m]);
+        const double cv = ws_asinh_decode(yo[WS_NVEC + m]);
+        for(int d = 0; d < 3; ++d) {
+            dx[d] += cx * b.w[m][d];
+            dv[d] += cv * b.w[m][d];
+        }
+    }
+    for(int d = 0; d < 3; ++d) {
+        const double xt = (double)p_base.Pos[d] + dx[d] * b.h_i;
+        const double vt = (double)p_base.Vel[d] + dv[d] * b.v_sig;
+        if(!isfinite(xt) || !isfinite(vt)) {return false;}
+        r_loc.x_tgt[d] = xt;
+        r_loc.v_tgt[d] = vt;
+    }
+    return true;
+}
+
 /* Side-effect-free macro opening kick + drift base using GIZMO's exact kick/drift bodies.
  * Portable GIZMO_GPU_FUNCTION shared identically by GPU deployment and host capture! */
 GIZMO_GPU_FUNCTION static inline void ws_eval_macro_base_with_tables(
@@ -3390,30 +3412,13 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                                 }
                                 const double *yo = d_y + (size_t)t * (size_t)d_out;
                                 const WsBasis b  = d_bas[t];
-                                double dx[3] = {0.0, 0.0, 0.0}, dv[3] = {0.0, 0.0, 0.0};
-                                for(int m = 0; m < WS_NVEC; ++m) {
-                                    const double cx = ws_asinh_decode(yo[m]);
-                                    const double cv = ws_asinh_decode(yo[WS_NVEC + m]);
-                                    for(int d = 0; d < 3; ++d) {
-                                        dx[d] += cx * b.w[m][d];
-                                        dv[d] += cv * b.w[m][d];
-                                    }
-                                }
                                 particle_data p_base{};
                                 ws_eval_macro_base_with_tables(kp[i], nullptr, false,
                                                                t0_step, t1_step, pm_step_base,
                                                                tables_dev, eos_tables_hoist, d_all_act,
                                                                dtk_pm_open, dtk_pm_rem, p_base, nullptr);
                                 WsResidual r_loc{};
-                                bool row_ok = true;
-                                for(int d = 0; d < 3; ++d) {
-                                    const double xt = (double)p_base.Pos[d] + dx[d] * b.h_i;
-                                    const double vt = (double)p_base.Vel[d] + dv[d] * b.v_sig;
-                                    if(!isfinite(xt) || !isfinite(vt)) {row_ok = false; break;}
-                                    r_loc.x_tgt[d] = xt;
-                                    r_loc.v_tgt[d] = vt;
-                                }
-                                if(row_ok) {
+                                if(ws_decode_pos_vel_residual(yo, b, p_base, r_loc)) {
                                     r_loc.u_tgt = 0.0;
 #ifdef MAGNETIC
                                     for(int d = 0; d < 3; ++d) {r_loc.B_tgt[d] = 0.0;}
@@ -3436,15 +3441,6 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                                 }
                                 const double *yo = d_y + (size_t)t * (size_t)d_out;
                                 const WsBasis b  = d_bas[t];
-                                double dx[3] = {0.0, 0.0, 0.0}, dv[3] = {0.0, 0.0, 0.0};
-                                for(int m = 0; m < WS_NVEC; ++m) {
-                                    const double cx = ws_asinh_decode(yo[m]);
-                                    const double cv = ws_asinh_decode(yo[WS_NVEC + m]);
-                                    for(int d = 0; d < 3; ++d) {
-                                        dx[d] += cx * b.w[m][d];
-                                        dv[d] += cv * b.w[m][d];
-                                    }
-                                }
                                 particle_data p_base{};
                                 gas_cell_data c_base{};
                                 const bool is_gas_row = (cls == 1 && kc != nullptr && i < ngas);
@@ -3453,14 +3449,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                                                                tables_dev, eos_tables_hoist, d_all_act,
                                                                dtk_pm_open, dtk_pm_rem, p_base, &c_base);
                                 WsResidual r_loc{};
-                                bool row_ok = true;
-                                for(int d = 0; d < 3; ++d) {
-                                    const double xt = (double)p_base.Pos[d] + dx[d] * b.h_i;
-                                    const double vt = (double)p_base.Vel[d] + dv[d] * b.v_sig;
-                                    if(!isfinite(xt) || !isfinite(vt)) {row_ok = false; break;}
-                                    r_loc.x_tgt[d] = xt;
-                                    r_loc.v_tgt[d] = vt;
-                                }
+                                bool row_ok = ws_decode_pos_vel_residual(yo, b, p_base, r_loc);
                                 if(row_ok && is_gas_row) {
                                     const double dxi = ws_asinh_decode(yo[2 * WS_NVEC]);
                                     if(!isfinite(dxi) || fabs(dxi) > 1.5) {
@@ -3539,8 +3528,9 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                 for(int base = 0; base < n_cls && all_ok_loc; base += WS_TILE_N) {
                     const int n_tile = std::min(WS_TILE_N, n_cls - base);
                     const double t_ext0 = MPI_Wtime();
+                    long long tile_dem_ext = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:n_demoted_loc)
+#pragma omp parallel for schedule(static) reduction(+:tile_dem_ext)
 #endif
                     for(int t = 0; t < n_tile; ++t) {
                         const int i = idx_vec[(size_t)(base + t)];
@@ -3553,9 +3543,12 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                             h_feat_ok[(size_t)t] = 0u;
                             for(int d = 0; d < WS_IN_DIM; ++d) {h_x[(size_t)t * WS_IN_DIM + (size_t)d] = 0.0;}
                             pm[i] = WS_OWN_NONE;
-                            n_demoted_loc++;
+                            tile_dem_ext++;
                         }
                     }
+                    n_demoted_loc += tile_dem_ext;
+                    g_wss.n_ood_dem_op[op] += tile_dem_ext;
+                    g_wss.n_ood_dem_ext    += tile_dem_ext;
                     const double t_gpu0 = MPI_Wtime();
                     g_wss.wall_prop_ext_s += (t_gpu0 - t_ext0);
                     if(!gizmo_gpu_copy_to_device_staged(d_x, h_x.data(), (size_t)n_tile * WS_IN_DIM * sizeof(double)) ||
@@ -3567,29 +3560,21 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                     }
                     const double t_base0 = MPI_Wtime();
                     g_wss.wall_prop_gpu_s += (t_base0 - t_gpu0);
+                    long long tile_dem_base = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:n_demoted_loc)
+#pragma omp parallel for schedule(static) reduction(+:tile_dem_base)
 #endif
                     for(int t = 0; t < n_tile; ++t) {
                         const int i = idx_vec[(size_t)(base + t)];
                         if(!h_feat_ok[(size_t)t]) {continue;}
                         if(!h_o[(size_t)t]) {
                             pm[i] = WS_OWN_NONE;
-                            n_demoted_loc++;
+                            tile_dem_base++;
                             continue;
                         }
                         const double *yo = &h_y[(size_t)t * (size_t)d_out];
                         const WsBasis &b = h_b[(size_t)t];
                         WsResidual &r = yres[i];
-                        double dx[3] = {0.0, 0.0, 0.0}, dv[3] = {0.0, 0.0, 0.0};
-                        for(int m = 0; m < WS_NVEC; ++m) {
-                            const double cx = ws_asinh_decode(yo[m]);
-                            const double cv = ws_asinh_decode(yo[WS_NVEC + m]);
-                            for(int d = 0; d < 3; ++d) {
-                                dx[d] += cx * b.w[m][d];
-                                dv[d] += cv * b.w[m][d];
-                            }
-                        }
                         particle_data p_base{};
                         gas_cell_data c_base{};
                         const bool is_gas_row = (cls == 1 && CellP != nullptr && i < N_gas);
@@ -3597,14 +3582,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                                                        t0_step, t1_step, pm_step_base,
                                                        tables_hoist, eos_tables_hoist, all_active_hoist,
                                                        dtk_pm_open, dtk_pm_rem, p_base, &c_base);
-                        bool row_ok = true;
-                        for(int d = 0; d < 3; ++d) {
-                            const double xt = (double)p_base.Pos[d] + dx[d] * b.h_i;
-                            const double vt = (double)p_base.Vel[d] + dv[d] * b.v_sig;
-                            if(!std::isfinite(xt) || !std::isfinite(vt)) {row_ok = false; break;}
-                            r.x_tgt[d] = xt;
-                            r.v_tgt[d] = vt;
-                        }
+                        bool row_ok = ws_decode_pos_vel_residual(yo, b, p_base, r);
                         if(row_ok && is_gas_row) {
                             const double dxi = ws_asinh_decode(yo[2 * WS_NVEC]);
                             if(!std::isfinite(dxi) || fabs(dxi) > 1.5) {
@@ -3637,9 +3615,11 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                         }
                         if(!row_ok) {
                             pm[i] = WS_OWN_NONE;
-                            n_demoted_loc++;
+                            tile_dem_base++;
                         }
                     }
+                    n_demoted_loc += tile_dem_base;
+                    g_wss.n_ood_dem_op[op] += tile_dem_base;
                     g_wss.wall_prop_base_s += (MPI_Wtime() - t_base0);
                 }
             }
@@ -7986,14 +7966,12 @@ static void ws_l1_capture_shadow_samples_and_ledger(int chosen_s, int chosen_reg
                 const int tp = (p0.Type >= 0 && p0.Type < 6) ? p0.Type : 0;
                 sm.h_scale = DMAX((double)p0.KernelRadius, DMAX(g_wss.h_med_type[tp], 1.0e-30));
                 sm.v_scale = DMAX(g_wss.v_rms_type[tp], 1.0e-30);
-                if(g_wss.l1_grav_used && a < g_wss.l1_grav_a_roll.size()) {
+                if(!is_gas && ws_symp_close_eligible(p0) && g_wss.l1_grav_used &&
+                   a < g_wss.l1_grav_a_roll.size() && a < g_wss.l1_grav_dtk_excess.size()) {
                     sm.a_roll[0]  = g_wss.l1_grav_a_roll[a][0];
                     sm.a_roll[1]  = g_wss.l1_grav_a_roll[a][1];
                     sm.a_roll[2]  = g_wss.l1_grav_a_roll[a][2];
-                    sm.has_a_roll = 1u;
-                    if(!is_gas && ws_symp_close_eligible(p0) && a < g_wss.l1_grav_dtk_excess.size()) {
-                        sm.dtk_excess = g_wss.l1_grav_dtk_excess[a];
-                    }
+                    sm.dtk_excess = g_wss.l1_grav_dtk_excess[a];
                 }
                 g_wss.l1_shadow_samples.push_back(sm);
             }
@@ -9722,7 +9700,7 @@ static void ws_emit_summary(const char *tag)
     if(ThisTask == 0) {
         printf("==================== [ML_WS_STEP] Whole-State Summary (%s, mode=%d) ====================\n",
                tag ? tag : "final", g_ml_whole_state_mode_param);
-        printf("[ML_WS_STEP] readonly_bin_parity: checked_full_steps=%lld total_mismatches=%lld failed=%d ood_demoted=%lld(op=%lld/%lld/%lld/%lld ext=%lld) item1_ext_comp=%lld rearrange_survivals=%lld\n",
+        printf("[ML_WS_STEP] readonly_bin_parity: checked_full_steps=%lld total_mismatches=%lld failed=%d ood_demoted=%lld(op_incl_ext=%lld/%lld/%lld/%lld ext=%lld) item1_ext_comp=%lld rearrange_survivals=%lld\n",
                g_wss.parity_checked_steps, g_wss.parity_mismatch_tot, g_wss.parity_failed ? 1 : 0,
                dem_glob[0], dem_glob[3], dem_glob[4], dem_glob[5], dem_glob[6], dem_glob[2],
                dem_glob[1], g_wss.rearrange_clean_survivals);
@@ -10326,9 +10304,10 @@ void ml_whole_state_after_closing_kick(void)
                 __FILE__, __LINE__, __FUNCTION__);
         }
     } else {
-        /* Rare mandatory domain decomposition occurred between Item-1 and closing kick at t1:
-         * remap pending corrections across ranks in O(N_active_local) memory via hash-rendezvous
-         * MPI_Alltoallv keyed by WsIdentKey so no committed particle loses its fine-step kick. */
+        /* Domain decomposition (cadence endpoint rebalance or mandatory extent/load rebuild) occurred
+         * between Item-1 and closing kick at t1: pre-screen ActiveParticleList with a compact global
+         * Bloom filter over committed keys (<=32 KB Allreduce-OR) so hash-rendezvous MPI_Alltoallv
+         * scales as O(n_glob_e) rather than O(N_active) while preserving exact coverage & uniqueness. */
         long long n_loc_e = (long long)g_wss.l1_symp_keys.size(), n_glob_e = 0;
         MPI_Allreduce(&n_loc_e, &n_glob_e, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         if(n_glob_e > 0) {
@@ -10348,24 +10327,41 @@ void ml_whole_state_after_closing_kick(void)
                 double  a_roll[3];
                 double  dtk_ex;
             };
-            auto hash_owner = [](const WsIdentKey &k) -> int {
+            auto key_hash64 = [](const WsIdentKey &k) -> uint64_t {
                 uint64_t h = k.id ^ (k.child * 0x9E3779B97F4A7C15ULL)
                            ^ (k.gen * 0xBF58476D1CE4E5B9ULL)
                            ^ ((uint64_t)(uint32_t)k.type * 0x94D049BB133111EBULL);
                 h ^= (h >> 30); h *= 0xBF58476D1CE4E5B9ULL;
                 h ^= (h >> 27); h *= 0x94D049BB133111EBULL;
                 h ^= (h >> 31);
-                return (int)(h % (uint64_t)std::max(1, NTask));
+                return h;
             };
+            auto hash_owner = [&](const WsIdentKey &k) -> int {
+                return (int)(key_hash64(k) % (uint64_t)std::max(1, NTask));
+            };
+            size_t bloom_bits = 4096u;
+            const size_t bloom_target = (size_t)std::min<long long>(262144LL, std::max<long long>(4096LL, n_glob_e * 16LL));
+            while(bloom_bits < bloom_target) {bloom_bits <<= 1;}
+            const uint64_t bloom_mask = (uint64_t)(bloom_bits - 1u);
+            const size_t   bloom_words = bloom_bits >> 6;
+            std::vector<uint64_t> bloom;
             std::vector<int> sc, rc, sd, rd;
             std::vector<WsSympEntry> send_e, recv_e;
             std::vector<WsSympQuery> send_q, recv_q;
             std::vector<WsSympReply> send_r, recv_r;
             int alloc_loc = 1;
             try {
+                bloom.assign(bloom_words, 0ULL);
                 sc.assign(NTask, 0); rc.assign(NTask, 0); sd.assign(NTask, 0); rd.assign(NTask, 0);
                 const size_t ns = g_wss.l1_symp_keys.size();
-                for(size_t k = 0; k < ns; ++k) {sc[hash_owner(g_wss.l1_symp_keys[k])]++;}
+                for(size_t k = 0; k < ns; ++k) {
+                    const uint64_t h = key_hash64(g_wss.l1_symp_keys[k]);
+                    const uint64_t b1 = h & bloom_mask;
+                    const uint64_t b2 = (h >> 24) & bloom_mask;
+                    bloom[(size_t)(b1 >> 6)] |= (1ULL << (b1 & 63u));
+                    bloom[(size_t)(b2 >> 6)] |= (1ULL << (b2 & 63u));
+                    sc[(int)(h % (uint64_t)std::max(1, NTask))]++;
+                }
                 int tot_se = 0;
                 for(int r = 0; r < NTask; ++r) {sd[r] = tot_se; tot_se += sc[r];}
                 send_e.resize((size_t)tot_se);
@@ -10386,6 +10382,15 @@ void ml_whole_state_after_closing_kick(void)
             MPI_Allreduce(&alloc_loc, &alloc_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
             bool remap_ok = false;
             if(alloc_all) {
+                MPI_Allreduce(MPI_IN_PLACE, bloom.data(), (int)bloom_words,
+                              MPI_UNSIGNED_LONG_LONG, MPI_BOR, MPI_COMM_WORLD);
+                auto bloom_may_contain = [&](const WsIdentKey &k) -> bool {
+                    const uint64_t h = key_hash64(k);
+                    const uint64_t b1 = h & bloom_mask;
+                    const uint64_t b2 = (h >> 24) & bloom_mask;
+                    return ((bloom[(size_t)(b1 >> 6)] & (1ULL << (b1 & 63u))) != 0ULL) &&
+                           ((bloom[(size_t)(b2 >> 6)] & (1ULL << (b2 & 63u))) != 0ULL);
+                };
                 MPI_Datatype dt_e = MPI_DATATYPE_NULL, dt_q = MPI_DATATYPE_NULL, dt_r = MPI_DATATYPE_NULL;
                 MPI_Type_contiguous((int)sizeof(WsSympEntry), MPI_BYTE, &dt_e); MPI_Type_commit(&dt_e);
                 MPI_Type_contiguous((int)sizeof(WsSympQuery), MPI_BYTE, &dt_q); MPI_Type_commit(&dt_q);
@@ -10424,6 +10429,7 @@ void ml_whole_state_after_closing_kick(void)
                                 if(i < 0 || i >= NumPart || !ws_symp_close_eligible(P[i])) {continue;}
                                 const WsIdentKey pk{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
                                                     (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
+                                if(!bloom_may_contain(pk)) {continue;}
                                 sc[hash_owner(pk)]++;
                             }
                             int tot_sq = 0;
@@ -10435,6 +10441,7 @@ void ml_whole_state_after_closing_kick(void)
                                 if(i < 0 || i >= NumPart || !ws_symp_close_eligible(P[i])) {continue;}
                                 const WsIdentKey pk{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
                                                     (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
+                                if(!bloom_may_contain(pk)) {continue;}
                                 const int dst = hash_owner(pk);
                                 send_q[(size_t)cur[dst]++] = WsSympQuery{pk, (int32_t)i, (int32_t)ThisTask};
                             }
@@ -12374,6 +12381,8 @@ bool ml_whole_state_step_end(void)
                             }
                             if(!has_cell && ws_symp_close_eligible(P[i]) &&
                                sm.dtk_excess != 0.0 && std::isfinite(sm.dtk_excess)) {
+                                /* Shadow-audit convention (matching ws_eval_macro_close): evaluate the
+                                 * closing-kick correction with native GravAccel at the native position. */
                                 double a_nat_sh[3];
                                 if(ws_extract_grav_sr_part(P[i], nullptr, a_nat_sh)) {
                                     for(int d = 0; d < 3; ++d) {
@@ -12419,22 +12428,10 @@ bool ml_whole_state_step_end(void)
                             dL_loc[0]    += (lr0 - ln0); dL_loc[1] += (lr1 - ln1); dL_loc[2] += (lr2 - ln2);
                             rL_abs_loc   += mi_nat * sqrt(rxn*rxn + ryn*ryn + rzn*rzn) * sqrt(v_nat2);
 
-                            double a_mid[3] = {
-                                (double)P[i].GravAccel[0],
-                                (double)P[i].GravAccel[1],
-                                (double)P[i].GravAccel[2]
-                            };
-                            if(sm.has_a_roll) {
-                                double a_nat_sr[3];
-                                if(ws_extract_grav_sr_part(P[i], has_cell ? &CellP[i] : nullptr, a_nat_sr)) {
-                                    for(int d = 0; d < 3; ++d) {
-                                        const double am = a_mid[d] + 0.5 * (sm.a_roll[d] - a_nat_sr[d]);
-                                        if(std::isfinite(am)) {a_mid[d] = am;}
-                                    }
-                                }
-                            }
                             const double phi_delta_code =
-                                -(a_mid[0] * (-d0) + a_mid[1] * (-d1) + a_mid[2] * (-d2));
+                                -((double)P[i].GravAccel[0] * (-d0) +
+                                  (double)P[i].GravAccel[1] * (-d1) +
+                                  (double)P[i].GravAccel[2] * (-d2));
                             double ekin_n = 0.0, ekin_r = 0.0;
                             e_nat_loc     += ws_row_physical_energy(P[i], has_cell ? &CellP[i] : nullptr,
                                                                     inv_a_sh, a3inv_sh, 0.0, ekin_n);

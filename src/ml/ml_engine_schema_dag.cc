@@ -2682,8 +2682,9 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                 g_norm2 += gtd * gtd;
                             }
                             /* Dimensionless relative-magnitude Huber loss: callers pre-normalize
-                             * Head::Potential targets to unit RMS (or std_on divides by g_rms), so
-                             * the 0.04 = 0.20^2 floor is scale-free across all code units. */
+                             * Head::Potential targets by per-component RMS (or std_on divides by
+                             * g_rms), so typical |g| ~ sqrt(3) and the 0.04 = 0.20^2 floor is ~12%
+                             * of typical |g| across all code units. */
                             const double inv_g_scale = 1.0 / ::sqrt(g_norm2 + 0.04);
                             for(uint64_t dr = 0; dr < d_deriv; dr++) {
                                 if(dr < n_g_tgt) {
