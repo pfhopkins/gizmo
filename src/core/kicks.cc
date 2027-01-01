@@ -200,6 +200,14 @@ void do_second_halfstep_kick(void)
         myfree(cbe_dt); myfree(cbe_active);
     }
 #endif
+#ifdef ML_NEURAL_POTENTIAL
+    /* Apply any pending standalone-L1 symplectic closing-kick velocity adjustment after the CBE
+     * block (preserving the palindromic G C | C G split) and before the gravity closing kick and
+     * special boundary conditions. */
+    if(g_ml_whole_state_mode_param >= 2 && ml_whole_state_has_pending_symp_close()) {
+        ml_whole_state_before_closing_kick();
+    }
+#endif
 #ifdef PMGRID
     if(All.PM_Ti_endstep == All.Ti_Current)	/* second-half PM long-range kick — AFTER the CBE block so all of gravity (PM long-range + short-range) lands on one side of the CBE kick, keeping kick2 = C->G palindromic with kick1 G->C. */
     {

@@ -520,6 +520,8 @@ struct WsCapturedT0 {
 #ifdef MAGNETIC
     double        B_base[3];
 #endif
+    double        a_roll[3]  = {0.0, 0.0, 0.0};
+    double        dtk_excess = 0.0;
 };
 
 struct WsWindowSlot {
@@ -583,6 +585,13 @@ static inline WsSympKey ws_make_symp_key(const particle_data &p)
     /* Omit shearing-phi velocity component from phase-space tie-breaker so periodic x-wraps
      * applying Shearing_Box_Vel_Offset during domain decomposition never perturb the key. */
     k.vbits[BOX_SHEARING_PHI_COORDINATE] = 0ULL;
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+    /* Omit velocity bits for own-mesh massive CBE types because cbe_drift_kick_evaluate_gpu()
+     * runs before the pre-gravity closing-kick hook inside do_second_halfstep_kick(). */
+    if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(p.Type)) {
+        k.vbits[0] = k.vbits[1] = k.vbits[2] = 0ULL;
+    }
 #endif
     const double raw_m = (double)p.Mass;
     const double md    = (raw_m == 0.0) ? 0.0 : raw_m;
@@ -839,9 +848,9 @@ struct WsStepState {
     uint64_t    l1_monitor_gen[WS_N_CLASSES]{};
     std::vector<WsIdentKey>   l1_monitor_keys;
     std::vector<Vec3<double>> l1_monitor_a_roll;
-    /* Exact fine-substep symplectic closing-kick correction staged at standalone Mode B Item-1
-     * and applied immediately before do_second_halfstep_kick() (supporting unchanged topology fast
-     * path and Bloom-screened exact hash-rendezvous remap across domain decomposition at t1). */
+    /* Exact fine-substep symplectic closing-kick correction staged when a standalone L1 window
+     * commits its endpoint state after the drift, and applied inside do_second_halfstep_kick()
+     * after any CBE block and before gravity kicks / boundary handling. */
     bool                      l1_symp_close_pending   = false;
     long long                 l1_symp_ident_epoch     = 0;
     long long                 l1_symp_gas_elig_epoch  = 0;
@@ -2716,6 +2725,10 @@ static bool ws_eval_macro_close(const particle_data &p_pre, const gas_cell_data 
     return true;
 }
 
+static inline bool ws_eval_symp_close_dv(const particle_data &p, const double ar[3],
+                                         double dtk_ex, integertime t0_win, integertime t1_win,
+                                         double dv_out[3]);
+
 /* Exact componentwise forward-replay preimage solver (returns false -> counted as stratum discard). */
 static bool ws_solve_forward_preimage(const WsCapturedT0 &t0_row, const WsEndpointRow &end_row,
                                       integertime t0, integertime t1, integertime ti_pm_close,
@@ -2724,6 +2737,26 @@ static bool ws_solve_forward_preimage(const WsCapturedT0 &t0_row, const WsEndpoi
     const bool has_cell = (t0_row.has_cell != 0 && end_row.has_cell != 0);
     particle_data p_s{}, p_rep{};
     gas_cell_data c_s{}, c_rep{};
+
+    bool has_pre_dv = false;
+    double dv_pre[3] = {0.0, 0.0, 0.0};
+    if(!has_cell && t0_row.dtk_excess != 0.0 && std::isfinite(t0_row.dtk_excess)) {
+        if(!ws_eval_symp_close_dv(end_row.p_end, t0_row.a_roll, t0_row.dtk_excess, t0, t1, dv_pre)) {
+            return false;
+        }
+        has_pre_dv = true;
+    }
+    auto eval_close = [&](const particle_data &p_in, const gas_cell_data &c_in,
+                          particle_data &p_out, gas_cell_data &c_out) -> bool {
+        if(!has_pre_dv) {
+            return ws_eval_macro_close(p_in, c_in, has_cell, end_row.p_end, end_row.c_end,
+                                       t0, t1, ti_pm_close, p_out, c_out);
+        }
+        particle_data p_adj = p_in;
+        for(int d = 0; d < 3; ++d) {p_adj.Vel[d] += (MyFloat)dv_pre[d];}
+        return ws_eval_macro_close(p_adj, c_in, has_cell, end_row.p_end, end_row.c_end,
+                                   t0, t1, ti_pm_close, p_out, c_out);
+    };
 
     /* Minimum-image position difference using GIZMO's NEAREST_XYZ (supports BOX_LONG_* & shearing). */
     double ddx = (double)end_row.p_end.Pos[0] - t0_row.x_base[0];
@@ -2735,7 +2768,7 @@ static bool ws_solve_forward_preimage(const WsCapturedT0 &t0_row, const WsEndpoi
 
     p_s = end_row.p_end;
     c_s = end_row.c_end;
-    if(!ws_eval_macro_close(p_s, c_s, has_cell, end_row.p_end, end_row.c_end, t0, t1, ti_pm_close, p_rep, c_rep)) {
+    if(!eval_close(p_s, c_s, p_rep, c_rep)) {
         return false;
     }
     for(int d = 0; d < 3; ++d) {p_s.Vel[d] = end_row.p_end.Vel[d] - (p_rep.Vel[d] - end_row.p_end.Vel[d]);}
@@ -2754,7 +2787,7 @@ static bool ws_solve_forward_preimage(const WsCapturedT0 &t0_row, const WsEndpoi
     const double b_sc = DMAX(t0_row.basis.b_scale, 1.0e-30);
 #endif
     for(int iter = 0; iter < 8; ++iter) {
-        if(!ws_eval_macro_close(p_s, c_s, has_cell, end_row.p_end, end_row.c_end, t0, t1, ti_pm_close, p_rep, c_rep)) {
+        if(!eval_close(p_s, c_s, p_rep, c_rep)) {
             return false;
         }
         double max_rel = 0.0;
@@ -6581,6 +6614,13 @@ static void ws_l1_open_capture_slots(double dt_disp)
                 rec.v_base[0] = grav_res.v_pre_x[(size_t)gp];
                 rec.v_base[1] = grav_res.v_pre_y[(size_t)gp];
                 rec.v_base[2] = grav_res.v_pre_z[(size_t)gp];
+                if(!is_gas && ws_symp_close_eligible(P[i]) &&
+                   (size_t)gp < grav_res.a_grav_x.size() && (size_t)gp < grav_res.dtk_excess.size()) {
+                    rec.a_roll[0]  = grav_res.a_grav_x[(size_t)gp];
+                    rec.a_roll[1]  = grav_res.a_grav_y[(size_t)gp];
+                    rec.a_roll[2]  = grav_res.a_grav_z[(size_t)gp];
+                    rec.dtk_excess = grav_res.dtk_excess[(size_t)gp];
+                }
             } else {
                 for(int d = 0; d < 3; ++d) {
                     rec.x_base[d] = (double)p_base.Pos[d];
@@ -10396,11 +10436,11 @@ void ml_whole_state_before_closing_kick(void)
         }
     } else {
         /* Domain decomposition (cadence endpoint rebalance or mandatory extent/load rebuild) occurred
-         * between Item-1 and closing kick at t1: pre-screen ActiveParticleList with a compact global
-         * Bloom filter (capped at 128 KB / 1,048,576 bits via Allreduce-OR, scaling near O(n_glob_e)
-         * for typical cohorts and degrading cleanly to ActiveParticleList if saturated). Keys combine
-         * (ID, child, gen, type) with bit-exact post-Item-1 Vel/Mass (invariant across domain exchange)
-         * to disambiguate spawned-particle ID collisions while enforcing strict exact coverage. */
+         * between endpoint commit and closing kick at t1: pre-screen ActiveParticleList with a compact
+         * global Bloom filter (capped at 128 KB / 1,048,576 bits via Allreduce-OR, scaling near
+         * O(n_glob_e) for typical cohorts and degrading cleanly to ActiveParticleList if saturated).
+         * Keys combine (ID, child, gen, type) with bit-exact post-commit Vel/Mass (invariant across
+         * domain exchange) to disambiguate spawned-particle ID collisions under strict exact coverage. */
         long long n_loc_e = (long long)g_wss.l1_symp_keys.size(), n_glob_e = 0;
         MPI_Allreduce(&n_loc_e, &n_glob_e, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         if(n_glob_e > 0) {
