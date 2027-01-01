@@ -5313,11 +5313,10 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
         a0 = sqrt(asq_glob[0] / (3.0 * asq_glob[1]));
         if(!(a0 > 1.0e-30) || !std::isfinite(a0)) {return;}
 
-        /* Compute purely empirical r_05 quantile via a 128-bin log(r/rmax) histogram (100% scale-free)
-         * so AsinhRadial enters logarithmic scaling right at the inner cusp where |a|^2 peaks. */
-        constexpr int kRHistBins = 128;
-        constexpr double kLogRMin = -10.0;
-        long long rhist_loc[kRHistBins]{}, rhist_glob[kRHistBins]{};
+        /* Compute scale-free m*|a|^2-weighted geometric mean radius r_a2 (100% IC/cohort-span invariant)
+         * so AsinhRadial enters logarithmic scaling right at the inner cusp even when sampling all L1 bins. */
+        double ra2_loc[2] = {0.0, 0.0};
+        const double r_floor = 1.0e-6 * rmax_glob;
         for(int a = 0; a < n_act; ++a) {
             const int i = active_idx[(size_t)a];
             if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
@@ -5326,27 +5325,22 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
             double dz = (double)P[i].Pos[2] - x0[2];
             NEAREST_XYZ(dx, dy, dz, -1);
             const double r = sqrt(dx * dx + dy * dy + dz * dz);
-            const double lr = log(DMAX(exp(kLogRMin), r / rmax_glob));
-            int hb = (int)floor((lr - kLogRMin) / (-kLogRMin) * (double)kRHistBins);
-            if(hb < 0) {hb = 0;} else if(hb >= kRHistBins) {hb = kRHistBins - 1;}
-            rhist_loc[hb]++;
-        }
-        MPI_Allreduce(rhist_loc, rhist_glob, kRHistBins, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        long long rtot = 0;
-        for(int hb = 0; hb < kRHistBins; ++hb) {rtot += rhist_glob[hb];}
-        r0 = 0.05 * rmax_glob;
-        if(rtot > 0) {
-            long long acc = 0;
-            for(int hb = 0; hb < kRHistBins; ++hb) {
-                acc += rhist_glob[hb];
-                if(acc * 20 >= rtot) {
-                    const double lr05 = kLogRMin + ((double)hb + 0.5) / (double)kRHistBins * (-kLogRMin);
-                    r0 = rmax_glob * exp(lr05);
-                    break;
+            double ag[3];
+            const gas_cell_data *ci = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? &CellP[i] : nullptr;
+            if(ws_extract_grav_sr_part(P[i], ci, ag)) {
+                const double wa2 = (double)P[i].Mass * (ag[0] * ag[0] + ag[1] * ag[1] + ag[2] * ag[2]);
+                if(std::isfinite(wa2) && wa2 > 0.0) {
+                    ra2_loc[0] += wa2 * log(DMAX(r_floor, r));
+                    ra2_loc[1] += wa2;
                 }
             }
         }
-        if(!(r0 > 0.0) || !std::isfinite(r0)) {r0 = 0.05 * rmax_glob;}
+        double ra2_glob[2]{};
+        MPI_Allreduce(ra2_loc, ra2_glob, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        r0 = (ra2_glob[1] > 0.0 && std::isfinite(ra2_glob[0]) && std::isfinite(ra2_glob[1]))
+             ? exp(ra2_glob[0] / ra2_glob[1])
+             : (0.05 * rmax_glob);
+        if(!(r0 > 0.0) || !std::isfinite(r0) || r0 > rmax_glob) {r0 = 0.05 * rmax_glob;}
     }
     const double inv_r0 = 1.0 / r0;
     const double inv_a0 = 1.0 / a0;
@@ -5828,7 +5822,7 @@ static bool ws_run_neural_pot_rollout_collective(
     g_wss.l1_npot_nonfin_rejects += res.diag.nonfinite_rejects;
     g_wss.l1_npot_bdet_rejects   += res.diag.boris_det_rejects;
     g_wss.l1_npot_da_t0_last      = res.diag.da_t0_rms;
-    if(res.diag.da_t0_rms > 0.03) {
+    if(res.diag.da_t0_rms > 0.06) {
         g_wss.l1_pot_retrain_needed = true;
     }
     if(!ok || res.diag.da_t0_rejected || res.diag.da_t0_rms > cfg.max_da_t0_rms) {
@@ -6070,8 +6064,8 @@ static void ws_l1_open_capture_slots(double dt_disp)
 #if ML_ANY_GRAVITY_ACTIVE
     {
         const int b_pot_dom = (b_dom > 0) ? b_dom : b_hi;
-        integertime pot_dti_ceil = 0;
-        if(b_pot_dom > 0) {
+        integertime pot_dti_ceil = (g_wss.ro_dti_top > 0) ? g_wss.ro_dti_top : 0;
+        if(pot_dti_ceil <= 0 && b_pot_dom > 0) {
             const integertime dti_p = GET_INTEGERTIME_FROM_TIMEBIN(b_pot_dom);
             const integertime smax  = (integertime)WS_L1_S_LIST[WS_NL1 - 1];
             pot_dti_ceil = (dti_p <= TIMEBASE / smax) ? (smax * dti_p) : TIMEBASE;
@@ -6216,9 +6210,11 @@ static void ws_l1_open_capture_slots(double dt_disp)
             cG.reserve(sn.idx.size());
             cH.reserve(sn.idx.size());
             cBins.reserve(sn.idx.size());
+            long long dti_min_cap_loc = (long long)dti_l1;
             for(size_t a = 0; a < sn.idx.size() && a < (size_t)n_act; ++a) {
                 const integertime dti_i = (g_wss.l1_ro_ti[a] > 0) ? g_wss.l1_ro_ti[a] : dti_dom_s;
                 if(dti_i >= dti_l1) {continue;}
+                if(dti_i > 0 && (long long)dti_i < dti_min_cap_loc) {dti_min_cap_loc = (long long)dti_i;}
                 snap_pos_of_a[a] = (int)cP.size();
                 cP.push_back(sn.P_t0[a]);
                 cC.push_back(sn.C_t0[a]);
@@ -6226,9 +6222,16 @@ static void ws_l1_open_capture_slots(double dt_disp)
                 cH.push_back((a < sn.hermite_elig.size()) ? sn.hermite_elig[a] : 0u);
                 cBins.push_back(sn.bins[a]);
             }
-            if(ws_run_neural_pot_rollout_collective(
+            long long dti_min_cap_glob = (long long)dti_l1;
+            MPI_Allreduce(&dti_min_cap_loc, &dti_min_cap_glob, 1, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+            const integertime dti_min_c = (integertime)dti_min_cap_glob;
+            const integertime ratio_cap = (dti_min_c > 0 && dti_min_c <= dti_l1 && (dti_l1 % dti_min_c) == 0)
+                                        ? (dti_l1 / dti_min_c) : 0;
+            const integertime s_roll_cap = (ratio_cap > 0) ? std::max<integertime>((integertime)S, ratio_cap) : 0;
+            if(s_roll_cap > 0 && s_roll_cap <= 256 && (dti_l1 % s_roll_cap) == 0 &&
+               ws_run_neural_pot_rollout_collective(
                    cP, cC, cG, cH,
-                   t0, t1, dti_l1, S, (pm_step_open > 0), dtk_pm_open,
+                   t0, t1, dti_l1, (int)s_roll_cap, (pm_step_open > 0), dtk_pm_open,
                    g_wss.l1_pot_binding_set[s], g_wss.l1_pot_gen_bound[s], grav_res)) {
                 slot_reg = 2;
                 use_grav_base = true;
@@ -6696,7 +6699,25 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
         const auto &refC = from_snap ? hermite_snap->cohort_t0_C : cC;
         const auto &refG = from_snap ? hermite_snap->cohort_has_gas : cG;
         const auto &refH = from_snap ? hermite_snap->cohort_hermite_elig : cH;
-        const int S_roll = (s_idx >= 0 && s_idx < WS_NL1) ? WS_L1_S_LIST[s_idx] : 2;
+        const int S_base = (s_idx >= 0 && s_idx < WS_NL1) ? WS_L1_S_LIST[s_idx] : 2;
+        long long dti_min_dep_loc = (long long)dti_l1;
+        for(size_t a = 0; a < nc && a < pos_dti.size(); ++a) {
+            if(g_wss.l1_own_state[a] != WS_OWN_ACTIVE) {continue;}
+            const integertime di = pos_dti[a];
+            if(di > 0 && (long long)di < dti_min_dep_loc) {dti_min_dep_loc = (long long)di;}
+        }
+        long long dti_min_dep_glob = (long long)dti_l1;
+        MPI_Allreduce(&dti_min_dep_loc, &dti_min_dep_glob, 1, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+        const integertime dti_min_d = (integertime)dti_min_dep_glob;
+        const integertime ratio_dep = (dti_min_d > 0 && dti_min_d <= dti_l1 && (dti_l1 % dti_min_d) == 0)
+                                    ? (dti_l1 / dti_min_d) : 0;
+        const integertime s_roll_dep = (ratio_dep > 0) ? std::max<integertime>((integertime)S_base, ratio_dep) : 0;
+        if(!(s_roll_dep > 0 && s_roll_dep <= 256 && (dti_l1 % s_roll_dep) == 0)) {
+            ws_l1_release_context_only();
+            g_wss.wall_prop_s += (MPI_Wtime() - t0);
+            return false;
+        }
+        const int S_roll = (int)s_roll_dep;
         const bool pm_kick_open_np = (pm_synced && ti_pm_nat == dti_l1);
         double dtk_pm_open_np = 0.0;
 #ifdef PMGRID
@@ -7806,12 +7827,14 @@ static void ws_l1_before_find_timesteps(double dt_disp)
                     }
                 }
             }
+            const bool pot_cold_allow = (g_wss.l1_pot_last_pub_gen == 0ULL && g_wss.l1_pot_rows_submitted < 16384LL);
             if(!g_wss.macro_active && !g_wss.l1_pending_audit.active && !g_wss.l1_shadow_active &&
                n_act_check >= 2 && !pot_pend_all &&
                (!pot_ready_all || g_wss.l1_pot_retrain_needed) &&
-               ws_l1_cap_budget_allows(cap_t_glob[0], cap_t_glob[2], cap_t_glob[1],
-                                       est_slot_cap_s, n_active_l1_slots, 1,
-                                       (g_wss.l1_pot_last_pub_gen == 0ULL))) {
+               (pot_cold_allow ||
+                ws_l1_cap_budget_allows(cap_t_glob[0], cap_t_glob[2], cap_t_glob[1],
+                                        est_slot_cap_s, n_active_l1_slots, 1,
+                                        (g_wss.l1_pot_last_pub_gen == 0ULL)))) {
                 out_pot_cap = true;
             }
         }
@@ -10769,6 +10792,43 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
     }
 
     if(g_ml_whole_state_mode_param == 2 && !g_wss.parity_failed) {
+#if ML_ANY_GRAVITY_ACTIVE
+        /* Seed or refresh Head::Potential on full steps strictly over the dynamical L1 hierarchy
+         * (0 < TimeBin < ro_top_bin, excluding static top-bin halo/IGM) so S=2..32 share one full
+         * bounding envelope with zero OOD shrinkage and >= 4096 stratified rows from Step 0. */
+        if(g_wss.op_id[WS_OP_L1_POT] >= 0 && g_wss.ro_top_bin > 0 && g_wss.ro_dti_top > 0) {
+            ws_sync_neural_pot_published_frame();
+            const bool need_full_pot = (g_wss.l1_pot_last_pub_gen == 0ULL) ||
+                                       !g_wss.l1_pot_frame_active.valid ||
+                                       g_wss.l1_pot_retrain_needed;
+            if(need_full_pot) {
+                int pend_loc = ml_schema_dag::slot_has_pending_work(g_wss.op_id[WS_OP_L1_POT], 0) ? 1 : 0;
+                int pend_glob = 0;
+                MPI_Allreduce(&pend_loc, &pend_glob, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+                if(pend_glob == 0) {
+                    gizmo_gpu_sync_all();
+                    std::vector<int> pot_idx;
+                    for(int i = 0; i < NumPart; ++i) {
+                        if(P[i].Mass <= 0.0) {continue;}
+#ifdef KETJU_REGULARIZATION
+                        if(P[i].KetjuIntegrated != 0) {continue;}
+#endif
+                        const int tb = (int)P[i].TimeBin;
+                        if(tb > 0 && tb < g_wss.ro_top_bin) {pot_idx.push_back(i);}
+                    }
+                    long long np_seed_loc = (long long)pot_idx.size(), np_seed_glob = 0;
+                    MPI_Allreduce(&np_seed_loc, &np_seed_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+                    if(np_seed_glob >= 64) {
+                        g_wss.l1_pot_accum_rows = 0;
+                        g_wss.l1_pot_accum_ti0  = -1;
+                    }
+                    if(np_seed_glob >= 2) {
+                        ws_submit_live_neural_pot_samples(pot_idx, g_wss.ro_dti_top);
+                    }
+                }
+            }
+        }
+#endif
         ws_open_capture_slots(dt_disp);
     }
     g_wss.ro_deferred_to_native = false;

@@ -5672,9 +5672,10 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
             const int rem = std::max(1, sl.train_steps_total - sl.train_steps_done);
             if(check_budget) {
                 /* Keep single-dispatch GPU training bursts <= 2 ms on short phases (preventing SM/HBM
-                 * contention with GPU treebuild/hydro), scaling up to 4 ms only inside measured
-                 * long host-idle windows (q_budget_ms >= 25 ms, e.g. large-N LET pack / domain). */
-                const double kMaxSchemaSingleLaunchMs = (sl.train_lat_measured && q_budget_ms >= 25.00) ? 4.00 : 2.00;
+                 * contention with GPU treebuild/hydro), scaling proportionally up to 24 ms (<= 35% of
+                 * measured idle window, <= 256 steps) inside verified long host-only windows (q_budget_ms >= 25 ms). */
+                const double kMaxSchemaSingleLaunchMs =
+                    (sl.train_lat_measured && q_budget_ms >= 25.00) ? std::min(24.00, 0.35 * q_budget_ms) : 2.00;
                 const double eff_budget_ms = std::min(q_budget_ms, kMaxSchemaSingleLaunchMs);
                 const double eff_hard_ms   = std::min(q_hard_ms,   kMaxSchemaSingleLaunchMs);
                 const double per_step = std::max(0.02, sl.est_stage_ms[ML_DAG_TRAIN_QUANTUM]);
@@ -5688,7 +5689,7 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                         sl.cost_refusals = 0;
                     }
                 } else {
-                    const int max_q = sl.train_lat_measured ? 64 : 1;
+                    const int max_q = sl.train_lat_measured ? ((q_budget_ms >= 25.00) ? 256 : 64) : 1;
                     q_steps = std::min(rem, std::min(fit, max_q));
                     est     = per_step * static_cast<double>(q_steps);
                 }
@@ -5700,7 +5701,8 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
         } else if(stg == ML_DAG_FREEZE && sl.freeze_sub == FreezeSubstate::EnqueuePass) {
             const int host_cap = std::max(1, sl.freeze_batch_size);
             if(check_budget) {
-                const double kMaxFreezeLaunchMs = (sl.freeze_lat_measured && q_budget_ms >= 25.00) ? 4.00 : 2.00;
+                const double kMaxFreezeLaunchMs =
+                    (sl.freeze_lat_measured && q_budget_ms >= 25.00) ? std::min(16.00, 0.35 * q_budget_ms) : 2.00;
                 const double eff_budget_ms = std::min(q_budget_ms, kMaxFreezeLaunchMs);
                 const double eff_hard_ms   = std::min(q_hard_ms,   kMaxFreezeLaunchMs);
                 const double per_pass = std::max(0.01, sl.est_stage_ms[ML_DAG_FREEZE]);
