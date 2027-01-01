@@ -434,9 +434,9 @@ static inline double ml_phase_max_cap_ms(int phase_id)
     /* Adaptive ceiling (always further clamped by ml_phase_p10_frac() * measured p10 idle duration
      * and halved immediately with exponential backoff on any real window overrun):
      * - DOMAIN: 160.0 ms ceiling for long host domain decomposition phases.
-     * - TREEBUILD: 120.0 ms total window ceiling (automatically <= 18-22 ms on short treebuilds via
-     *   0.45 * p10_ms, while allowing multiple <= 32 ms non-blocking quanta inside 300-600 ms host
-     *   LET packing windows without stalling let_exchange device syncs).
+     * - TREEBUILD: 120.0 ms total window ceiling (always clamped to <= 0.45 * p10_ms, while allowing
+     *   multiple <= 32 ms non-blocking quanta inside long host LET packing windows without stalling
+     *   let_exchange device syncs).
      * - COOLING, GHOST: 48.0 ms ceiling.
      * - TREEWAIT, NLR_WAIT: 4.0 ms ceiling for bimodal MPI wait loops so rare long waits cannot
      *   launch multi-millisecond quanta that overrun subsequent short waits.

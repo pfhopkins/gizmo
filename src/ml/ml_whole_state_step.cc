@@ -1818,17 +1818,9 @@ static inline WsKinScales ws_pack_kin_scales(void)
 static inline bool ws_extract_features_ngas(int i, int ngas_lim,
                                             const particle_data *pp, const gas_cell_data *cell,
                                             integertime dti_macro, integertime dt_nat_i,
-                                            const double v_com[3], const double v_rms_type[6],
-                                            const double h_med_type[6],
-                                            double rho_geom_gas, double u_geom_gas,
+                                            const WsKinScales &ks,
                                             double x_in[WS_IN_DIM], WsBasis &basis)
 {
-    WsKinScales ks{};
-    for(int d = 0; d < 3; ++d) {ks.v_com[d] = v_com[d];}
-    for(int t = 0; t < 6; ++t) {ks.v_rms_type[t] = v_rms_type[t]; ks.h_med_type[t] = h_med_type[t];}
-    ks.kin_atime    = (g_wss.kin_atime > 0.0) ? g_wss.kin_atime : 1.0;
-    ks.rho_geom_gas = rho_geom_gas;
-    ks.u_geom_gas   = u_geom_gas;
     const double a     = (All.cf_atime > 0.0) ? All.cf_atime : 1.0;
     const double a2inv = (All.cf_a2inv > 0.0) ? All.cf_a2inv : 1.0;
     const double a3inv = (All.cf_a3inv > 0.0) ? All.cf_a3inv : 1.0;
@@ -1839,14 +1831,10 @@ static inline bool ws_extract_features_ngas(int i, int ngas_lim,
 
 static inline bool ws_extract_features(int i, const particle_data *pp, const gas_cell_data *cell,
                                        integertime dti_macro, integertime dt_nat_i,
-                                       const double v_com[3], const double v_rms_type[6],
-                                       const double h_med_type[6],
-                                       double rho_geom_gas, double u_geom_gas,
+                                       const WsKinScales &ks,
                                        double x_in[WS_IN_DIM], WsBasis &basis)
 {
-    return ws_extract_features_ngas(i, N_gas, pp, cell, dti_macro, dt_nat_i,
-                                    v_com, v_rms_type, h_med_type, rho_geom_gas, u_geom_gas,
-                                    x_in, basis);
+    return ws_extract_features_ngas(i, N_gas, pp, cell, dti_macro, dt_nat_i, ks, x_in, basis);
 }
 
 static void ws_compute_global_kinematics(void)
@@ -1991,8 +1979,10 @@ static void ws_compute_global_kinematics(void)
 
 static inline void ws_ensure_global_kinematics(void)
 {
+    /* Refresh once on full steps (where all NumPart are active, so O(NumPart) == O(N_active)),
+     * reusing the cached physical-scale frame on intermediate substeps (zero tiny-N sweeps). */
     if(!g_wss.kin_valid_this_step ||
-       g_wss.n_full_steps_seen != g_wss.kin_last_full_step) {
+       (Flag_FullStep != 0 && g_wss.n_full_steps_seen != g_wss.kin_last_full_step)) {
         ws_compute_global_kinematics();
     }
 }
@@ -3625,14 +3615,14 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                     const int n_tile = std::min(WS_TILE_N, n_cls - base);
                     const double t_ext0 = MPI_Wtime();
                     long long tile_dem_ext = 0;
+                    const WsKinScales ks_host = ws_pack_kin_scales();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:tile_dem_ext)
 #endif
                     for(int t = 0; t < n_tile; ++t) {
                         const int i = idx_vec[(size_t)(base + t)];
                         if(ws_extract_features(i, P, CellP, dti_macro, g_wss.h_ro_ti[(size_t)i],
-                                               g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
-                                               g_wss.rho_geom_gas, g_wss.u_geom_gas,
+                                               ks_host,
                                                &h_x[(size_t)t * WS_IN_DIM], h_b[(size_t)t])) {
                             h_feat_ok[(size_t)t] = 1u;
                         } else {
@@ -4399,8 +4389,7 @@ static void ws_open_capture_slots(double dt_disp)
                 dti_i = g_wss.h_ro_ti[(size_t)i];
             }
             if(!ws_extract_features(i, P, CellP, dti_macro, dti_i,
-                                    g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
-                                    g_wss.rho_geom_gas, g_wss.u_geom_gas,
+                                    ws_pack_kin_scales(),
                                     rec.x_in, rec.basis)) {
                 continue;
             }
@@ -6661,8 +6650,7 @@ static void ws_l1_open_capture_slots(double dt_disp)
             rec.stratum  = is_gas * WS_N_STRATA_L1 + jb;
             rec.has_cell = is_gas;
             if(!ws_extract_features(i, P, CellP, dti_l1, dti_i,
-                                    g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
-                                    g_wss.rho_geom_gas, g_wss.u_geom_gas,
+                                    ws_pack_kin_scales(),
                                     rec.x_in, rec.basis)) {continue;}
             particle_data p_base{};
             gas_cell_data c_base{};
@@ -7339,18 +7327,15 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
                 for(int t = 0; t < n_tile; ++t) {
                     const int pos = pv[(size_t)(base + t)];
                     const int i   = g_wss.l1_active_idx[(size_t)pos];
+                    const WsKinScales ks_l1 = ws_pack_kin_scales();
                     const bool ext_ok = from_snap
                         ? ws_extract_features_ngas(pos, (int)hermite_snap->cohort_t0_C.size(),
                                                    hermite_snap->cohort_t0_P.data(),
                                                    (pos < (int)hermite_snap->cohort_has_gas.size() && hermite_snap->cohort_has_gas[(size_t)pos])
                                                        ? hermite_snap->cohort_t0_C.data() : nullptr,
-                                                   dti_l1, pos_dti[(size_t)pos],
-                                                   g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
-                                                   g_wss.rho_geom_gas, g_wss.u_geom_gas,
+                                                   dti_l1, pos_dti[(size_t)pos], ks_l1,
                                                    &h_x[(size_t)t * WS_IN_DIM], h_b[(size_t)t])
-                        : ws_extract_features(i, P, CellP, dti_l1, pos_dti[(size_t)pos],
-                                              g_wss.v_com, g_wss.v_rms_type, g_wss.h_med_type,
-                                              g_wss.rho_geom_gas, g_wss.u_geom_gas,
+                        : ws_extract_features(i, P, CellP, dti_l1, pos_dti[(size_t)pos], ks_l1,
                                               &h_x[(size_t)t * WS_IN_DIM], h_b[(size_t)t]);
                     if(ext_ok) {
                         h_feat_ok[(size_t)t] = 1u;
@@ -10063,7 +10048,7 @@ void ml_whole_state_step_register(void)
          * physical asinh_s decoding so every output independently enforces RMS/bias/max. */
         spec.gate_tol_med          = 0.04;
         spec.gate_tol_p95          = 0.0;
-        spec.gate_tol_max          = is_l1 ? 0.08 : 0.50;
+        spec.gate_tol_max          = is_l1 ? 0.08 : 0.25;
 
         g_wss.op_id[op] = ml_schema_dag::register_schema_operator(spec, MPI_COMM_WORLD);
         if(g_wss.op_id[op] >= 0) {
@@ -10080,7 +10065,7 @@ void ml_whole_state_step_register(void)
                 } else {
                     gates[c].tol_rms  = (cls == 1 && c == 2 * WS_NVEC) ? 0.03 : 0.04;
                     gates[c].tol_bias = 0.01;
-                    gates[c].tol_max  = 0.50;
+                    gates[c].tol_max  = 0.25;
                 }
             }
             for(int k = 0; k < n_sl; ++k) {
@@ -12521,7 +12506,7 @@ bool ml_whole_state_step_end(void)
                         });
                     }
 
-                    long long matched_loc = 0, gas_matched_loc = 0;
+                    long long matched_loc = 0, gas_matched_loc = 0, symp_fail_loc = 0;
                     double dx_max_loc = 0.0, dv_sq_loc = 0.0, vs_sq_loc = 0.0, du_sq_loc = 0.0;
                     double dp_loc[3] = {0.0, 0.0, 0.0}, p_abs_loc = 0.0;
                     double dL_loc[3] = {0.0, 0.0, 0.0}, L_nat_loc[3] = {0.0, 0.0, 0.0}, rL_abs_loc = 0.0;
@@ -12570,6 +12555,7 @@ bool ml_whole_state_step_end(void)
                                 double dv_sh[3];
                                 if(!ws_eval_symp_close_dv(P[i], sm.a_roll, sm.dtk_excess, sm.dti_sub,
                                                           g_wss.l1_shadow_t0, g_wss.l1_shadow_t1, dv_sh)) {
+                                    symp_fail_loc++;
                                     continue;
                                 }
                                 for(int d = 0; d < 3; ++d) {p_pred.Vel[d] += (MyFloat)dv_sh[d];}
@@ -12663,8 +12649,8 @@ bool ml_whole_state_step_end(void)
                         const double dx_p95_glob = (tot_dr > 0)
                             ? dr_all[(size_t)std::min(tot_dr - 1, (int)floor(0.95 * (double)(tot_dr - 1)))] : 1.0;
 
-                        long long mt_loc[2] = {matched_loc, gas_matched_loc}, mt_glob[2]{};
-                        MPI_Allreduce(mt_loc, mt_glob, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+                        long long mt_loc[3] = {matched_loc, gas_matched_loc, symp_fail_loc}, mt_glob[3]{};
+                        MPI_Allreduce(mt_loc, mt_glob, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
                         double agg_loc[17] = {dv_sq_loc, vs_sq_loc, du_sq_loc,
                                               dp_loc[0], dp_loc[1], dp_loc[2], p_abs_loc,
                                               e_roll_loc, e_nat_loc, e_kin_nat_loc,
@@ -12720,7 +12706,7 @@ bool ml_whole_state_step_end(void)
                             }
                         }
                         const double e_lim = (mt_glob[1] == 0) ? 2.0e-3 : 5.0e-3;
-                        const bool aud_ok = (mt_glob[0] > 0) && !secular_bias_fail &&
+                        const bool aud_ok = (mt_glob[0] > 0) && (mt_glob[2] == 0) && !secular_bias_fail &&
                                             (dx_p95_glob < 1.0e-2) && (dx_max_glob < 5.0e-2) &&
                                             (dv_rms < 1.0e-2) && (du_rms < 1.0e-2) &&
                                             (p_rel < 2.0e-3) && (dL_rel < 2.0e-3) &&
@@ -12740,7 +12726,11 @@ bool ml_whole_state_step_end(void)
                             } else {
                                 g_wss.l1_audit_fail[as]++;
                                 g_wss.l1_pot_retrain_needed = true;
-                                g_wss.l1_pot_retrain_min_n  = std::max(g_wss.l1_pot_retrain_min_n, 4096LL);
+                                /* Prefer a cohort sized to the potential operator's 4096-row target
+                                 * (clamped to TotNumPart/4 for small boxes) before overwriting a full frame. */
+                                const long long pot_retrain_floor =
+                                    std::min<long long>(4096LL, std::max<long long>(64LL, (long long)(All.TotNumPart / 4)));
+                                g_wss.l1_pot_retrain_min_n  = std::max(g_wss.l1_pot_retrain_min_n, pot_retrain_floor);
                                 ws_l1_bind_pot_context(as, 0ULL, true);
                                 for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
                                     if(g_wss.l1_shadow_gen[cls] > 0ULL) {
