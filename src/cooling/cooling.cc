@@ -8829,7 +8829,7 @@ int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct trans
         (void)async_next_class;
         (void)async_rb;
 #ifdef KOKKOS_ENABLE_HIP
-        using InplaceKickPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 2>>;
+        using InplaceKickPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>;
 #else
         using InplaceKickPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>;
 #endif
