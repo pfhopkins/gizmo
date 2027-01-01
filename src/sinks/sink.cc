@@ -190,7 +190,7 @@ bool sink_accretion(double *out_max_unspawned_glob)
                     TimeBin_Sink_Medd[bin] = 0;
                 }
             }
-            sink_write_summary_log();
+            sink_write_summary_log(/*quiet_no_active_sinks=*/true);
             PRINT_STATUS(" ..closing sink operations");
             /* Return true (deferring stop poll to the next guaranteed collective in
              * calculate_non_standard_physics) ONLY when deferral is guaranteed safe. */
@@ -236,11 +236,12 @@ bool sink_accretion(double *out_max_unspawned_glob)
                 TimeBin_Sink_Medd[bin] = 0;
             }
         }
-        sink_end();
+        sink_end(/*quiet_no_active_sinks=*/true);
         PRINT_STATUS(" ..closing sink operations");
         if(out_max_unspawned_glob) {*out_max_unspawned_glob = glob_sink_ctrl[2];}
         return true; /* quiet sink stop vote done; any still-deferred second kick drains before transport/cooling/SF (or before spawn_sink_wind_feedback when glob_sink_ctrl[2] > 1) */
     }
+    sink_invalidate_summary_cache();
     g_sink_unspawned_gt1_possible = true;
     gpu_finish_second_halfstep_kick();
 #else
@@ -265,10 +266,11 @@ bool sink_accretion(double *out_max_unspawned_glob)
                 TimeBin_Sink_Medd[bin] = 0;
             }
         }
-        sink_end();
+        sink_end(/*quiet_no_active_sinks=*/true);
         PRINT_STATUS(" ..closing sink operations");
         return true;  /* quiet sink stop vote done; any still-deferred second kick drains before transport/cooling/SF */
     }
+    sink_invalidate_summary_cache();
     gpu_finish_second_halfstep_kick();
 #endif
 

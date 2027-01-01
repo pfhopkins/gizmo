@@ -95,8 +95,9 @@ extern struct sink_temp_particle_data       // sinkdata_topass
 /* sink_utils.c */
 void sink_start(void);
 int sink_tempinfo_index(int i, const char *caller);   /* checked against the current sink cohort */
-void sink_write_summary_log(void);
-void sink_end(void);
+void sink_invalidate_summary_cache(void);
+void sink_write_summary_log(bool quiet_no_active_sinks = false);
+void sink_end(bool quiet_no_active_sinks = false);
 void sink_properties_loop(void);
 double sink_eddington_mdot(double sink_mass);
 double sink_lum_bol(double mdot, double mass, long pindex);

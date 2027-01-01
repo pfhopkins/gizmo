@@ -93,18 +93,36 @@ static void *pm_localfield_offset_storage = NULL;
 static size_t pm_localfield_offset_cap = 0;
 static void *pm_localfield_recv_storage = NULL;
 static size_t pm_localfield_recv_cap = 0;
+static size_t pm_nonperiodic_host_grid_ready_bytes = 0;
 static constexpr size_t PM_NONPERIODIC_HOST_RETAIN_CAP = 512ULL * 1024ULL * 1024ULL;
 static constexpr size_t PM_NONPERIODIC_HOST_MAX_SINGLE = 2ULL * 1024ULL * 1024ULL * 1024ULL;
 
-static size_t pm_nonperiodic_host_retained_bytes(void)
+static size_t pm_nonperiodic_host_grid_retained_bytes(void)
 {
-  size_t total = pm_forcegrid_storage_cap + pm_localfield_globalindex_cap + pm_localfield_d_data_cap
-               + pm_localfield_first_cap + pm_localfield_count_cap
-               + pm_localfield_offset_cap + pm_localfield_recv_cap;
+  size_t total = pm_forcegrid_storage_cap;
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
   total += pm_tidal_storage_cap;
 #endif
   return total;
+}
+
+static size_t pm_nonperiodic_host_retained_bytes(void)
+{
+  size_t total = pm_nonperiodic_host_grid_retained_bytes()
+               + pm_localfield_globalindex_cap + pm_localfield_d_data_cap
+               + pm_localfield_first_cap + pm_localfield_count_cap
+               + pm_localfield_offset_cap + pm_localfield_recv_cap;
+  return total;
+}
+
+static void pm_init_nonperiodic_free_local_caches(void)
+{
+  free(pm_localfield_globalindex_storage); pm_localfield_globalindex_storage = NULL; pm_localfield_globalindex_cap = 0;
+  free(pm_localfield_d_data_storage); pm_localfield_d_data_storage = NULL; pm_localfield_d_data_cap = 0;
+  free(pm_localfield_first_storage); pm_localfield_first_storage = NULL; pm_localfield_first_cap = 0;
+  free(pm_localfield_count_storage); pm_localfield_count_storage = NULL; pm_localfield_count_cap = 0;
+  free(pm_localfield_offset_storage); pm_localfield_offset_storage = NULL; pm_localfield_offset_cap = 0;
+  free(pm_localfield_recv_storage); pm_localfield_recv_storage = NULL; pm_localfield_recv_cap = 0;
 }
 
 static bool pm_nonperiodic_reserve_host(void **ptr, size_t *cap, size_t bytes, const char *label)
@@ -175,12 +193,8 @@ void pm_init_nonperiodic_free_persistent(void)
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
   free(pm_tidal_storage); pm_tidal_storage = NULL; pm_tidal_storage_cap = 0; tidal_workspace = NULL;
 #endif
-  free(pm_localfield_globalindex_storage); pm_localfield_globalindex_storage = NULL; pm_localfield_globalindex_cap = 0;
-  free(pm_localfield_d_data_storage); pm_localfield_d_data_storage = NULL; pm_localfield_d_data_cap = 0;
-  free(pm_localfield_first_storage); pm_localfield_first_storage = NULL; pm_localfield_first_cap = 0;
-  free(pm_localfield_count_storage); pm_localfield_count_storage = NULL; pm_localfield_count_cap = 0;
-  free(pm_localfield_offset_storage); pm_localfield_offset_storage = NULL; pm_localfield_offset_cap = 0;
-  free(pm_localfield_recv_storage); pm_localfield_recv_storage = NULL; pm_localfield_recv_cap = 0;
+  pm_nonperiodic_host_grid_ready_bytes = 0;
+  pm_init_nonperiodic_free_local_caches();
 }
 void pm_nonperiodic_transposeA(fftw_real * field, fftw_real * scratch);
 void pm_nonperiodic_transposeB(fftw_real * field, fftw_real * scratch);
@@ -1288,9 +1302,11 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
                                                const int *localfield_recv,
                                                fftw_real **recv_multi_out,
                                                int pot_on_device = 0,
-                                               GpuPmFftTimes *rocfft_times = NULL)
+                                               GpuPmFftTimes *rocfft_times = NULL,
+                                               GpuPmBatchedHostBufs *leased_bufs_out = NULL)
 {
   *recv_multi_out = NULL;
+  if(leased_bufs_out) {*leased_bufs_out = {};}
   const int stride = (mode == PM_NP_EVAL_FUSED9) ? 9 : ((mode == PM_NP_EVAL_TIDAL6) ? 6 : 3);
   const int gpu_mode = (mode == PM_NP_EVAL_FUSED9) ? GPU_PM_EVAL_FUSED9
                      : ((mode == PM_NP_EVAL_TIDAL6) ? GPU_PM_EVAL_TIDAL6 : GPU_PM_EVAL_FORCE3);
@@ -1320,19 +1336,31 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
       if(out_of_stencil) {return 0;}
       if(pot_on_device && !gpu_pm_nonperiodic_rocfft_reserve_eval(0, 0, (int) num_field_points, stride)) {return 0;}
       fftw_real *recv_multi = NULL;
+      bool recv_pinned = false;
+      GpuPmBatchedHostBufs bufs{};
       if(num_field_points > 0)
         {
-          recv_multi = (fftw_real *) malloc(recv_bytes);
-          if(!recv_multi) {return 0;}
+          if(leased_bufs_out && gpu_pm_batched_host_acquire(0, 0, 0, recv_bytes, bufs))
+            {
+              recv_multi = (fftw_real *) bufs.recv_multi;
+              recv_pinned = bufs.recv_multi_pin;
+            }
+          else
+            {
+              recv_multi = (fftw_real *) malloc(recv_bytes);
+            }
+          if(!recv_multi) {gpu_pm_batched_host_release(bufs); return 0;}
           if(pot_on_device)
             {
               const int null_slots[4] = {-1, -1, -1, -1};
               GpuPmFftTimes local_t{};
               GpuPmFftTimes &t_ref = rocfft_times ? *rocfft_times : local_t;
               if(!gpu_pm_nonperiodic_rocfft_eval_stencil(gpu_mode, null_slots, 0, NULL, (int) num_field_points,
-                                                         fac, diag_prefac, offdiag_prefac, recv_multi, t_ref))
+                                                         fac, diag_prefac, offdiag_prefac, recv_multi, t_ref,
+                                                         false, recv_pinned))
                 {
-                  free(recv_multi);
+                  if(bufs.leased) {gpu_pm_batched_host_release(bufs);}
+                  else {free(recv_multi);}
                   return 0;
                 }
             }
@@ -1356,6 +1384,7 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
             }
         }
       *recv_multi_out = recv_multi;
+      if(leased_bufs_out) {*leased_bufs_out = bufs;}
       return 1;
     }
 
@@ -1465,6 +1494,9 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
   fftw_real *halo_send_buf = NULL;
   fftw_real *send_multi = NULL;
   fftw_real *recv_multi = NULL;
+  bool halo_recv_pinned = false, halo_send_pinned = false;
+  bool send_multi_pinned = false, recv_multi_pinned = false;
+  GpuPmBatchedHostBufs leased_bufs{};
   MPI_Request *halo_reqs = NULL;
   MPI_Request *extra_reqs = NULL;
   size_t extra_reqs_cap = 0;
@@ -1472,30 +1504,46 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
   if(ok)
     {
       const size_t total_halo_reqs = (size_t) n_recv_slots + (size_t) n_send_msgs;
-      if(n_recv_slots > 0)
+      const size_t hs_bytes = (size_t) n_owned_packed * (size_t) half_slab_bytes_u64;
+      const size_t hr_bytes = (size_t) n_recv_slots * (size_t) half_slab_bytes_u64;
+      if(leased_bufs_out && gpu_pm_batched_host_acquire(hs_bytes, hr_bytes, (size_t) send_bytes, (size_t) recv_bytes, leased_bufs))
         {
-          halo_recv_buf = (fftw_real *) malloc((size_t) n_recv_slots * (size_t) half_slab_bytes_u64);
-          if(!halo_recv_buf) {ok = 0;}
+          halo_send_buf = (fftw_real *) leased_bufs.halo_send;
+          halo_send_pinned = leased_bufs.halo_send_pin;
+          halo_recv_buf = (fftw_real *) leased_bufs.halo_recv;
+          halo_recv_pinned = leased_bufs.halo_recv_pin;
+          send_multi = (fftw_real *) leased_bufs.send_multi;
+          send_multi_pinned = leased_bufs.send_multi_pin;
+          recv_multi = (fftw_real *) leased_bufs.recv_multi;
+          recv_multi_pinned = leased_bufs.recv_multi_pin;
         }
-      if(ok && n_owned_packed > 0)
+      else
         {
-          halo_send_buf = (fftw_real *) malloc((size_t) n_owned_packed * (size_t) half_slab_bytes_u64);
-          if(!halo_send_buf) {ok = 0;}
+          if(n_recv_slots > 0)
+            {
+              halo_recv_buf = (fftw_real *) malloc(hr_bytes);
+              if(!halo_recv_buf) {ok = 0;}
+            }
+          if(ok && n_owned_packed > 0)
+            {
+              halo_send_buf = (fftw_real *) malloc(hs_bytes);
+              if(!halo_send_buf) {ok = 0;}
+            }
+          if(ok && send_bytes > 0)
+            {
+              send_multi = (fftw_real *) malloc((size_t) send_bytes);
+              if(!send_multi) {ok = 0;}
+            }
+          if(ok && recv_bytes > 0)
+            {
+              recv_multi = (fftw_real *) malloc((size_t) recv_bytes);
+              if(!recv_multi) {ok = 0;}
+            }
         }
       if(ok && total_halo_reqs > 0)
         {
           halo_reqs = (MPI_Request *) malloc(total_halo_reqs * sizeof(MPI_Request));
           if(!halo_reqs) {ok = 0;}
-        }
-      if(ok && send_bytes > 0)
-        {
-          send_multi = (fftw_real *) malloc((size_t) send_bytes);
-          if(!send_multi) {ok = 0;}
-        }
-      if(ok && recv_bytes > 0)
-        {
-          recv_multi = (fftw_real *) malloc((size_t) recv_bytes);
-          if(!recv_multi) {ok = 0;}
         }
       if(ok && need_reqs > 2048ULL && need_reqs > pl->reqs_cap)
         {
@@ -1515,11 +1563,18 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
   if(!all_ok)
     {
       free(extra_reqs);
-      free(recv_multi);
-      free(send_multi);
       free(halo_reqs);
-      free(halo_send_buf);
-      free(halo_recv_buf);
+      if(leased_bufs.leased)
+        {
+          gpu_pm_batched_host_release(leased_bufs);
+        }
+      else
+        {
+          free(recv_multi);
+          free(send_multi);
+          free(halo_send_buf);
+          free(halo_recv_buf);
+        }
       return 0;
     }
 
@@ -1532,7 +1587,7 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
     {
       if(pot_on_device)
         {
-          if(!gpu_pm_nonperiodic_rocfft_pack_halos(owned_slab_lx.data(), n_owned_packed, halo_send_buf, t_ref))
+          if(!gpu_pm_nonperiodic_rocfft_pack_halos(owned_slab_lx.data(), n_owned_packed, halo_send_buf, t_ref, halo_send_pinned))
             {
               gizmo_fatal_hard_exit_reviewed(90009005, "pm_nonperiodic: gpu_pm_nonperiodic_rocfft_pack_halos failed post-admit",
                                              __FILE__, __LINE__, __FUNCTION__);
@@ -1593,7 +1648,7 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
     }
   if(nreq > 0) {MPI_Waitall(nreq, halo_reqs, MPI_STATUSES_IGNORE);}
   free(halo_reqs);
-  free(halo_send_buf);
+  if(!leased_bufs.leased) {free(halo_send_buf);}
 
   /* Single-pass sparse stencil evaluation directly into send_multi (device-resident or OpenMP host). */
   if(pl->total_recv > 0)
@@ -1602,7 +1657,8 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
         {
           if(!gpu_pm_nonperiodic_rocfft_eval_stencil(gpu_mode, halo_slot_to_recv_idx, n_recv_slots,
                                                      halo_recv_buf, pl->total_recv,
-                                                     fac, diag_prefac, offdiag_prefac, send_multi, t_ref))
+                                                     fac, diag_prefac, offdiag_prefac, send_multi, t_ref,
+                                                     halo_recv_pinned, send_multi_pinned))
             {
               gizmo_fatal_hard_exit_reviewed(90009005, "pm_nonperiodic: gpu_pm_nonperiodic_rocfft_eval_stencil failed post-admit",
                                              __FILE__, __LINE__, __FUNCTION__);
@@ -1627,7 +1683,7 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
             }
         }
     }
-  free(halo_recv_buf);
+  if(!leased_bufs.leased) {free(halo_recv_buf);}
 
   /* Single batched stride-component P2P Alltoallv gather directly into recv_multi. */
   MPI_Request *use_reqs = extra_reqs ? extra_reqs : pl->reqs;
@@ -1637,8 +1693,10 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
                                     elem_bytes, MPI_COMM_WORLD, use_reqs, use_reqs_cap);
 
   free(extra_reqs);
-  free(send_multi);
+  if(!leased_bufs.leased) {free(send_multi);}
   *recv_multi_out = recv_multi;
+  if(leased_bufs_out) {*leased_bufs_out = leased_bufs;}
+  (void) recv_multi_pinned;
   return 1;
 }
 
@@ -2241,42 +2299,53 @@ static void pm_init_nonperiodic_allocate_impl(bool particle_list)
    * check the whole per-force PM arena fits the FreeBytes + block table on EVERY rank before any
    * mymalloc + FFTW-plan deref. On failure, request a soft controlled-stop and drain immediately. The
    * local if(!ptr) backstops below stay as belt-and-suspenders. */
-  {
-    size_t b_part       = particle_list ? (size_t) 8 * NumPart * sizeof(struct part_slab_data) : 0;
-    size_t b_sortindex  = particle_list ? (size_t) 8 * NumPart * sizeof(int) : 0;
-    size_t pm_arena_need = (particle_list ? gizmo_mymalloc_rounded_size(b_part)
-                                          + gizmo_mymalloc_rounded_size(b_sortindex) : 0);
-    int    pm_arena_blocks = particle_list ? 2 : 0;
-    if(!gizmo_alloc_fits_all_ranks(pm_arena_need, pm_arena_blocks))
-      {
-        char pm_oom[512];
-        snprintf(pm_oom, sizeof(pm_oom),
-                 "pm_init_nonperiodic_allocate: PM per-force arena preflight failed (OOM): "
-                 "part=%g MB, part_sortindex=%g MB"
-                 ", total rounded=%g MB, blocks=%d",
-                 b_part / (1024.0 * 1024.0), b_sortindex / (1024.0 * 1024.0),
-                 (double) pm_arena_need / (1024.0 * 1024.0), pm_arena_blocks);
-        gizmo_request_controlled_stop(90000093, pm_oom, __FILE__, __LINE__, __FUNCTION__);
-        gizmo_exit_bad_stop_if_requested("pm_init_nonperiodic_allocate");
-        return;
-      }
-  }
+  if(particle_list)
+    {
+      size_t b_part       = (size_t) 8 * NumPart * sizeof(struct part_slab_data);
+      size_t b_sortindex  = (size_t) 8 * NumPart * sizeof(int);
+      size_t pm_arena_need = gizmo_mymalloc_rounded_size(b_part)
+                           + gizmo_mymalloc_rounded_size(b_sortindex);
+      if(!gizmo_alloc_fits_all_ranks(pm_arena_need, 2))
+        {
+          char pm_oom[512];
+          snprintf(pm_oom, sizeof(pm_oom),
+                   "pm_init_nonperiodic_allocate: PM per-force arena preflight failed (OOM): "
+                   "part=%g MB, part_sortindex=%g MB"
+                   ", total rounded=%g MB, blocks=%d",
+                   b_part / (1024.0 * 1024.0), b_sortindex / (1024.0 * 1024.0),
+                   (double) pm_arena_need / (1024.0 * 1024.0), 2);
+          gizmo_request_controlled_stop(90000093, pm_oom, __FILE__, __LINE__, __FUNCTION__);
+          gizmo_exit_bad_stop_if_requested("pm_init_nonperiodic_allocate");
+          return;
+        }
+    }
 
   bytes = maxfftsize * sizeof(d_fftw_real);
-  int host_grid_ok = pm_nonperiodic_reserve_host(&pm_forcegrid_storage, &pm_forcegrid_storage_cap, bytes, "forcegrid") ? 1 : 0;
+  const bool grid_already_ready = (bytes > 0)
+                               && (pm_nonperiodic_host_grid_ready_bytes >= bytes)
+                               && (pm_forcegrid_storage != NULL && pm_forcegrid_storage_cap >= bytes)
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-  if(host_grid_ok)
-    host_grid_ok = pm_nonperiodic_reserve_host(&pm_tidal_storage, &pm_tidal_storage_cap, bytes, "tidal_workspace") ? 1 : 0;
+                               && (pm_tidal_storage != NULL && pm_tidal_storage_cap >= bytes)
 #endif
-  int host_grid_all_ok = 0;
-  MPI_Allreduce(&host_grid_ok, &host_grid_all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-  if(!host_grid_all_ok)
+                               ;
+  if(!grid_already_ready)
     {
-      gizmo_exit_bad_stop_if_requested("pm_init_nonperiodic_allocate:host_grid");
-      return;
+      int host_grid_ok = pm_nonperiodic_reserve_host(&pm_forcegrid_storage, &pm_forcegrid_storage_cap, bytes, "forcegrid") ? 1 : 0;
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+      if(host_grid_ok)
+        host_grid_ok = pm_nonperiodic_reserve_host(&pm_tidal_storage, &pm_tidal_storage_cap, bytes, "tidal_workspace") ? 1 : 0;
+#endif
+      int host_grid_all_ok = 0;
+      MPI_Allreduce(&host_grid_ok, &host_grid_all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+      if(!host_grid_all_ok)
+        {
+          gizmo_exit_bad_stop_if_requested("pm_init_nonperiodic_allocate:host_grid");
+          return;
+        }
+      pm_nonperiodic_host_grid_ready_bytes = bytes;
     }
   forcegrid = (fftw_real *) pm_forcegrid_storage;
-  bytes_tot += (pm_forcegrid_storage_cap == bytes) ? bytes : 0;
+  bytes_tot += (!grid_already_ready && pm_forcegrid_storage_cap == bytes) ? bytes : 0;
 
   part = NULL;
   part_sortindex = NULL;
@@ -2328,7 +2397,13 @@ void pm_init_nonperiodic_free(void)
   /* deallocate memory */
   if(part_sortindex) {myfree(part_sortindex);}
   if(part) {myfree(part);}
+  /* Trim rank-local caches first so rank-uniform forcegrid/tidal_workspace retention
+   * stays identical across every rank (guaranteeing deadlock-free grid_already_ready). */
   if(pm_nonperiodic_host_retained_bytes() > PM_NONPERIODIC_HOST_RETAIN_CAP)
+    {
+      pm_init_nonperiodic_free_local_caches();
+    }
+  if(pm_nonperiodic_host_grid_retained_bytes() > PM_NONPERIODIC_HOST_RETAIN_CAP)
     {
       pm_init_nonperiodic_free_persistent();
       return;
@@ -2935,11 +3010,12 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	    const double offdiag_prefac = -0.5 * fac * grid_inv_size;
 
 	    fftw_real *fused9 = NULL;
+	    GpuPmBatchedHostBufs fused9_bufs{};
 	    const int halo_batched_ok = pm_nonperiodic_halo_eval_and_gather(
 	        PM_NP_EVAL_FUSED9, rhogrid, fac, diag_prefac, offdiag_prefac,
 	        num_field_points, &p2p_plan, localfield_globalindex,
 	        localfield_count, localfield_offset, localfield_recv, &fused9,
-	        slab_on_device, &rocfft_times);
+	        slab_on_device, &rocfft_times, &fused9_bufs);
 
 	    if(!halo_batched_ok)
 	      {
@@ -3050,7 +3126,7 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	      {
                 pm_trans_t += my_second() - pm_phase_t;
                 pm_phase_t = my_second();
-                if(gpu_mesh) {gpu_pm_mesh_readout(gpu_mesh.get(), fused9, 9, 0);}
+                if(gpu_mesh) {gpu_pm_mesh_readout(gpu_mesh.get(), fused9, 9, 0, 1.0, 1.0, fused9_bufs.recv_multi_pin);}
                 else
                   {
 #ifdef _OPENMP
@@ -3076,9 +3152,14 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	            P[pid].tidal_tensorpsPM[2][2] += v[8];
 	          }
                   }
-	        free(fused9);
+	        if(fused9_bufs.leased) {gpu_pm_batched_host_release(fused9_bufs);}
+	        else {free(fused9);}
                 pm_read_t += my_second() - pm_phase_t;
                 pm_phase_t = my_second();
+	      }
+	    else if(fused9_bufs.leased)
+	      {
+	        gpu_pm_batched_host_release(fused9_bufs);
 	      }
 	    if(ThisTask == 0)
 	      printf(" ..done PM-TIDAL.\n");
@@ -3087,11 +3168,12 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 #endif
 	  {
 	    fftw_real *fused3 = NULL;
+	    GpuPmBatchedHostBufs fused3_bufs{};
 	    const int halo_batched_f3 = pm_nonperiodic_halo_eval_and_gather(
 	        PM_NP_EVAL_FORCE3, rhogrid, fac, 0.0, 0.0,
 	        num_field_points, &p2p_plan, localfield_globalindex,
 	        localfield_count, localfield_offset, localfield_recv, &fused3,
-	        slab_on_device, &rocfft_times);
+	        slab_on_device, &rocfft_times, &fused3_bufs);
 
 	    if(halo_batched_f3)
 	      {
@@ -3180,7 +3262,7 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	      {
                 pm_trans_t += my_second() - pm_phase_t;
                 pm_phase_t = my_second();
-                if(gpu_mesh) {gpu_pm_mesh_readout(gpu_mesh.get(), fused3, 3, 0);}
+                if(gpu_mesh) {gpu_pm_mesh_readout(gpu_mesh.get(), fused3, 3, 0, 1.0, 1.0, fused3_bufs.recv_multi_pin);}
                 else
                   {
 #ifdef _OPENMP
@@ -3201,9 +3283,14 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	            for(int d = 0; d < 3; d++) {P[pid].GravPM[d] += v[d];}
 	          }
                   }
-	        free(fused3);
+	        if(fused3_bufs.leased) {gpu_pm_batched_host_release(fused3_bufs);}
+	        else {free(fused3);}
                 pm_read_t += my_second() - pm_phase_t;
                 pm_phase_t = my_second();
+	      }
+	    else if(fused3_bufs.leased)
+	      {
+	        gpu_pm_batched_host_release(fused3_bufs);
 	      }
 	  }
       }

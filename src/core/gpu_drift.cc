@@ -1261,7 +1261,7 @@ struct StepDriftSummaryReducer {
     KOKKOS_INLINE_FUNCTION bool references_scalar() const {return false;}
 };
 
-#if defined(TRANSPORT_SUBCYCLE) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+#if defined(TRANSPORT_SUBCYCLE)
 struct StepTransportBounds {
     double min_transport;
     double max_hydro;
@@ -1790,7 +1790,7 @@ void step_release_lists()
     std::vector<int>().swap(step_bucket_stars_sorted);
     std::vector<int>().swap(step_bucket_sinks_sorted);
     std::vector<int>().swap(step_bucket_both_sorted);
-#if defined(TRANSPORT_SUBCYCLE) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+#if defined(TRANSPORT_SUBCYCLE)
     if(step_drift_tb_out_dev) {gizmo_gpu_free_device(step_drift_tb_out_dev); step_drift_tb_out_dev = nullptr;}
     if(step_drift_tb_out_pin) {gizmo_gpu_free_pinned_host(step_drift_tb_out_pin); step_drift_tb_out_pin = nullptr;}
 #endif
@@ -2321,10 +2321,28 @@ bool step_borrow_previous_active_device(StepActiveDeviceView &view)
 }
 
 #ifdef TRANSPORT_SUBCYCLE
+bool step_try_peek_drift_transport_bounds(double &min_transport, double &max_hydro)
+{
+    const auto lay = particle_arena::layout_stamp();
+    if(!drift_receipt.tb_valid
+       || !drift_receipt.matches(All.Ti_Current, All.NumCurrentTiStep, lay)
+       || candidate_time != All.Ti_Current
+       || candidate_layout.generation != lay.generation
+       || !step_device_available()
+       || gizmo_controlled_stop_local_reason()) {
+        return false;
+    }
+    if(!std::isfinite(drift_receipt.min_transport) || !std::isfinite(drift_receipt.max_hydro)) {
+        return false;
+    }
+    min_transport = drift_receipt.min_transport;
+    max_hydro = drift_receipt.max_hydro;
+    return true;
+}
+
 void step_transport_timestep_bounds(const StepActiveDeviceView &active, double &min_transport, double &max_hydro)
 {
     if(!active.count) {return;}
-#if !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
     if(active_drifted_current && drift_receipt.tb_valid
        && drift_receipt.matches(All.Ti_Current, All.NumCurrentTiStep, active.layout)
        && active.is_discrete_device() && active.ids == current_kick.ids && active.count == current_kick.count
@@ -2333,7 +2351,6 @@ void step_transport_timestep_bounds(const StepActiveDeviceView &active, double &
         max_hydro = DMAX(max_hydro, drift_receipt.max_hydro);
         return;
     }
-#endif
     using namespace particle_arena;
     GIZMO_GPU_ENSURE_ALL_FRESH();
     auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN) | fields(FG_RT), 0, "transport_timestep_bounds");
@@ -2361,6 +2378,20 @@ void step_transport_timestep_bounds(const StepActiveDeviceView &active, double &
     device_end(phase);
 }
 #endif
+
+bool step_active_timebins_intact_for_skip(int *out_count)
+{
+    if(!out_count || !active_on_device || !native_active_publication_valid
+       || active_layout.generation != particle_arena::layout_stamp().generation
+       || published_active_time != All.Ti_Current
+       || published_active_step != All.NumCurrentTiStep
+       || !bin_membership_valid || bin_links_dirty || bin_host_import_pending
+       || gizmo_controlled_stop_local_reason()) {
+        return false;
+    }
+    *out_count = current_kick.count;
+    return true;
+}
 
 int step_active_iteration_count()
 {
@@ -2945,7 +2976,7 @@ bool step_drift_candidates(integertime time)
             }
             ++sum;
         });
-#if defined(TRANSPORT_SUBCYCLE) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+#if defined(TRANSPORT_SUBCYCLE)
         if(!step_drift_tb_out_dev) {
             step_drift_tb_out_dev = static_cast<StepTransportBounds *>(
                 gizmo_gpu_alloc_device(sizeof(StepTransportBounds), "step_drift_tb_out_dev"));
@@ -3012,7 +3043,7 @@ bool step_drift_candidates(integertime time)
             Kokkos::View<StepDriftTypeBuckets, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryUnmanaged>(step_drift_buckets_pin),
             Kokkos::View<const StepDriftTypeBuckets, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>(buckets_dev));
     }
-#if defined(TRANSPORT_SUBCYCLE) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+#if defined(TRANSPORT_SUBCYCLE)
     if(compacted_tb_reduced && step_drift_tb_out_dev && step_drift_tb_out_pin) {
         using TbDev = Kokkos::View<StepTransportBounds, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>;
         using TbPin = Kokkos::View<StepTransportBounds, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryUnmanaged>;
@@ -3056,12 +3087,10 @@ bool step_drift_candidates(integertime time)
             drift_receipt.min_transport = step_drift_summary_pin->min_transport;
             drift_receipt.max_hydro = step_drift_summary_pin->max_hydro;
         }
-#if !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
         else if(compacted_tb_reduced && step_drift_tb_out_pin) {
             drift_receipt.min_transport = step_drift_tb_out_pin->min_transport;
             drift_receipt.max_hydro = step_drift_tb_out_pin->max_hydro;
         }
-#endif
 #endif
     }
     if(!drift_err && step_drift_summary_pin->outside > 0) {DomainExtentOutgrownLocal = 1;}

@@ -47,6 +47,11 @@
 
 #include <Kokkos_Core.hpp>
 #include <Kokkos_Sort.hpp>
+#if defined(KOKKOS_ENABLE_HIP)
+#include <rocprim/device/device_radix_sort.hpp>
+#elif defined(KOKKOS_ENABLE_CUDA)
+#include <cub/device/device_radix_sort.cuh>
+#endif
 
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
@@ -7067,7 +7072,8 @@ int gpu_pm_nonperiodic_rocfft_gather_sparse(void *out_buf, int total_recv, GpuPm
 }
 
 int gpu_pm_nonperiodic_rocfft_pack_halos(const int *owned_slab_lx, int n_owned_packed,
-                                         void *halo_send_buf, GpuPmFftTimes &times)
+                                         void *halo_send_buf, GpuPmFftTimes &times,
+                                         bool dst_is_pinned)
 {
     auto &p = pm_rocfft;
     if(!p.slab_resident || !p.ready) {return 0;}
@@ -7079,7 +7085,7 @@ int gpu_pm_nonperiodic_rocfft_pack_halos(const int *owned_slab_lx, int n_owned_p
     const size_t half_slab_elems = static_cast<size_t>(half) * static_cast<size_t>(half);
     const size_t total_elems = static_cast<size_t>(n_owned_packed) * half_slab_elems;
     const size_t total_bytes = total_elems * p.real_bytes;
-    if(total_bytes > p.d_halo_send_cap || total_bytes > p.h_sparse_pin_cap) {return 0;}
+    if(total_bytes > p.d_halo_send_cap || (!dst_is_pinned && total_bytes > p.h_sparse_pin_cap)) {return 0;}
 
     const PmFftExec exec;
     const auto stream = exec.hip_stream();
@@ -7107,10 +7113,16 @@ int gpu_pm_nonperiodic_rocfft_pack_halos(const int *owned_slab_lx, int n_owned_p
                 });
         }
     }
-    pm_rocfft_require(hipMemcpyAsync(p.h_sparse_pin, p.d_halo_send, total_bytes, hipMemcpyDeviceToHost, stream) == hipSuccess,
-                      "halo pack D2H");
-    pm_rocfft_require(hipStreamSynchronize(stream) == hipSuccess, "halo pack sync");
-    memcpy(halo_send_buf, p.h_sparse_pin, total_bytes);
+    if(dst_is_pinned) {
+        pm_rocfft_require(hipMemcpyAsync(halo_send_buf, p.d_halo_send, total_bytes, hipMemcpyDeviceToHost, stream) == hipSuccess,
+                          "halo pack D2H direct");
+        pm_rocfft_require(hipStreamSynchronize(stream) == hipSuccess, "halo pack sync");
+    } else {
+        pm_rocfft_require(hipMemcpyAsync(p.h_sparse_pin, p.d_halo_send, total_bytes, hipMemcpyDeviceToHost, stream) == hipSuccess,
+                          "halo pack D2H");
+        pm_rocfft_require(hipStreamSynchronize(stream) == hipSuccess, "halo pack sync");
+        memcpy(halo_send_buf, p.h_sparse_pin, total_bytes);
+    }
     if(ThisTask == 0) {times.d2h += MPI_Wtime() - t0;}
     return 1;
 }
@@ -7119,7 +7131,8 @@ int gpu_pm_nonperiodic_rocfft_eval_stencil(int eval_mode,
                                            const int halo_slot_to_recv_idx[4], int n_recv_slots,
                                            const void *halo_recv_buf, int total_recv,
                                            double fac, double diag_prefac, double offdiag_prefac,
-                                           void *send_multi_out, GpuPmFftTimes &times)
+                                           void *send_multi_out, GpuPmFftTimes &times,
+                                           bool halo_is_pinned, bool send_is_pinned)
 {
     auto &p = pm_rocfft;
     if(!p.slab_resident || !p.ready || total_recv != p.sparse_count) {return 0;}
@@ -7129,17 +7142,23 @@ int gpu_pm_nonperiodic_rocfft_eval_stencil(int eval_mode,
     const size_t half = static_cast<size_t>(p.grid / 2);
     const size_t hrecv_bytes = (n_recv_slots > 0) ? static_cast<size_t>(n_recv_slots) * half * half * p.real_bytes : 0;
     const size_t sm_bytes = static_cast<size_t>(total_recv) * static_cast<size_t>(stride) * p.real_bytes;
+    const size_t pin_need = std::max(halo_is_pinned ? 0u : hrecv_bytes, send_is_pinned ? 0u : sm_bytes);
     if(hrecv_bytes > p.d_halo_recv_cap || sm_bytes > p.d_send_multi_cap
-       || std::max(hrecv_bytes, sm_bytes) > p.h_sparse_pin_cap) {return 0;}
+       || pin_need > p.h_sparse_pin_cap) {return 0;}
 
     const PmFftExec exec;
     const auto stream = exec.hip_stream();
     if(n_recv_slots > 0) {
         const double t_h0 = (ThisTask == 0) ? MPI_Wtime() : 0.0;
-        memcpy(p.h_sparse_pin, halo_recv_buf, hrecv_bytes);
-        pm_rocfft_require(hipMemcpyAsync(p.d_halo_recv, p.h_sparse_pin, hrecv_bytes, hipMemcpyHostToDevice, stream) == hipSuccess,
-                          "halo recv H2D");
-        pm_rocfft_require(hipStreamSynchronize(stream) == hipSuccess, "halo recv H2D sync");
+        if(halo_is_pinned) {
+            pm_rocfft_require(hipMemcpyAsync(p.d_halo_recv, halo_recv_buf, hrecv_bytes, hipMemcpyHostToDevice, stream) == hipSuccess,
+                              "halo recv H2D direct");
+        } else {
+            memcpy(p.h_sparse_pin, halo_recv_buf, hrecv_bytes);
+            pm_rocfft_require(hipMemcpyAsync(p.d_halo_recv, p.h_sparse_pin, hrecv_bytes, hipMemcpyHostToDevice, stream) == hipSuccess,
+                              "halo recv H2D");
+        }
+        /* Stream order on `stream` guarantees H2D finishes before the stencil kernel and D2H below. */
         if(ThisTask == 0) {times.h2d += MPI_Wtime() - t_h0;}
     }
 
@@ -7161,10 +7180,16 @@ int gpu_pm_nonperiodic_rocfft_eval_stencil(int eval_mode,
                                                            fac, diag_prefac, offdiag_prefac);
         }
     }
-    pm_rocfft_require(hipMemcpyAsync(p.h_sparse_pin, p.d_send_multi, sm_bytes, hipMemcpyDeviceToHost, stream) == hipSuccess,
-                      "stencil send_multi D2H");
-    pm_rocfft_require(hipStreamSynchronize(stream) == hipSuccess, "stencil send_multi sync");
-    memcpy(send_multi_out, p.h_sparse_pin, sm_bytes);
+    if(send_is_pinned) {
+        pm_rocfft_require(hipMemcpyAsync(send_multi_out, p.d_send_multi, sm_bytes, hipMemcpyDeviceToHost, stream) == hipSuccess,
+                          "stencil send_multi D2H direct");
+        pm_rocfft_require(hipStreamSynchronize(stream) == hipSuccess, "stencil send_multi sync");
+    } else {
+        pm_rocfft_require(hipMemcpyAsync(p.h_sparse_pin, p.d_send_multi, sm_bytes, hipMemcpyDeviceToHost, stream) == hipSuccess,
+                          "stencil send_multi D2H");
+        pm_rocfft_require(hipStreamSynchronize(stream) == hipSuccess, "stencil send_multi sync");
+        memcpy(send_multi_out, p.h_sparse_pin, sm_bytes);
+    }
     if(ThisTask == 0) {times.d2h += MPI_Wtime() - t_k0;}
     return 1;
 }
@@ -7203,9 +7228,9 @@ int gpu_pm_nonperiodic_rocfft_convolve_sparse(const GpuPmFftGeometry &, const vo
                                               const void *, size_t, int, uint64_t, GpuPmFftTimes &) {return 0;}
 int gpu_pm_nonperiodic_rocfft_reserve_eval(int, int, int, int) {return 0;}
 int gpu_pm_nonperiodic_rocfft_gather_sparse(void *, int, GpuPmFftTimes &) {return 0;}
-int gpu_pm_nonperiodic_rocfft_pack_halos(const int *, int, void *, GpuPmFftTimes &) {return 0;}
+int gpu_pm_nonperiodic_rocfft_pack_halos(const int *, int, void *, GpuPmFftTimes &, bool) {return 0;}
 int gpu_pm_nonperiodic_rocfft_eval_stencil(int, const int[4], int, const void *, int,
-                                           double, double, double, void *, GpuPmFftTimes &) {return 0;}
+                                           double, double, double, void *, GpuPmFftTimes &, bool, bool) {return 0;}
 int gpu_pm_nonperiodic_rocfft_download_slab(void *, GpuPmFftTimes &) {return 0;}
 void gpu_pm_nonperiodic_rocfft_release_slab() {}
 #endif
@@ -7362,12 +7387,27 @@ struct GpuPmPool {
     size_t field_cap = 0;
     void  *hot_ids = nullptr;
     size_t hot_ids_cap = 0;
+    void  *sort_temp = nullptr;
+    size_t sort_temp_cap = 0;
     void  *host_idx = nullptr;
     size_t host_idx_cap = 0;
     bool   host_idx_pinned = false;
     void  *host_rho = nullptr;
     size_t host_rho_cap = 0;
     bool   host_rho_pinned = false;
+    void  *batched_halo_send = nullptr;
+    size_t batched_halo_send_cap = 0;
+    bool   batched_halo_send_pinned = false;
+    void  *batched_halo_recv = nullptr;
+    size_t batched_halo_recv_cap = 0;
+    bool   batched_halo_recv_pinned = false;
+    void  *batched_send_multi = nullptr;
+    size_t batched_send_multi_cap = 0;
+    bool   batched_send_multi_pinned = false;
+    void  *batched_recv_multi = nullptr;
+    size_t batched_recv_multi_cap = 0;
+    bool   batched_recv_multi_pinned = false;
+    bool   batched_in_use = false;
     bool   in_use = false;
 };
 
@@ -7621,12 +7661,41 @@ static void pm_sparse_deposit_team(const PmMeshGeometry &geom, const particle_da
     });
 }
 
-/* Fast sparse builder for grid <= 1625 (32-bit cell key and 32-bit corner ID,
- * sorted via the Kokkos backend's device sort). */
+static size_t pm_packed64_radix_temp_bytes(size_t M)
+{
+    if(M == 0) {return 0;}
+#if defined(KOKKOS_ENABLE_HIP)
+    PmExec exec;
+    size_t temp_bytes = 0;
+    rocprim::double_buffer<uint64_t> qk(nullptr, nullptr);
+    if(rocprim::radix_sort_keys(nullptr, temp_bytes, qk, (unsigned int) M, 32, 64, exec.hip_stream()) != hipSuccess) {
+        return 0;
+    }
+    return temp_bytes > 0 ? temp_bytes : 256u;
+#elif defined(KOKKOS_ENABLE_CUDA)
+    PmExec exec;
+    size_t temp_bytes = 0;
+    cub::DoubleBuffer<uint64_t> qk(nullptr, nullptr);
+    if(cub::DeviceRadixSort::SortKeys(nullptr, temp_bytes, qk, (int) M, 32, 64, exec.cuda_stream()) != cudaSuccess) {
+        return 0;
+    }
+    return temp_bytes > 0 ? temp_bytes : 256u;
+#else
+    (void) M;
+    return 0;
+#endif
+}
+
+/* Fast sparse builder for grid <= 1625 (32-bit cell key in upper 32 bits, 32-bit corner ID
+ * in lower 32 bits initialized strictly ascending 0..M-1). On HIP/CUDA, stable radix sort over
+ * bits [32, 64) produces the bit-identical order in 4 radix passes while ping-ponging across
+ * already-allocated (packed, gidx_dev). */
 static int pm_sparse_build_mesh_packed64(const PmMeshGeometry &geom, const particle_data *pp,
                                          int n_valid, int *valid_pid, int *sparse_corner_map,
                                          int *seg_start,
-                                         uint64_t *packed, uint64_t *gidx_dev)
+                                         uint64_t *packed, uint64_t *gidx_dev,
+                                         void *sort_temp, size_t sort_temp_bytes,
+                                         uint64_t **sorted_out, uint64_t **gidx_dev_out)
 {
     const int M = n_valid * 8;
     const uint64_t grid_u = (uint64_t) geom.grid;
@@ -7653,14 +7722,46 @@ static int pm_sparse_build_mesh_packed64(const PmMeshGeometry &geom, const parti
             }
         });
 
+    uint64_t *sorted_packed = packed;
+    uint64_t *out_gidx = gidx_dev;
+#if defined(KOKKOS_ENABLE_HIP)
+    if(sort_temp && sort_temp_bytes > 0) {
+        PmExec exec;
+        rocprim::double_buffer<uint64_t> d_keys(packed, gidx_dev);
+        size_t tb = sort_temp_bytes;
+        if(rocprim::radix_sort_keys(sort_temp, tb, d_keys, (unsigned int) M, 32, 64, exec.hip_stream()) != hipSuccess) {
+            return -1;
+        }
+        sorted_packed = d_keys.current();
+        out_gidx = d_keys.alternate();
+    } else {
+        Kokkos::sort(PmExec(), PmDeviceView<uint64_t>(packed, (size_t) M));
+    }
+#elif defined(KOKKOS_ENABLE_CUDA)
+    if(sort_temp && sort_temp_bytes > 0) {
+        PmExec exec;
+        cub::DoubleBuffer<uint64_t> d_keys(packed, gidx_dev);
+        size_t tb = sort_temp_bytes;
+        if(cub::DeviceRadixSort::SortKeys(sort_temp, tb, d_keys, (int) M, 32, 64, exec.cuda_stream()) != cudaSuccess) {
+            return -1;
+        }
+        sorted_packed = d_keys.current();
+        out_gidx = d_keys.alternate();
+    } else {
+        Kokkos::sort(PmExec(), PmDeviceView<uint64_t>(packed, (size_t) M));
+    }
+#else
+    (void) sort_temp;
+    (void) sort_temp_bytes;
     Kokkos::sort(PmExec(), PmDeviceView<uint64_t>(packed, (size_t) M));
+#endif
 
     int count = 0;
     Kokkos::parallel_scan("gpu_pm_sparse_dedup64", Kokkos::RangePolicy<PmExec>(0, M),
         KOKKOS_LAMBDA(int k, int &sum, bool final) {
-            const uint64_t pk = packed[k];
+            const uint64_t pk = sorted_packed[k];
             const uint64_t key = pk >> 32;
-            const bool is_head = (k == 0) || (key != (packed[k - 1] >> 32));
+            const bool is_head = (k == 0) || (key != (sorted_packed[k - 1] >> 32));
             if(is_head) {++sum;}
             if(final) {
                 const int cid = sum - 1;
@@ -7672,10 +7773,12 @@ static int pm_sparse_build_mesh_packed64(const PmMeshGeometry &geom, const parti
                     const uint64_t tmp = key / grid_u;
                     const uint64_t ay  = tmp % grid_u;
                     const uint64_t ax  = tmp / grid_u;
-                    gidx_dev[cid] = pitch * (grid_u * ax + ay) + az;
+                    out_gidx[cid] = pitch * (grid_u * ax + ay) + az;
                 }
             }
         }, count);
+    *sorted_out = sorted_packed;
+    *gidx_dev_out = out_gidx;
     return count;
 }
 
@@ -7755,12 +7858,35 @@ extern "C" int gpu_pm_pool_trim_if_idle(void)
 #if defined(GIZMO_PM_ROCFFT) && defined(KOKKOS_ENABLE_HIP)
     if(!pm_rocfft.in_use) {trimmed = pm_rocfft_release_pool();}
 #endif
+    if(!g_pm_pool.batched_in_use) {
+        if(g_pm_pool.batched_halo_send) {
+            pm_free_host_buf(g_pm_pool.batched_halo_send, g_pm_pool.batched_halo_send_pinned);
+            g_pm_pool.batched_halo_send = nullptr; g_pm_pool.batched_halo_send_cap = 0; g_pm_pool.batched_halo_send_pinned = false;
+            trimmed = 1;
+        }
+        if(g_pm_pool.batched_halo_recv) {
+            pm_free_host_buf(g_pm_pool.batched_halo_recv, g_pm_pool.batched_halo_recv_pinned);
+            g_pm_pool.batched_halo_recv = nullptr; g_pm_pool.batched_halo_recv_cap = 0; g_pm_pool.batched_halo_recv_pinned = false;
+            trimmed = 1;
+        }
+        if(g_pm_pool.batched_send_multi) {
+            pm_free_host_buf(g_pm_pool.batched_send_multi, g_pm_pool.batched_send_multi_pinned);
+            g_pm_pool.batched_send_multi = nullptr; g_pm_pool.batched_send_multi_cap = 0; g_pm_pool.batched_send_multi_pinned = false;
+            trimmed = 1;
+        }
+        if(g_pm_pool.batched_recv_multi) {
+            pm_free_host_buf(g_pm_pool.batched_recv_multi, g_pm_pool.batched_recv_multi_pinned);
+            g_pm_pool.batched_recv_multi = nullptr; g_pm_pool.batched_recv_multi_cap = 0; g_pm_pool.batched_recv_multi_pinned = false;
+            trimmed = 1;
+        }
+    }
     if(g_pm_pool.in_use) {return trimmed;}
-    if(g_pm_pool.workspace || g_pm_pool.field || g_pm_pool.hot_ids) {
+    if(g_pm_pool.workspace || g_pm_pool.field || g_pm_pool.hot_ids || g_pm_pool.sort_temp) {
         Kokkos::fence("gpu_pm_pool_trim");
         if(g_pm_pool.workspace) {gizmo_gpu_free_device(g_pm_pool.workspace); g_pm_pool.workspace = nullptr; g_pm_pool.workspace_cap = 0; trimmed = 1;}
         if(g_pm_pool.field)     {gizmo_gpu_free_device(g_pm_pool.field);     g_pm_pool.field     = nullptr; g_pm_pool.field_cap     = 0; trimmed = 1;}
         if(g_pm_pool.hot_ids)   {gizmo_gpu_free_device(g_pm_pool.hot_ids);   g_pm_pool.hot_ids   = nullptr; g_pm_pool.hot_ids_cap   = 0; trimmed = 1;}
+        if(g_pm_pool.sort_temp) {gizmo_gpu_free_device(g_pm_pool.sort_temp); g_pm_pool.sort_temp = nullptr; g_pm_pool.sort_temp_cap = 0; trimmed = 1;}
     }
     if(g_pm_pool.host_idx) {
         pm_free_host_buf(g_pm_pool.host_idx, g_pm_pool.host_idx_pinned);
@@ -7773,6 +7899,57 @@ extern "C" int gpu_pm_pool_trim_if_idle(void)
         trimmed = 1;
     }
     return trimmed;
+}
+
+bool gpu_pm_batched_host_acquire(size_t halo_send_bytes, size_t halo_recv_bytes,
+                                 size_t send_multi_bytes, size_t recv_multi_bytes,
+                                 GpuPmBatchedHostBufs &out)
+{
+    out = {};
+    if(g_pm_pool.batched_in_use) {return false;}
+    g_pm_pool.batched_in_use = true;
+    out.leased = true;
+    auto grow_slot = [](void *&pool_ptr, size_t &pool_cap, bool &pool_pin,
+                        size_t bytes, const char *label, void *&dst, bool &dst_pin) -> bool {
+        if(bytes == 0) {dst = nullptr; dst_pin = false; return true;}
+        if(pool_ptr && pool_cap >= bytes) {dst = pool_ptr; dst_pin = pool_pin; return true;}
+        if(pool_ptr) {
+            pm_free_host_buf(pool_ptr, pool_pin);
+            pool_ptr = nullptr; pool_cap = 0; pool_pin = false;
+        }
+        bool pinned = false;
+        void *p = nullptr;
+        if(!gizmo_gpu_default_space_is_host()) {
+            p = gizmo_gpu_alloc_pinned_host(bytes, label);
+            if(p) {pinned = true;}
+        }
+        if(!p) {p = malloc(bytes);}
+        if(!p) {return false;}
+        pool_ptr = p; pool_cap = bytes; pool_pin = pinned;
+        dst = p; dst_pin = pinned;
+        return true;
+    };
+    if(!grow_slot(g_pm_pool.batched_halo_send, g_pm_pool.batched_halo_send_cap, g_pm_pool.batched_halo_send_pinned,
+                  halo_send_bytes, "pm_b_hsend", out.halo_send, out.halo_send_pin) ||
+       !grow_slot(g_pm_pool.batched_halo_recv, g_pm_pool.batched_halo_recv_cap, g_pm_pool.batched_halo_recv_pinned,
+                  halo_recv_bytes, "pm_b_hrecv", out.halo_recv, out.halo_recv_pin) ||
+       !grow_slot(g_pm_pool.batched_send_multi, g_pm_pool.batched_send_multi_cap, g_pm_pool.batched_send_multi_pinned,
+                  send_multi_bytes, "pm_b_smulti", out.send_multi, out.send_multi_pin) ||
+       !grow_slot(g_pm_pool.batched_recv_multi, g_pm_pool.batched_recv_multi_cap, g_pm_pool.batched_recv_multi_pinned,
+                  recv_multi_bytes, "pm_b_rmulti", out.recv_multi, out.recv_multi_pin)) {
+        g_pm_pool.batched_in_use = false;
+        out = {};
+        return false;
+    }
+    return true;
+}
+
+void gpu_pm_batched_host_release(GpuPmBatchedHostBufs &bufs)
+{
+    if(bufs.leased) {
+        g_pm_pool.batched_in_use = false;
+    }
+    bufs = {};
 }
 
 struct GpuPmMesh {
@@ -8055,9 +8232,16 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
             if(n_valid < NumPart && !pm_checked_mul((size_t) n_valid, sizeof(int), &pid_bytes)) {return nullptr;}
             if(!pm_checked_mul(M + 1u, sizeof(int), &seg_bytes) ||
                !pm_checked_mul(M, sizeof(double), &rho_bytes)) {return nullptr;}
+            size_t radix_temp_bytes = 0;
             if(use_packed_keys) {
                 if(!pm_checked_mul(M, sizeof(uint64_t), &pair_bytes)) {return nullptr;}
-                if(!pm_checked_mul(2u, pair_bytes, &sort_extra)) {return nullptr;} /* Kokkos::sort internal temp */
+                radix_temp_bytes = pm_packed64_radix_temp_bytes(M);
+                if(radix_temp_bytes > 0) {
+                    sort_extra = (mesh->uses_pool && g_pm_pool.sort_temp && g_pm_pool.sort_temp_cap >= radix_temp_bytes)
+                               ? 0 : radix_temp_bytes;
+                } else {
+                    if(!pm_checked_mul(2u, pair_bytes, &sort_extra)) {return nullptr;} /* Kokkos::sort internal temp */
+                }
             } else {
                 const size_t n_tiles = (M + 255u) / 256u;
                 size_t n_hist = 0;
@@ -8114,11 +8298,26 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
             const double sort_start = my_second();
             if(use_packed_keys) {
                 auto *packed = reinterpret_cast<uint64_t *>(base + off_pa);
-                gidx_dev = reinterpret_cast<uint64_t *>(base + off_pb);
+                auto *alt_gidx = reinterpret_cast<uint64_t *>(base + off_pb);
+                void *sort_temp = nullptr;
+                bool owns_sort_temp = false;
+                if(radix_temp_bytes > 0) {
+                    sort_temp = pm_acquire_dev_buf(mesh->uses_pool, g_pm_pool.sort_temp, g_pm_pool.sort_temp_cap,
+                                                   GIZMO_PM_DEV_WORK_RETAIN_CAP, radix_temp_bytes, "pm_radix_tmp",
+                                                   owns_sort_temp);
+                }
+                uint64_t *sorted_packed = packed;
                 count = pm_sparse_build_mesh_packed64(
-                    geom, pp, n_valid, valid_pid, sparse_cmap, seg_start, packed, gidx_dev);
+                    geom, pp, n_valid, valid_pid, sparse_cmap, seg_start,
+                    packed, alt_gidx, sort_temp, sort_temp ? radix_temp_bytes : 0,
+                    &sorted_packed, &gidx_dev);
+                if(owns_sort_temp && sort_temp) {
+                    Kokkos::DefaultExecutionSpace{}.fence("pm_radix_tmp_free");
+                    gizmo_gpu_free_device(sort_temp);
+                }
                 sort_dt = my_second() - sort_start;
-                pm_sparse_deposit_team(geom, pp, valid_pid, packed, seg_start, rho, count, hot_ids);
+                if(count < 0) {return nullptr;}
+                pm_sparse_deposit_team(geom, pp, valid_pid, sorted_packed, seg_start, rho, count, hot_ids);
             } else {
                 PmSparsePair<uint64_t> *sorted = nullptr;
                 count = pm_sparse_build_mesh<uint64_t>(
@@ -8241,10 +8440,20 @@ void gpu_pm_mesh_export(const GpuPmMesh *mesh, void *indices, size_t index_bytes
 }
 
 void gpu_pm_mesh_readout(const GpuPmMesh *mesh, const void *field, int ncomp, int first_component,
-                         double factor, double periodic_potential_factor)
+                         double factor, double periodic_potential_factor, bool field_is_pinned)
 {
     auto *values = static_cast<fftw_real *>(mesh->field);
-    if(!gizmo_gpu_copy_to_device_staged(values, field, (size_t) mesh->count * (size_t) ncomp * sizeof(fftw_real))) {return;}
+    const size_t n_elems = (size_t) mesh->count * (size_t) ncomp;
+    if(field_is_pinned && n_elems > 0) {
+        try {
+            Kokkos::deep_copy(PmExec(), PmDeviceView<fftw_real>(values, n_elems),
+                              PmHostView<const fftw_real>(static_cast<const fftw_real *>(field), n_elems));
+        } catch(...) {
+            if(!gizmo_gpu_copy_to_device_staged(values, field, n_elems * sizeof(fftw_real))) {return;}
+        }
+    } else {
+        if(!gizmo_gpu_copy_to_device_staged(values, field, n_elems * sizeof(fftw_real))) {return;}
+    }
     GIZMO_GPU_ENSURE_ALL_FRESH();
     const PmMeshGeometry geom = mesh->geom;
     const int *map = mesh->map;
@@ -8373,6 +8582,8 @@ int gpu_pm_add_background_accel(double fac)
 }
 #else
 extern "C" int gpu_pm_pool_trim_if_idle(void) {return 0;}
+bool gpu_pm_batched_host_acquire(size_t, size_t, size_t, size_t, GpuPmBatchedHostBufs &out) {out = {}; return false;}
+void gpu_pm_batched_host_release(GpuPmBatchedHostBufs &bufs) {bufs = {};}
 #endif
 
 int gpu_gravaccel_set_zeros(const int *active_list, int n_active)

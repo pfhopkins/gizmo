@@ -3091,7 +3091,13 @@ int gpu_domain_rearrange_find_type_swaps(int ngas, int n, int *gas_bad_out, int 
                                          int max_swaps, int *n_gas_bad_out, int *n_nongas_gas_out)
 {
     if(!n_gas_bad_out || !n_nongas_gas_out || ngas <= 0 || ngas >= n || max_swaps < 0 || !gpu_domain_takes(n)) {return 0;}
-    const struct particle_data *pp = P;
+    auto phase = particle_arena::device_begin(particle_arena::fields(particle_arena::FG_GEOM), 0,
+                                              "gpu_domain_rearrange_find_type_swaps");
+    struct ScopedPhaseEnd {
+        particle_arena::DevicePhase &ph;
+        ~ScopedPhaseEnd() {particle_arena::device_end(ph);}
+    } phase_guard{phase};
+    const struct particle_data *pp = phase.p;
     uint64_t packed = 0;
     if(!dd_reduce("gpu_domain_type_swap_count", n, KOKKOS_LAMBDA(const int k, uint64_t &acc) {
         if(k < ngas) {
@@ -3163,8 +3169,14 @@ int gpu_domain_rearrange_scan_dead(int n, int ngas, int *first_bad_out,
                                    long long *n_dead_gas_out, long long *n_dead_nongas_out)
 {
     if(!first_bad_out || !n_dead_gas_out || !n_dead_nongas_out || !gpu_domain_takes(n)) {return 0;}
+    auto phase = particle_arena::device_begin(particle_arena::fields(particle_arena::FG_GEOM), 0,
+                                              "gpu_domain_rearrange_scan_dead");
+    struct ScopedPhaseEnd {
+        particle_arena::DevicePhase &ph;
+        ~ScopedPhaseEnd() {particle_arena::device_end(ph);}
+    } phase_guard{phase};
     DdDeadScan f;
-    f.pp = P;
+    f.pp = phase.p;
     f.n = n;
     f.ngas = ngas;
     int64_t v[3] = {(int64_t) n, 0, 0};

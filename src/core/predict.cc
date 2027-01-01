@@ -229,39 +229,52 @@ static void reconstruct_timebins_host(int prefer_host)
     make_list_of_active_particles(host_active);
 }
 
-void reconstruct_timebins(int prefer_host)
+void reconstruct_timebins(int prefer_host, bool local_rebuild_needed)
 {
-    step_invalidate_active();
-    bool rebuilt = false;
-    if(!prefer_host && NumPart >= 256 && gizmo_particle_storage_is_device_resident()) {
-        rebuilt = step_rebuild_timebins_device();
-    }
-    if(!rebuilt) {reconstruct_timebins_host(prefer_host);}
-
-    long long glob_sum;
-    StepActiveDeviceView native_view;
-    if(rebuilt && step_borrow_active_device(native_view))
+#ifdef SINK_PARTICLES
+    /* Invalidate sink summary cache BEFORE any selective skip so every rank
+     * shares the exact same cache state across MPI collectives. */
+    sink_invalidate_summary_cache();
+#endif
+    int kept_active_count = 0;
+    if(!local_rebuild_needed && !prefer_host && step_active_timebins_intact_for_skip(&kept_active_count))
     {
-        NumForceUpdate = native_view.count;
+        NumForceUpdate = kept_active_count;
     }
     else
     {
-        step_materialize_active();
-        NumForceUpdate = (int) ActiveParticleList.size();
-    }
-    if(!rebuilt)
-    {
-        for(int i : ActiveParticleList)
+        step_invalidate_active();
+        bool rebuilt = false;
+        if(!prefer_host && NumPart >= 256 && gizmo_particle_storage_is_device_resident()) {
+            rebuilt = step_rebuild_timebins_device();
+        }
+        if(!rebuilt) {reconstruct_timebins_host(prefer_host);}
+
+        StepActiveDeviceView native_view;
+        if(rebuilt && step_borrow_active_device(native_view))
         {
-            if(i >= NumPart)
+            NumForceUpdate = native_view.count;
+        }
+        else
+        {
+            step_materialize_active();
+            NumForceUpdate = (int) ActiveParticleList.size();
+        }
+        if(!rebuilt)
+        {
+            for(int i : ActiveParticleList)
             {
-                printf("inconsistent active list: i=%d >= NumPart=%d (task=%d)\n", i, NumPart, ThisTask); fflush(stdout);
-                endrun(90001003);
-                break; /* All ranks still reach the collective error drain below. */
+                if(i >= NumPart)
+                {
+                    printf("inconsistent active list: i=%d >= NumPart=%d (task=%d)\n", i, NumPart, ThisTask); fflush(stdout);
+                    endrun(90001003);
+                    break; /* All ranks still reach the collective error drain below. */
+                }
             }
         }
     }
 
+    long long glob_sum;
     sumup_large_ints(1, &NumForceUpdate, &glob_sum);
     GlobNumForceUpdate = glob_sum;
     gizmo_exit_bad_stop_if_requested("predict:reconstruct_timebins_active_list");  /* drain a bad active-list (line ~93) before callers use GlobNumForceUpdate; collective-safe (every call reaches sumup_large_ints above) */

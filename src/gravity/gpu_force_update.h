@@ -76,14 +76,29 @@ int gpu_pm_nonperiodic_rocfft_reserve_eval(int n_owned_packed, int n_recv_slots,
 int gpu_pm_nonperiodic_rocfft_gather_sparse(void *out_buf, int total_recv, GpuPmFftTimes &times);
 /* Packs n_owned_packed owned half-slabs [0, GRID/2)x[0, GRID/2) from resident buf_a -> host halo_send_buf. */
 int gpu_pm_nonperiodic_rocfft_pack_halos(const int *owned_slab_lx, int n_owned_packed,
-                                         void *halo_send_buf, GpuPmFftTimes &times);
+                                         void *halo_send_buf, GpuPmFftTimes &times,
+                                         bool dst_is_pinned = false);
 /* Uploads <=4 received half-slabs, evaluates FORCE3/TIDAL6/FUSED9 stencil at d_sparse_off[0..total_recv)
  * directly from resident buf_a + device halos, and copies interleaved output to send_multi_out. */
 int gpu_pm_nonperiodic_rocfft_eval_stencil(int eval_mode,
                                            const int halo_slot_to_recv_idx[4], int n_recv_slots,
                                            const void *halo_recv_buf, int total_recv,
                                            double fac, double diag_prefac, double offdiag_prefac,
-                                           void *send_multi_out, GpuPmFftTimes &times);
+                                           void *send_multi_out, GpuPmFftTimes &times,
+                                           bool halo_is_pinned = false, bool send_is_pinned = false);
+/* Retained pinned-host staging buffers for pm_nonperiodic_halo_eval_and_gather(), integrated into
+ * gpu_pm_pool_trim_if_idle() (freed before Kokkos::finalize, never in per-call free or atexit). */
+struct GpuPmBatchedHostBufs {
+    void *halo_send = nullptr;  bool halo_send_pin = false;
+    void *halo_recv = nullptr;  bool halo_recv_pin = false;
+    void *send_multi = nullptr; bool send_multi_pin = false;
+    void *recv_multi = nullptr; bool recv_multi_pin = false;
+    bool leased = false;
+};
+bool gpu_pm_batched_host_acquire(size_t halo_send_bytes, size_t halo_recv_bytes,
+                                 size_t send_multi_bytes, size_t recv_multi_bytes,
+                                 GpuPmBatchedHostBufs &out);
+void gpu_pm_batched_host_release(GpuPmBatchedHostBufs &bufs);
 /* Materializes resident device potential buf_a -> host dst_rhogrid (fallback or standalone tidal). */
 int gpu_pm_nonperiodic_rocfft_download_slab(void *dst_rhogrid, GpuPmFftTimes &times);
 /* Releases active device-resident slab borrow; safe to call unconditionally. */

@@ -1344,7 +1344,8 @@ void gizmo_hydro_corridor_end(void);
 
 size_t sizemax(size_t a, size_t b);
 
-void reconstruct_timebins(int prefer_host = 0);
+void reconstruct_timebins(int prefer_host = 0, bool local_rebuild_needed = true);
+bool step_active_timebins_intact_for_skip(int *out_count);
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
 void hermite_local_sources_rebuild(void);
 void hermite_ghost_table_release(void);
@@ -2204,7 +2205,8 @@ int read_outputlist(char *fname);
 void read_parameter_file(char *fname);
 void rearrange_particle_sequence(int tree_rebuilt_before_next_walk = 0, bool gas_appended_at_tail = false,
                                  bool prefer_host = false, int *changed_out = nullptr,
-                                 struct ZcRearrangeSummary *zc_out = nullptr);
+                                 struct ZcRearrangeSummary *zc_out = nullptr,
+                                 bool allow_untouched_fast_path = false);
 void swap_treewalk_pointers(int i, int j);
 void remove_particle_from_tree(int i);
 void reorder_gas(void);
@@ -2464,7 +2466,8 @@ int gpu_pm_mesh_count(const GpuPmMesh *mesh);
 void gpu_pm_mesh_export(const GpuPmMesh *mesh, void *indices, size_t index_bytes, void *density,
                         const int *slab_to_task, int *first, int *count);
 void gpu_pm_mesh_readout(const GpuPmMesh *mesh, const void *field, int ncomp, int first_component,
-                         double factor = 1.0, double periodic_potential_factor = 1.0);
+                         double factor = 1.0, double periodic_potential_factor = 1.0,
+                         bool field_is_pinned = false);
 void gpu_pm_mesh_release(GpuPmMesh *mesh);
 int gpu_pm_reset_fields(void);
 int gpu_pm_add_background_accel(double fac);

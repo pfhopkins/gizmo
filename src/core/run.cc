@@ -182,6 +182,48 @@ void gizmo_reduce_step_control(StepControlReduction &values)
     MPI_Allreduce(MPI_IN_PLACE, &values, 1, type, op, MPI_COMM_WORLD);
     ControlledStop_GlobalCode = values.stop;
 }
+
+#if defined(TRANSPORT_SUBCYCLE) && !defined(KETJU_REGULARIZATION)
+struct StepControlWithTransportReduction {
+    StepControlReduction ctrl;
+    double neg_min_transport;
+    double max_hydro;
+};
+
+static void gizmo_reduce_step_control_with_transport(StepControlWithTransportReduction &values)
+{
+    static MPI_Datatype type = MPI_DATATYPE_NULL;
+    static MPI_Op op = MPI_OP_NULL;
+    if(type == MPI_DATATYPE_NULL) {
+        int blocklens[3] = {5, 1, 1};
+        MPI_Aint displs[3] = {
+            (MPI_Aint)offsetof(StepControlWithTransportReduction, ctrl),
+            (MPI_Aint)offsetof(StepControlWithTransportReduction, neg_min_transport),
+            (MPI_Aint)offsetof(StepControlWithTransportReduction, max_hydro)
+        };
+        MPI_Datatype types[3] = {MPI_LONG_LONG, MPI_DOUBLE, MPI_DOUBLE};
+        MPI_Datatype raw_type = MPI_DATATYPE_NULL;
+        MPI_Type_create_struct(3, blocklens, displs, types, &raw_type);
+        MPI_Type_create_resized(raw_type, 0, (MPI_Aint)sizeof(StepControlWithTransportReduction), &type);
+        MPI_Type_free(&raw_type);
+        MPI_Type_commit(&type);
+        MPI_Op_create([](void *in, void *inout, int *len, MPI_Datatype *) {
+            const auto *src = static_cast<const StepControlWithTransportReduction *>(in);
+            auto *dst = static_cast<StepControlWithTransportReduction *>(inout);
+            for(int i = 0; i < *len; ++i) {
+                dst[i].ctrl.sum += src[i].ctrl.sum;
+                for(int j = 0; j < 3; ++j) {dst[i].ctrl.max[j] = std::max(dst[i].ctrl.max[j], src[i].ctrl.max[j]);}
+                dst[i].ctrl.stop = std::max(dst[i].ctrl.stop, src[i].ctrl.stop);
+                dst[i].neg_min_transport = std::max(dst[i].neg_min_transport, src[i].neg_min_transport);
+                dst[i].max_hydro = std::max(dst[i].max_hydro, src[i].max_hydro);
+            }
+        }, 1, &op);
+    }
+    values.ctrl.stop = ControlledStop_LocalCode.load();
+    MPI_Allreduce(MPI_IN_PLACE, &values, 1, type, op, MPI_COMM_WORLD);
+    ControlledStop_GlobalCode = values.ctrl.stop;
+}
+#endif
 namespace {
 using TimebinLogHistogram = std::array<long long, 2 * TIMEBINS>;
 
@@ -424,24 +466,33 @@ void gizmo_exit_bad_stop_if_requested(const char *poll_site)
 /* Establish the current step's global transport subcycle count before hydro_force()
    consumes All.Transport_Subcycle_dt_fraction (radiation-pressure slab factor and
    momentum cap) and before calculate_non_standard_physics() runs the sub-step loop. */
-static void compute_transport_subcycle_count(void)
+static void compute_transport_subcycle_count(bool have_prereduced = false,
+                                             double prereduced_min_transport = MAX_REAL_NUMBER,
+                                             double prereduced_max_hydro = 0.0)
 {
-    double min_transport_dt_local = MAX_REAL_NUMBER, max_hydro_dt_local = 0;
-    StepActiveDeviceView active;
-    if(step_borrow_active_device(active)) {
-        step_transport_timestep_bounds(active, min_transport_dt_local, max_hydro_dt_local);
+    double min_transport_dt_global = MAX_REAL_NUMBER, max_hydro_dt_global = 0.0;
+    if(have_prereduced) {
+        min_transport_dt_global = prereduced_min_transport;
+        max_hydro_dt_global = prereduced_max_hydro;
     } else {
-        step_materialize_active();
-        for(int idx : ActiveParticleList) {
-            if(P[idx].Type != 0 || P[idx].Mass <= 0) continue;
-            double hydro_dt = get_particle_timestep_in_physical(idx, P);
-            if(CellP[idx].Transport_Dt_Subcycle > 0) {min_transport_dt_local = DMIN(min_transport_dt_local, (double)CellP[idx].Transport_Dt_Subcycle);}
-            max_hydro_dt_local = DMAX(max_hydro_dt_local, hydro_dt);
+        double min_transport_dt_local = MAX_REAL_NUMBER, max_hydro_dt_local = 0;
+        StepActiveDeviceView active;
+        if(step_borrow_active_device(active)) {
+            step_transport_timestep_bounds(active, min_transport_dt_local, max_hydro_dt_local);
+        } else {
+            step_materialize_active();
+            for(int idx : ActiveParticleList) {
+                if(P[idx].Type != 0 || P[idx].Mass <= 0) continue;
+                double hydro_dt = get_particle_timestep_in_physical(idx, P);
+                if(CellP[idx].Transport_Dt_Subcycle > 0) {min_transport_dt_local = DMIN(min_transport_dt_local, (double)CellP[idx].Transport_Dt_Subcycle);}
+                max_hydro_dt_local = DMAX(max_hydro_dt_local, hydro_dt);
+            }
         }
+        double bounds[2] = {-min_transport_dt_local, max_hydro_dt_local};
+        MPI_Allreduce(MPI_IN_PLACE, bounds, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        min_transport_dt_global = -bounds[0];
+        max_hydro_dt_global = bounds[1];
     }
-    double bounds[2] = {-min_transport_dt_local, max_hydro_dt_local};
-    MPI_Allreduce(MPI_IN_PLACE, bounds, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    const double min_transport_dt_global = -bounds[0], max_hydro_dt_global = bounds[1];
     All.Transport_Subcycle_N = transport_subcycle_need(max_hydro_dt_global, min_transport_dt_global, TRANSPORT_SUBCYCLE);
     All.Transport_Subcycle_dt_fraction = 1.0 / (double)All.Transport_Subcycle_N;
     if(ThisTask == 0 && All.Transport_Subcycle_N > 1)
@@ -820,9 +871,25 @@ void run(void)
            Raised as 2 rather than 1 so the MAX reduction below also says whether this was the reason;
            every reader of the flag only tests it for nonzero. */
         if(DomainExtentOutgrownLocal) {DomainReconstructFlag = 2;}
+#if defined(TRANSPORT_SUBCYCLE) && !defined(KETJU_REGULARIZATION)
+        double pre_min_transport_loc = MAX_REAL_NUMBER, pre_max_hydro_loc = 0.0;
+        const bool tb_peek_ok = step_try_peek_drift_transport_bounds(pre_min_transport_loc, pre_max_hydro_loc);
+        StepControlWithTransportReduction rebuild_tb{
+            {ForceAddElementToTree_CallsSinceBuild,
+             {TreeReconstructFlag_local, DomainReconstructFlag, tb_peek_ok ? 0 : 1}, 0},
+            tb_peek_ok ? -pre_min_transport_loc : -MAX_REAL_NUMBER,
+            tb_peek_ok ? pre_max_hydro_loc : 0.0
+        };
+        gizmo_reduce_step_control_with_transport(rebuild_tb);
+        const StepControlReduction &rebuild = rebuild_tb.ctrl;
+        const bool prereduced_tb_ready_global = (rebuild_tb.ctrl.max[2] == 0 && rebuild_tb.ctrl.stop == 0);
+        const double prereduced_min_transport = -rebuild_tb.neg_min_transport;
+        const double prereduced_max_hydro = rebuild_tb.max_hydro;
+#else
         StepControlReduction rebuild{ForceAddElementToTree_CallsSinceBuild,
                                      {TreeReconstructFlag_local, DomainReconstructFlag, 0}, 0};
         gizmo_reduce_step_control(rebuild);
+#endif
         TreeReconstructFlag = rebuild.max[0];
         DomainReconstructFlag = rebuild.max[1];
         /* Auto-rebuild guardrail.  force_add_element_to_tree
@@ -1048,7 +1115,12 @@ void run(void)
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE
+#if !defined(KETJU_REGULARIZATION)
+        compute_transport_subcycle_count(!reconstructed_tree && prereduced_tb_ready_global,
+                                         prereduced_min_transport, prereduced_max_hydro);
+#else
         compute_transport_subcycle_count();
+#endif
 #endif
 #if !(defined(GENERAL_RELATIVITY) && defined(GR_TEST_PARTICLE)) /* GR geodesic test particles: no hydro */
         compute_hydro_densities_and_forces(/*allow_defer_hf_final=*/true);	/* densities, gradients, & hydro-accels for synchronous particles */
@@ -1415,7 +1487,8 @@ void calculate_non_standard_physics(void)
             gizmo_exit_bad_stop_if_requested("run:before_wind_spawn");
             spawn_sink_wind_feedback();
             int wind_rearrange_changed = 1;
-            rearrange_particle_sequence(0, true, false, &wind_rearrange_changed);
+            rearrange_particle_sequence(0, true, false, &wind_rearrange_changed, nullptr,
+                                        /*allow_untouched_fast_path=*/true);
 #ifdef TRANSPORT_SUBCYCLE
             if(wind_rearrange_changed) {transport_subcycle_invalidate_kept_topology();}
 #endif

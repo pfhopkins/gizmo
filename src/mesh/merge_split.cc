@@ -2586,7 +2586,8 @@ void remove_particle_from_treewalk(int i){
  */
 void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_appended_at_tail,
                                  bool prefer_host, int *changed_out,
-                                 struct ZcRearrangeSummary *zc_out)
+                                 struct ZcRearrangeSummary *zc_out,
+                                 bool allow_untouched_fast_path)
 {
     if(changed_out) {*changed_out = 1;} /* conservative default if early-aborted */
     if(zc_out) {zc_out->ok = 0;}
@@ -2609,7 +2610,16 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     /* Fail-closed backstop: drain any deferred async wakeup writeback before mutating slots. */
     ghost_writeback_finish_wakeup_prezeroed_gpu_async();
 #endif
-    particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_COLD_ALL), "rearrange_particle_sequence");
+    bool host_cold_ready = false;
+    auto ensure_host_cold_ready = [&]() {
+        if(!host_cold_ready) {
+            particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_COLD_ALL), "rearrange_particle_sequence");
+            host_cold_ready = true;
+        }
+    };
+    if(!allow_untouched_fast_path || prefer_host) {
+        ensure_host_cold_ready();
+    }
     int i, j, flag = 0, flag_sum, j_next;
     int count_elim, count_gaselim, count_sink_elim;
     long long tot_elim, tot_gaselim, tot_sink_elim;   /* summed over ranks */
@@ -2789,6 +2799,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
 #endif
         if(!gpu_loop_handled)
         {
+        ensure_host_cold_ready();
         int first_type_swap = 0;
 #ifdef _OPENMP
         if(prefer_host && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N_gas)) {
@@ -2861,6 +2872,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     }
     else
     {
+    ensure_host_cold_ready();
 #ifdef _OPENMP
     if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) numpart_local))
     {
@@ -2896,6 +2908,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         count_elim++;
     };
 
+    if(first_bad < numpart_local) {
+        ensure_host_cold_ready();
+    }
     int used_parallel_elim = post_launch_gpu_err ? 1 : 0;
     bool elim_on_device = false;
     bool gpu_compacted_zc_exported = false;
@@ -3782,9 +3797,16 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     int skip_particle_prefetch = gpu_loop_handled && gpu_scanned_dead
                                  && (count_elim == 0 || elim_on_device)
                                  && !had_grains_promoted && !post_launch_gpu_err && !tree_batch.failed;
-    if(flag_sum) {reconstruct_timebins();
+    if(flag_sum) {
+        const bool local_rebuild_needed = !allow_untouched_fast_path || (local_mutated != 0);
+        int intact_dummy = 0;
+        if(local_rebuild_needed || !step_active_timebins_intact_for_skip(&intact_dummy)) {
+            ensure_host_cold_ready();
+        }
+        reconstruct_timebins(0, local_rebuild_needed);
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
         if(repair_walk_links) {
+            ensure_host_cold_ready();
             hermite_local_sources_rebuild();   /* the indices moved under a standing tree */
             if(NTask > 1) {skip_particle_prefetch = 0;}   /* the host scanned P to rebuild the source list */
         }

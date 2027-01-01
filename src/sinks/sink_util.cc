@@ -228,40 +228,69 @@ int sink_tempinfo_index(int i, const char *caller)
 
 /* Collective 4-double summary reduction + FdSinks logging/flushing. Preserves exact
  * MPI_Reduce summation order and output cadence. */
-void sink_write_summary_log(void)
+static bool g_sink_summary_cache_valid = false;
+static long long g_sink_summary_cache_tot_sinks = -1;
+static double g_sink_summary_cache_glob[4] = {0.0, 0.0, 0.0, 0.0};
+
+void sink_invalidate_summary_cache(void)
+{
+    g_sink_summary_cache_valid = false;
+}
+
+/* Rank-uniform quiet-step cache elides the 4-double MPI_Reduce when no sink was active
+ * and no sink count/timebin/reconstruct invalidation occurred since the last fresh reduce.
+ * Per-rank fflush calls are preserved for crash-time log consistency. */
+void sink_write_summary_log(bool quiet_no_active_sinks)
 {
 #ifndef OUTPUT_ADDITIONAL_RUNINFO
     if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin)
 #endif
     {
-        int bin;
-        double mdot, mdot_in_msun_per_year;
-        double mass_real, total_mass_real, medd, total_mdoteddington;
-        double mass_holes, total_mass_holes, total_mdot;
-
-        /* sum up numbers to print for summary of the sink step  */
-        mdot = mass_holes = mass_real = medd = 0;
-        for(bin = 0; bin < TIMEBINS; bin++)
+        double total_mass_holes = 0, total_mass_real = 0, total_mdot = 0, total_mdoteddington = 0;
+        const bool is_top_bin = (All.HighestActiveTimeBin == All.HighestOccupiedTimeBin);
+        const bool use_cache = quiet_no_active_sinks && !is_top_bin
+                            && g_sink_summary_cache_valid
+                            && (g_sink_summary_cache_tot_sinks == (long long)All.TotSinks);
+        if(use_cache)
         {
-            if(TimeBinCount[bin])
+            total_mass_holes    = g_sink_summary_cache_glob[0];
+            total_mass_real     = g_sink_summary_cache_glob[1];
+            total_mdot          = g_sink_summary_cache_glob[2];
+            total_mdoteddington = g_sink_summary_cache_glob[3];
+        }
+        else
+        {
+            int bin;
+            double mdot = 0, mass_holes = 0, mass_real = 0, medd = 0;
+            /* sum up numbers to print for summary of the sink step  */
+            for(bin = 0; bin < TIMEBINS; bin++)
             {
-                mass_holes += TimeBin_Sink_mass[bin];
-                mass_real += TimeBin_Sink_dynamicalmass[bin];
-                mdot += TimeBin_Sink_Mdot[bin];
-                medd += TimeBin_Sink_Medd[bin];
+                if(TimeBinCount[bin])
+                {
+                    mass_holes += TimeBin_Sink_mass[bin];
+                    mass_real += TimeBin_Sink_dynamicalmass[bin];
+                    mdot += TimeBin_Sink_Mdot[bin];
+                    medd += TimeBin_Sink_Medd[bin];
+                }
+            }
+            double loc_sink[4] = {mass_holes, mass_real, mdot, medd};
+            double glob_sink[4] = {0, 0, 0, 0};
+            MPI_Reduce(loc_sink, glob_sink, 4, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+            total_mass_holes = glob_sink[0];
+            total_mass_real = glob_sink[1];
+            total_mdot = glob_sink[2];
+            total_mdoteddington = glob_sink[3];
+            if(quiet_no_active_sinks)
+            {
+                for(int k = 0; k < 4; ++k) {g_sink_summary_cache_glob[k] = glob_sink[k];}
+                g_sink_summary_cache_tot_sinks = (long long)All.TotSinks;
+                g_sink_summary_cache_valid = true;
             }
         }
-        double loc_sink[4] = {mass_holes, mass_real, mdot, medd};
-        double glob_sink[4] = {0, 0, 0, 0};
-        MPI_Reduce(loc_sink, glob_sink, 4, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-        total_mass_holes = glob_sink[0];
-        total_mass_real = glob_sink[1];
-        total_mdot = glob_sink[2];
-        total_mdoteddington = glob_sink[3];
         if((ThisTask == 0) && (total_mdot > 0) && (total_mass_real > 0))
         {
             /* convert to solar masses per yr */
-            mdot_in_msun_per_year = total_mdot * UNIT_MASS_IN_SOLAR/UNIT_TIME_IN_YR;
+            double mdot_in_msun_per_year = total_mdot * UNIT_MASS_IN_SOLAR/UNIT_TIME_IN_YR;
             total_mdoteddington *= 1.0 / (sink_eddington_mdot(1) * All.TotSinks);
             fprintf(FdSinks, "%.16g %d %g %g %g %g %g\n", All.Time, All.TotSinks, total_mass_holes, total_mdot, mdot_in_msun_per_year, total_mass_real, total_mdoteddington);
         }
@@ -285,9 +314,9 @@ void sink_write_summary_log(void)
 }
 
 /* function for freeing temp BH data struc needed for feedback routines*/
-void sink_end(void)
+void sink_end(bool quiet_no_active_sinks)
 {
-    sink_write_summary_log();
+    sink_write_summary_log(quiet_no_active_sinks);
     if(sink_cohort_lookup) {
         myfree(sink_cohort_lookup);
         sink_cohort_lookup = nullptr;

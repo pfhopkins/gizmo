@@ -471,6 +471,14 @@ integertime find_timesteps(void)
 #endif
 
     const integertime next_kick = process_wake_ups();
+#ifdef SINK_PARTICLES
+    {
+        long long active_nongas_glob = -1;
+        if(!sync_point_global_active_nongas_count(&active_nongas_glob) || active_nongas_glob != 0) {
+            sink_invalidate_summary_cache();
+        }
+    }
+#endif
 #ifdef KETJU_REGULARIZATION
     step_materialize_active();
     OTH_RAW_HOST_ACQ_IF(!ActiveParticleList.empty());
@@ -1156,6 +1164,9 @@ static integertime process_wake_ups()
      * both their diagnostic count and any error reported by the commit. */
     StepControlReduction after{n, {-step_local_next_kick(), 0, 0}, 0};
     gizmo_reduce_step_control(after);
+#ifdef SINK_PARTICLES
+    if(after.sum > 0) {sink_invalidate_summary_cache();}
+#endif
     if(ThisTask == 0 && after.sum > 0) {
         printf("%d%09d particles activated (in wakeup check).\n", (int)(after.sum / 1000000000), (int)(after.sum % 1000000000));
     }
