@@ -5275,6 +5275,7 @@ void let_release_foreign_receive_buffer(void)
 /* Receiver-side refresh cache for in-place foreign LET moment refresh. */
 struct LetDirectRecvRefreshCache {
     bool valid = false;
+    bool has_patches = false;
     long generation = -1;
     uint64_t horizon_bin_mask = 0ULL;
     long long foreign_needed = 0;
@@ -5283,13 +5284,16 @@ struct LetDirectRecvRefreshCache {
     std::vector<int> slot_prefix;
     std::vector<LETSubtreeHeader> recv_headers_flat;
     std::vector<int> recv_exit_links;
+    std::vector<int> patched_topleaf_links; /* pairs [topleaf_node_abs_idx, pre_patch_nextnode] */
 };
 static LetDirectRecvRefreshCache g_let_recv_refresh;
 
 void let_invalidate_direct_refresh(void)
 {
     g_let_recv_refresh.valid = false;
+    g_let_recv_refresh.has_patches = false;
     g_let_recv_refresh.generation = -1;
+    g_let_recv_refresh.patched_topleaf_links.clear();
     gpu_let_refresh_direct_invalidate();
 }
 static std::vector<int> g_foreign_slot_prefix;
@@ -6685,9 +6689,13 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
             g_let_recv_refresh.slot_prefix.assign(slot_prefix, slot_prefix + NTask);
             g_let_recv_refresh.recv_headers_flat = header_recv;
             g_let_recv_refresh.recv_exit_links = std::move(saved_exit_links);
+            g_let_recv_refresh.patched_topleaf_links.clear();
+            g_let_recv_refresh.has_patches = false;
             g_let_recv_refresh.valid = true;
         } catch(const std::bad_alloc &) {
             g_let_recv_refresh.valid = false;
+            g_let_recv_refresh.has_patches = false;
+            g_let_recv_refresh.patched_topleaf_links.clear();
         }
     }
     Numforeignnodes_highwater = std::max((long long) Numforeignnodes_highwater, foreign_needed);
@@ -10552,7 +10560,11 @@ int let_can_refresh_direct_ex(int npart, int live_nodes, long expected_gen, uint
     if(NTask <= 1) {return 0;}
     if(!g_let_recv_refresh.valid || g_let_recv_refresh.generation != expected_gen) {return 0;}
     if(g_let_rearrange_overflow || g_let_unverified_rearrange_epoch != 0ULL) {return 0;}
-    if(Numforeignnodes != (int) g_let_recv_refresh.foreign_needed) {return 0;}
+    if(g_let_recv_refresh.has_patches) {
+        if(Numforeignnodes < (int) g_let_recv_refresh.foreign_needed) {return 0;}
+    } else {
+        if(Numforeignnodes != (int) g_let_recv_refresh.foreign_needed) {return 0;}
+    }
     if(!gpu_let_refresh_direct_available(npart, live_nodes)) {return 0;}
     GizmoLetMpiWindows direct_windows = {};
     if(!gizmo_gpu_let_mpi_windows(&direct_windows)) {return 0;}
@@ -10601,6 +10613,7 @@ int let_try_refresh_direct(long long *foreign_needed_out)
     }
     MPI_Alltoall(send_cc.data(), 1, MPI_INT, recv_cc.data(), 1, MPI_INT, MPI_COMM_WORLD);
 
+    const bool had_patches = g_let_recv_refresh.has_patches;
     bool capacity_refused = false;
     const let_exchange_status_t st = let_exchange_direct(
         direct_windows, nullptr, nullptr,
@@ -10617,6 +10630,39 @@ int let_try_refresh_direct(long long *foreign_needed_out)
     if(st != LET_OK) {
         let_invalidate_direct_refresh();
         return capacity_refused ? 0 : -1;
+    }
+    if(had_patches) {
+        /* let_exchange_direct(refresh_same_gen=true) overwrote every foreign slot in
+         * [0..foreign_needed) (restoring any patched truncated foreign parents) and reset
+         * Numforeignnodes = foreign_needed. Restore any patched foreign topleaves back to their
+         * exact pre-patch pseudo nextnode so the caller's finalize_foreign_leaf() re-establishes
+         * BITFLAG_SUBTREE_NOT_IMPORTED (or skips empty topleaves) cleanly. */
+        int restore_failed = 0;
+        const int n_restore = (int) (g_let_recv_refresh.patched_topleaf_links.size() / 2);
+        if(n_restore > 0) {
+            if(!gpu_let_direct_topleaves(g_let_recv_refresh.patched_topleaf_links.data(), n_restore,
+                                         All.TreeNodeIndexBase, /*redirect=*/true)) {
+                restore_failed = 1;
+            } else {
+                gpu_tree_note_nextnode_mutation_device();
+                if(Nodes_base && !gpu_gravity_tree_host_aos_stale()) {
+                    for(int j = 0; j < n_restore; ++j) {
+                        const int no = g_let_recv_refresh.patched_topleaf_links[2ULL * (size_t) j];
+                        const int orig_nn = g_let_recv_refresh.patched_topleaf_links[2ULL * (size_t) j + 1ULL];
+                        Nodes[no].u.d.nextnode = orig_nn;
+                    }
+                }
+            }
+        }
+        MPI_Allreduce(MPI_IN_PLACE, &restore_failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(restore_failed) {
+            let_invalidate_direct_refresh();
+            return -1;
+        }
+        g_patch_slot_ranges.clear();
+        g_let_patch_deferred_kicks.clear();
+        g_let_recv_refresh.patched_topleaf_links.clear();
+        g_let_recv_refresh.has_patches = false;
     }
     if(foreign_needed_out) {*foreign_needed_out = g_let_recv_refresh.foreign_needed;}
     return 1;
@@ -10968,6 +11014,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
 
     std::vector<struct GpuLetPatchShortfallInfo> sf_info;
     std::unordered_map<int, int> shortfall_exit_to;
+    std::unordered_map<int, int> shortfall_topleaf_orig_next;
     if(local_ok && has_local_sf && phase1_soa)
     {
         try
@@ -11053,17 +11100,20 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                 {
                     unsigned int bf = 0u;
                     int sib = -1;
+                    int orig_nn = -1;
                     if(eff_local_stale)
                     {
                         if(k >= (int) sf_info.size() || !sf_info[(size_t) k].valid) {local_ok = 0; decline_mask |= (1u << 4); break;}
-                        bf  = sf_info[(size_t) k].bitflags;
-                        sib = sf_info[(size_t) k].sibling;
+                        bf      = sf_info[(size_t) k].bitflags;
+                        sib     = sf_info[(size_t) k].sibling;
+                        orig_nn = sf_info[(size_t) k].nextnode;
                     }
                     else
                     {
                         if(!Nodes) {local_ok = 0; decline_mask |= (1u << 4); break;}
-                        bf  = Nodes[no].u.d.bitflags;
-                        sib = Nodes[no].u.d.sibling;
+                        bf      = Nodes[no].u.d.bitflags;
+                        sib     = Nodes[no].u.d.sibling;
+                        orig_nn = Nodes[no].u.d.nextnode;
                     }
                     if(!(bf & (1u << BITFLAG_SUBTREE_NOT_IMPORTED))) {local_ok = 0; decline_mask |= (1u << 4); break;}
                     /* O(1) node-to-topleaf lookup cached per treebuild generation (built lazily on first
@@ -11088,6 +11138,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                         local_ok = 0; decline_mask |= (1u << 4); break;
                     }
                     shortfall_exit_to[no] = sib;
+                    shortfall_topleaf_orig_next[no] = orig_nn;
                     struct LETPatchRequest req = {no, found_tl, 1, 0};
                     req_by_sender[(size_t) DomainTask[found_tl]].push_back(req);
                 }
@@ -11612,6 +11663,9 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
      * GPU kernel; sync host AoS / remote_ids only for ranges currently materialized on host. */
     let_install_sink host_only_sink = {use_gpu_install ? NULL : mirror};
     const int foreign_base = All.TreeNodeIndexBase + MaxNodes;
+    const long long pseudo_lo = (long long) All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes;
+    const long long pseudo_hi = pseudo_lo + NTopleaves;
+    long long keep_refresh_bad = 0;
     for(int r = 0; r < NTask; r++)
     {
         const int rwc = w_rcnt[(size_t) r];
@@ -11702,6 +11756,35 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
             }
             if(h.is_topleaf)
             {
+                if(g_let_recv_refresh.valid && !keep_refresh_bad)
+                {
+                    auto orig_it = shortfall_topleaf_orig_next.find(h.foreign_no);
+                    if(orig_it == shortfall_topleaf_orig_next.end()
+                       || (long long) orig_it->second < pseudo_lo || (long long) orig_it->second >= pseudo_hi)
+                    {
+                        keep_refresh_bad = 1;
+                    }
+                    else
+                    {
+                        bool seen = false;
+                        for(size_t j = 0; j + 1 < g_let_recv_refresh.patched_topleaf_links.size(); j += 2)
+                        {
+                            if(g_let_recv_refresh.patched_topleaf_links[j] == h.foreign_no) {seen = true; break;}
+                        }
+                        if(!seen)
+                        {
+                            try
+                            {
+                                g_let_recv_refresh.patched_topleaf_links.push_back(h.foreign_no);
+                                g_let_recv_refresh.patched_topleaf_links.push_back(orig_it->second);
+                            }
+                            catch(const std::bad_alloc &)
+                            {
+                                keep_refresh_bad = 1;
+                            }
+                        }
+                    }
+                }
                 if(!post_local_stale)
                 {
                     Nodes[h.foreign_no].u.d.nextnode = sub_base;
@@ -11740,12 +11823,16 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     }
 #endif
 
-    long long patch_local[2] = {(long long) w_rtot, (long long) h_rtot};
-    long long patch_global[2] = {0, 0};
-    MPI_Allreduce(patch_local, patch_global, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    if(patch_global[0] > 0 || patch_global[1] > 0) {
-        /* Patch appended new foreign slots / rewired truncated links; next cadence does full LET. */
+    long long patch_local[3] = {(long long) w_rtot, (long long) h_rtot, keep_refresh_bad};
+    long long patch_global[3] = {0, 0, 0};
+    MPI_Allreduce(patch_local, patch_global, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(patch_global[2] > 0) {
+        /* Any rank failed to record pre-patch topleaf nextnode: invalidate collectively fail-closed. */
         let_invalidate_direct_refresh();
+    } else if(patch_global[0] > 0 || patch_global[1] > 0) {
+        /* Preserve cached direct LET refresh metadata across shortfall patches; let_try_refresh_direct()
+         * overwrites [0..foreign_needed), restores patched topleaf nextnodes, and discards patch tails. */
+        if(g_let_recv_refresh.valid) {g_let_recv_refresh.has_patches = true;}
     }
     if(nodes_added_global_out) {*nodes_added_global_out = patch_global[0];}
     if(roots_patched_global_out) {*roots_patched_global_out = patch_global[1];}

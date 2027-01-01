@@ -338,6 +338,7 @@ int       gpu_let_soa_async_remote_id_cap(void);
 struct GpuLetPatchShortfallInfo {
     unsigned int bitflags;
     int sibling;
+    int nextnode;
     int foreign_leaf_tag;
     int remote_id;
     int valid;

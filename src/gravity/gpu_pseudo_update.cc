@@ -3714,7 +3714,7 @@ extern "C" int gpu_let_patch_inspect_shortfalls(const int *local_nodes, int n_lo
     if(!local_nodes || !out_info || let_patch_pool.busy) {return 1;}
     const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     const int soa_cap = gpu_gravity_tree_capacity();
-    if(!soa || !soa->bitflags || !soa->sibling || soa_cap <= 0) {return 1;}
+    if(!soa || !soa->bitflags || !soa->sibling || !soa->nextnode || soa_cap <= 0) {return 1;}
 
     const auto m = *soa;
     const int tree_base = gizmo_host_all_ptr()->TreeNodeIndexBase;
@@ -3742,6 +3742,7 @@ extern "C" int gpu_let_patch_inspect_shortfalls(const int *local_nodes, int n_lo
             GpuLetPatchShortfallInfo info;
             info.bitflags = 0u;
             info.sibling = -1;
+            info.nextnode = -1;
             info.foreign_leaf_tag = -1;
             info.remote_id = INT_MIN;
             info.valid = 0;
@@ -3752,6 +3753,7 @@ extern "C" int gpu_let_patch_inspect_shortfalls(const int *local_nodes, int n_lo
                 if(k >= 0 && k < soa_cap && m.foreign_leaf_tag && foff >= 0 && foff < m.foreign_leaf_cap) {
                     info.bitflags = m.bitflags[k];
                     info.sibling = m.sibling[k];
+                    info.nextnode = m.nextnode[k];
                     info.foreign_leaf_tag = m.foreign_leaf_tag[foff];
                     info.remote_id = (!remote_ids_on_host && d_rid && foff < d_rid_cap) ? d_rid[foff] : INT_MIN;
                     info.valid = 1;
@@ -3761,6 +3763,7 @@ extern "C" int gpu_let_patch_inspect_shortfalls(const int *local_nodes, int n_lo
                 if(k >= 0 && k < soa_cap) {
                     info.bitflags = m.bitflags[k];
                     info.sibling = m.sibling[k];
+                    info.nextnode = m.nextnode[k];
                     info.valid = 1;
                 }
             }
