@@ -817,14 +817,17 @@ static void domain_select_cumulative_bands(const double glob_raw[TIMEBINS], int 
                                            uint64_t *prev_mask, double *tot_wtd_out,
                                            double *norm_wtd_out, int *num_bands_out,
                                            int *band_max_bin, double *band_norm_factor,
-                                           signed char *band_for_bin)
+                                           signed char *band_for_bin,
+                                           bool use_freq_scale = true)
 {
     double tot_raw = 0.0, tot_wtd = 0.0;
     double wtd[TIMEBINS];
     for(int b = 0; b < TIMEBINS; b++)
     {
         tot_raw += glob_raw[b];
-        wtd[b] = (glob_raw[b] > 0.0) ? (glob_raw[b] * domain_gas_freq_scale(b, ref_bin)) : 0.0;
+        wtd[b] = (glob_raw[b] > 0.0)
+            ? (use_freq_scale ? (glob_raw[b] * domain_gas_freq_scale(b, ref_bin)) : glob_raw[b])
+            : 0.0;
         tot_wtd += wtd[b];
     }
     *tot_wtd_out = tot_wtd;
@@ -1429,7 +1432,8 @@ static void domain_init_grav_band_work_total(const double *pre_glob_pack = NULL)
     domain_select_cumulative_bands(glob_grav, GravWorkRefBin, AllTimeBinCountGlobal, DOMAIN_MAX_GRAV_BANDS,
                                    /*raw_single_band=*/true, &grav_mask,
                                    &GravBandWorkTotal, &GravBandWorkNormFactor, &NumGravBands,
-                                   GravBandMaxBin, GravBandNormFactor, GravBandForBin);
+                                   GravBandMaxBin, GravBandNormFactor, GravBandForBin,
+                                   /*use_freq_scale=*/false);
     if(GravBandWorkTotal > 0.0 && GravBandWorkNormFactor > 0.0 && NumGravBands > 1)
     {
         GravBandsActive = 1;
@@ -3136,7 +3140,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         {
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
             const int nsub_fast = (NumSubcycleBands > 1) ? NumSubcycleBands : 1;
-            const int add_sub_fast = (nsub_fast > 1) ? 1 : 0;
+            const int add_sub_fast = (nsub_fast > 0 && SubcycleWorkNormFactor > 0.0) ? 1 : 0;
 #else
             const int nsub_fast = 0;
             const int add_sub_fast = 0;
@@ -7748,7 +7752,7 @@ int domain_decompose(void)
                      NumGravBands, grav_cuts_str, GravWorkRefBin);
     }
 #endif
-#if (DOMAIN_TIMEBINS == 1) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) || defined(DOMAIN_COOLING_WORK_BALANCED)
+#if (DOMAIN_TIMEBINS == 1) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) || defined(DOMAIN_COOLING_WORK_BALANCED) || defined(DOMAIN_GRAV_BANDS_BALANCED)
     /* Align top-tree refinement cost with the composite cost balanced by domain_sumCost(), so fine timebins
        and subcycled transport regions are refined rather than left in large indivisible top leaves. */
     {
@@ -12140,7 +12144,7 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
   const int fuse_work_allreduce = 0;
 #endif
 #if !(DOMAIN_TIMEBINS == 1) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
-  const int add_sub_to_wk = (nsub_alloc > 1 && topNodes == NULL) ? 1 : 0;
+  const int add_sub_to_wk = (nsub_alloc > 0 && SubcycleWorkNormFactor > 0.0 && topNodes == NULL) ? 1 : 0;
 #else
   const int add_sub_to_wk = 0;
 #endif

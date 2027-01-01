@@ -10580,6 +10580,10 @@ int let_can_refresh_direct(int npart, int live_nodes, long expected_gen, uint64_
     return let_can_refresh_direct_ex(npart, live_nodes, expected_gen, active_bin_mask, NULL);
 }
 
+#ifdef KETJU_REGULARIZATION
+static void let_ketju_invalidate_foreign_index(void);
+#endif
+
 int let_try_refresh_direct(long long *foreign_needed_out)
 {
     if(foreign_needed_out) {*foreign_needed_out = 0;}
@@ -10663,6 +10667,9 @@ int let_try_refresh_direct(long long *foreign_needed_out)
         g_let_patch_deferred_kicks.clear();
         g_let_recv_refresh.patched_topleaf_links.clear();
         g_let_recv_refresh.has_patches = false;
+#ifdef KETJU_REGULARIZATION
+        let_ketju_invalidate_foreign_index();
+#endif
     }
     if(foreign_needed_out) {*foreign_needed_out = g_let_recv_refresh.foreign_needed;}
     return 1;
@@ -11851,6 +11858,12 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
 static std::unordered_map<MyIDType, int> KetjuForeignLeaf; /* identity -> node; -1: more than one leaf with it */
 static long KetjuForeignLeafGeneration = -1;
 static int KetjuForeignLeafScanned = 0;
+static void let_ketju_invalidate_foreign_index(void)
+{
+    KetjuForeignLeaf.clear();
+    KetjuForeignLeafScanned = 0;
+    KetjuForeignLeafGeneration = -1;
+}
 void let_ketju_refresh_foreign_leaf(MyIDType id, MyIDType child, const double pos[3], const double vel[3], double mass)
 {
     if(Numforeignnodes <= 0) {return;}
