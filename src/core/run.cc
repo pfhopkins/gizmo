@@ -183,7 +183,7 @@ void gizmo_reduce_step_control(StepControlReduction &values)
     ControlledStop_GlobalCode = values.stop;
 }
 
-#if defined(TRANSPORT_SUBCYCLE) && !defined(KETJU_REGULARIZATION)
+#if defined(TRANSPORT_SUBCYCLE) && !defined(KETJU_REGULARIZATION) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES)
 struct StepControlWithTransportReduction {
     StepControlReduction ctrl;
     double neg_min_transport;
@@ -871,7 +871,7 @@ void run(void)
            Raised as 2 rather than 1 so the MAX reduction below also says whether this was the reason;
            every reader of the flag only tests it for nonzero. */
         if(DomainExtentOutgrownLocal) {DomainReconstructFlag = 2;}
-#if defined(TRANSPORT_SUBCYCLE) && !defined(KETJU_REGULARIZATION)
+#if defined(TRANSPORT_SUBCYCLE) && !defined(KETJU_REGULARIZATION) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES)
         double pre_min_transport_loc = MAX_REAL_NUMBER, pre_max_hydro_loc = 0.0;
         const bool tb_peek_ok = step_try_peek_drift_transport_bounds(pre_min_transport_loc, pre_max_hydro_loc);
         StepControlWithTransportReduction rebuild_tb{
@@ -1115,7 +1115,7 @@ void run(void)
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE
-#if !defined(KETJU_REGULARIZATION)
+#if !defined(KETJU_REGULARIZATION) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES)
         compute_transport_subcycle_count(!reconstructed_tree && prereduced_tb_ready_global,
                                          prereduced_min_transport, prereduced_max_hydro);
 #else

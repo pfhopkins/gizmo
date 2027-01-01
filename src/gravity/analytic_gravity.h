@@ -382,7 +382,10 @@ void GravAccel_SpecialCustomNuclearZoomBoundaryConditions()
 #endif
         }
     }
-    if(clipped_any) {particle_arena::note_host_write(particle_arena::fields(particle_arena::FG_GEOM));}
+    if(clipped_any) {
+        particle_arena::note_host_write(particle_arena::fields(particle_arena::FG_GEOM));
+        step_note_active_mass_mutation();
+    }
 #endif
 }
 

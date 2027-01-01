@@ -2379,6 +2379,20 @@ void step_transport_timestep_bounds(const StepActiveDeviceView &active, double &
 }
 #endif
 
+void step_note_active_mass_mutation(void)
+{
+    drift_receipt.tb_valid = false;
+    drift_receipt.zero_mass = -1;
+}
+
+bool step_active_known_zero_mass_free(void)
+{
+    return active_drifted_current
+        && drift_receipt.matches(All.Ti_Current, All.NumCurrentTiStep, active_layout)
+        && drift_receipt.zero_mass == 0
+        && !gizmo_controlled_stop_local_reason();
+}
+
 bool step_active_timebins_intact_for_skip(int *out_count)
 {
     if(!out_count || !active_on_device || !native_active_publication_valid

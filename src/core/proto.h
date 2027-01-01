@@ -1346,6 +1346,8 @@ size_t sizemax(size_t a, size_t b);
 
 void reconstruct_timebins(int prefer_host = 0, bool local_rebuild_needed = true);
 bool step_active_timebins_intact_for_skip(int *out_count);
+void step_note_active_mass_mutation(void);
+bool step_active_known_zero_mass_free(void);
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
 void hermite_local_sources_rebuild(void);
 void hermite_ghost_table_release(void);

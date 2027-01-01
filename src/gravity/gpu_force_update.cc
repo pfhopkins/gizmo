@@ -8684,13 +8684,14 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
     struct particle_data *kp = P;
     bool launched = false;
     bool ok = false;
+    int clipped_any = 0;
     try {
         if(staged_ids) {Kokkos::deep_copy(exec,
                           Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(staged_ids, (size_t) n_active),
                           Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, (size_t) n_active));}
         launched = true;
-        Kokkos::parallel_for("gpu_gravaccel_special_nuclear_zoom", Kokkos::RangePolicy<>(exec, 0, n_active),
-                             KOKKOS_LAMBDA(const int ii) {
+        Kokkos::parallel_reduce("gpu_gravaccel_special_nuclear_zoom", Kokkos::RangePolicy<>(exec, 0, n_active),
+                                KOKKOS_LAMBDA(const int ii, int &clipped_loc) {
             const int i = d_act[ii];
 #if defined(SELFGRAVITY_OFF) || defined(RT_SELFGRAVITY_OFF)
             const int adds_to_frz = 1;
@@ -8713,7 +8714,7 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
                     const int adds_to = (kp[i].Mass > 0 && adds_to_frz) ? 1 : 0;
 #endif
                     if(adds_to) {kp[i].GravAccel += dp * (-All.G * m0 / (r2 * r * All.cf_a2inv));}
-                    if(r > 2. * r_cut) {kp[i].Mass = 0;}
+                    if(r > 2. * r_cut) {kp[i].Mass = 0; clipped_loc = 1;}
                 }
 #else
                 double r_cut = 0.1 / UNIT_LENGTH_IN_PC;
@@ -8723,7 +8724,7 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
                 r_cut = 20. / UNIT_LENGTH_IN_PC;
 #endif
-                if(r > r_cut) {kp[i].Mass = 0;}
+                if(r > r_cut) {kp[i].Mass = 0; clipped_loc = 1;}
                 if((kp[i].Type != 3) && kp[i].Mass > 0 && r > 0 && adds_to_frz) {
                     const double rG = 2. * All.G * All.Mass_of_SpecialParticle[j] / (C_LIGHT_CODE * C_LIGHT_CODE);
                     const double fac_0 = -All.G * All.Mass_of_SpecialParticle[j] / (r2 * r * All.cf_a2inv);
@@ -8733,8 +8734,7 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
                 }
 #endif
             }
-        });
-        exec.fence("gpu_gravaccel_special_nuclear_zoom");
+        }, Kokkos::BOr<int>(clipped_any));
         if(!gizmo_gpu_check_last_error("gpu_gravaccel_special_nuclear_zoom", n_active, 0)) {
             ok = true;
         }
@@ -8743,7 +8743,10 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
         catch(const std::exception &) {}
         ok = false;
     }
-    if(ok) {host_walk_shadow_update_device_indices(d_act, n_active);}
+    if(ok) {
+        if(clipped_any) {step_note_active_mass_mutation();}
+        host_walk_shadow_update_device_indices(d_act, n_active);
+    }
     if(staged_ids) {gizmo_gpu_free_device_unfenced(staged_ids);}
     if(!ok && launched) {
         gizmo_request_controlled_stop(90009001, "gpu_gravaccel_special_nuclear_zoom: kernel failed after launch",
