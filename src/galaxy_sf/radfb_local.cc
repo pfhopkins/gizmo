@@ -1016,6 +1016,10 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
         }
     }
 
+    if(nsrc > 0) {
+        if(!mode_b_host_tree_view_if_ready()) {mode_b_host_tree_ensure_for_host_fallback();}
+        if(!mode_b_host_tree_view_if_ready() && !gpu_gravity_tree_ensure_host_aos("radfb_hii_local_walk")) {return;}
+    }
     std::vector<int> candidates;
     for(int a = 0; a < nsrc; a++) {
         const double R = src[a].R_for_NL;

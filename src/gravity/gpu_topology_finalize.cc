@@ -939,6 +939,7 @@ extern "C" void gpu_mode_b_read_node_soa(struct ModeBHostNode *out, int slot)
 
 extern "C" int gpu_mode_b_pack_top_nodes(struct ModeBHostNode *out, int count)
 {
+    if(__builtin_expect(gpu_top_bounds_async_is_pending(), 0)) {gpu_top_bounds_drain_async();}
     const auto *soa = gpu_gravity_tree_soa();
     if(!out || count <= 0 || count > NTopnodes || !soa || !soa->center || !soa->len ||
        !soa->node_ti || !soa->vmax || !soa->divVmax || !soa->hmax || !soa->nextnode ||
@@ -992,6 +993,7 @@ static void mbht_copy_int_span(const Kokkos::DefaultExecutionSpace &exec_space,
 extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int **nextnode_out, int **father_out,
                                          int num_nodes, int tree_slots, int ntopleaves, int n_part_copy)
 {
+    if(__builtin_expect(gpu_top_bounds_async_is_pending(), 0)) {gpu_top_bounds_drain_async();}
     if constexpr (!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
         return -1;
     }

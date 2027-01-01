@@ -112,15 +112,17 @@ static KOKKOS_INLINE_FUNCTION uint64_t sender_routing_node(
     return dilated;
 }
 
+static GxSenderRoutingNode *sender_routing_pin_ = NULL;
+static int sender_routing_pin_cap_ = 0;
+
 extern "C" int gpu_build_sender_routing_nodes(GxSenderRoutingNode *out, int count)
 {
     if(!out || count <= 0 || count != NTopnodes || count > Numnodestree) {return 1;}
+    if(__builtin_expect(gpu_top_bounds_async_is_pending(), 0)) {gpu_top_bounds_drain_async();}
     const int base = All.TreeNodeIndexBase, foreign = base + MaxNodes, pseudo = foreign + MaxForeignNodes;
     const integertime now = All.Ti_Current;
     const bool retired = gpu_gravity_tree_host_aos_stale();
     const bool device_aos = gpu_tree_node_arrays_on_device();
-    const auto *hv = mode_b_host_tree_view_if_ready();
-    const bool host_view = hv && hv->tree_base == base && hv->num_nodes >= count;
     const auto *nodes = Nodes_base;
     const auto *ext = Extnodes_base;
     using Unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
@@ -131,10 +133,36 @@ extern "C" int gpu_build_sender_routing_nodes(GxSenderRoutingNode *out, int coun
         const uint64_t dilated = s & 0xffffffffULL;
         return (invalid != 0ULL || dilated * 20ULL > (uint64_t)count) ? 1 : 0;
     };
-    if(host_view || (!retired && !device_aos)) {
+    /* GPU-first authority (matching gpu_build_sender_remote_leaves): only pack on host when
+     * the tree AoS itself is host-resident (!retired && !device_aos); pure CPU OpenMP uses the
+     * Kokkos path directly in HostSpace with zero heap allocation or copy. */
+    if(!retired && !device_aos) {
+        const auto *hv = mode_b_host_tree_view_if_ready();
+        const bool host_view = hv && hv->tree_base == base && hv->num_nodes >= count;
         if(!host_view && (!nodes || !ext)) {return 1;}
         const auto tables = drift_kick_table_view_host();
-        std::unique_ptr<GxSenderRoutingNode[]> packed(new GxSenderRoutingNode[count]);
+        GxSenderRoutingNode *packed = NULL;
+        std::unique_ptr<GxSenderRoutingNode[]> heap_packed;
+        bool use_pinned = false;
+        if(count > sender_routing_pin_cap_ || !sender_routing_pin_) {
+            GxSenderRoutingNode *fresh = static_cast<GxSenderRoutingNode *>(
+                gizmo_gpu_alloc_pinned_host((size_t) count * sizeof(GxSenderRoutingNode), "gx_sender_routing_pin"));
+            if(fresh) {
+                if(sender_routing_pin_) {
+                    Kokkos::DefaultExecutionSpace().fence("gx_sender_routing_pin_grow");
+                    gizmo_gpu_free_pinned_host(sender_routing_pin_);
+                }
+                sender_routing_pin_ = fresh;
+                sender_routing_pin_cap_ = count;
+            }
+        }
+        if(sender_routing_pin_ && sender_routing_pin_cap_ >= count) {
+            packed = sender_routing_pin_;
+            use_pinned = true;
+        } else {
+            heap_packed.reset(new GxSenderRoutingNode[count]);
+            packed = heap_packed.get();
+        }
 #ifdef _OPENMP
 #pragma omp parallel for reduction(+:stat) schedule(static) if(count >= 8192)
 #endif
@@ -151,8 +179,15 @@ extern "C" int gpu_build_sender_routing_nodes(GxSenderRoutingNode *out, int coun
         }
         const int bad = too_stale_or_invalid(stat);
         if(!bad) {
-            using HostNodes = Kokkos::View<const GxSenderRoutingNode *, Kokkos::HostSpace, Unmanaged>;
-            Kokkos::deep_copy(DeviceNodes(out, count), HostNodes(packed.get(), count));
+            const Kokkos::DefaultExecutionSpace exec;
+            if(use_pinned) {
+                using PinNodes = Kokkos::View<const GxSenderRoutingNode *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unmanaged>;
+                Kokkos::deep_copy(exec, DeviceNodes(out, count), PinNodes(packed, count));
+                exec.fence("gx_sender_routing_pin_upload");
+            } else {
+                using HostNodes = Kokkos::View<const GxSenderRoutingNode *, Kokkos::HostSpace, Unmanaged>;
+                Kokkos::deep_copy(DeviceNodes(out, count), HostNodes(packed, count));
+            }
         }
         return bad;
     }
@@ -164,19 +199,34 @@ extern "C" int gpu_build_sender_routing_nodes(GxSenderRoutingNode *out, int coun
     DriftKickTableView tables{};
     if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables, /*stop_on_oom=*/false) != 0) {return 1;}
     const auto soa = retired ? *m : gpu_gravity_tree_soa_t{};
-    Kokkos::parallel_reduce("gx_sender_routing_nodes", count, KOKKOS_LAMBDA(int k, uint64_t &acc) {
-        if(retired) {
-            acc += sender_routing_node(out[k], soa.center[k], soa.len[k], soa.vmax[k],
-                                       soa.node_ti[k], now, tables, soa.bitflags[k],
-                                       soa.nextnode[k], soa.sibling[k], base, count, foreign, pseudo);
-        } else {
-            const auto &n = nodes[k];
-            acc += sender_routing_node(out[k], n.center, n.len, ext[k].vmax, n.Ti_current,
-                                       now, tables, n.u.d.bitflags, n.u.d.nextnode, n.u.d.sibling,
-                                       base, count, foreign, pseudo);
+    const Kokkos::DefaultExecutionSpace exec;
+    int error = 0;
+    try {
+        Kokkos::parallel_reduce("gx_sender_routing_nodes",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, count),
+            KOKKOS_LAMBDA(int k, uint64_t &acc) {
+                if(retired) {
+                    acc += sender_routing_node(out[k], soa.center[k], soa.len[k], soa.vmax[k],
+                                               soa.node_ti[k], now, tables, soa.bitflags[k],
+                                               soa.nextnode[k], soa.sibling[k], base, count, foreign, pseudo);
+                } else {
+                    const auto &n = nodes[k];
+                    acc += sender_routing_node(out[k], n.center, n.len, ext[k].vmax, n.Ti_current,
+                                               now, tables, n.u.d.bitflags, n.u.d.nextnode, n.u.d.sibling,
+                                               base, count, foreign, pseudo);
+                }
+            }, Kokkos::Sum<uint64_t>(stat));
+        error = gizmo_gpu_check_last_error("gx_sender_routing_nodes", count, -1, false);
+    } catch(...) {
+        try { exec.fence("gx_sender_routing_nodes_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "gpu_build_sender_routing_nodes: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
         }
-    }, Kokkos::Sum<uint64_t>(stat));
-    const int error = gizmo_gpu_check_last_error("gx_sender_routing_nodes", count, -1, false);
+        (void)gizmo_gpu_check_last_error("gx_sender_routing_nodes", count, -1, false);
+        return 1;
+    }
     return too_stale_or_invalid(stat) || error;
 }
 
@@ -1501,6 +1551,12 @@ extern "C" void gpu_force_drift_release(void)
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
     gpu_dirty_mirror_staging_release();
 #endif
+    if(sender_routing_pin_) {
+        Kokkos::DefaultExecutionSpace().fence("gpu_force_drift_release_sender_pin");
+        gizmo_gpu_free_pinned_host(sender_routing_pin_);
+        sender_routing_pin_ = NULL;
+        sender_routing_pin_cap_ = 0;
+    }
     if(drift_kick_table_dev_) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drift_kick_table_dev_);
         drift_kick_table_dev_ = NULL;
