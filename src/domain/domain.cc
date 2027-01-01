@@ -2703,9 +2703,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         }
     }
 
-#if !(DOMAIN_TIMEBINS == 1)
     static int g_consecutive_incumbent_bypass = 0;
-#endif
     /* Fused post-drift/boxwrap collective: combines local async drains + stop poll,
      * extent/key-grow/wrap flags, pre-wrap zero-churn eligibility, and gas timebin counts. */
     gizmo_stop_poll_local_drains();
@@ -3213,6 +3211,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 {
                     double *row = seg_raw.data() + (size_t) s * (size_t) n_q_raw;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+#if !(DOMAIN_TIMEBINS == 1)
                     if(nsub_fast > 1 && SubcycleWorkNormFactor > 0.0)
                     {
                         double acc = 0.0;
@@ -3232,7 +3231,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                             }
                         }
                     }
-                    else if(nsub_fast == 1 && SubcycleWorkNormFactor > 0.0)
+                    else
+#endif
+                    if(nsub_fast == 1 && SubcycleWorkNormFactor > 0.0)
                     {
                         row[0] += row[4];
                     }
@@ -3586,6 +3587,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                         }
                         char sub_band_diag[80];
                         sub_band_diag[0] = '\0';
+#if !(DOMAIN_TIMEBINS == 1)
                         if(has_sub_fast > 1)
                         {
                             int pos = snprintf(sub_band_diag, sizeof(sub_band_diag), " sub_cuts=(");
@@ -3603,6 +3605,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                             }
                             if(pos < (int) sizeof(sub_band_diag) - 1) {snprintf(sub_band_diag + pos, sizeof(sub_band_diag) - (size_t) pos, ")");}
                         }
+#endif
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
                         double max_cool_seg = 0.0;

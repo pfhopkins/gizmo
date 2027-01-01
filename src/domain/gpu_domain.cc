@@ -1782,18 +1782,18 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
                         acc[1] += (double) d_count[leaf];
                         acc[2] += d_work_gas[leaf];
                         acc[3] += (double) d_count_gas[leaf];
-                        for(int j = 4; j < qn; j++) {
-                            acc[j] += d_dbl[(size_t)(j - 2) * (size_t) n_topleaves + (size_t) leaf];
+                        for(int j = 4; j < Q_CHUNK; j++) {
+                            if(j < qn) {acc[j] += d_dbl[(size_t)(j - 2) * (size_t) n_topleaves + (size_t) leaf];}
                         }
                     }
                 } else {
                     for(int leaf = lo + r; leaf <= hi; leaf += SEG_TEAM) {
-                        for(int j = 0; j < qn; j++) {
-                            acc[j] += d_dbl[(size_t)(q0 + j - 2) * (size_t) n_topleaves + (size_t) leaf];
+                        for(int j = 0; j < Q_CHUNK; j++) {
+                            if(j < qn) {acc[j] += d_dbl[(size_t)(q0 + j - 2) * (size_t) n_topleaves + (size_t) leaf];}
                         }
                     }
                 }
-                for(int j = 0; j < qn; j++) {s_red(j * SEG_TEAM + r) = acc[j];}
+                for(int j = 0; j < Q_CHUNK; j++) {if(j < qn) {s_red(j * SEG_TEAM + r) = acc[j];}}
                 team.team_barrier();
                 for(int stride = SEG_TEAM / 2; stride > 0; stride >>= 1) {
                     if(r < stride) {

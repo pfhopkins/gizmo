@@ -7686,7 +7686,7 @@ static GizmoGpuEvent g_all_ring_event[kAllPinnedRingSlots] = {};
 static bool   g_all_ring_event_ready[kAllPinnedRingSlots] = {};
 static bool   g_all_ring_pending[kAllPinnedRingSlots] = {};
 static int    g_all_ring_cursor = 0;
-static std::vector<GizmoGpuEvent> g_all_war_events;
+static std::vector<GizmoGpuEvent> g_all_war_events[kAllPinnedRingSlots];
 static std::vector<Kokkos::DefaultExecutionSpace> g_all_side_instances;
 static std::vector<void *> g_all_side_raw_streams;
 static std::vector<void *> g_all_side_scratch;
@@ -7799,10 +7799,12 @@ void gizmo_gpu_all_mirror_release(void)
             g_all_ring_event_ready[s] = false;
         }
     }
-    for(auto &ev : g_all_war_events) {
-        ev.destroy();
+    for(int s = 0; s < kAllPinnedRingSlots; ++s) {
+        for(auto &ev : g_all_war_events[s]) {
+            ev.destroy();
+        }
+        g_all_war_events[s].clear();
     }
-    g_all_war_events.clear();
     g_all_side_instances.clear();
     g_all_side_raw_streams.clear();
     g_all_side_scratch.clear();
@@ -7920,23 +7922,24 @@ void gizmo_gpu_sync_all(void) {
     for(const auto &inst : g_all_side_instances) {add_side(gizmo_gpu_all_space_stream_ptr(inst));}
     for(void *sp : g_all_side_raw_streams) {add_side(sp);}
     const size_t n_side = g_all_side_scratch.size();
-    if(async_path && n_side > g_all_war_events.size()) {
-        const size_t old_n = g_all_war_events.size();
+    auto &slot_war_events = g_all_war_events[slot];
+    if(async_path && n_side > slot_war_events.size()) {
+        const size_t old_n = slot_war_events.size();
         try {
-            g_all_war_events.resize(n_side);
+            slot_war_events.resize(n_side);
         } catch(...) {
             async_path = false;
         }
         if(async_path) {
             for(size_t k = old_n; k < n_side; ++k) {
-                if(g_all_war_events[k].create() != 0) {
+                if(slot_war_events[k].create() != 0) {
 #if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
                     (void) hipGetLastError();
 #elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
                     (void) cudaGetLastError();
 #endif
-                    for(size_t j = old_n; j < k; ++j) {g_all_war_events[j].destroy();}
-                    g_all_war_events.resize(old_n);
+                    for(size_t j = old_n; j < k; ++j) {slot_war_events[j].destroy();}
+                    slot_war_events.resize(old_n);
                     async_path = false;
                     break;
                 }
@@ -7985,21 +7988,22 @@ void gizmo_gpu_sync_all(void) {
         }
         /* WAR dependency: wait (GPU-only, zero host fence) for any live side-stream readers of image N
          * before overwriting shared g_all_device_hbm and per-TU AllDeviceMirror symbols with image N+1.
-         * Use a dedicated event per side stream so no event handle is overwritten while exec has a pending wait. */
+         * Events are ring-slot-indexed ([slot][k]): the ring wrap check above proved slot's prior
+         * broadcast (and every WAR event preceding it) completed, so no handle is ever reused while live. */
         transport_substep_kick_join_to_default_exec(exec);
         for(size_t k = 0; k < n_side; ++k) {
 #if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
             const hipStream_t ss = reinterpret_cast<hipStream_t>(g_all_side_scratch[k]);
-            if(hipEventRecord(g_all_war_events[k].event, ss) != hipSuccess
-               || hipStreamWaitEvent(exec.hip_stream(), g_all_war_events[k].event, 0) != hipSuccess) {
+            if(hipEventRecord(slot_war_events[k].event, ss) != hipSuccess
+               || hipStreamWaitEvent(exec.hip_stream(), slot_war_events[k].event, 0) != hipSuccess) {
                 (void) hipGetLastError();
                 async_path = false;
                 break;
             }
 #elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
             const cudaStream_t ss = reinterpret_cast<cudaStream_t>(g_all_side_scratch[k]);
-            if(cudaEventRecord(g_all_war_events[k].event, ss) != cudaSuccess
-               || cudaStreamWaitEvent(exec.cuda_stream(), g_all_war_events[k].event, 0) != cudaSuccess) {
+            if(cudaEventRecord(slot_war_events[k].event, ss) != cudaSuccess
+               || cudaStreamWaitEvent(exec.cuda_stream(), slot_war_events[k].event, 0) != cudaSuccess) {
                 (void) cudaGetLastError();
                 async_path = false;
                 break;
@@ -9966,6 +9970,8 @@ struct TsubKickDualStreams {
     bool failed = false;
     bool hi_inflight = false;
     bool i2_inflight = false;
+    bool hi_needs_host_fence = false;
+    bool i2_needs_host_fence = false;
     bool hi_needs_default_join = true;
 
     static RawStream raw_of(const Kokkos::DefaultExecutionSpace &ex)
@@ -10080,24 +10086,28 @@ struct TsubKickDualStreams {
         if(!ok) {
             drain("tsub_kick_join_to_default_fb");
         } else if(is_canonical_default) {
-            /* Keep hi_inflight / i2_inflight true until an explicit host fence in drain()
-             * or exec_hi->fence() so a subsequent drain() before ds.fence() never returns early. */
+            if(hi_inflight) {hi_needs_host_fence = true;}
+            if(i2_inflight) {i2_needs_host_fence = true;}
+            hi_inflight = false;
+            i2_inflight = false;
             hi_needs_default_join = true;
         }
     }
     void drain(const char *who)
     {
-        if(!ready || (!hi_inflight && !i2_inflight)) {return;}
+        if(!ready || (!hi_inflight && !i2_inflight && !hi_needs_host_fence && !i2_needs_host_fence)) {return;}
         const char *lbl = (who && who[0]) ? who : "tsub_kick_dual_drain";
         bool err = false;
-        if(hi_inflight && exec_hi) {
+        if((hi_inflight || hi_needs_host_fence) && exec_hi) {
             try { exec_hi->fence(lbl); } catch(...) { err = true; }
         }
-        if(i2_inflight && exec_int) {
+        if((i2_inflight || i2_needs_host_fence) && exec_int) {
             try { exec_int->fence(lbl); } catch(...) { err = true; }
         }
         hi_inflight = false;
         i2_inflight = false;
+        hi_needs_host_fence = false;
+        i2_needs_host_fence = false;
         hi_needs_default_join = true;
         if(err) {
             try { Kokkos::fence("tsub_kick_dual_drain_recover"); }
@@ -10144,6 +10154,8 @@ struct TsubKickDualStreams {
         ready = false;
         hi_inflight = false;
         i2_inflight = false;
+        hi_needs_host_fence = false;
+        i2_needs_host_fence = false;
         hi_needs_default_join = true;
     }
 };
@@ -14015,7 +14027,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     exec.fence(g_tsub_kick_halo_fence_lbl);
                     const double halo_fence_t1 = my_second();
 #if GIZMO_TSUB_KICK_DUAL_STREAM
-                    if(use_dual_stream) {g_kick_dual.hi_inflight = false;}
+                    if(use_dual_stream) {g_kick_dual.hi_inflight = false; g_kick_dual.hi_needs_host_fence = false;}
 #endif
                     halo_fence_s = timediff(halo_fence_t0, halo_fence_t1);
                     if(causal_sample) {
