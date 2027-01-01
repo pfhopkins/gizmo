@@ -10384,7 +10384,7 @@ struct TsubKickDualStreams {
     }
     bool join_default_to_hi()
     {
-        if(!ready || !hi_needs_default_join) {return true;}
+        if(!ready) {return true;}
         Kokkos::DefaultExecutionSpace def_ex;
         if(!record_ev(ev_default_handoff, raw_of(def_ex)) || !wait_ev(s_hi, ev_default_handoff)) {
             return false;
@@ -10395,11 +10395,12 @@ struct TsubKickDualStreams {
     void join_to_default(const Kokkos::DefaultExecutionSpace &def_ex)
     {
         if(!ready || is_managed_stream(def_ex)) {return;}
+        const RawStream ds = raw_of(def_ex);
+        const bool is_canonical_default = (ds == raw_of(Kokkos::DefaultExecutionSpace()));
         if(!hi_inflight && !i2_inflight) {
-            hi_needs_default_join = true;
+            if(is_canonical_default) {hi_needs_default_join = true;}
             return;
         }
-        const RawStream ds = raw_of(def_ex);
         bool ok = true;
         if(hi_inflight) {
             ok = ok && record_ev(ev_hi_done, s_hi) && wait_ev(ds, ev_hi_done);
@@ -10409,7 +10410,7 @@ struct TsubKickDualStreams {
         }
         if(!ok) {
             drain("tsub_kick_join_to_default_fb");
-        } else {
+        } else if(is_canonical_default) {
             hi_inflight = false;
             i2_inflight = false;
             hi_needs_default_join = true;
@@ -11563,7 +11564,8 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 const int     *d_csr_ngb = nullptr;
                 int csr_rows_now = 0;
                 hydro_substep_dev_cache_get_csr_views(&d_csr_off, &d_csr_ps, &d_csr_ngb, &csr_rows_now);
-                bool run_ring_part = (d_csr_off != nullptr && d_csr_ngb != nullptr && csr_rows_now >= n_rows_all && stamp_span > 0);
+                bool run_ring_part = (n_rows_all >= 256 && d_csr_off != nullptr && d_csr_ngb != nullptr
+                                      && csr_rows_now >= n_rows_all && stamp_span > 0);
                 if(run_ring_part) {
                     const size_t ring_row_b = (size_t)n_rows_all * sizeof(int);
                     const bool need_rb = (!g_kick_dev_ring1_bmp || g_kick_dev_ring1_bmp_cap < stamp_span);

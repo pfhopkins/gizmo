@@ -930,6 +930,9 @@ extern "C" void gpu_mode_b_read_node_soa(struct ModeBHostNode *out, int slot)
     } else {
         if(gpu_gravity_tree_read_mode_b_node_dev(out, slot) != 0) {
             *out = ModeBHostNode{};
+            gizmo_request_controlled_stop(90009001,
+                "gpu_mode_b_read_node_soa: device node read failed under raw IPC",
+                __FILE__, __LINE__, __FUNCTION__);
         }
     }
 }
