@@ -1163,6 +1163,8 @@ struct WsStepState {
     double    wall_pot_seed_s = 0.0;
     double    wall_cap_boot_s = 0.0;
     bool      l0_boot_cap_recorded = false;
+    bool      l0_boot_harvest_recorded = false;
+    bool      pot_boot_cap_recorded = false;
     long long n_l1_cap_harvests_done = 0;
 };
 
@@ -4460,6 +4462,7 @@ static void ws_harvest_due_capture_slots(void)
 {
     const double t_start = MPI_Wtime();
     const integertime now = All.Ti_Current;
+    bool any_valid_harvest = false;
     for(int k = 0; k < WS_NK_ALL; ++k) {
         WsWindowSlot &slot = g_wss.cap_slots[k];
         if(!slot.active) {continue;}
@@ -4484,6 +4487,7 @@ static void ws_harvest_due_capture_slots(void)
             slot.global_keys.clear();
             continue;
         }
+        any_valid_harvest = true;
 
         std::vector<WsIdentKey> sorted_ids;
         sorted_ids.reserve(slot.global_keys.size());
@@ -4773,11 +4777,11 @@ static void ws_harvest_due_capture_slots(void)
         slot.global_keys.clear();
     }
     ws_sync_coexistence_overrides();
-    const double dt_open = MPI_Wtime() - t_start;
-    g_wss.wall_capture_s += dt_open;
-    if(!g_wss.l0_boot_cap_recorded) {
-        g_wss.wall_cap_boot_s += dt_open;
-        g_wss.l0_boot_cap_recorded = true;
+    const double dt_harv = MPI_Wtime() - t_start;
+    g_wss.wall_capture_s += dt_harv;
+    if(any_valid_harvest && !g_wss.l0_boot_harvest_recorded) {
+        g_wss.wall_cap_boot_s += dt_harv;
+        g_wss.l0_boot_harvest_recorded = true;
     }
 }
 
@@ -11653,6 +11657,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
          * particles + 7 periodic displacement extrema per rank around full-cohort origin x0_s. */
         if(g_wss.op_id[WS_OP_L1_POT] >= 0 && g_wss.ro_top_bin > 0 && g_wss.ro_dti_top > 0) {
             const double t_pot_seed0 = MPI_Wtime();
+            bool did_pot_seed = false;
             ws_sync_neural_pot_published_frame();
             const bool need_full_pot = (g_wss.l1_pot_last_pub_gen == 0ULL) ||
                                        !g_wss.l1_pot_frame_active.valid ||
@@ -11859,14 +11864,16 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                             }
                             if(np_seed_glob >= 2) {
                                 ws_submit_live_neural_pot_samples(pot_idx, pot_dti_ceil, x0_s);
+                                did_pot_seed = true;
                             }
                         }
                     }
                 }
             }
             const double dt_ps = MPI_Wtime() - t_pot_seed0;
-            if(g_wss.l1_pot_last_pub_gen == 0ULL && g_wss.wall_pot_seed_s == 0.0) {
+            if(did_pot_seed && !g_wss.pot_boot_cap_recorded) {
                 g_wss.wall_cap_boot_s += dt_ps;
+                g_wss.pot_boot_cap_recorded = true;
             }
             g_wss.wall_capture_s  += dt_ps;
             g_wss.wall_pot_seed_s += dt_ps;
