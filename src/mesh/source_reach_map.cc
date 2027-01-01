@@ -1305,6 +1305,9 @@ enum SrmDeviceListDecline : unsigned {
     SRM_DEC_OUTPUT      = 1u << 9,
     SRM_DEC_DEADLINE    = 1u << 10,
     SRM_DEC_WIDE        = 1u << 11,
+    SRM_DEC_MASK_BITS   = (1u << 16) - 1u,
+    SRM_DEC_VOTE_OK_FAIL  = 1u << 28,
+    SRM_DEC_VOTE_HAS_ABORT = 1u << 29,
 };
 
 struct SrmDeviceListTiming {
@@ -3629,10 +3632,23 @@ void build_now(int usable, bool try_contributions = false, bool allow_seed = fal
     }
     device_top.release();
     t_lists_done = MPI_Wtime();
+    bool dev_vote_fused = false;
+    int dev_vote_ok_all = 2;
+    bool dev_vote_has_abort = false;
     if(device_backend) {
-        MPI_Allreduce(&local_decline, &dec_mask, 1, MPI_UNSIGNED, MPI_BOR, MPI_COMM_WORLD);
+        unsigned vote_bits = (local_decline & SRM_DEC_MASK_BITS)
+                           | ((ok < 2) ? SRM_DEC_VOTE_OK_FAIL : 0u)
+                           | (!aborted_ids.empty() ? SRM_DEC_VOTE_HAS_ABORT : 0u);
+        unsigned vote_out = 0u;
+        MPI_Allreduce(&vote_bits, &vote_out, 1, MPI_UNSIGNED, MPI_BOR, MPI_COMM_WORLD);
         t_decline_vote = MPI_Wtime() - t_lists_done;
-        device_lists = dec_mask == 0;
+        dec_mask = vote_out & SRM_DEC_MASK_BITS;
+        device_lists = (dec_mask == 0u);
+        if(device_lists) {
+            dev_vote_fused = true;
+            dev_vote_ok_all = (vote_out & SRM_DEC_VOTE_OK_FAIL) ? 0 : 2;
+            dev_vote_has_abort = (vote_out & SRM_DEC_VOTE_HAS_ABORT) != 0u;
+        }
     }
     if(!device_lists) {
         g_srm_device_outgoing.release_unexposed();
@@ -3722,7 +3738,11 @@ void build_now(int usable, bool try_contributions = false, bool allow_seed = fal
        same vote carries the largest count of leaves a rank left on the node bound for their fan-out */
     const double t_pre_count = MPI_Wtime();
     const int n_aborted = (int) aborted_ids.size();
-    {
+    if(dev_vote_fused) {
+        ok_all = dev_vote_ok_all;
+        if(ok_all < 2) {build_failed(ok_all, t_call, dec_mask); return;}
+        if(dev_vote_has_abort) {MPI_Allgather(&n_aborted, 1, MPI_INT, ab_counts.data(), 1, MPI_INT, MPI_COMM_WORLD);}
+    } else {
         int vote[2] = {ok, -n_aborted}, vote_all[2] = {0, 0};
         MPI_Allreduce(vote, vote_all, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         ok_all = vote_all[0];
@@ -3746,43 +3766,58 @@ void build_now(int usable, bool try_contributions = false, bool allow_seed = fal
     }
     SrmReceiveWorkspace device_recv;
     int direct_local = 0, direct_all = 0;
+    int max_active_peers = 0;
+    bool fused_recv_vote_done = false;
     if(device_lists && gizmo_mpi_gpu_direct_enabled()) {
         try {
-            direct_local = ok == 2 && device_recv.allocate((int) (recv_bytes / sizeof(SourceReachEntry)));
-        } catch(const std::bad_alloc &) {}
-        MPI_Allreduce(&direct_local, &direct_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            if(ab_total > (long long) INT_MAX) {ok = 0;}
+            else if(ab_total > 0) {ab_all.resize((size_t) ab_total);}
+            direct_local = (ok == 2) && device_recv.allocate((int) (recv_bytes / sizeof(SourceReachEntry)));
+        } catch(const std::bad_alloc &) {ok = 0; direct_local = 0;}
+        int dvote_in[3] = {ok, direct_local, -local_active_peers};
+        int dvote_out[3] = {0, 0, 0};
+        MPI_Allreduce(dvote_in, dvote_out, 3, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        ok_all = dvote_out[0];
+        direct_all = dvote_out[1];
+        max_active_peers = -dvote_out[2];
+        if(direct_all) {
+            fused_recv_vote_done = true;
+            if(ok_all < 2) {build_failed(ok_all, t_call, dec_mask); return;}
+        }
     }
     if(!direct_all) {
         device_recv.release();
         g_srm_device_incoming.release_unexposed();
     }
     std::vector<MPI_Request> p2p_reqs;
-    try {
-        if(ok) {
-            if(!direct_all) {
-                if(device_lists) {
-                    const size_t bytes = (size_t) send_offsets.back() + (size_t) send_counts.back();
-                    outgoing.resize(bytes / sizeof(SourceReachEntry));
-                    if(bytes && !gizmo_gpu_copy_from_device_staged(outgoing.data(), device_outgoing, bytes)) {ok = 0;}
-                    g_srm_device_outgoing.release_unexposed();
+    if(!fused_recv_vote_done) {
+        try {
+            if(ok) {
+                if(!direct_all) {
+                    if(device_lists) {
+                        const size_t bytes = (size_t) send_offsets.back() + (size_t) send_counts.back();
+                        outgoing.resize(bytes / sizeof(SourceReachEntry));
+                        if(bytes && !gizmo_gpu_copy_from_device_staged(outgoing.data(), device_outgoing, bytes)) {ok = 0;}
+                        g_srm_device_outgoing.release_unexposed();
+                    }
+                    g_recv.resize((size_t) (recv_bytes / sizeof(SourceReachEntry)));
                 }
-                g_recv.resize((size_t) (recv_bytes / sizeof(SourceReachEntry)));
+                if(!direct_all && NTask > 128) {
+                    const uint64_t n_reqs = gizmo_mpi_alltoallv_p2p_req_count(send_counts.data(), recv_counts.data(), 1, MPI_COMM_WORLD);
+                    if(n_reqs > (uint64_t) INT_MAX) {ok = 0;}
+                    else if(n_reqs > 0) {p2p_reqs.resize((size_t) n_reqs);}
+                }
+                if(ab_total > (long long) INT_MAX) {ok = 0;} else if(ab_total > 0 && ab_all.size() != (size_t) ab_total) {ab_all.resize((size_t) ab_total);}
             }
-            if(!direct_all && NTask > 128) {
-                const uint64_t n_reqs = gizmo_mpi_alltoallv_p2p_req_count(send_counts.data(), recv_counts.data(), 1, MPI_COMM_WORLD);
-                if(n_reqs > (uint64_t) INT_MAX) {ok = 0;}
-                else if(n_reqs > 0) {p2p_reqs.resize((size_t) n_reqs);}
-            }
-            if(ab_total > (long long) INT_MAX) {ok = 0;} else if(ab_total > 0) {ab_all.resize((size_t) ab_total);}
-        }
-    } catch(const std::bad_alloc &) {ok = 0;}
-    /* Rank-uniform vote on both build status (min ok) and exchange density (max active peers)
-     * so every rank selects the exact same transport (collective vs sparse P2P). */
-    int vote_in[2] = {ok, -local_active_peers}, vote_out[2] = {0, 0};
-    MPI_Allreduce(vote_in, vote_out, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    ok_all = vote_out[0];
-    const int max_active_peers = -vote_out[1];
-    if(ok_all < 2) {build_failed(ok_all, t_call, dec_mask); return;}
+        } catch(const std::bad_alloc &) {ok = 0;}
+        /* Rank-uniform vote on both build status (min ok) and exchange density (max active peers)
+         * so every rank selects the exact same transport (collective vs sparse P2P). */
+        int vote_in[2] = {ok, -local_active_peers}, vote_out[2] = {0, 0};
+        MPI_Allreduce(vote_in, vote_out, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        ok_all = vote_out[0];
+        max_active_peers = -vote_out[1];
+        if(ok_all < 2) {build_failed(ok_all, t_call, dec_mask); return;}
+    }
     if(ab_total > 0) {   /* rank-uniform: every rank holds the same ab_counts */
         MPI_Allgatherv(aborted_ids.data(), n_aborted, MPI_INT, ab_all.data(), ab_counts.data(), ab_offsets.data(), MPI_INT, MPI_COMM_WORLD);
         for(int t : ab_all) {

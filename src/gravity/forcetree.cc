@@ -513,7 +513,7 @@ static double g_tree_lifetime_drift = 0;   /* undilated drift factor over that h
 static uint64_t g_tree_horizon_bin_mask = ~0ULL; /* bitmask of timebins covered by this tree's LET receiver cover (~0ULL = all bins) */
 static long long g_refit_full_horizon_ovf_floor = -1LL; /* rank-uniform RuntimeMinLETForeignNodes when a full-horizon refit LET overflowed */
 
-static void tree_lifetime_compute_ex(bool force_full_horizon)
+static void tree_lifetime_compute_ex(bool force_full_horizon, bool inclusive_trigger_bin = true)
 {
     g_tree_lifetime_valid = 1;
     g_tree_horizon_bin_mask = ~0ULL;
@@ -581,7 +581,7 @@ static void tree_lifetime_compute_ex(bool force_full_horizon)
                 uint64_t mask = 0ULL;
                 for(int b = 0; b < TIMEBINS && b < 64; b++)
                 {
-                    if(b < hor_trigger_bin || TimeBinActive[b]) {mask |= (1ULL << b);}
+                    if((inclusive_trigger_bin ? (b <= hor_trigger_bin) : (b < hor_trigger_bin)) || TimeBinActive[b]) {mask |= (1ULL << b);}
                 }
                 g_tree_horizon_bin_mask = mask;
             }
@@ -603,7 +603,7 @@ static void tree_lifetime_compute_ex(bool force_full_horizon)
     if(g_tree_lifetime_dti > 0) {g_tree_lifetime_drift = get_drift_factor_undilated(All.Ti_Current, All.Ti_Current + g_tree_lifetime_dti);}
 }
 
-void tree_lifetime_compute(void) {tree_lifetime_compute_ex(false);}
+void tree_lifetime_compute(void) {tree_lifetime_compute_ex(false, true);}
 
 void tree_lifetime_ensure(void) {if(!g_tree_lifetime_valid) {tree_lifetime_compute();}}
 integertime tree_lifetime_dti(void) {return g_tree_lifetime_dti;}
@@ -1122,7 +1122,7 @@ let_build_attempt:
     g_tree_lifetime_valid = 0;   /* one rank-uniform horizon per new tree */
     g_tree_horizon_bin_mask = ~0ULL;
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
-    tree_lifetime_compute();
+    tree_lifetime_compute_ex(false, /*inclusive_trigger_bin=*/(let_retry == 0));
 #endif
     const double t_gpu_fin = my_second();
     if(!gizmo_controlled_stop_local_reason() && gpu_topology_finalize_father(Numnodestree, /*complete=*/0) != 0) {endrun(90000065);}

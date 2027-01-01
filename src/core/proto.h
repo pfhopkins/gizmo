@@ -666,6 +666,7 @@ void gizmo_init_gpu_topology(void);
 extern "C" int gizmo_gpu_get_pci_bus_id(char *buf, int len);
 void gizmo_mpi_allreduce_sum_hier_int_inplace(int *buf, size_t count);
 void gizmo_mpi_allreduce_sum_hier_float_inplace(float *buf, size_t count);
+void gizmo_mpi_allreduce_sum_hier_double_inplace(double *buf, size_t count);
 int  gizmo_mpi_gpu_direct_enabled(void);
 int  gizmo_peer_is_same_node(int peer);
 int  gizmo_use_intranode_xpmem_pin(void);
@@ -924,6 +925,9 @@ extern "C" void gizmo_particle_storage_adaptive_step(long long step_num);       
 extern "C" void gpu_gravtree_reset_solo_comm_cache(void);                                 /* clear cached solo-GPU communicator eligibility after a runtime placement switch */
 extern "C" void gpu_particles_arena_prefetch_range_to_device(int start, int count, int include_cellp);
 extern "C" void gpu_particles_arena_prefetch_to_device(void);
+extern "C" void gpu_particles_arena_prefetch_to_device_async(void);
+extern "C" void gpu_particles_arena_reset_mapped_hw(int part_hw, int gas_hw);
+extern "C" void gpu_particles_arena_prefetch_tail_async(int need_part, int need_gas);
 /* Tree-array byte breakdown at the current allocation (forcetree.cc provider; zeros when
    no tree is allocated). Foreign "used" is the since-start high-water of Numforeignnodes
    (current-at-print is misleading: force_treeallocate resets it before a stop ledger).

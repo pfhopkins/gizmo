@@ -7192,7 +7192,7 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
             if(!cm_pred.nextnode_warm) {est_copy_bytes += offer_desc.node_nextnode_bytes;}
         }
     }
-    const bool warm_predicted = direct_ipc_pred || cm_pred.local_warm;
+    const bool warm_predicted = (direct_ipc_pred && cm_pred.nextnode_warm) || cm_pred.foreign_warm;
     const long long my_min_donor_work = warm_predicted ? GRAV_S3_MIN_DONOR_WORK_WARM : GRAV_S3_MIN_DONOR_WORK;
     const long long my_min_excess_work = warm_predicted ? GRAV_S3_MIN_EXCESS_WORK_WARM : GRAV_S3_MIN_EXCESS_WORK;
     const long long my_min_slice_work = warm_predicted ? GRAV_S3_MIN_SLICE_WORK_WARM : GRAV_S3_MIN_SLICE_WORK;
@@ -7309,8 +7309,8 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
         g_s3.win_declined_offers += can_donor;
         return;
     }
-    /* Gate: 1.10x when the max donor is zero-copy warm (makespan planner enforces net gain),
-     * keeping 1.35x when the max donor requires cold slab-copy fallback. */
+    /* Gate: 1.10x when the max donor is truly zero-copy warm (makespan planner enforces net gain),
+     * keeping 1.35x whenever the max donor requires any slab/nextnode copy staging. */
     const double gate_lhs = max_donor_warm ? 10.0 : 20.0;
     const double gate_rhs = max_donor_warm ? 11.0 : 27.0;
     if(gate_lhs * (double) n_elig * (double) max_donor_work <= gate_rhs * (double) sum_work) {

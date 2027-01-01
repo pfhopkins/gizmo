@@ -285,6 +285,14 @@ void gizmo_mpi_allreduce_sum_hier_float_inplace(float *buf, size_t count)
     gizmo_mpi_allreduce_sum_hier_inplace_impl(buf, count, MPI_FLOAT);
 }
 
+/** Node-hierarchical in-place MPI_SUM allreduce for double arrays (zero scratch, K-lane
+    multi-NIC striped on uniform nodes with safe heterogeneous fallback, size_t-chunked <= INT_MAX).
+    Cuts inter-node collective traffic by RanksPerNode x while preserving full FP64 precision. */
+void gizmo_mpi_allreduce_sum_hier_double_inplace(double *buf, size_t count)
+{
+    gizmo_mpi_allreduce_sum_hier_inplace_impl(buf, count, MPI_DOUBLE);
+}
+
 /** Number of unique -nodes- (shared memory machine structures), not MPI tasks, on
     which we are running. Machine-independent internal check for memory allocation
     purposes; derived from the persistent node-local communicator. */

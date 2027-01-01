@@ -1059,15 +1059,23 @@ extern "C" int gpu_moment_refresh_ex(int active_root_node, int writeback_aos, in
 
         /* ---------------- Kernel 5: normalize ------------------------------ */
         const int *nextnode_soa = (keep_internal_singleton && soa) ? soa->nextnode : nullptr;
+        const unsigned int *prev_bitflags_soa = (keep_internal_singleton && soa) ? soa->bitflags : nullptr;
         Kokkos::parallel_for(g_lbl_mr_normalize, n, KOKKOS_LAMBDA(int k) {
             mr_normalize_payloads_(scr, k, center_soa[k]);
             /* On a standing-tree refit (nextnode already threaded), a merge-pruned internal node
              * with N_part==1 whose nextnode is still a local internal sub-node must keep
              * BITFLAG_MULTIPLEPARTICLES set so gravity/LET descend to its real leaf particle
-             * instead of treating its sub-node child as a particle index. */
+             * instead of treating its sub-node child as a particle index. Likewise, a standing
+             * top-level leaf that previously held >=2 particles (so remote ranks may have left
+             * it unimported on its pseudo slot with BITFLAG_SUBTREE_NOT_IMPORTED) must keep
+             * BITFLAG_MULTIPLEPARTICLES when merge-pruned to N_part==1 so remote finalize_foreign_leaf
+             * preserves its valid truncated-aggregate contract across direct LET refreshes. */
             if(nextnode_soa && scr.Npart(k) == 1) {
                 const int ch = nextnode_soa[k];
-                if(ch >= tree_base && ch < tree_base + n) {
+                const bool was_multi_top = (prev_bitflags_soa != nullptr)
+                    && ((prev_bitflags_soa[k] & ((1u << BITFLAG_TOPLEVEL) | (1u << BITFLAG_MULTIPLEPARTICLES)))
+                        == ((1u << BITFLAG_TOPLEVEL) | (1u << BITFLAG_MULTIPLEPARTICLES)));
+                if((ch >= tree_base && ch < tree_base + n) || was_multi_top) {
                     scr.bitflags(k) |= (1u << BITFLAG_MULTIPLEPARTICLES);
                 }
             }

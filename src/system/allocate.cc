@@ -193,6 +193,7 @@ int allocate_memory(int do_collective_preflight)
       CellP = (struct gas_cell_data *) gpu_particles_uvm_alloc(bytes, "particle_soa_CellP", particle_arena_bytes_at(All.MaxPart, All.MaxPartGas));
       if(CellP == NULL) { alloc_fail_local = 1; printf("failed to allocate memory for gas cell data storage structure (%g MB).\n", bytes / (1024.0 * 1024.0)); fflush(stdout); }
       else { bytes_tot += bytes; gizmo_mem_account_add(GIZMO_MEM_PARTICLE_SOA, (long long) bytes); if(ThisTask == 0) {printf("Allocated %g MByte for storage of hydro data.\n", bytes_tot / (1024.0 * 1024.0));} }
+      gpu_particles_arena_reset_mapped_hw(0, 0);
 
 #ifdef CHIMES
       /* Host malloc, not an arena block, so the capacity resize can replace it. Each element owns
@@ -636,6 +637,8 @@ static int resize_particle_storage_impl(int new_maxpart, bool domain_boundary)
 
   All.MaxPart = new_maxpart;
   All.MaxPartGas = new_maxpartgas;
+  gpu_particles_arena_reset_mapped_hw(particle_rows_ready ? All.MaxPart : 0,
+                                      cell_rows_ready ? All.MaxPartGas : 0);
   gizmo_gpu_sync_all();   /* All is mirrored per GPU translation unit; the capacity must reach
                              those copies before the next kernel reads it */
   double prefetch_all_s = 0;

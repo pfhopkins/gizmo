@@ -2124,7 +2124,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
     std::vector<int> replay;
     std::vector<uint64_t> run_tests, run_prefix;
     std::vector<LetNativePeerLayout> peer;
-    constexpr int max_batch_levels = 10;
+    constexpr int max_batch_levels = 16;
     static int s_let_last_levels = 4;
     const int first_batch_levels = std::max(4, std::min(max_batch_levels, s_let_last_levels + 1));
     /* Leave room for a guarded batch even if an exhausted-depth cursor
@@ -3406,6 +3406,7 @@ extern "C" int gpu_let_refresh_direct(integertime ti_build, double lifetime_drif
     const double t_encode = my_second();
     /* Keep host upload staging alive across catch() so recovery fencing finishes before destruction. */
     std::vector<LetNativePeerLayout> peer;
+    LetMetaPinCursor meta_pin;
     try {
         GIZMO_GPU_ENSURE_ALL_FRESH();
         peer = ref.peer;
@@ -3431,9 +3432,14 @@ extern "C" int gpu_let_refresh_direct(integertime ti_build, double lifetime_drif
         const auto source = projection.source;
         const int min_chunk_records = ref.min_chunk_records;
 
+        const size_t pin_need = 2ULL * n_peer * sizeof(LetNativePeerLayout) + 128ULL
+                              + n_cp * sizeof(int) + 64ULL
+                              + n_ch * sizeof(int) + 64ULL
+                              + sizeof(int) + 64ULL;
+        meta_pin.reserve_total(pin_need);
         Kokkos::deep_copy(ex, Kokkos::View<int *, LetDevSpace, LetUnmanaged>(d_failed, 1), 0);
-        let_native_upload(ex, d_peer, peer.data(), n_peer);
-        let_native_upload(ex, d_chunk_prefix, plan.chunk_prefix.data(), n_cp);
+        (void) let_native_upload_staged(ex, meta_pin, d_peer, peer.data(), n_peer);
+        (void) let_native_upload_staged(ex, meta_pin, d_chunk_prefix, plan.chunk_prefix.data(), n_cp);
         Kokkos::deep_copy(ex, v_ch, 0);
 
         Kokkos::View<LetLeafKindCounts, LetDevSpace, LetUnmanaged> d_leaf_counts_view(v_lc.data());
@@ -3501,10 +3507,14 @@ extern "C" int gpu_let_refresh_direct(integertime ti_build, double lifetime_drif
             }
         });
         int projection_failed = 0;
-        let_native_read(ex, peer.data(), d_peer, n_peer);
-        let_native_read(ex, plan.chunks.data(), d_chunks, n_ch);
-        let_native_read(ex, &projection_failed, d_failed, 1);
+        LetNativePeerLayout *pin_peer = let_native_read_staged(ex, meta_pin, peer.data(), d_peer, n_peer);
+        int *pin_chunks = let_native_read_staged(ex, meta_pin, plan.chunks.data(), d_chunks, n_ch);
+        int *pin_failed = let_native_read_staged(ex, meta_pin, &projection_failed, d_failed, 1);
         let_device_wait(ex);
+        if(pin_peer) {memcpy(peer.data(), pin_peer, n_peer * sizeof(LetNativePeerLayout));}
+        if(pin_chunks) {memcpy(plan.chunks.data(), pin_chunks, n_ch * sizeof(int));}
+        if(pin_failed) {projection_failed = *pin_failed;}
+        meta_pin.reset();
         if(let_native_check_error("gpu_let_refresh_direct") || projection_failed) {
             let_native_device.clear_leased_flags();
             return 0;

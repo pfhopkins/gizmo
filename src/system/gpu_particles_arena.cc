@@ -4740,7 +4740,69 @@ extern "C" void gpu_particles_arena_prefetch_after_rearrange(int device_only_app
     gpu_particles_arena_prefetch_to_device();
 }
 
-extern "C" void gpu_particles_arena_prefetch_to_device(void)
+static int g_uvm_mapped_part_hw = 0;
+static int g_uvm_mapped_gas_hw = 0;
+
+extern "C" void gpu_particles_arena_reset_mapped_hw(int part_hw, int gas_hw)
+{
+    g_uvm_mapped_part_hw = (part_hw > 0) ? part_hw : 0;
+    g_uvm_mapped_gas_hw = (gas_hw > 0) ? gas_hw : 0;
+}
+
+extern "C" void gpu_particles_arena_prefetch_tail_async(int need_part, int need_gas)
+{
+#if defined(KOKKOS_ENABLE_HIP)
+    if(hip_memory_is_host_coherent_apu()) {return;}
+    if(!gizmo_particle_storage_device_reads_in_place()) {return;}
+    if(need_part > All.MaxPart) {need_part = All.MaxPart;}
+    if(need_gas > All.MaxPartGas) {need_gas = All.MaxPartGas;}
+    const bool do_p = (P && need_part > g_uvm_mapped_part_hw);
+    const bool do_c = (CellP && need_gas > g_uvm_mapped_gas_hw);
+    if(!do_p && !do_c) {return;}
+    int dev = 0;
+    if(hipGetDevice(&dev) != hipSuccess) { (void)hipGetLastError(); return; }
+    hipStream_t stream = Kokkos::DefaultExecutionSpace().hip_stream();
+    if(do_p) {
+        const size_t off = (size_t)g_uvm_mapped_part_hw;
+        const size_t cnt = (size_t)(need_part - g_uvm_mapped_part_hw);
+        hip_prefetch_checked(P + off, cnt * sizeof(struct particle_data), dev, stream);
+        g_uvm_mapped_part_hw = need_part;
+    }
+    if(do_c) {
+        const size_t off = (size_t)g_uvm_mapped_gas_hw;
+        const size_t cnt = (size_t)(need_gas - g_uvm_mapped_gas_hw);
+        hip_prefetch_checked(CellP + off, cnt * sizeof(struct gas_cell_data), dev, stream);
+        g_uvm_mapped_gas_hw = need_gas;
+    }
+#elif defined(KOKKOS_ENABLE_CUDA)
+    if(!gizmo_particle_storage_is_device_resident()) {return;}
+    if(!std::is_same<GIZMO_KOKKOS_SHARED_SPACE, Kokkos::CudaUVMSpace>::value) {return;}
+    if(need_part > All.MaxPart) {need_part = All.MaxPart;}
+    if(need_gas > All.MaxPartGas) {need_gas = All.MaxPartGas;}
+    const bool do_p = (P && need_part > g_uvm_mapped_part_hw);
+    const bool do_c = (CellP && need_gas > g_uvm_mapped_gas_hw);
+    if(!do_p && !do_c) {return;}
+    int dev = 0;
+    if(cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return; }
+    cudaStream_t stream = Kokkos::DefaultExecutionSpace().cuda_stream();
+    if(do_p) {
+        const size_t off = (size_t)g_uvm_mapped_part_hw;
+        const size_t cnt = (size_t)(need_part - g_uvm_mapped_part_hw);
+        cuda_prefetch_checked(P + off, cnt * sizeof(struct particle_data), dev, stream);
+        g_uvm_mapped_part_hw = need_part;
+    }
+    if(do_c) {
+        const size_t off = (size_t)g_uvm_mapped_gas_hw;
+        const size_t cnt = (size_t)(need_gas - g_uvm_mapped_gas_hw);
+        cuda_prefetch_checked(CellP + off, cnt * sizeof(struct gas_cell_data), dev, stream);
+        g_uvm_mapped_gas_hw = need_gas;
+    }
+#else
+    (void)need_part; (void)need_gas;
+#endif
+}
+
+static void gpu_particles_arena_prefetch_to_device_impl(bool sync)
 {
 #if defined(KOKKOS_ENABLE_HIP)
     if(hip_memory_is_host_coherent_apu()) {return;}
@@ -4753,6 +4815,7 @@ extern "C" void gpu_particles_arena_prefetch_to_device(void)
         if(n_p > All.MaxPart) {n_p = All.MaxPart;}
         if(n_p > 0) {
             hip_prefetch_checked(P, (size_t)n_p * sizeof(struct particle_data), dev, stream);
+            if(n_p > g_uvm_mapped_part_hw) {g_uvm_mapped_part_hw = n_p;}
         }
     }
     if(N_gas > 0 && CellP) {
@@ -4760,9 +4823,10 @@ extern "C" void gpu_particles_arena_prefetch_to_device(void)
         if(n_c > All.MaxPartGas) {n_c = All.MaxPartGas;}
         if(n_c > 0) {
             hip_prefetch_checked(CellP, (size_t)n_c * sizeof(struct gas_cell_data), dev, stream);
+            if(n_c > g_uvm_mapped_gas_hw) {g_uvm_mapped_gas_hw = n_c;}
         }
     }
-    if(hipStreamSynchronize(stream) != hipSuccess) {(void)hipGetLastError();}
+    if(sync && hipStreamSynchronize(stream) != hipSuccess) {(void)hipGetLastError();}
 #elif defined(KOKKOS_ENABLE_CUDA)
     if(!gizmo_particle_storage_is_device_resident()) {return;}
     if(!std::is_same<GIZMO_KOKKOS_SHARED_SPACE, Kokkos::CudaUVMSpace>::value) {return;}
@@ -4774,6 +4838,7 @@ extern "C" void gpu_particles_arena_prefetch_to_device(void)
         if(n_p > All.MaxPart) {n_p = All.MaxPart;}
         if(n_p > 0) {
             cuda_prefetch_checked(P, (size_t)n_p * sizeof(struct particle_data), dev, stream);
+            if(n_p > g_uvm_mapped_part_hw) {g_uvm_mapped_part_hw = n_p;}
         }
     }
     if(N_gas > 0 && CellP) {
@@ -4781,10 +4846,23 @@ extern "C" void gpu_particles_arena_prefetch_to_device(void)
         if(n_c > All.MaxPartGas) {n_c = All.MaxPartGas;}
         if(n_c > 0) {
             cuda_prefetch_checked(CellP, (size_t)n_c * sizeof(struct gas_cell_data), dev, stream);
+            if(n_c > g_uvm_mapped_gas_hw) {g_uvm_mapped_gas_hw = n_c;}
         }
     }
-    if(cudaStreamSynchronize(stream) != cudaSuccess) {(void)cudaGetLastError();}
+    if(sync && cudaStreamSynchronize(stream) != cudaSuccess) {(void)cudaGetLastError();}
+#else
+    (void)sync;
 #endif
+}
+
+extern "C" void gpu_particles_arena_prefetch_to_device(void)
+{
+    gpu_particles_arena_prefetch_to_device_impl(true);
+}
+
+extern "C" void gpu_particles_arena_prefetch_to_device_async(void)
+{
+    gpu_particles_arena_prefetch_to_device_impl(false);
 }
 
 extern "C" struct particle_data *gpu_particles_arena_P(void)     {return arena_valid_ ? arena_P     : NULL;}

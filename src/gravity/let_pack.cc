@@ -6472,7 +6472,35 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
             return done != 0;
         };
 
+        auto kick_encode = [&]() {
+            if(encoding >= 0) {return;}
+            // Prefer an older queued window when both need the shared encoder.
+            const int first = (progress[1].round >= 0 && (progress[0].round < 0 || progress[1].round < progress[0].round)) ? 1 : 0;
+            for(int i = 0; i < 2; ++i) {
+                const int w = first ^ i;
+                auto &p = progress[w];
+                const auto &send = lane[w].send;
+                if(p.round < 0 || p.send != SendState::Queued) {continue;}
+                if(send.empty() || status == install_internal || gizmo_controlled_stop_local_reason()) {
+                    send_window(w, send.empty());
+                    continue;
+                }
+                /* A local scratch refusal still permits valid outgoing data. */
+                const double begin = my_second();
+                const bool ok = gpu_let_encode_window(send.data(), (int) send.size(), windows.send[w], encoder);
+                encode_s += timediff(begin, my_second());
+                if(ok) {
+                    p.send = SendState::Encoding;
+                    encoding = w;
+                    break;
+                }
+                status = install_internal;
+                send_window(w, false);
+            }
+        };
+
         refill(0);
+        kick_encode();
         refill(1);
         const double progress_begin = my_second();
         while(rounds < n_rounds) {
@@ -6483,6 +6511,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
                     if(!ok || gizmo_controlled_stop_local_reason()) {status = install_internal;}
                     send_window(encoding, ok && status != install_internal);
                     encoding = -1;
+                    kick_encode();
                 }
             }
 
@@ -6549,33 +6578,8 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
                 refill(w);
             }
 
-            if(encoding < 0) {
-                // Prefer an older queued window when both need the shared encoder.
-                const int first = progress[1].round < progress[0].round ? 1 : 0;
-                for(int i = 0; i < 2; ++i) {
-                    const int w = first ^ i;
-                    auto &p = progress[w];
-                    const auto &send = lane[w].send;
-                    if(p.round < 0 || p.send != SendState::Queued) {continue;}
-                    if(send.empty() || status == install_internal || gizmo_controlled_stop_local_reason()) {
-                        send_window(w, send.empty());
-                        continue;
-                    }
-                    /* A local scratch refusal still permits valid outgoing data. */
-                    const double begin = my_second();
-                    const bool ok = gpu_let_encode_window(send.data(), (int) send.size(), windows.send[w], encoder);
-                    encode_s += timediff(begin, my_second());
-                    if(ok) {
-                        p.send = SendState::Encoding;
-                        encoding = w;
-                        break;
-                    }
-                    status = install_internal;
-                    send_window(w, false);
-                }
-            }
-            static thread_local unsigned int s_direct_pseudo_polls = 0;
-            if((s_direct_pseudo_polls++ & 15u) == 0u) {force_exchange_pseudodata_progress();}
+            kick_encode();
+            force_exchange_pseudodata_progress();
         }
         /* Install time is elapsed time through the readback. Charge the
          * remaining pipeline wall time to progress, with overlap counted once. */
@@ -6586,9 +6590,8 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         MPI_Request final_vote;
         const int rc_vote = MPI_Iallreduce(MPI_IN_PLACE, &status, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD, &final_vote);
         if(rc_vote != MPI_SUCCESS) {gizmo_fatal_fast_exit(rc_vote, "LET direct MPI_Iallreduce failed");}
-        unsigned int vote_polls = 0;
         while(!test(1, &final_vote, MPI_STATUSES_IGNORE)) {
-            if((vote_polls++ & 15u) == 0u) {force_exchange_pseudodata_progress();}
+            force_exchange_pseudodata_progress();
         }
         credit_s += timediff(final_vote_begin, my_second());
         gpu_let_encode_pipeline_close(encoder);

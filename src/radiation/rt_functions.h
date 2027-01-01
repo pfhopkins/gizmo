@@ -297,12 +297,22 @@ void rt_ir_trad_gas_eval(const struct rt_ir_gas_cell_state &st, double Trad, int
         double r_fe1 = 0.8e4 * inv_Trad; r_fe1 *= r_fe1; r_fe1 *= r_fe1;
         double r_fe2 = Trad * (1.0 / 0.7e6); r_fe2 *= r_fe2;
         const double x_hm = 8760. * inv_Trad;
-        const double exp_hm = rt_dust_exp(-DMIN(x_hm, 40.));
+        /* 0x1.3948b5324e1e2p-58 == exp(-40.0) in IEEE-754 double (exact on CPU and device). */
+        constexpr double kExpNeg40 = 0x1.3948b5324e1e2p-58;
+        const double exp_hm = (x_hm >= 40.0) ? kExpNeg40 : rt_dust_exp(-x_hm);
         tc->Trad_eval = Trad;
         tc->inv_Trad = inv_Trad;
         tc->Trad2 = Trad2;
-        tc->exp_fe = rt_dust_exp(-DMIN(r_fe1, 40.) - DMIN(r_fe2, 40.));
-        tc->exp_kr = rt_dust_exp(-DMIN(1.5e5 * inv_Trad, 40.));
+        /* For r_fe1 >= 40 (Trad <= ~3181 K), r_fe2 = (Trad/7e5)^2 <= 2.07e-5;
+         * quadratic Taylor matches exp(-40 - r_fe2) within r_fe2^3/6 <= 1.5e-15 relative (<=7 ulp,
+         * shared identically across CPU and GPU). */
+        if(r_fe1 >= 40.0) {
+            tc->exp_fe = kExpNeg40 * (1.0 - r_fe2 * (1.0 - 0.5 * r_fe2));
+        } else {
+            tc->exp_fe = rt_dust_exp(-DMIN(r_fe1, 40.) - DMIN(r_fe2, 40.));
+        }
+        const double kr_arg = 1.5e5 * inv_Trad;
+        tc->exp_kr = (kr_arg >= 40.0) ? kExpNeg40 : rt_dust_exp(-kr_arg);
         tc->k_Rayleigh = st.f_neutral_approx * DMIN(5.e-19 * (Trad2 * Trad2), 0.2 * (1. + HYDROGEN_MASSFRAC));
 #ifdef COOLING
         const double k_Hminus_bf = 4.2e7 * (x_hm * sqrt(x_hm)) * exp_hm;
@@ -699,9 +709,10 @@ double rt_ir_fdust_vs_solar_pure(double T_dust)
 
 static KOKKOS_INLINE_FUNCTION
 double dust_dEdt_from_context_pure(double T, double Tdust, double dust_absorption_rate,
-                                   double fdustmet_init, const struct dust_dEdt_context &ctx)
+                                   double fdustmet_init, const struct dust_dEdt_context &ctx,
+                                   double fdust_ratio_precomp = -1.0)
 {
-    const double fdust_ratio = rt_ir_fdust_vs_solar_pure(Tdust);
+    const double fdust_ratio = (fdust_ratio_precomp >= 0.0) ? fdust_ratio_precomp : rt_ir_fdust_vs_solar_pure(Tdust);
     double LambdaDust_fac = 0;
 #ifdef COOLING
     if(T > 0) {
@@ -733,7 +744,7 @@ double rt_eqm_dust_temp_from_context_pure(int i_id, double T, double dust_absorp
     }
     const double fdustmet_init = rt_ir_fdust_vs_solar_pure(Tdust_guess);
     int n_evals = 1;
-    const double dEdt_guess = dust_dEdt_from_context_pure(T, Tdust_guess, dust_absorption_rate, fdustmet_init, dedt_ctx);
+    const double dEdt_guess = dust_dEdt_from_context_pure(T, Tdust_guess, dust_absorption_rate, fdustmet_init, dedt_ctx, fdustmet_init);
     const double Tdust_res = rt_eqm_dust_temp_solve_impl(i_id, T, Tdust_guess, dEdt_guess, [&](double td) {
         ++n_evals;
         return dust_dEdt_from_context_pure(T, td, dust_absorption_rate, fdustmet_init, dedt_ctx);

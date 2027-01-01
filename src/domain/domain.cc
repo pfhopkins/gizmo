@@ -1447,6 +1447,23 @@ static void domain_init_grav_band_work_total(const double *pre_glob_pack = NULL)
     }
 
     uint64_t grav_mask = persist_hyst ? g_prev_grav_band_mask : 0ULL;
+    /* Hold multi-band gravity constraints inactive on DOMAIN_TIMEBINS!=1 until zero-churn
+     * keeping and gravity balancing decouple: 4 extra hard gravity-band floors cut zero-churn
+     * skips in half (62->30) and doubled full treebuilds (36->80) on 16N CAAR (6258848). */
+    (void)domain_no_work_recorded;
+    (void)glob_grav;
+    GravBandsActive = 0;
+    for(int b = 0; b < DOMAIN_MAX_GRAV_BANDS; b++) {
+        g_last_fresh_grav_floor[b] = 0.0;
+        GravBandMaxBin[b] = TIMEBINS - 1;
+        GravBandNormFactor[b] = 0.0;
+    }
+    if(persist_hyst) {g_prev_grav_band_mask = 0ULL;}
+    GravBandWorkTotal = 0.0;
+    GravBandWorkNormFactor = 0.0;
+    NumGravBands = 0;
+    for(int b = 0; b < TIMEBINS; b++) {GravBandForBin[b] = 0;}
+    return;
     /* GravWork already accumulates across steps, so pass ref_bin = GravWorkRefBin for the
      * fine-bin particle-count guard while selecting bands on raw accumulated work shares,
      * and cap sub-threshold ultra-fine contamination at 25% of cumulative band work so a
@@ -3198,7 +3215,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             domain_fill_gpu_sumcost_params(sp, nsub_fast, add_sub_fast, ncool_fast, add_cool_fast, ngrav_fast, ntb_fast, last_k_fast);
             const int n_q_raw = 4 + nsub_fast + ncool_fast + ngrav_fast + 2 * ntb_fast;
             const size_t seg_raw_len = (size_t) n_segments_light * (size_t) n_q_raw + 1u;
-            std::vector<double> seg_raw;
+            static std::vector<double> seg_raw;
             int seg_gpu_ok = 0;
             /* Defer the device fence in leaves_device so reduce_to_segments chains on the
              * same execution space stream and completes both passes in a single fence. */
@@ -3206,14 +3223,15 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             try
             {
                 /* Append 1 sentinel slot (seg_gpu_ok ? 0.0 : 1.0) so seg_gpu_all_ok and seg_raw
-                 * reduce in a single collective. */
-                seg_raw.assign(seg_raw_len, 0.0);
+                 * reduce in a single hierarchical multi-NIC collective with persistent buffer. */
+                seg_raw.resize(seg_raw_len);
                 if(gpu_leaves_dev_ok)
                 {
                     seg_gpu_ok = gpu_domain_sumcost_reduce_to_segments(
                         NTopleaves, n_segments_light,
                         fast_prev_start.data(), fast_prev_end.data(),
                         nsub_fast, ncool_fast, ngrav_fast, seg_raw.data(), ntb_fast);
+                    if(seg_gpu_ok) {seg_raw.back() = 0.0;}
                 }
             }
             catch(const std::bad_alloc &)
@@ -3229,8 +3247,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 std::fill(seg_raw.begin(), seg_raw.end(), 0.0);
                 seg_raw.back() = 1.0;
             }
-            MPI_Allreduce(MPI_IN_PLACE, seg_raw.data(), n_segments_light * n_q_raw + 1,
-                          MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            gizmo_mpi_allreduce_sum_hier_double_inplace(seg_raw.data(), seg_raw_len);
             const int seg_gpu_all_ok = (seg_raw.back() == 0.0) ? 1 : 0;
             if(seg_gpu_all_ok)
             {
@@ -9287,6 +9304,8 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
   /* The first round is packed before any slots move. Preserve later exports only if compaction,
    * the shift, or an import can overwrite their source. Park them in spare rows beyond both
    * layouts. P and CellP have independent capacities, so their parked slots can differ. */
+  int park_need_part = std::max(NumPart, final_num);
+  int park_need_gas = std::max(N_gas, new_gas + nrecv_gas);
   auto plan_parking = [&]() {
     park_part.clear(); park_cell.clear();
     try {
@@ -9321,6 +9340,8 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
               wire_order[j] = (static_cast<unsigned long long>(cell) << 32) | (unsigned int) part;
             }
         }
+      park_need_part = std::max(final_num, next_part);
+      park_need_gas = std::max(new_gas + nrecv_gas, next_cell);
       const size_t park_bytes = (size_t) park_part.size() * sizeof(struct particle_data)
                               + (size_t) park_cell.size() * sizeof(struct gas_cell_data);
       const long long sum_moves = (long long) park_part.size() + (long long) park_cell.size()
@@ -9369,6 +9390,9 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
       g_domain_phase_diag.exch_alloc += plan;
       if(!reason)
         {
+          /* Batch-prefetch any virgin managed tail pages needed for parking or decode
+           * on the default stream so compact_batch/decode never trigger per-4KB SVM faults. */
+          gpu_particles_arena_prefetch_tail_async(park_need_part, park_need_gas);
           r0_xpmem_s = domain_plan_hybrid_slices(sends, 0, true, r0_send_pin_off, r0_send_runs, &r0_pin_send);
           (void) domain_plan_hybrid_slices(recvs, 0, false, r0_recv_pin_off, r0_recv_runs, &r0_pin_recv);
         }
@@ -9376,7 +9400,9 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
       if(!reason && (!sends.empty() || !recvs.empty()))
         {
           try {
-            defer_encode = !recvs.empty() && out >= domain_migration_overlap_bytes;
+            /* Always defer GPU encode past the admission collective so MPI_Allreduce(&reason)
+             * never absorbs GPU fence skew and MPI_Irecv posting overlaps encoding. */
+            defer_encode = !sends.empty();
             const bool need_pin_d2h = (r0_xpmem_s > 0 && r0_pin_send != nullptr && !r0_send_runs.empty());
             if(!gpu_domain_exchange_prepare(sends.data(), (int) sends.size(), recvs.data(), (int) recvs.size()))
               {
