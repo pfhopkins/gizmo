@@ -2818,16 +2818,14 @@ static inline size_t mode_b_coop_min_per_q()
     return (size_t)std::max(64.0, std::ceil(2.0 * std::max(16.0, (double)All.DesNumNgb)));
 }
 
-/* S10 Pillar 2 + S10-v2: under raw_ipc when host tree is NOT materialized, lower cooperative
- * GPU Mode-B walk floor to 1 so small-N batches (1..255) never force a 70 MiB full host-tree
- * pack (Claude P2-1/P2-2). When host tree IS already materialized, keep the tiny-batch floor
- * so N=1..50 batches don't pay unnecessary GPU fence latency. */
+/* Keep cooperative fused evaluation above the tiny-batch crossover regardless of
+ * host-tree materialization. Retiring the eager host view must not silently turn
+ * every small batch into a GPU walk plus drift/evaluation fences. Preserve any
+ * stricter per-Spec floor. */
 template <typename Spec>
 static inline int nlr_spec_modeb_coop_min_n()
 {
-    return (gpu_gravity_tree_slabs_are_raw_ipc() && !mode_b_host_tree_view_if_ready())
-               ? 1
-               : nlr_spec_modeb_fused_min_n<Spec>();
+    return std::max(256, nlr_spec_modeb_fused_min_n<Spec>());
 }
 
 template <typename Spec>
