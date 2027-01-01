@@ -10931,6 +10931,9 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
 #ifdef DOMAIN_COOLING_WORK_BALANCED
       for(int b = 0; b < n_cool_q; b++) {quantity_total[base_quantities + n_sub_q + b] = tot_workcooling[b];}
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+      for(int b = 0; b < n_grav_q; b++) {quantity_total[base_quantities + n_sub_q + n_cool_q + b] = tot_workgrav[b];}
+#endif
       for(int s = 0; s < n_segments; s++)
       {
           if(use_flat_q)
