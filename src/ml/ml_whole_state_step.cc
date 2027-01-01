@@ -989,12 +989,15 @@ struct WsStepState {
     uint64_t     l1_pot_last_pub_gen    = 0ULL;
     bool         l1_pot_retrain_needed  = false;
     uint64_t     l1_pot_frame_pending_tok = 0ULL;
+    bool         l1_pot_frame_pending_is_full = false;
+    bool         l1_pot_frame_active_is_full  = false;
     ml_neural_pot::NeuralPotFrame l1_pot_frame_pending{};
     ml_neural_pot::NeuralPotFrame l1_pot_frame_active{};
     uint64_t     l1_npot_ood_rejects    = 0ULL;
     uint64_t     l1_npot_nonfin_rejects = 0ULL;
     uint64_t     l1_npot_bdet_rejects   = 0ULL;
     uint64_t     l1_npot_budget_defers  = 0ULL;
+    uint64_t     l1_npot_unrep_defers   = 0ULL;
     long long    l1_npot_wins           = 0;
     double       l1_npot_da_t0_last     = 0.0;
     long long    l1_audit_signed_n[WS_N_OPS_L1][WS_NL1]{};
@@ -5058,11 +5061,12 @@ static void ws_sync_neural_pot_published_frame(void)
         MPI_Allreduce(&ctx_ok_loc, &ctx_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
         if(ctx_ok_all &&
            (!g_wss.l1_pot_frame_active.valid || min_gen > g_wss.l1_pot_frame_active.generation)) {
-            g_wss.l1_pot_frame_active = g_wss.l1_pot_frame_pending;
+            g_wss.l1_pot_frame_active         = g_wss.l1_pot_frame_pending;
             g_wss.l1_pot_frame_active.generation = min_gen;
-            g_wss.l1_pot_retrain_needed = false;
-            g_wss.l1_pot_accum_rows     = 0;
-            g_wss.l1_pot_accum_ti0      = -1;
+            g_wss.l1_pot_frame_active_is_full = g_wss.l1_pot_frame_pending_is_full;
+            g_wss.l1_pot_retrain_needed       = false;
+            g_wss.l1_pot_accum_rows           = 0;
+            g_wss.l1_pot_accum_ti0            = -1;
         } else if(!ctx_ok_all &&
                   (!g_wss.l1_pot_frame_active.valid || min_gen > g_wss.l1_pot_frame_active.generation)) {
             /* Published generation moved past active frame with mismatched context hash: schedule retrain.
@@ -5351,16 +5355,13 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
              : (0.05 * rmax_glob);
         if(!(r0 > 0.0) || !std::isfinite(r0) || r0 > rmax_glob) {r0 = 0.05 * rmax_glob;}
         /* On mid-step retrains (precomputed_x0 == nullptr) when a full-hierarchy frame already exists,
-         * retain its empirical normalization scales (r0, a0, ref_dti_ceil) so an active-substep
-         * refresh never collapses the full-hierarchy normalization before the next full step. */
+         * retain its empirical normalization scales (r0, a0) without inflating ref_dti_ceil or
+         * full-cohort provenance; the next full step automatically upgrades coverage back to full. */
         if(precomputed_x0 == nullptr && g_wss.l1_pot_frame_active.valid &&
-           g_wss.l1_pot_frame_active.r0 > 0.0 && g_wss.l1_pot_frame_active.a0 > 0.0 &&
-           g_wss.ro_dti_top > 0 && g_wss.l1_pot_frame_active.ref_dti_ceil >= (int64_t)g_wss.ro_dti_top) {
+           g_wss.l1_pot_frame_active_is_full &&
+           g_wss.l1_pot_frame_active.r0 > 0.0 && g_wss.l1_pot_frame_active.a0 > 0.0) {
             r0 = g_wss.l1_pot_frame_active.r0;
             a0 = g_wss.l1_pot_frame_active.a0;
-            if((integertime)g_wss.l1_pot_frame_active.ref_dti_ceil > ref_dti_ceil) {
-                ref_dti_ceil = (integertime)g_wss.l1_pot_frame_active.ref_dti_ceil;
-            }
         }
     }
     const double inv_r0 = 1.0 / r0;
@@ -5482,8 +5483,9 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
         g_wss.l1_pot_frame_pending.a0           = a0;
         g_wss.l1_pot_frame_pending.ref_dti_ceil = (int64_t)ref_dti_ceil;
         g_wss.l1_pot_frame_pending.valid        = true;
-        g_wss.l1_pot_frame_pending_tok        = fhash;
-        g_wss.l1_pot_accum_ti0                = All.Ti_Current;
+        g_wss.l1_pot_frame_pending_is_full      = (precomputed_x0 != nullptr);
+        g_wss.l1_pot_frame_pending_tok          = fhash;
+        g_wss.l1_pot_accum_ti0                  = All.Ti_Current;
     }
 
     long long dc = 0, rr = 0;
@@ -5497,9 +5499,11 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
     }
     g_wss.l1_pot_rows_submitted += np_glob;
     g_wss.l1_pot_accum_rows     += np_glob;
+    /* Accumulate >= 1024 rows across substeps on mid-step retrains (preventing narrow single-substep
+     * overfitting when a full-hierarchy model already exists); cold-start and full-step seeds freeze at >= 64. */
     const long long min_freeze_rows = (precomputed_x0 == nullptr && g_wss.l1_pot_last_pub_gen > 0ULL &&
-                                       g_wss.l1_pot_frame_active.valid && g_wss.ro_dti_top > 0 &&
-                                       g_wss.l1_pot_frame_active.ref_dti_ceil >= (int64_t)g_wss.ro_dti_top)
+                                       g_wss.l1_pot_frame_active.valid &&
+                                       g_wss.l1_pot_frame_active_is_full)
                                     ? 1024LL : 64LL;
     if(g_wss.l1_pot_accum_rows >= min_freeze_rows) {
         /* Use Engine 1's clean monotonic request token (custom_req_tok = 0ULL); frame identity is bound
@@ -5735,7 +5739,7 @@ static bool ws_run_neural_pot_rollout_collective(
     if(live_frame.ref_dti_ceil > 0) {
         const double inv_a0_sq = (live_frame.a0 > 0.0 && std::isfinite(live_frame.a0))
                                ? (1.0 / (live_frame.a0 * live_frame.a0)) : 1.0;
-        double a2_loc[12]{};
+        double a2_loc[15]{};
         const size_t n_ro = g_wss.l1_ro_idx.size();
         for(size_t a = 0; a < n_ro; ++a) {
             const int i = g_wss.l1_ro_idx[a];
@@ -5746,10 +5750,16 @@ static bool ws_run_neural_pot_rollout_collective(
             const integertime dti_i = (a < g_wss.l1_ro_ti.size()) ? g_wss.l1_ro_ti[a] : 0;
             if(!(dti_i > 0) || (int64_t)dti_i >= live_frame.ref_dti_ceil) {continue;}
             const double m_i = (double)P[i].Mass;
+            const double vx_i = (double)P[i].Vel[0];
+            const double vy_i = (double)P[i].Vel[1];
+            const double vz_i = (double)P[i].Vel[2];
+            const double v2_i = vx_i * vx_i + vy_i * vy_i + vz_i * vz_i;
             a2_loc[8]  += m_i;
-            a2_loc[9]  += m_i * (double)P[i].Vel[0];
-            a2_loc[10] += m_i * (double)P[i].Vel[1];
-            a2_loc[11] += m_i * (double)P[i].Vel[2];
+            a2_loc[9]  += m_i * vx_i;
+            a2_loc[10] += m_i * vy_i;
+            a2_loc[11] += m_i * vz_i;
+            a2_loc[13] += m_i * v2_i;
+            a2_loc[14] += m_i * m_i;
             double ag[3];
             const gas_cell_data *ci = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? &CellP[i] : nullptr;
             if(!ws_extract_grav_sr_part(P[i], ci, ag)) {continue;}
@@ -5761,13 +5771,14 @@ static bool ws_run_neural_pot_rollout_collective(
             NEAREST_XYZ(dx, dy, dz, -1);
             a2_loc[0] += wa2 * dx; a2_loc[1] += wa2 * dy; a2_loc[2] += wa2 * dz;
             a2_loc[3] += wa2;
-            a2_loc[4] += wa2 * (double)P[i].Vel[0];
-            a2_loc[5] += wa2 * (double)P[i].Vel[1];
-            a2_loc[6] += wa2 * (double)P[i].Vel[2];
+            a2_loc[4] += wa2 * vx_i;
+            a2_loc[5] += wa2 * vy_i;
+            a2_loc[6] += wa2 * vz_i;
             a2_loc[7] += wa2 * wa2;
+            a2_loc[12] += wa2 * v2_i;
         }
-        double a2_glob[12]{};
-        MPI_Allreduce(a2_loc, a2_glob, 12, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        double a2_glob[15]{};
+        MPI_Allreduce(a2_loc, a2_glob, 15, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         if(a2_glob[3] > 0.0 && std::isfinite(a2_glob[3])) {
             Vec3<MyDouble> x0_wrap{
                 (MyDouble)(live_frame.x0[0] + a2_glob[0] / a2_glob[3]),
@@ -5778,32 +5789,39 @@ static bool ws_run_neural_pot_rollout_collective(
             live_frame.x0[0] = (double)x0_wrap[0];
             live_frame.x0[1] = (double)x0_wrap[1];
             live_frame.x0[2] = (double)x0_wrap[2];
+#if !defined(SELFGRAVITY_OFF) && !defined(GRAVITY_ANALYTIC) && \
+    !defined(GRAVITY_ANALYTIC_HARMONIC) && !defined(GRAVITY_ANALYTIC_3D_KEPLER) && \
+    !defined(GRAVITY_ANALYTIC_3D_CUSPQ)
             if(!cfg.box_shearing) {
-                /* Use |a|^2-weighted drift velocity when effective sample count N_eff >= 8;
-                 * otherwise fall back to mass-weighted cohort velocity so a single outlier
-                 * particle cannot inject spurious frame drift. */
-                const double sum_w_sq = a2_glob[3] * a2_glob[3];
-                const bool neff_ok = (a2_glob[7] > 0.0 && std::isfinite(a2_glob[7]) &&
-                                      std::isfinite(sum_w_sq) && sum_w_sq >= 8.0 * a2_glob[7]);
-                double vx0_c = 0.0, vy0_c = 0.0, vz0_c = 0.0;
-                bool have_v0 = false;
-                if(neff_ok) {
-                    vx0_c = a2_glob[4] / a2_glob[3];
-                    vy0_c = a2_glob[5] / a2_glob[3];
-                    vz0_c = a2_glob[6] / a2_glob[3];
-                    have_v0 = true;
-                } else if(a2_glob[8] > 0.0 && std::isfinite(a2_glob[8])) {
-                    vx0_c = a2_glob[9]  / a2_glob[8];
-                    vy0_c = a2_glob[10] / a2_glob[8];
-                    vz0_c = a2_glob[11] / a2_glob[8];
-                    have_v0 = true;
-                }
-                if(have_v0 && std::isfinite(vx0_c) && std::isfinite(vy0_c) && std::isfinite(vz0_c)) {
-                    live_frame.v0[0] = vx0_c;
-                    live_frame.v0[1] = vy0_c;
-                    live_frame.v0[2] = vz0_c;
+                /* Enable co-moving frame drift v0 ONLY for self-gravitating cohorts where bulk
+                 * motion is statistically resolved (>= 2*sigma_v0) AND its velocity standard error
+                 * drifts by <= 0.15 * r0 over the window (preventing random frame walk on static cusps). */
+                const double drift_win = std::fabs(ws_grav_hook_drift(&hctx, -1, t0, t1));
+                auto try_v0_est = [&](double sw, double sw2, double svx, double svy, double svz, double sv2) -> bool {
+                    if(!(sw > 0.0) || !(sw2 > 0.0) || !std::isfinite(sw) || !std::isfinite(sw2) || !std::isfinite(sv2)) {
+                        return false;
+                    }
+                    const double sw_sq = sw * sw;
+                    if(!std::isfinite(sw_sq) || sw_sq < 8.0 * sw2) {return false;}
+                    const double neff = sw_sq / sw2;
+                    const double vx_c = svx / sw, vy_c = svy / sw, vz_c = svz / sw;
+                    const double v2_m = vx_c * vx_c + vy_c * vy_c + vz_c * vz_c;
+                    const double var_v = std::max(0.0, (sv2 / sw) - v2_m);
+                    const double sig_v0 = std::sqrt(var_v / neff);
+                    const double v0_mag = std::sqrt(v2_m);
+                    if(!std::isfinite(sig_v0) || !std::isfinite(v0_mag)) {return false;}
+                    if(v0_mag < 2.0 * sig_v0) {return false;}
+                    if(live_frame.r0 > 0.0 && sig_v0 * drift_win > 0.15 * live_frame.r0) {return false;}
+                    live_frame.v0[0] = vx_c;
+                    live_frame.v0[1] = vy_c;
+                    live_frame.v0[2] = vz_c;
+                    return true;
+                };
+                if(!try_v0_est(a2_glob[3], a2_glob[7], a2_glob[4], a2_glob[5], a2_glob[6], a2_glob[12])) {
+                    (void)try_v0_est(a2_glob[8], a2_glob[14], a2_glob[9], a2_glob[10], a2_glob[11], a2_glob[13]);
                 }
             }
+#endif
         }
     }
     cfg.ood_pad_frac   = 0.10;
@@ -5896,11 +5914,14 @@ static bool ws_run_neural_pot_rollout_collective(
     g_wss.l1_npot_nonfin_rejects += res.diag.nonfinite_rejects;
     g_wss.l1_npot_bdet_rejects   += res.diag.boris_det_rejects;
     if(res.diag.substep_unrepresentable) {
+        g_wss.l1_npot_unrep_defers++;
         return false;
     }
-    g_wss.l1_npot_da_t0_last      = res.diag.da_t0_rms;
-    if(res.diag.da_t0_rms > 0.03) {
-        g_wss.l1_pot_retrain_needed = true;
+    if(res.diag.da_t0_measured) {
+        g_wss.l1_npot_da_t0_last = res.diag.da_t0_rms;
+        if(res.diag.da_t0_rms > 0.03) {
+            g_wss.l1_pot_retrain_needed = true;
+        }
     }
     if(res.diag.budget_deferred) {
         g_wss.l1_npot_budget_defers++;
@@ -5947,8 +5968,6 @@ static inline int ws_log10_n_bucket(long long n_act)
     if(b > 7) {b = 7;}
     return b;
 }
-
-static inline int ws_log10_n_bucket(long long n_act);
 
 static bool ws_l1_stratum_discard_gate_ok(int s_idx, uint64_t active_cl_mask, uint64_t active_gas_mask)
 {
@@ -6156,6 +6175,7 @@ static void ws_l1_open_capture_slots(double dt_disp)
 #if ML_ANY_GRAVITY_ACTIVE
     {
         const bool defer_to_full_seed = (g_wss.l1_pot_frame_active.valid &&
+                                         g_wss.l1_pot_frame_active_is_full &&
                                          g_wss.ro_dti_top > 0 &&
                                          g_wss.l1_pot_frame_active.ref_dti_ceil >= (int64_t)g_wss.ro_dti_top);
         const int b_pot_dom = (b_dom > 0) ? b_dom : b_hi;
@@ -6823,13 +6843,20 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
                 est_native_win_s = (double)S_base * g_wss.last_substep_dur_s;
             }
         }
-        const double deploy_rollout_cap_ms = (est_native_win_s > 0.0)
-            ? (0.50 * est_native_win_s * 1000.0) : 0.0;
+        if(!(est_native_win_s > 0.0)) {
+            ws_l1_release_context_only();
+            g_wss.wall_prop_s += (MPI_Wtime() - t0);
+            return false;
+        }
+        const double deploy_rollout_cap_ms = 0.50 * est_native_win_s * 1000.0;
         const bool ok_npot = ws_run_neural_pot_rollout_collective(
             refP, refC, refG, refH, pos_dti,
             All.Ti_Current, All.Ti_Current + dti_l1, dti_l1, S_base, pm_kick_open_np, dtk_pm_open_np,
             g_wss.l1_pot_binding_set[s_idx], g_wss.l1_pot_gen_bound[s_idx], deploy_rollout_cap_ms, grav_res);
         if(!ok_npot) {
+            if(grav_res.diag.budget_deferred) {
+                ws_note_l1_slot_reject(s_idx);
+            }
             if(grav_res.pot_gen_superseded) {
                 ws_l1_bind_pot_context(s_idx, 0ULL, true);
                 for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
@@ -7919,6 +7946,7 @@ static void ws_l1_before_find_timesteps(double dt_disp)
                 }
             }
             const bool defer_sub_pot = (g_wss.l1_pot_frame_active.valid &&
+                                        g_wss.l1_pot_frame_active_is_full &&
                                         g_wss.ro_dti_top > 0 &&
                                         g_wss.l1_pot_frame_active.ref_dti_ceil >= (int64_t)g_wss.ro_dti_top);
             if((!defer_sub_pot || g_wss.l1_pot_retrain_needed) && !g_wss.macro_active && !g_wss.l1_pending_audit.active && !g_wss.l1_shadow_active &&
@@ -9524,12 +9552,13 @@ static void ws_emit_summary(const char *tag)
         printf("[ML_WS_STEP] l1_modeb_gate: min_rank_frac=%.3f frac_vetos=%lld ema_ckpt=%.3fs ema_substep_rate=%.3e\n",
                g_wss.l1_modeb_min_rank_frac_seen, g_wss.l1_modeb_frac_vetos,
                g_wss.ema_ckpt_s, g_wss.ema_substep_s_per_pstep);
-        printf("[ML_WS_STEP] l1_neural_pot: wins=%lld rejects(ood=%llu nonfin=%llu bdet=%llu bdef=%llu) da_t0=%.3e pot(rows=%lld gen=%llu frame=%d)\n",
+        printf("[ML_WS_STEP] l1_neural_pot: wins=%lld rejects(ood=%llu nonfin=%llu bdet=%llu bdef=%llu unrep=%llu) da_t0=%.3e pot(rows=%lld gen=%llu frame=%d)\n",
                g_wss.l1_npot_wins,
                (unsigned long long)g_wss.l1_npot_ood_rejects,
                (unsigned long long)g_wss.l1_npot_nonfin_rejects,
                (unsigned long long)g_wss.l1_npot_bdet_rejects,
                (unsigned long long)g_wss.l1_npot_budget_defers,
+               (unsigned long long)g_wss.l1_npot_unrep_defers,
                g_wss.l1_npot_da_t0_last,
                g_wss.l1_pot_rows_submitted,
                (unsigned long long)g_wss.l1_pot_last_pub_gen,
@@ -10894,6 +10923,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
             ws_sync_neural_pot_published_frame();
             const bool need_full_pot = (g_wss.l1_pot_last_pub_gen == 0ULL) ||
                                        !g_wss.l1_pot_frame_active.valid ||
+                                       !g_wss.l1_pot_frame_active_is_full ||
                                        g_wss.l1_pot_retrain_needed;
             if(need_full_pot) {
                 double snap_delta_p = (ThisTask == 0) ? DMAX(0.0, All.CPU_Sum[CPU_SNAPSHOT] - g_wss.cpu_snap_at_register) : 0.0;
@@ -10992,6 +11022,14 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                                 x0_s[0] = (double)x0_w[0]; x0_s[1] = (double)x0_w[1]; x0_s[2] = (double)x0_w[2];
                             }
                             /* Ceiling division guarantees <= 65536 strided samples plus 7 periodic extrema. */
+                            auto is_l1_pot_elig = [&](int i) -> bool {
+                                if(P[i].Mass <= 0.0) {return false;}
+#ifdef KETJU_REGULARIZATION
+                                if(P[i].KetjuIntegrated != 0) {return false;}
+#endif
+                                const int tb = (int)P[i].TimeBin;
+                                return (tb > 0 && tb < g_wss.ro_top_bin);
+                            };
                             const long long stride = std::max(1LL, (n_elig_loc + 65535LL) / 65536LL);
                             std::vector<int> pot_idx;
                             pot_idx.reserve((size_t)std::min(n_elig_loc, 65536LL) + 8u);
@@ -11004,12 +11042,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                                 double lext_v[7] = {1.0e300, -1.0e300, 1.0e300, -1.0e300, 1.0e300, -1.0e300, -1.0};
 #pragma omp for schedule(static) nowait
                                 for(int i = 0; i < NumPart; ++i) {
-                                    if(P[i].Mass <= 0.0) {continue;}
-#ifdef KETJU_REGULARIZATION
-                                    if(P[i].KetjuIntegrated != 0) {continue;}
-#endif
-                                    const int tb = (int)P[i].TimeBin;
-                                    if(tb <= 0 || tb >= g_wss.ro_top_bin) {continue;}
+                                    if(!is_l1_pot_elig(i)) {continue;}
                                     double dx = (double)P[i].Pos[0] - x0_s[0];
                                     double dy = (double)P[i].Pos[1] - x0_s[1];
                                     double dz = (double)P[i].Pos[2] - x0_s[2];
@@ -11036,24 +11069,14 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                             }
                             long long seen_elig = 0;
                             for(int i = 0; i < NumPart; ++i) {
-                                if(P[i].Mass <= 0.0) {continue;}
-#ifdef KETJU_REGULARIZATION
-                                if(P[i].KetjuIntegrated != 0) {continue;}
-#endif
-                                const int tb = (int)P[i].TimeBin;
-                                if(tb <= 0 || tb >= g_wss.ro_top_bin) {continue;}
+                                if(!is_l1_pot_elig(i)) {continue;}
                                 if((seen_elig % stride) == 0) {pot_idx.push_back(i);}
                                 seen_elig++;
                             }
 #else
                             long long seen_elig = 0;
                             for(int i = 0; i < NumPart; ++i) {
-                                if(P[i].Mass <= 0.0) {continue;}
-#ifdef KETJU_REGULARIZATION
-                                if(P[i].KetjuIntegrated != 0) {continue;}
-#endif
-                                const int tb = (int)P[i].TimeBin;
-                                if(tb <= 0 || tb >= g_wss.ro_top_bin) {continue;}
+                                if(!is_l1_pot_elig(i)) {continue;}
                                 if((seen_elig % stride) == 0) {pot_idx.push_back(i);}
                                 seen_elig++;
                                 double dx = (double)P[i].Pos[0] - x0_s[0];

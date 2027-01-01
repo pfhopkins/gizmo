@@ -5,6 +5,9 @@
 
 #include "ml_neural_pot_rollout.h"
 #include "ml_engine_schema_dag.h"
+#ifndef GIZMO_ML_STANDALONE_TEST
+#include "../core/predict_functions.h"
+#endif
 
 #include <Kokkos_Core.hpp>
 #include <algorithm>
@@ -65,6 +68,15 @@ static RolloutWorkspace g_ws{};
 
 static inline void wrap_periodic_pos(double pos[3], bool periodic, double box_size)
 {
+#ifndef GIZMO_ML_STANDALONE_TEST
+    (void)periodic;
+    (void)box_size;
+    Vec3<MyDouble> pw{(MyDouble)pos[0], (MyDouble)pos[1], (MyDouble)pos[2]};
+    (void)box_wrap_position_to_primary_image(pw);
+    pos[0] = (double)pw[0];
+    pos[1] = (double)pw[1];
+    pos[2] = (double)pw[2];
+#else
     if(!periodic || !(box_size > 0.0)) {return;}
     for(int d = 0; d < 3; ++d) {
         double p = pos[d];
@@ -72,6 +84,7 @@ static inline void wrap_periodic_pos(double pos[3], bool periodic, double box_si
         while(p >= box_size) {p -= box_size;}
         pos[d] = p;
     }
+#endif
 }
 
 static inline void min_image_disp(const double pos[3], const double ref[3], double disp[3])
@@ -84,19 +97,20 @@ static inline void min_image_disp(const double pos[3], const double ref[3], doub
 }
 
 struct EvalLatencyEma {
-    uint64_t gen      = 0ULL;
-    int      n_bucket = -1;
-    double   ms       = 0.0;
-    bool     valid    = false;
+    uint64_t gen   = 0ULL;
+    double   ms    = 0.0;
+    bool     valid = false;
 };
 
-static EvalLatencyEma g_eval_lat_ema{};
+constexpr int kLatBuckets = 16;
+static EvalLatencyEma g_eval_lat_bkt[kLatBuckets]{};
+static uint64_t       g_pre_defer_cnt = 0ULL;
 
 static inline int batch_size_bucket(int n_loc)
 {
     int b = 0;
     unsigned int u = (n_loc > 1) ? (unsigned int)n_loc : 1u;
-    while(u >= 4u) {u >>= 2u; ++b;}
+    while(u >= 4u && b < (kLatBuckets - 1)) {u >>= 2u; ++b;}
     return b;
 }
 
@@ -163,13 +177,13 @@ static bool eval_neural_accel_batch(const RolloutConfig &cfg,
         const double meas_ms = std::max(0.005, ev_ms);
         if(out_ev_ms) {*out_ev_ms = meas_ms;}
         const int nb = batch_size_bucket(n_loc);
-        if(!g_eval_lat_ema.valid || g_eval_lat_ema.gen != cfg.frame.generation || g_eval_lat_ema.n_bucket != nb) {
-            g_eval_lat_ema.gen      = cfg.frame.generation;
-            g_eval_lat_ema.n_bucket = nb;
-            g_eval_lat_ema.ms       = meas_ms;
-            g_eval_lat_ema.valid    = true;
+        EvalLatencyEma &slot = g_eval_lat_bkt[nb];
+        if(!slot.valid || slot.gen != cfg.frame.generation) {
+            slot.gen   = cfg.frame.generation;
+            slot.ms    = meas_ms;
+            slot.valid = true;
         } else {
-            g_eval_lat_ema.ms = 0.80 * g_eval_lat_ema.ms + 0.20 * meas_ms;
+            slot.ms = 0.80 * slot.ms + 0.20 * meas_ms;
         }
     } else if(out_ev_ms) {
         *out_ev_ms = 0.0;
@@ -317,7 +331,8 @@ static inline bool invert_boris_closing_kick(const double v_roll[3], const doubl
 void release_workspace(void)
 {
     g_ws.release();
-    g_eval_lat_ema = EvalLatencyEma{};
+    for(int b = 0; b < kLatBuckets; ++b) {g_eval_lat_bkt[b] = EvalLatencyEma{};}
+    g_pre_defer_cnt = 0ULL;
 }
 
 bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
@@ -476,10 +491,32 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                               + (n_bin_expected > 0 ? 1LL : 0LL)
                               + (n_loc > 0 ? 1LL : 0LL);
 
+    /* Zero-GPU fast budget pre-check when every populated rank already has a calibrated
+     * per-(gen, batch-bucket) latency EMA; probe t0 once every 16 deferrals so transient
+     * contention spikes can never lock out future rollouts. */
+    const int bkt_t0 = batch_size_bucket(n_loc);
+    if(cfg.max_rollout_ms > 0.0) {
+        const bool have_ema = (n_loc <= 0) ||
+                              (g_eval_lat_bkt[bkt_t0].valid &&
+                               g_eval_lat_bkt[bkt_t0].gen == cfg.frame.generation);
+        const double pre_est_loc = (n_loc > 0 && have_ema)
+            ? ((double)planned_loc * g_eval_lat_bkt[bkt_t0].ms) : 0.0;
+        double pre_bud_loc[3] = {(double)planned_loc, pre_est_loc, have_ema ? 0.0 : 1.0};
+        double pre_bud_glob[3] = {0.0, 0.0, 0.0};
+        MPI_Allreduce(pre_bud_loc, pre_bud_glob, 3, MPI_DOUBLE, MPI_MAX, comm);
+        if(pre_bud_glob[2] == 0.0 && pre_bud_glob[1] > cfg.max_rollout_ms) {
+            g_pre_defer_cnt++;
+            if((g_pre_defer_cnt % 16ULL) != 0ULL) {
+                diag.launches_planned = (int64_t)pre_bud_glob[0];
+                diag.budget_deferred  = true;
+                return false;
+            }
+        }
+    }
+
     /* Evaluate Neural Potential ONCE at t0 (in live Galilean frame x0(t0)) BEFORE paying for
      * multi-substep work; this single call simultaneously verifies da_t0_rms and live-calibrates
-     * per-launch GPU latency for this exact model generation and batch size (preventing any
-     * stale or cold-start uncalibrated budget veto). */
+     * per-launch GPU latency for this exact model generation and batch-size bucket. */
     double x0_t0[3];
     eval_frame_origin_at_ti(cfg, cfg.ti_start, x0_t0);
     int ok_t0_loc = 1;
@@ -508,7 +545,8 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
     }
     const int64_t planned_rem_loc = std::max<int64_t>(0LL, planned_loc - (n_loc > 0 ? 1LL : 0LL));
     const double rank_launch_ms = (n_loc > 0)
-        ? ((g_eval_lat_ema.valid && g_eval_lat_ema.gen == cfg.frame.generation) ? g_eval_lat_ema.ms : t0_ev_ms)
+        ? ((g_eval_lat_bkt[bkt_t0].valid && g_eval_lat_bkt[bkt_t0].gen == cfg.frame.generation)
+           ? g_eval_lat_bkt[bkt_t0].ms : t0_ev_ms)
         : 0.0;
     const double est_rollout_ms_loc = (n_loc > 0)
         ? (t0_ev_ms + (double)planned_rem_loc * rank_launch_ms) : 0.0;
@@ -524,6 +562,7 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
     diag.launches_planned = (int64_t)budget_glob[0];
     diag.da_t0_rms = (da_glob[1] > 0.0) ? std::sqrt(da_glob[0] / da_glob[1]) : 0.0;
     if(!ok_t0_all) {return false;}
+    diag.da_t0_measured = true;
     if(cfg.max_da_t0_rms > 0.0 && diag.da_t0_rms > cfg.max_da_t0_rms) {
         diag.da_t0_rejected = true;
         return false;
@@ -532,6 +571,7 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
         diag.budget_deferred = true;
         return false;
     }
+    g_pre_defer_cnt = 0ULL;
 
     /* Apply PM opening kick ONCE before the first drift when PM is synchronized at t0,
      * preserving native closing-kick ownership at t1. */

@@ -116,6 +116,7 @@ struct RolloutDiag {
     uint64_t ood_rejects          = 0ULL;
     uint64_t nonfinite_rejects    = 0ULL;
     uint64_t boris_det_rejects    = 0ULL;
+    bool     da_t0_measured       = false;
     bool     da_t0_rejected       = false;
     bool     budget_deferred      = false;
     bool     substep_unrepresentable = false;
