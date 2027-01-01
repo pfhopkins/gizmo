@@ -3050,31 +3050,10 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
     g_cool_ctx.live_cap_ood_mode   = 0;
     if(!ml_op_cooling_wants_live_capture() || n_active <= 0) {return false;}
     const int rk_quota = cool_live_cap_per_rank_quota();
-    /* While initial training is already queued/running and the per-rank capture reservoir is full,
-     * skip redundant D2H index copies and cell captures so cooling stays zero-overhead until publish. */
-    if(!g_cool_ctx.published_sa &&
-       (g_cool_ctx.async_slot[0].pending || g_cool_ctx.async_slot[2].pending)) {
-        if((int)g_cool_ctx.live_cap_samples.size() >= rk_quota) {return false;}
-        if(n_active < 4096 && ((All.NumCurrentTiStep & 15) != 0)) {return false;}
-    }
     const bool is_audit = (g_cool_ctx.published_sa != 0) && ((All.NumCurrentTiStep % 12) == 0);
     const bool is_ood_enrich = (g_cool_ctx.published_sa != 0) && !is_audit;
     g_cool_ctx.live_cap_audit_mode = is_audit ? 1 : 0;
     g_cool_ctx.live_cap_ood_mode   = is_ood_enrich ? 1 : 0;
-    std::vector<int> host_idx;
-    const int *src = h_indices;
-    if(!src && d_map) {
-        try {
-            host_idx.resize((size_t)n_active);
-            const Kokkos::DefaultExecutionSpace ex{};
-            Kokkos::deep_copy(ex,
-                              Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(host_idx.data(), (size_t)n_active),
-                              Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_map, (size_t)n_active));
-            ex.fence("ml_cool_live_cap_d2h");
-            src = host_idx.data();
-        } catch(...) {return false;}
-    }
-    if(!src) {return false;}
     const int audit_quota = cool_live_cap_audit_quota();
     const bool is_bg_enrich = (!g_cool_ctx.published_sa) &&
                               (g_cool_ctx.async_slot[0].pending || g_cool_ctx.async_slot[2].pending || g_cool_ctx.cooldown_steps > 0);
@@ -3087,10 +3066,58 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
     const int step_cap = (n_active >= 4096) ? 2048 : 512;
     const int n_take   = std::min(std::min(step_cap, cap_rem), n_active);
     if(n_take <= 0) {return false;}
+    const bool use_strat_pass0 = (!is_audit && g_cool_ctx.cap_grid_init != 0);
     const int stride = std::max(1, n_active / n_take);
     const int phase_off = (stride > 1)
         ? (int)(((uint64_t)All.NumCurrentTiStep * 997ULL + (uint64_t)ThisTask * 131ULL) % (uint64_t)stride)
         : 0;
+
+    std::vector<int> host_idx;
+    const int *src = h_indices;
+    int n_eff = n_active;
+    int stride_eff = stride;
+    int phase_off_eff = phase_off;
+    if(!src && d_map) {
+        try {
+            const Kokkos::DefaultExecutionSpace ex{};
+            if(n_active <= 8192) {
+                host_idx.resize((size_t)n_active);
+                Kokkos::deep_copy(ex,
+                                  Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(host_idx.data(), (size_t)n_active),
+                                  Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_map, (size_t)n_active));
+                ex.fence("ml_cool_live_cap_d2h");
+            } else {
+                /* Gather only the <= 8192 strided sample indices on device (<= 32 KB D2H) instead
+                 * of copying the entire multi-million-cell active map to host every coarse step. */
+                const int n_gather = use_strat_pass0 ? 8192 : n_take;
+                Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE> d_sub(
+                    Kokkos::view_alloc(ex, Kokkos::WithoutInitializing, "ml_cool_live_cap_sub"), (size_t)n_gather);
+                const int64_t n_act64 = (int64_t)n_active;
+                const int64_t n_gat64 = (int64_t)n_gather;
+                const int64_t str64   = (int64_t)stride;
+                const int64_t poff64  = (int64_t)phase_off;
+                const bool strat_g    = use_strat_pass0;
+                Kokkos::parallel_for("ml_cool_live_cap_gather",
+                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, n_gather),
+                    KOKKOS_LAMBDA(const int k) {
+                        const int idx_k = strat_g
+                            ? (int)(((int64_t)k * n_act64 + poff64) / n_gat64 % n_act64)
+                            : (int)(((int64_t)k * str64 + poff64) % n_act64);
+                        d_sub(k) = d_map[idx_k];
+                    });
+                host_idx.resize((size_t)n_gather);
+                Kokkos::deep_copy(ex,
+                                  Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(host_idx.data(), (size_t)n_gather),
+                                  d_sub);
+                ex.fence("ml_cool_live_cap_d2h");
+                n_eff = n_gather;
+                stride_eff = strat_g ? std::max(1, n_eff / n_take) : 1;
+                phase_off_eff = 0;
+            }
+            src = host_idx.data();
+        } catch(...) {return false;}
+    }
+    if(!src) {return false;}
 #ifdef CHIMES
     const int nsp = std::max(0, ChimesGlobalVars.totalNumberOfSpecies);
     g_cool_ctx.live_cap_chimes_nsp = nsp;
@@ -3106,15 +3133,14 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
         int step_bin_add[ML_COOL_STRATA_N] = {0};
         const double r_span = std::max(1.0e-3, g_cool_ctx.cap_rho_hi - g_cool_ctx.cap_rho_lo);
         const double x_span = std::max(1.0e-3, g_cool_ctx.cap_xi_hi  - g_cool_ctx.cap_xi_lo);
-        const bool use_strat_pass0 = (!is_audit && g_cool_ctx.cap_grid_init != 0);
         for(int pass = 0; pass < (use_strat_pass0 ? 2 : 1) && (int)g_cool_ctx.live_cap_pending.size() < n_take; pass++) {
             const bool strat_p = (use_strat_pass0 && pass == 0);
-            const int n_iter   = strat_p ? std::min(n_active, 8192) : n_take;
+            const int n_iter   = strat_p ? std::min(n_eff, 8192) : n_take;
             for(int k = 0; k < n_iter && (int)g_cool_ctx.live_cap_pending.size() < n_take; k++) {
                 /* ALWAYS span 0%..100% of the active list (never just the first Peano-Hilbert corner!). */
                 const int idx_k = strat_p
-                    ? (int)(((int64_t)k * (int64_t)n_active + (int64_t)phase_off) / (int64_t)std::max(1, n_iter)) % n_active
-                    : (int)(((int64_t)k * (int64_t)stride + (int64_t)phase_off) % (int64_t)n_active);
+                    ? (int)(((int64_t)k * (int64_t)n_eff + (int64_t)phase_off_eff) / (int64_t)std::max(1, n_iter)) % n_eff
+                    : (int)(((int64_t)k * (int64_t)stride_eff + (int64_t)phase_off_eff) % (int64_t)n_eff);
                 const int i = src[idx_k];
                 if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
                 if(cool_cell_has_discrete_fb_ood(i, CellP)) {continue;}

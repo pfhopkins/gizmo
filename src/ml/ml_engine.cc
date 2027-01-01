@@ -434,8 +434,9 @@ static inline double ml_phase_max_cap_ms(int phase_id)
     /* Adaptive ceiling (always further clamped by ml_phase_p10_frac() * measured p10 idle duration
      * and halved immediately with exponential backoff on any real window overrun):
      * - DOMAIN: 160.0 ms ceiling for long host domain decomposition phases.
-     * - TREEBUILD: 160.0 ms total window ceiling (always clamped to <= 0.45 * p10_ms and <= 32 ms
-     *   per single launch; let_pack guards trailing destinations so no late quantum overlaps exchange).
+     * - TREEBUILD: 160.0 ms window-start ceiling (always clamped to <= 0.45 * p10_ms);
+     *   mid-pack ticks in ml_engine_idle_tick_if_ready are gated to elapsed_ms < 0.55 * p10_ms
+     *   and capped at <= 32.0 ms remaining budget so no late quantum overlaps exchange/unpack.
      * - COOLING, GHOST: 48.0 ms ceiling.
      * - TREEWAIT, NLR_WAIT: 0.50 ms ceiling for bimodal MPI wait loops so background quanta
      *   never contend with foreground GPU treewalk/gravity kernels across ranks.
@@ -1007,15 +1008,17 @@ bool ml_engine_idle_tick_if_ready(int phase_id)
     if(g_job_inflight) {ml_engine_poll_and_publish();}
     (void)ml_engine_dag_poll();
     if(g_job_inflight || ml_engine_dag_is_inflight() || g_bg_stream_quarantined) {return false;}
+    const double p10_ms     = ml_phase_p10_ms(phase_id);
     const double elapsed_ms = std::max(0.0, (MPI_Wtime() - g_phase_t0[phase_id]) * 1000.0);
-    const double rem_ms     = ml_phase_p10_ms(phase_id) - elapsed_ms;
-    if(rem_ms < 4.0) {return false;}
+    const double rem_ms     = p10_ms - elapsed_ms;
+    if(rem_ms < 4.0 || elapsed_ms >= 0.55 * p10_ms) {return false;}
     if(!ml_primary_stream_is_idle()) {
         g_stat_primary_busy_skips++;
         return false;
     }
+    const double tick_rem_ms = (phase_id == ML_IDLE_PHASE_TREEBUILD) ? std::min(rem_ms, 32.0) : rem_ms;
     if((ml_engine_num_operators() > 0 || ml_schema_dag::total_schema_slots() > 0) &&
-       ml_engine_dag_dispatch(phase_id, false, rem_ms)) {
+       ml_engine_dag_dispatch(phase_id, false, tick_rem_ms)) {
         g_stat_idle_dispatches++;
         return true;
     }

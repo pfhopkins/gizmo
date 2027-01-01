@@ -1969,11 +1969,11 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
         });
 
     /* Data-driven MultiAsinhRadial anchor discovery strictly on GPU training rows:
-     * Anchor 0 is pinned at the normalized origin (0,0,0), inv_s=1.0 (strict superset of single-cusp
-     * AsinhRadial); Anchor 1 captures the plain-weighted global centroid & outer RMS scale;
-     * Anchors 2..M-1 run team-parallel |g|^2-weighted furthest-point seeding + 4 Lloyd steps with
-     * scale-free g2_eps = 1e-12 * g2_max so both single-cusp and multi-halo potentials get
-     * well-conditioned local C-infinity coordinate frames inside the SplitTH budget. */
+     * Anchor 0 is pinned at (0,0,0), inv_s=1.0 (contract: MultiAsinhRadial operates on
+     * caller-normalized unit-scale coordinates x = (Pos - x0)/r0, so Anchor 0 recovers the exact
+     * origin-centered single-cusp AsinhRadial frame while Anchor 1 captures the empirical data
+     * centroid & outer RMS scale for arbitrary uncentered inputs); Anchors 2..M-1 run team-parallel
+     * |g|^2-weighted furthest-point seeding + 4 Lloyd steps with scale-free g2_eps = 1e-12 * g2_max. */
     const bool has_lead_multi_asinh = (!keep_warm_aux && sv.layers.count > 0 &&
                                        sv.layers.data[0].spec.kind == ml_schema::LayerKind::MultiAsinhRadial &&
                                        work_aux != nullptr &&
@@ -6883,56 +6883,35 @@ bool release_lease(SchemaModelLease &lease, const void *fg_exec_space)
     return true;
 }
 
-bool eval_batch_device(const SchemaModelLease &lease,
-                       const double *d_inputs, double *d_outputs, uint8_t *d_ood_ok,
-                       uint64_t n_queries, double ood_pad_frac,
-                       const void *fg_exec_space)
+template<int B_TILE>
+static bool eval_batch_device_impl(const SchemaModelLease &lease,
+                                   const double *d_inputs, double *d_outputs, uint8_t *d_ood_ok,
+                                   uint64_t n_queries, double pad,
+                                   const ExecSpace &ex,
+                                   uint64_t D_in, uint64_t D_out, uint64_t nl, uint64_t mw,
+                                   bool std_on, uint64_t std_off)
 {
-    if(!lease.valid || !d_inputs || !d_outputs || !d_ood_ok || n_queries == 0) {return false;}
-    const uint64_t D_in  = lease.shape.spec.input;
-    const uint64_t D_out = lease.shape.spec.output;
-    const uint64_t nl    = lease.shape.layers.count;
-    const uint64_t mw    = std::max<uint64_t>(lease.shape.max_width, std::max(D_in, D_out));
-    const double pad     = (ood_pad_frac > 0.0) ? ood_pad_frac : 0.0;
-    const ExecSpace &ex  = fg_exec_space ? *static_cast<const ExecSpace *>(fg_exec_space) : ExecSpace();
-    const bool std_on    = (lease.standardize_outputs && lease.d_aux != nullptr &&
-                            lease.std_aux_offset + 3ULL * D_out <= lease.shape.auxiliary);
-    const uint64_t std_off = lease.std_aux_offset;
-
-    /* Team-parallel GPU/CPU batch inference using per-team on-chip shared memory with micro-batch
-     * b_tile in {1, 2, 4, 8, 16} for register weight reuse (up to 16x weight reuse for mw <= 128). */
     using TeamPol = Kokkos::TeamPolicy<ExecSpace>;
     using TeamMem = typename TeamPol::member_type;
     const size_t row_scr_elems = static_cast<size_t>(2ULL * mw);
-    const size_t row_scr_bytes = row_scr_elems * sizeof(double);
-    const uint64_t b_tile      = (kExecIsDevice && 16u * row_scr_bytes <= 32768u) ? 16ULL
-                               : ((kExecIsDevice && 8u * row_scr_bytes <= 32768u) ? 8ULL
-                               : ((kExecIsDevice && 4u * row_scr_bytes <= 32768u) ? 4ULL
-                               : ((kExecIsDevice && 2u * row_scr_bytes <= 32768u) ? 2ULL : 1ULL)));
-    const size_t scr_elems     = static_cast<size_t>(b_tile) * row_scr_elems;
+    const size_t scr_elems     = static_cast<size_t>(B_TILE) * row_scr_elems;
     const size_t scr_bytes     = scr_elems * sizeof(double);
     const bool use_shmem       = (kExecIsDevice && scr_bytes <= 32768u);
-    const uint64_t n_batches   = (n_queries + b_tile - 1ULL) / b_tile;
+    const uint64_t n_batches   = (n_queries + static_cast<uint64_t>(B_TILE) - 1ULL) / static_cast<uint64_t>(B_TILE);
     const uint64_t n_teams     = std::min<uint64_t>(n_batches, use_shmem ? 16384ULL : 2048ULL);
     Kokkos::View<double*, ExecSpace> d_fallback_scr;
     if(!use_shmem) {
         try {
             d_fallback_scr = Kokkos::View<double*, ExecSpace>(
                 Kokkos::view_alloc(ex, Kokkos::WithoutInitializing, "ml_schema_eval_fb_scr"),
-                static_cast<size_t>(n_teams * 2ULL * mw));
+                static_cast<size_t>(n_teams) * scr_elems);
         } catch(...) {
             return false;
         }
     }
-    double *fb_scr = use_shmem ? nullptr : d_fallback_scr.data();
+    double *fb_scr        = use_shmem ? nullptr : d_fallback_scr.data();
     const double *d_par   = lease.d_params;
     const double *d_aux   = lease.d_aux;
-    if(!d_aux) {
-        for(uint64_t l = 0; l < lease.shape.layers.count; l++) {
-            const auto lk = lease.shape.layers.data[l].spec.kind;
-            if(lk == ml_schema::LayerKind::Affine || lk == ml_schema::LayerKind::MultiAsinhRadial) {return false;}
-        }
-    }
     const double *d_lo    = lease.d_lower;
     const double *d_hi    = lease.d_upper;
     const ml_schema::Layer *d_lay = lease.d_layers;
@@ -6947,26 +6926,22 @@ bool eval_batch_device(const SchemaModelLease &lease,
                              Kokkos::MemoryTraits<Kokkos::Unmanaged>> scr(team.team_scratch(0), scr_elems);
                 scr_base = scr.data();
             } else {
-                scr_base = fb_scr + lane * 2ULL * mw;
+                scr_base = fb_scr + lane * static_cast<uint64_t>(scr_elems);
             }
             const double *y_mean   = std_on ? (d_aux + std_off) : nullptr;
             const double *y_std    = std_on ? (d_aux + std_off + D_out) : nullptr;
             const double *y_active = std_on ? (d_aux + std_off + 2ULL * D_out) : nullptr;
+            const uint64_t b_stride = static_cast<uint64_t>(row_scr_elems);
 
-            for(uint64_t q0 = lane * b_tile; q0 < n_queries; q0 += n_teams * b_tile) {
-                const uint64_t nb = (q0 + b_tile <= n_queries) ? b_tile : (n_queries - q0);
-                double *cur_b[16];
-                double *nxt_b[16];
-                int     ood_b[16];
-                for(uint64_t bi = 0; bi < nb; bi++) {
-                    cur_b[bi] = scr_base + bi * row_scr_elems;
-                    nxt_b[bi] = cur_b[bi] + mw;
-                    ood_b[bi] = 0;
-                }
-
+            for(uint64_t q0 = lane * static_cast<uint64_t>(B_TILE); q0 < n_queries; q0 += n_teams * static_cast<uint64_t>(B_TILE)) {
+                const uint64_t nb = (q0 + static_cast<uint64_t>(B_TILE) <= n_queries)
+                                  ? static_cast<uint64_t>(B_TILE)
+                                  : (n_queries - q0);
+                uint32_t ood_mask = 0u;
                 int any_ok = 0;
                 for(uint64_t bi = 0; bi < nb; bi++) {
                     const double *xin = d_inputs + (q0 + bi) * D_in;
+                    double *dst_row   = scr_base + bi * b_stride;
                     int ood_cnt = 0;
                     Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, D_in),
                         [&](const uint64_t d, int &loc_ood) {
@@ -6987,10 +6962,16 @@ bool eval_batch_device(const SchemaModelLease &lease,
                                 if(v < lo - margin || v > hi + margin) {d_ok = false;}
                             }
                             if(!d_ok) {loc_ood++;}
-                            cur_b[bi][d] = d_ok ? v : 0.0;
+                            dst_row[d] = d_ok ? v : 0.0;
                         }, ood_cnt);
-                    ood_b[bi] = ood_cnt;
-                    if(ood_cnt == 0) {any_ok = 1;}
+                    if(ood_cnt > 0) {ood_mask |= (1u << bi);}
+                    else {any_ok = 1;}
+                }
+                for(uint64_t bi = nb; bi < static_cast<uint64_t>(B_TILE); bi++) {
+                    double *dst_row = scr_base + bi * b_stride;
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, D_in),
+                        [&](const uint64_t d) { dst_row[d] = 0.0; });
+                    ood_mask |= (1u << bi);
                 }
                 if(!any_ok) {
                     for(uint64_t bi = 0; bi < nb; bi++) {
@@ -7004,27 +6985,37 @@ bool eval_batch_device(const SchemaModelLease &lease,
                 }
                 team.team_barrier();
 
-                double **cur = cur_b;
-                double **nxt = nxt_b;
+                uint64_t cur_off = 0ULL;
+                uint64_t nxt_off = mw;
                 for(uint64_t l = 0; l < nl; l++) {
                     const ml_schema::Layer L = d_lay[l];
+                    const double *cur_base = scr_base + cur_off;
+                    double       *nxt_base = scr_base + nxt_off;
                     if(L.spec.kind == ml_schema::LayerKind::Affine && d_aux) {
                         const double *mean = d_aux + L.aux_offset;
                         const double *inv  = mean + L.spec.input;
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.input),
                             [&](const uint64_t i) {
                                 const double mu = mean[i], iv = inv[i];
-                                for(uint64_t bi = 0; bi < nb; bi++) {
-                                    nxt[bi][i] = ml_schema::math::affine_d012(cur[bi][i], mu, iv).value;
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+                                for(int bi = 0; bi < B_TILE; bi++) {
+                                    const uint64_t boff = static_cast<uint64_t>(bi) * b_stride;
+                                    nxt_base[boff + i] = ml_schema::math::affine_d012(cur_base[boff + i], mu, iv).value;
                                 }
                             });
                     } else if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
                         Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                            for(uint64_t bi = 0; bi < nb; bi++) {
-                                const double xv[3] = {cur[bi][0], cur[bi][1], cur[bi][2]};
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+                            for(int bi = 0; bi < B_TILE; bi++) {
+                                const uint64_t boff = static_cast<uint64_t>(bi) * b_stride;
+                                const double xv[3] = {cur_base[boff + 0ULL], cur_base[boff + 1ULL], cur_base[boff + 2ULL]};
                                 double q[4], J[4][3];
                                 ml_schema::math::asinh_radial_3to4(xv, q, J);
-                                for(int o = 0; o < 4; o++) {nxt[bi][o] = q[o];}
+                                for(int o = 0; o < 4; o++) {nxt_base[boff + (uint64_t)o] = q[o];}
                             }
                         });
                     } else if(L.spec.kind == ml_schema::LayerKind::MultiAsinhRadial && d_aux) {
@@ -7033,11 +7024,15 @@ bool eval_batch_device(const SchemaModelLease &lease,
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_anc),
                             [&](const uint64_t m) {
                                 const double *anc = anc_base + 4ULL * m;
-                                for(uint64_t bi = 0; bi < nb; bi++) {
-                                    const double xv[3] = {cur[bi][0], cur[bi][1], cur[bi][2]};
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+                                for(int bi = 0; bi < B_TILE; bi++) {
+                                    const uint64_t boff = static_cast<uint64_t>(bi) * b_stride;
+                                    const double xv[3] = {cur_base[boff + 0ULL], cur_base[boff + 1ULL], cur_base[boff + 2ULL]};
                                     double q[4], J[4][3];
                                     ml_schema::math::asinh_radial_shifted_3to4(xv, anc, anc[3], q, J);
-                                    for(int o = 0; o < 4; o++) {nxt[bi][4ULL * m + (uint64_t)o] = q[o];}
+                                    for(int o = 0; o < 4; o++) {nxt_base[boff + 4ULL * m + (uint64_t)o] = q[o];}
                                 }
                             });
                     } else if(L.spec.kind == ml_schema::LayerKind::Fourier ||
@@ -7046,11 +7041,15 @@ bool eval_batch_device(const SchemaModelLease &lease,
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, L.spec.output),
                             [&](const uint64_t o) {
                                 const auto ff = ml_schema::math::fourier_feature(o, L.spec.input);
-                                for(uint64_t bi = 0; bi < nb; bi++) {
-                                    const double xv = cur[bi][ff.input];
-                                    nxt[bi][o] = ff.identity ? xv
-                                                             : (damped ? ml_schema::math::fourier_damped_d012(xv, ff.frequency, ff.cosine).value
-                                                                       : ml_schema::math::fourier_d012(xv, ff.frequency, ff.cosine).value);
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+                                for(int bi = 0; bi < B_TILE; bi++) {
+                                    const uint64_t boff = static_cast<uint64_t>(bi) * b_stride;
+                                    const double xv = cur_base[boff + ff.input];
+                                    nxt_base[boff + o] = ff.identity ? xv
+                                                                     : (damped ? ml_schema::math::fourier_damped_d012(xv, ff.frequency, ff.cosine).value
+                                                                               : ml_schema::math::fourier_d012(xv, ff.frequency, ff.cosine).value);
                                 }
                             });
                     } else {
@@ -7062,36 +7061,50 @@ bool eval_batch_device(const SchemaModelLease &lease,
                             [&](const uint64_t o) {
                                 const double *wrow = W + o * l_in;
                                 const double bo = b[o];
-                                double zv[16];
-                                for(uint64_t bi = 0; bi < nb; bi++) {zv[bi] = bo;}
+                                double zv[B_TILE];
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+                                for(int bi = 0; bi < B_TILE; bi++) {zv[bi] = bo;}
                                 for(uint64_t k = 0; k < l_in; k++) {
                                     const double wv = wrow[k];
-                                    for(uint64_t bi = 0; bi < nb; bi++) {zv[bi] += wv * cur[bi][k];}
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+                                    for(int bi = 0; bi < B_TILE; bi++) {
+                                        zv[bi] += wv * cur_base[static_cast<uint64_t>(bi) * b_stride + k];
+                                    }
                                 }
-                                for(uint64_t bi = 0; bi < nb; bi++) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+                                for(int bi = 0; bi < B_TILE; bi++) {
+                                    const uint64_t boff = static_cast<uint64_t>(bi) * b_stride;
                                     const auto act = ml_schema::math::activation_d012(L.spec.activation, zv[bi]);
-                                    nxt[bi][o] = is_res
-                                               ? ml_schema::math::dense_finalize(act, cur[bi][o])
-                                               : ml_schema::math::dense_finalize(act);
+                                    nxt_base[boff + o] = is_res
+                                                       ? ml_schema::math::dense_finalize(act, cur_base[boff + o])
+                                                       : ml_schema::math::dense_finalize(act);
                                 }
                             });
                     }
                     team.team_barrier();
-                    double **tmp = cur; cur = nxt; nxt = tmp;
+                    const uint64_t tmp_off = cur_off; cur_off = nxt_off; nxt_off = tmp_off;
                 }
 
+                const double *fin_base = scr_base + cur_off;
                 for(uint64_t bi = 0; bi < nb; bi++) {
                     double *yout = d_outputs + (q0 + bi) * D_out;
-                    if(ood_b[bi] > 0) {
+                    if((ood_mask & (1u << bi)) != 0u) {
                         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, D_out),
                             [&](const uint64_t o) { yout[o] = 0.0; });
                         Kokkos::single(Kokkos::PerTeam(team), [&]() { d_ood_ok[q0 + bi] = 0u; });
                         continue;
                     }
+                    const double *row_out = fin_base + bi * b_stride;
                     int bad_out = 0;
                     Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, D_out),
                         [&](const uint64_t o, int &loc_bad) {
-                            const double raw = cur[bi][o];
+                            const double raw = row_out[o];
                             const double phys = std_on
                                               ? ((y_active[o] > 0.5) ? (y_mean[o] + y_std[o] * raw) : y_mean[o])
                                               : raw;
@@ -7102,9 +7115,9 @@ bool eval_batch_device(const SchemaModelLease &lease,
                             if(bad_out != 0) {
                                 yout[o] = 0.0;
                             } else if(std_on) {
-                                yout[o] = (y_active[o] > 0.5) ? (y_mean[o] + y_std[o] * cur[bi][o]) : y_mean[o];
+                                yout[o] = (y_active[o] > 0.5) ? (y_mean[o] + y_std[o] * row_out[o]) : y_mean[o];
                             } else {
-                                yout[o] = cur[bi][o];
+                                yout[o] = row_out[o];
                             }
                         });
                     Kokkos::single(Kokkos::PerTeam(team), [&]() { d_ood_ok[q0 + bi] = (bad_out == 0) ? 1u : 0u; });
@@ -7121,6 +7134,48 @@ bool eval_batch_device(const SchemaModelLease &lease,
     Kokkos::parallel_for("ml_schema_eval_batch", epol, eval_kernel);
     if(!use_shmem && kExecIsDevice) {ex.fence("ml_schema_eval_fb_scr");}
     return true;
+}
+
+bool eval_batch_device(const SchemaModelLease &lease,
+                       const double *d_inputs, double *d_outputs, uint8_t *d_ood_ok,
+                       uint64_t n_queries, double ood_pad_frac,
+                       const void *fg_exec_space)
+{
+    if(!lease.valid || !d_inputs || !d_outputs || !d_ood_ok || n_queries == 0) {return false;}
+    const uint64_t D_in  = lease.shape.spec.input;
+    const uint64_t D_out = lease.shape.spec.output;
+    const uint64_t nl    = lease.shape.layers.count;
+    const uint64_t mw    = std::max<uint64_t>(lease.shape.max_width, std::max(D_in, D_out));
+    const double pad     = (ood_pad_frac > 0.0) ? ood_pad_frac : 0.0;
+    const ExecSpace &ex  = fg_exec_space ? *static_cast<const ExecSpace *>(fg_exec_space) : ExecSpace();
+    const bool std_on    = (lease.standardize_outputs && lease.d_aux != nullptr &&
+                            lease.std_aux_offset + 3ULL * D_out <= lease.shape.auxiliary);
+    const uint64_t std_off = lease.std_aux_offset;
+    if(!lease.d_aux) {
+        for(uint64_t l = 0; l < lease.shape.layers.count; l++) {
+            const auto lk = lease.shape.layers.data[l].spec.kind;
+            if(lk == ml_schema::LayerKind::Affine || lk == ml_schema::LayerKind::MultiAsinhRadial) {return false;}
+        }
+    }
+
+    /* Compile-time micro-batch tile dispatch with GPU occupancy guard (>= 512 teams/tile):
+     * keeps zv[B_TILE] in pure scalar registers (zero local-memory spill) and uses B_TILE=1 on CPU. */
+    const size_t row_scr_bytes = static_cast<size_t>(2ULL * mw) * sizeof(double);
+    if(kExecIsDevice) {
+        if(n_queries >= 8192ULL && 16u * row_scr_bytes <= 32768u) {
+            return eval_batch_device_impl<16>(lease, d_inputs, d_outputs, d_ood_ok, n_queries, pad, ex, D_in, D_out, nl, mw, std_on, std_off);
+        }
+        if(n_queries >= 4096ULL && 8u * row_scr_bytes <= 32768u) {
+            return eval_batch_device_impl<8>(lease, d_inputs, d_outputs, d_ood_ok, n_queries, pad, ex, D_in, D_out, nl, mw, std_on, std_off);
+        }
+        if(n_queries >= 2048ULL && 4u * row_scr_bytes <= 32768u) {
+            return eval_batch_device_impl<4>(lease, d_inputs, d_outputs, d_ood_ok, n_queries, pad, ex, D_in, D_out, nl, mw, std_on, std_off);
+        }
+        if(n_queries >= 1024ULL && 2u * row_scr_bytes <= 32768u) {
+            return eval_batch_device_impl<2>(lease, d_inputs, d_outputs, d_ood_ok, n_queries, pad, ex, D_in, D_out, nl, mw, std_on, std_off);
+        }
+    }
+    return eval_batch_device_impl<1>(lease, d_inputs, d_outputs, d_ood_ok, n_queries, pad, ex, D_in, D_out, nl, mw, std_on, std_off);
 }
 
 namespace {
@@ -8729,7 +8784,7 @@ bool self_test_phase41_all(MPI_Comm comm)
     }
     if(!all_ok(ok, "test6_head_potential")) {return false;}
 
-    /* Test 7: MultiAsinhRadial(M=4) Head::Potential on 4-halo separated Plummer box */
+    /* Test 7: MultiAsinhRadial(M=6) Head::Potential on 4-halo unequal-mass Plummer box */
     {
         finalize_transport_collective(comm, false);
         reset_all_for_test();

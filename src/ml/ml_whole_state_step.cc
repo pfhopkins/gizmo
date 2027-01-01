@@ -1160,6 +1160,7 @@ struct WsStepState {
     double    wall_restore_s  = 0.0;
     double    wall_capture_s  = 0.0;
     double    wall_l1_capture_s = 0.0;
+    double    wall_pot_seed_s = 0.0;
     long long n_l1_cap_harvests_done = 0;
 };
 
@@ -3958,7 +3959,7 @@ static bool ws_top_certified_for_k(int k_prev, uint64_t req_strata_glob)
 static void ws_open_capture_slots(double dt_disp)
 {
     const double t_start = MPI_Wtime();
-    if(!g_wss.ro_valid_this_step || g_wss.ro_dti_top <= 0 || g_wss.ro_top_bin <= 1) {return;}
+    if(!g_wss.ro_valid_this_step || g_wss.ro_dti_top <= 0) {return;}
     const integertime t0 = All.Ti_Current;
     const integertime dti_top = g_wss.ro_dti_top;
     const bool pm_synced_t0   = g_wss.pm_synced_at_t0;
@@ -9985,9 +9986,9 @@ void ml_whole_state_step_register(void)
              * ws_submit_live_neural_pot_samples with uniform row weights; relative-magnitude scaling
              * lives directly in the Head::Potential Huber loss without output re-standardization. */
             pspec.standardize_outputs          = false;
-            /* Data-driven C-infinity MultiAsinhRadial(3->48, M=12: 1 global + 11 local |g|^2-weighted
-             * cluster/cusp anchors) + H=48 SiLU ResNet (4753 <= 5120 params, 52 <= 256 aux,
-             * 38.4 KB shmem in fast-reverse<64,8> GPU kernel). */
+            /* Data-driven C-infinity MultiAsinhRadial(3->48, M=12: origin-pinned anchor 0 +
+             * global centroid anchor 1 + 10 |g|^2-weighted cluster/cusp anchors) + H=48 SiLU
+             * ResNet (4753 <= 5120 params, 52 <= 256 aux, 38.4 KB shmem in fast-reverse<64,8>). */
             pspec.layers = {
                 {ml_schema::LayerKind::MultiAsinhRadial, ml_schema::Activation::Linear, 3ULL,  48ULL, 12ULL},
                 {ml_schema::LayerKind::Dense,            ml_schema::Activation::Silu,   48ULL, 48ULL, 0ULL},
@@ -11651,7 +11652,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                                         g_wss.wall_item1_s + g_wss.wall_restore_s + g_wss.wall_capture_s +
                                         g_wss.wall_pm_track_s;
                 const double exio_non_ml_p = DMAX(0.0, (MPI_Wtime() - g_wss.t_register_wtime) - snap_delta_p - ml_tot_p);
-                double cap_t_p_loc[3] = {g_wss.wall_l1_capture_s, exio_non_ml_p, g_wss.wall_capture_s};
+                double cap_t_p_loc[3] = {g_wss.wall_pot_seed_s, exio_non_ml_p, g_wss.wall_capture_s};
                 double cap_t_p_glob[3]{};
                 MPI_Allreduce(cap_t_p_loc, cap_t_p_glob, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
                 const bool bud_ok_full = ws_l1_cap_budget_allows(cap_t_p_glob[0], cap_t_p_glob[2], cap_t_p_glob[1],
@@ -11849,7 +11850,8 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                 }
             }
             const double dt_ps = MPI_Wtime() - t_pot_seed0;
-            g_wss.wall_capture_s += dt_ps;
+            g_wss.wall_capture_s  += dt_ps;
+            g_wss.wall_pot_seed_s += dt_ps;
         }
 #endif
         ws_open_capture_slots(dt_disp);
