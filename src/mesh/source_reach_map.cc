@@ -4440,18 +4440,10 @@ int source_reach_map_query_leaf(const double pos[3])
     /* the lists were tested against the cube at the build; the key clamps a position outside the extent to a boundary
        leaf, so the position is checked against that cube */
     const int leaf_node = DomainNodeIndex[leaf];
-    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
-    const int off = hv ? leaf_node - hv->tree_base : -1;
-    double cx, cy, cz;
-    if(hv && hv->nodes && off >= 0 && off < hv->num_nodes) {
-        cx = hv->nodes[off].center[0]; cy = hv->nodes[off].center[1]; cz = hv->nodes[off].center[2];
-    } else {
-        /* The walk's caller leased the node arrays before its threaded region (mode_b_host_tree_ensure_for_host_fallback):
-         * O(1) here; an unwritten tree is never read (no map leaf on a failed lease). */
-        if(!gpu_gravity_tree_ensure_host_aos("source_reach_map_query_leaf")) {return -1;}
-        const struct NODE *nop = &Nodes[leaf_node];
-        cx = (double) nop->center[0]; cy = (double) nop->center[1]; cz = (double) nop->center[2];
-    }
+    const int off = leaf_node - All.TreeNodeIndexBase;
+    if(off < 0 || off >= (int) g_top_walk.size()) {return -1;}
+    const double *c = g_top_walk[(size_t) off].center;
+    const double cx = c[0], cy = c[1], cz = c[2];
     const double hw = (double) g_own[slot].half_len;
     double s[3];
     map_separation(cx - pos[0], cy - pos[1], cz - pos[2], hw, &s[0], &s[1], &s[2]);
@@ -4473,7 +4465,10 @@ int source_reach_map_verdict(int query_leaf, int leaf, int leaf_node, const doub
         vmax_l = hnode.vmax;
         divvmax_l = hnode.divVmax;
     } else {
-        if(!gpu_gravity_tree_ensure_host_aos("source_reach_map_verdict")) {return -1;}   /* O(1): leased before the walk's region */
+        /* Never call gpu_gravity_tree_ensure_host_aos() from inside a threaded walk:
+         * if host AoS is stale and no Mode-B host view was materialized, fall back
+         * conservatively (-1) to the exact node bound. */
+        if(gpu_gravity_tree_host_aos_stale() || !Nodes || !Extnodes) {return -1;}
         const struct NODE *nop = &Nodes[leaf_node];
         center[0] = (double) nop->center[0]; center[1] = (double) nop->center[1]; center[2] = (double) nop->center[2];
         hn = 0.5 * (double) nop->len;

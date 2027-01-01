@@ -488,9 +488,6 @@ void force_update_tree(void)
         PRINT_STATUS(" ..Tree has been updated dynamically");
     }
     mode_b_tree_note_bound_change();
-    if(gpu_gravity_tree_slabs_are_raw_ipc() && mode_b_host_tree_view_if_ready() == nullptr && !gizmo_controlled_stop_local_reason()) {
-        mode_b_host_tree_ensure_for_host_fallback();
-    }
     gpu_force_update_diag(on_gpu, !wave65a && on_gpu, device_candidate && host_lazy && n_kicks > 0, n_kicks == 0);
 }
 
@@ -2553,9 +2550,6 @@ bool force_update_hmax(bool absorb_pre_stop)
 
   mode_b_tree_note_bound_change();
   force_bump_hmax_refresh_generation();   /* ancestor boxes re-drifted + per-type bands re-seeded */
-  if(gpu_gravity_tree_slabs_are_raw_ipc() && mode_b_host_tree_view_if_ready() == nullptr && !gizmo_controlled_stop_local_reason()) {
-      mode_b_host_tree_ensure_for_host_fallback();
-  }
   cpu_charge(CPU_TREEHMAXUPDATE, measure_time());
   /* Return true iff the negative-sentinel Allgather already served as the stop poll: valid only
    * when totDomainNumChanged == 0 because nothing after the Allgather can raise a stop on that path. */

@@ -876,9 +876,7 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     host_walk_shadow_invalidate();
     source_reach_map_invalidate();
     source_reach_map_build(pseudo_ok);
-    if(gpu_gravity_tree_slabs_are_raw_ipc() && !gizmo_controlled_stop_local_reason()) {
-        mode_b_host_tree_ensure_for_host_fallback();
-    }
+    /* OTH-03: host-tree view is materialized lazily by host-fallback walkers before OpenMP. */
     TimeOfLastTreeConstruction = All.Time;
     g_gpu_publication_ti = All.Ti_Current;
     g_gpu_publication_generation = g_force_treebuild_generation;
@@ -1500,9 +1498,7 @@ let_build_attempt:
         g_gpu_publication_membership_valid = true;
         (void) gpu_topology_snapshot_nominal_lens(npart, Numnodestree, g_force_treebuild_generation);
     }
-    if(gpu_gravity_tree_slabs_are_raw_ipc() && !gizmo_controlled_stop_local_reason()) {
-        mode_b_host_tree_ensure_for_host_fallback();
-    }
+    /* OTH-03: host-tree view is materialized lazily by host-fallback walkers before OpenMP. */
     static double tree_phase_cum[4] = {0, 0, 0, 0};
     tree_phase_cum[0] += host_topo_s;
     tree_phase_cum[1] += gpu_fin_s;
@@ -3301,10 +3297,6 @@ void force_add_element_to_tree(int iparent, int ichild)
          * stale host AoS Nodes[]/Extnodes[] while the mirror is canonical. */
         grav_host_tree_invalidate();
         mode_b_host_tree_on_insert(iparent, ichild, no, father, ptype, htmp, (double) new_hmax);
-        if(gpu_gravity_tree_slabs_are_raw_ipc() && mode_b_host_tree_view_if_ready() == nullptr
-           && !gizmo_controlled_stop_local_reason()) {
-            mode_b_host_tree_ensure_for_host_fallback();
-        }
     }
     else
     {
@@ -7314,9 +7306,6 @@ void force_refresh_node_moments(void)
         }
         source_reach_map_build(pseudo_ok);   /* collective: members' radii and types may have changed (the lifetime margin
                                                      is the last build's, counted from now: its validity test keeps it exact) */
-        if(gpu_gravity_tree_slabs_are_raw_ipc() && !gizmo_controlled_stop_local_reason()) {
-            mode_b_host_tree_ensure_for_host_fallback();
-        }
         PRINT_STATUS(" ..tree node moments refreshed (GPU).");
         return;
     }
