@@ -5681,8 +5681,8 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
             const int rem = std::max(1, sl.train_steps_total - sl.train_steps_done);
             if(check_budget) {
                 /* Keep single-dispatch GPU training bursts <= 2 ms on short phases (preventing SM/HBM
-                 * contention with GPU treebuild/hydro), scaling proportionally up to 120 ms (<= 70% of
-                 * conservative p10-derived q_budget_ms, <= 1024 steps) ONLY inside verified host-only
+                 * contention with GPU treebuild/hydro), scaling proportionally up to 180 ms (<= 75% of
+                 * conservative p10-derived q_budget_ms, <= 2048 steps) ONLY inside verified host-only
                  * phases (DOMAIN / TREEBUILD with q_budget_ms >= 8 ms). */
                 const bool allow_long_burst = long_idle_host_phase && sl.train_lat_measured && (q_budget_ms >= 8.00);
                 const double kMaxSchemaSingleLaunchMs =

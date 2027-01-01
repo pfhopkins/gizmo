@@ -4713,6 +4713,15 @@ static bool ws_retire_woken_l1_interior(void)
     return true;
 }
 
+static inline bool ws_symp_close_eligible(const particle_data &p)
+{
+    if(p.Mass <= 0.0 || p.Type == 0) {return false;}
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    if(CBE_INTEGRATOR_RAD_DOES_TYPE(p.Type)) {return false;}
+#endif
+    return true;
+}
+
 static void ws_l1_release_context_only(void)
 {
     g_wss.l1_active          = false;
@@ -7911,7 +7920,8 @@ static void ws_l1_capture_shadow_samples_and_ledger(int chosen_s, int chosen_reg
                 const int tp = (p0.Type >= 0 && p0.Type < 6) ? p0.Type : 0;
                 sm.h_scale = DMAX((double)p0.KernelRadius, DMAX(g_wss.h_med_type[tp], 1.0e-30));
                 sm.v_scale = DMAX(g_wss.v_rms_type[tp], 1.0e-30);
-                if(!is_gas && g_wss.l1_grav_used && a < g_wss.l1_grav_a_roll.size() && a < g_wss.l1_grav_dtk_excess.size()) {
+                if(!is_gas && ws_symp_close_eligible(p0) && g_wss.l1_grav_used &&
+                   a < g_wss.l1_grav_a_roll.size() && a < g_wss.l1_grav_dtk_excess.size()) {
                     sm.a_roll[0]  = g_wss.l1_grav_a_roll[a][0];
                     sm.a_roll[1]  = g_wss.l1_grav_a_roll[a][1];
                     sm.a_roll[2]  = g_wss.l1_grav_a_roll[a][2];
@@ -9275,7 +9285,7 @@ static bool ws_l1_after_drift_apply_item1(void)
 #endif
             host_walk_shadow_update_particle(i);
             g_wss.modeb.item1_dirty_buf.push_back(i);
-            if(stage_symp_close && P[i].Type != 0 &&
+            if(stage_symp_close && ws_symp_close_eligible(P[i]) &&
                a < g_wss.l1_grav_a_roll.size() && a < g_wss.l1_grav_dtk_excess.size()) {
                 const double dtk_ex_i = g_wss.l1_grav_dtk_excess[a];
                 if(dtk_ex_i != 0.0 && std::isfinite(dtk_ex_i)) {
@@ -10198,7 +10208,7 @@ void ml_whole_state_after_closing_kick(void)
     if(!g_wss.l1_symp_close_pending) {return;}
     g_wss.l1_symp_close_pending = false;
     auto apply_one = [](int i, const double ar[3], double dtk_ex) -> bool {
-        if(i < 0 || i >= NumPart || P[i].Mass <= 0.0 || P[i].Type == 0) {return false;}
+        if(i < 0 || i >= NumPart || !ws_symp_close_eligible(P[i])) {return false;}
         double a_nat[3];
         if(!ws_extract_grav_sr_part(P[i], nullptr, a_nat)) {return false;}
         const double dv[3] = {
@@ -10338,7 +10348,7 @@ void ml_whole_state_after_closing_kick(void)
                             const int n_act = (int)ActiveParticleList.size();
                             for(int a = 0; a < n_act; ++a) {
                                 const int i = ActiveParticleList[(size_t)a];
-                                if(i < 0 || i >= NumPart || P[i].Mass <= 0.0 || P[i].Type == 0) {continue;}
+                                if(i < 0 || i >= NumPart || !ws_symp_close_eligible(P[i])) {continue;}
                                 const WsIdentKey pk{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
                                                     (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
                                 sc[hash_owner(pk)]++;
@@ -10349,7 +10359,7 @@ void ml_whole_state_after_closing_kick(void)
                             std::vector<int> cur = sd;
                             for(int a = 0; a < n_act; ++a) {
                                 const int i = ActiveParticleList[(size_t)a];
-                                if(i < 0 || i >= NumPart || P[i].Mass <= 0.0 || P[i].Type == 0) {continue;}
+                                if(i < 0 || i >= NumPart || !ws_symp_close_eligible(P[i])) {continue;}
                                 const WsIdentKey pk{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
                                                     (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
                                 const int dst = hash_owner(pk);
@@ -12269,7 +12279,8 @@ bool ml_whole_state_step_end(void)
                                                     p_closed, c_closed)) {
                                 continue;
                             }
-                            if(!has_cell && sm.dtk_excess != 0.0 && std::isfinite(sm.dtk_excess)) {
+                            if(!has_cell && ws_symp_close_eligible(P[i]) &&
+                               sm.dtk_excess != 0.0 && std::isfinite(sm.dtk_excess)) {
                                 double a_nat_sh[3];
                                 if(ws_extract_grav_sr_part(P[i], nullptr, a_nat_sh)) {
                                     for(int d = 0; d < 3; ++d) {
