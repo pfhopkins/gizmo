@@ -2009,6 +2009,21 @@ const ModeBHostNode *mode_b_top_tree_ensure(int *n_top_out)
     if(!force_tree_is_allocated() || All.TreeNodeIndexBase <= 0 || NTopnodes <= 0 || NTopnodes > Numnodestree) {
         return nullptr;
     }
+    /* Reuse the already-materialized host tree view when available (zero D2H / zero fences). */
+    if(const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready()) {
+        if(hv->num_nodes >= NTopnodes) {
+            if(n_top_out) { *n_top_out = NTopnodes; }
+            return hv->nodes;
+        }
+    }
+    /* S10-v3: bound_epoch bumps every step on active hmax/motion updates. Packing large top
+     * trees (e.g. CAAR 139k nodes = 15.6 MiB / 3 PCIe chunks) into host memory every step
+     * costs ~12 s and +3.3k fences; cap host top-tree packing to small trees so large raw_ipc
+     * runs stay 100% in HBM via mode_b_gpu_oneway_export_walk_device (0 lazy mats). */
+    static constexpr int kModeBTopTreePackMaxNodes = 4096;
+    if(NTopnodes > kModeBTopTreePackMaxNodes) {
+        return nullptr;
+    }
     const long gen = force_treebuild_generation();
     const uint64_t epoch_now = __atomic_load_n(&g_host_tree.bound_epoch, __ATOMIC_ACQUIRE);
     if(g_top_tree.valid && g_top_tree.generation == gen && g_top_tree.bound_epoch == epoch_now &&

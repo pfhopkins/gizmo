@@ -8639,7 +8639,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
         try {
             queries_per_peer.resize((size_t)nt);
             if(N > 0 && nt > 1) {
-                if((use_envelope || ForeignWire) && gpu_gravity_tree_slabs_are_raw_ipc()) {
+                if((use_envelope || ForeignWire) && !mode_b_host_tree_view_if_ready() && gpu_gravity_tree_slabs_are_raw_ipc()) {
                     (void)mode_b_top_tree_ensure();
                 }
                 int aa = cursor;
