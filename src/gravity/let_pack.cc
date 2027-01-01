@@ -6080,7 +6080,9 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             if(worker == 0) {
                 force_exchange_pseudodata_progress();
 #ifdef ML_NEURAL_POTENTIAL
-                ml_engine_idle_tick_if_ready(ML_IDLE_PHASE_TREEBUILD);
+                if(next_ord.load(std::memory_order_relaxed) + 2 < NTask) {
+                    ml_engine_idle_tick_if_ready(ML_IDLE_PHASE_TREEBUILD);
+                }
 #endif
             }
             const int ord = next_ord.fetch_add(1, std::memory_order_relaxed);
@@ -6095,9 +6097,6 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         }
     }
     force_exchange_pseudodata_progress();
-#ifdef ML_NEURAL_POTENTIAL
-    ml_engine_idle_tick_if_ready(ML_IDLE_PHASE_TREEBUILD);
-#endif
 #ifdef _OPENMP
     if(par_dest)
     {

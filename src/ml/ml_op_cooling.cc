@@ -3049,11 +3049,13 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
     g_cool_ctx.live_cap_audit_mode = 0;
     g_cool_ctx.live_cap_ood_mode   = 0;
     if(!ml_op_cooling_wants_live_capture() || n_active <= 0) {return false;}
-    /* While initial training slot 0 is already queued/training, capture on coarse/large steps
-     * (n_active >= 4096) or every 16th tiny step instead of copying on every 16-cell sync point! */
-    if(!g_cool_ctx.published_sa && g_cool_ctx.async_slot[0].pending &&
-       n_active < 4096 && ((All.NumCurrentTiStep & 15) != 0)) {
-        return false;
+    const int rk_quota = cool_live_cap_per_rank_quota();
+    /* While initial training is already queued/running and the per-rank capture reservoir is full,
+     * skip redundant D2H index copies and cell captures so cooling stays zero-overhead until publish. */
+    if(!g_cool_ctx.published_sa &&
+       (g_cool_ctx.async_slot[0].pending || g_cool_ctx.async_slot[2].pending)) {
+        if((int)g_cool_ctx.live_cap_samples.size() >= rk_quota) {return false;}
+        if(n_active < 4096 && ((All.NumCurrentTiStep & 15) != 0)) {return false;}
     }
     const bool is_audit = (g_cool_ctx.published_sa != 0) && ((All.NumCurrentTiStep % 12) == 0);
     const bool is_ood_enrich = (g_cool_ctx.published_sa != 0) && !is_audit;
@@ -3073,7 +3075,6 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
         } catch(...) {return false;}
     }
     if(!src) {return false;}
-    const int rk_quota = cool_live_cap_per_rank_quota();
     const int audit_quota = cool_live_cap_audit_quota();
     const bool is_bg_enrich = (!g_cool_ctx.published_sa) &&
                               (g_cool_ctx.async_slot[0].pending || g_cool_ctx.async_slot[2].pending || g_cool_ctx.cooldown_steps > 0);

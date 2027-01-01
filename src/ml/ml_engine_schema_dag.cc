@@ -1969,9 +1969,10 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
         });
 
     /* Data-driven MultiAsinhRadial anchor discovery strictly on GPU training rows:
-     * Anchor 0 captures the plain-weighted global centroid & outer RMS scale; anchors 1..M-1 run
-     * team-parallel |g|^2-weighted furthest-point seeding + 4 Lloyd steps with scale-free
-     * g2_eps = 1e-12 * g2_max so multi-halo/cluster and single-cusp potentials both get
+     * Anchor 0 is pinned at the normalized origin (0,0,0), inv_s=1.0 (strict superset of single-cusp
+     * AsinhRadial); Anchor 1 captures the plain-weighted global centroid & outer RMS scale;
+     * Anchors 2..M-1 run team-parallel |g|^2-weighted furthest-point seeding + 4 Lloyd steps with
+     * scale-free g2_eps = 1e-12 * g2_max so both single-cusp and multi-halo potentials get
      * well-conditioned local C-infinity coordinate frames inside the SplitTH budget. */
     const bool has_lead_multi_asinh = (!keep_warm_aux && sv.layers.count > 0 &&
                                        sv.layers.data[0].spec.kind == ml_schema::LayerKind::MultiAsinhRadial &&
@@ -2000,7 +2001,7 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
             double *sm_idx   = sm_sc + tsz;       /* tsz */
 
             const uint64_t nt = d_rcpt->n_train < max_rows ? d_rcpt->n_train : max_rows;
-            if(nt == 0ULL) {
+            if(nt == 0ULL || n_anc <= 1ULL) {
                 Kokkos::single(Kokkos::PerTeam(team), [&]() {
                     for(uint64_t m = 0; m < n_anc; m++) {
                         work_aux[mar_off + 4ULL * m + 0ULL] = 0.0;
@@ -2010,6 +2011,13 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
                     }
                 });
                 return;
+            }
+            if(tid == 0) {
+                /* Anchor 0: exact origin-centered unit-scale AsinhRadial frame */
+                work_aux[mar_off + 0ULL] = 0.0;
+                work_aux[mar_off + 1ULL] = 0.0;
+                work_aux[mar_off + 2ULL] = 0.0;
+                work_aux[mar_off + 3ULL] = 1.0;
             }
 
             /* Pass 0: scale-free g2_max across all training rows */
@@ -2053,7 +2061,7 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
                 return (w > 0.0 && w == w) ? w : g2_eps;
             };
 
-            /* Pass 1: plain-weighted global centroid (Anchor 0) + argmax(w_grad) for local seed 0 */
+            /* Pass 1: plain-weighted global centroid (Anchor 1) + argmax(w_grad) for local seed 0 */
             double lp_w = 0.0, lp_x = 0.0, lp_y = 0.0, lp_z = 0.0;
             double lb_w = -1.0;
             uint64_t lb_r = 0ULL;
@@ -2090,7 +2098,7 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
             }
             team.team_barrier();
 
-            /* Pass 2: plain-weighted global outer RMS radius & r_span around Anchor 0 */
+            /* Pass 2: plain-weighted global outer RMS radius & r_span around Anchor 1 */
             const double c0x = sm_cen[45], c0y = sm_cen[46], c0z = sm_cen[47];
             double loc_r2 = 0.0, loc_span = 0.0;
             for(uint64_t r = static_cast<uint64_t>(tid); r < nt; r += static_cast<uint64_t>(tsz)) {
@@ -2113,18 +2121,18 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
                 double s_glob = (wsum > 0.0 && sm_r2_k[0] > 0.0) ? ::sqrt(sm_r2_k[0] / wsum) : s_ceil;
                 if(s_glob < s_floor) {s_glob = s_floor;}
                 if(s_glob > s_ceil)  {s_glob = s_ceil;}
-                work_aux[mar_off + 0ULL] = c0x;
-                work_aux[mar_off + 1ULL] = c0y;
-                work_aux[mar_off + 2ULL] = c0z;
-                work_aux[mar_off + 3ULL] = 1.0 / s_glob;
+                work_aux[mar_off + 4ULL + 0ULL] = c0x;
+                work_aux[mar_off + 4ULL + 1ULL] = c0y;
+                work_aux[mar_off + 4ULL + 2ULL] = c0z;
+                work_aux[mar_off + 4ULL + 3ULL] = 1.0 / s_glob;
                 sm_meta[1] = s_floor;
                 sm_meta[2] = s_ceil;
                 sm_meta[3] = s_glob;
             }
             team.team_barrier();
-            if(n_anc <= 1ULL) {return;}
+            if(n_anc <= 2ULL) {return;}
 
-            const uint64_t K = n_anc - 1ULL;
+            const uint64_t K = n_anc - 2ULL;
             /* Pass 3: team-parallel weighted furthest-point seeding for local anchors k=1..K-1 */
             for(uint64_t k = 1; k < K; k++) {
                 double lsc = -1.0;
@@ -2265,7 +2273,7 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
                     }
                     if(!(sk > s_fl) || !(sk == sk)) {sk = s_fl;}
                     if(sk > s_ce) {sk = s_ce;}
-                    const uint64_t m = k + 1ULL;
+                    const uint64_t m = k + 2ULL;
                     work_aux[mar_off + 4ULL * m + 0ULL] = sm_cen[3ULL * k + 0ULL];
                     work_aux[mar_off + 4ULL * m + 1ULL] = sm_cen[3ULL * k + 1ULL];
                     work_aux[mar_off + 4ULL * m + 2ULL] = sm_cen[3ULL * k + 2ULL];
@@ -6157,9 +6165,8 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                 can = false;
                 if(sl.freeze_sub == FreezeSubstate::SplitTH && sl.split_lat_measured &&
                    q_hard_ms >= 1.00 && ++sl.cost_refusals >= 64) {
-                    sl.est_split_ms       = std::max(0.15, 0.5 * sl.est_split_ms);
-                    sl.split_lat_measured = false;
-                    sl.cost_refusals      = 0;
+                    sl.est_split_ms  = std::max(0.15, 0.5 * sl.est_split_ms);
+                    sl.cost_refusals = 0;
                 }
             }
         } else if(check_budget && est > q_hard_ms) {
@@ -6360,6 +6367,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
             return finish_return(true);
         }
         if(sl.freeze_sub == FreezeSubstate::EnqueuePass) {
+            sl.last_freeze_was_split = false;
             bool finished = false;
             int passes_run = 0;
             const int pass_cap = (max_train_steps > 0) ? max_train_steps : sl.freeze_batch_size;
@@ -6374,6 +6382,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
             return finish_return(true);
         }
         if(sl.freeze_sub == FreezeSubstate::ReceiptD2H) {
+            sl.last_freeze_was_split = false;
             if(!freeze_receipt_d2h_device(sl, bg_exec)) {
                 if(sl.quarantined) {
                     out_entered_quarantine = true;
@@ -6891,13 +6900,15 @@ bool eval_batch_device(const SchemaModelLease &lease,
     const uint64_t std_off = lease.std_aux_offset;
 
     /* Team-parallel GPU/CPU batch inference using per-team on-chip shared memory with micro-batch
-     * b_tile in {1, 2, 4} for register weight reuse (up to 4x weight reuse for mw <= 512). */
+     * b_tile in {1, 2, 4, 8, 16} for register weight reuse (up to 16x weight reuse for mw <= 128). */
     using TeamPol = Kokkos::TeamPolicy<ExecSpace>;
     using TeamMem = typename TeamPol::member_type;
     const size_t row_scr_elems = static_cast<size_t>(2ULL * mw);
     const size_t row_scr_bytes = row_scr_elems * sizeof(double);
-    const uint64_t b_tile      = (kExecIsDevice && 4u * row_scr_bytes <= 32768u) ? 4ULL
-                               : ((kExecIsDevice && 2u * row_scr_bytes <= 32768u) ? 2ULL : 1ULL);
+    const uint64_t b_tile      = (kExecIsDevice && 16u * row_scr_bytes <= 32768u) ? 16ULL
+                               : ((kExecIsDevice && 8u * row_scr_bytes <= 32768u) ? 8ULL
+                               : ((kExecIsDevice && 4u * row_scr_bytes <= 32768u) ? 4ULL
+                               : ((kExecIsDevice && 2u * row_scr_bytes <= 32768u) ? 2ULL : 1ULL)));
     const size_t scr_elems     = static_cast<size_t>(b_tile) * row_scr_elems;
     const size_t scr_bytes     = scr_elems * sizeof(double);
     const bool use_shmem       = (kExecIsDevice && scr_bytes <= 32768u);
@@ -6944,12 +6955,13 @@ bool eval_batch_device(const SchemaModelLease &lease,
 
             for(uint64_t q0 = lane * b_tile; q0 < n_queries; q0 += n_teams * b_tile) {
                 const uint64_t nb = (q0 + b_tile <= n_queries) ? b_tile : (n_queries - q0);
-                double *cur_b[4] = {nullptr, nullptr, nullptr, nullptr};
-                double *nxt_b[4] = {nullptr, nullptr, nullptr, nullptr};
-                int     ood_b[4] = {0, 0, 0, 0};
+                double *cur_b[16];
+                double *nxt_b[16];
+                int     ood_b[16];
                 for(uint64_t bi = 0; bi < nb; bi++) {
                     cur_b[bi] = scr_base + bi * row_scr_elems;
                     nxt_b[bi] = cur_b[bi] + mw;
+                    ood_b[bi] = 0;
                 }
 
                 int any_ok = 0;
@@ -7050,15 +7062,12 @@ bool eval_batch_device(const SchemaModelLease &lease,
                             [&](const uint64_t o) {
                                 const double *wrow = W + o * l_in;
                                 const double bo = b[o];
-                                double z0 = bo, z1 = bo, z2 = bo, z3 = bo;
+                                double zv[16];
+                                for(uint64_t bi = 0; bi < nb; bi++) {zv[bi] = bo;}
                                 for(uint64_t k = 0; k < l_in; k++) {
                                     const double wv = wrow[k];
-                                    z0 += wv * cur[0][k];
-                                    if(nb > 1ULL) {z1 += wv * cur[1][k];}
-                                    if(nb > 2ULL) {z2 += wv * cur[2][k];}
-                                    if(nb > 3ULL) {z3 += wv * cur[3][k];}
+                                    for(uint64_t bi = 0; bi < nb; bi++) {zv[bi] += wv * cur[bi][k];}
                                 }
-                                const double zv[4] = {z0, z1, z2, z3};
                                 for(uint64_t bi = 0; bi < nb; bi++) {
                                     const auto act = ml_schema::math::activation_d012(L.spec.activation, zv[bi]);
                                     nxt[bi][o] = is_res
@@ -8738,8 +8747,8 @@ bool self_test_phase41_all(MPI_Comm comm)
         mspec.shape_spec.context           = 1;
         mspec.standardize_outputs          = true;
         mspec.layers = {
-            {ml_schema::LayerKind::MultiAsinhRadial, ml_schema::Activation::Linear, 3,  20, 5},
-            {ml_schema::LayerKind::Dense,            ml_schema::Activation::Silu,   20, 32, 0},
+            {ml_schema::LayerKind::MultiAsinhRadial, ml_schema::Activation::Linear, 3,  24, 6},
+            {ml_schema::LayerKind::Dense,            ml_schema::Activation::Silu,   24, 32, 0},
             {ml_schema::LayerKind::Residual,         ml_schema::Activation::Silu,   32, 32, 0},
             {ml_schema::LayerKind::Dense,            ml_schema::Activation::Linear, 32, 1,  0}
         };

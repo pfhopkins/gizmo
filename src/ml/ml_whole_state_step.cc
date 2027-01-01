@@ -3958,7 +3958,7 @@ static bool ws_top_certified_for_k(int k_prev, uint64_t req_strata_glob)
 static void ws_open_capture_slots(double dt_disp)
 {
     const double t_start = MPI_Wtime();
-    if(!g_wss.ro_valid_this_step || g_wss.ro_dti_top <= 0) {return;}
+    if(!g_wss.ro_valid_this_step || g_wss.ro_dti_top <= 0 || g_wss.ro_top_bin <= 1) {return;}
     const integertime t0 = All.Ti_Current;
     const integertime dti_top = g_wss.ro_dti_top;
     const bool pm_synced_t0   = g_wss.pm_synced_at_t0;
@@ -11849,8 +11849,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                 }
             }
             const double dt_ps = MPI_Wtime() - t_pot_seed0;
-            g_wss.wall_capture_s    += dt_ps;
-            g_wss.wall_l1_capture_s += dt_ps;
+            g_wss.wall_capture_s += dt_ps;
         }
 #endif
         ws_open_capture_slots(dt_disp);
