@@ -824,6 +824,7 @@ struct WsStepState {
     uint8_t     *d_eval_ood      = nullptr;
     WsBasis     *d_eval_basis    = nullptr;
     uint8_t     *d_eval_feat_ok  = nullptr;
+    int         *d_eval_all_act  = nullptr;
     WsBuf<int>   d_eval_op_idx[WS_N_OPS_L0];
     WsIdentKey  *d_ident_ids     = nullptr;
     int         *d_ident_counts  = nullptr;
@@ -2565,16 +2566,17 @@ static bool ws_restore_rollback_ckpt(uint64_t expected_serial)
 /* Side-effect-free macro opening kick + drift base using GIZMO's exact kick/drift bodies.
  * Portable GIZMO_GPU_FUNCTION shared identically by GPU deployment and host capture! */
 GIZMO_GPU_FUNCTION static inline void ws_eval_macro_base_with_tables(
-                                           const particle_data &p0, const gas_cell_data &c0, bool has_cell,
+                                           const particle_data &p0, const gas_cell_data *c0, bool has_cell,
                                            integertime t0, integertime t1, integertime ti_pm_nat,
                                            const struct DriftKickTableView &tables,
                                            const struct EosTableView &eos_tables,
                                            const int all_active[TIMEBINS],
                                            double dtk_pm_open, double dtk_pm_rem,
-                                           particle_data &p_base, gas_cell_data &c_base)
+                                           particle_data &p_base, gas_cell_data *c_base)
 {
     p_base = p0;
-    c_base = c0;
+    const bool use_cell = (has_cell && c0 != nullptr && c_base != nullptr);
+    if(use_cell) {*c_base = *c0;}
     const integertime dti  = t1 - t0;
     const integertime tmid = t0 + dti / 2;
     p_base.Ti_begstep = t0;
@@ -2588,9 +2590,9 @@ GIZMO_GPU_FUNCTION static inline void ws_eval_macro_base_with_tables(
     (void)ti_pm_nat;
     (void)dtk_pm_open;
 #endif
-    do_the_kick_impl(0, t0, tmid, t0, 0, &p_base, has_cell ? &c_base : nullptr,
+    do_the_kick_impl(0, t0, tmid, t0, 0, &p_base, use_cell ? c_base : nullptr,
                      all_active, &tables, &eos_tables, false, nullptr, false, false);
-    drift_particle_impl(0, t1, &p_base, has_cell ? &c_base : nullptr, &tables, &eos_tables, -1);
+    drift_particle_impl(0, t1, &p_base, use_cell ? c_base : nullptr, &tables, &eos_tables, -1);
 #ifdef PMGRID
     if(ti_pm_nat > 0 && ti_pm_nat < dti && dtk_pm_rem != 0.0) {
         for(int d = 0; d < 3; ++d) {p_base.Vel[d] += p0.GravPM[d] * dtk_pm_rem;}
@@ -3267,11 +3269,24 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
     if(!g_wss.d_eval_ood)     {g_wss.d_eval_ood     = (uint8_t *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * sizeof(uint8_t), "ml_ws_eval_ood");}
     if(!g_wss.d_eval_basis)   {g_wss.d_eval_basis   = (WsBasis *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * sizeof(WsBasis), "ml_ws_eval_basis");}
     if(!g_wss.d_eval_feat_ok) {g_wss.d_eval_feat_ok = (uint8_t *)gizmo_gpu_alloc_device((size_t)WS_TILE_N * sizeof(uint8_t), "ml_ws_eval_fok");}
+    if(!g_wss.d_eval_all_act) {
+        int *p_act = (int *)gizmo_gpu_alloc_device((size_t)TIMEBINS * sizeof(int), "ml_ws_eval_all_act");
+        if(p_act) {
+            int h_act[TIMEBINS];
+            for(int bk = 0; bk < TIMEBINS; ++bk) {h_act[bk] = 1;}
+            if(gizmo_gpu_copy_to_device_staged(p_act, h_act, (size_t)TIMEBINS * sizeof(int))) {
+                g_wss.d_eval_all_act = p_act;
+            } else {
+                gizmo_gpu_free_device(p_act);
+            }
+        }
+    }
     double  *d_x   = g_wss.d_eval_x;
     double  *d_y   = g_wss.d_eval_y;
     uint8_t *d_o   = g_wss.d_eval_ood;
     WsBasis *d_bas = g_wss.d_eval_basis;
     uint8_t *d_fok = g_wss.d_eval_feat_ok;
+    const int *d_all_act = g_wss.d_eval_all_act;
 
     if(!d_x || !d_y || !d_o) {
         all_ok_loc = 0;
@@ -3293,7 +3308,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
 #endif
         struct EosTableView eos_tables_hoist = eos_tables_view();
         struct DriftKickTableView tables_dev{};
-        const bool run_gpu_tiles = gpu_compacted && d_bas && d_fok &&
+        const bool run_gpu_tiles = gpu_compacted && d_bas && d_fok && d_all_act &&
                                    (drift_kick_table_mirror_refresh(&g_wss.d_dk_tables, &tables_dev) == 0);
 
         if(run_gpu_tiles) {
@@ -3360,20 +3375,15 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                     g_wss.wall_prop_gpu_s += (t_base0 - t_gpu0);
 
                     long long tile_dem_base = 0;
-#if !defined(FREEZE_HYDRO) && !BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE && \
-    !defined(BOX_SHEARING) && !defined(BOX_BND_PARTICLES) && !defined(CBE_INTEGRATOR_RAD_OWN_MESH) && \
-    !defined(CBE_INTEGRATOR_OWN_MESH) && !defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) && \
-    !defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && !defined(SINGLE_STAR_TIMESTEPPING) && \
-    !defined(GRAIN_FLUID) && !defined(DM_FUZZY) && !defined(DM_SIDM) && \
-    !defined(GENERAL_RELATIVITY) && !defined(PIC_MHD)
                     if(cls == 0) {
-                        /* Register-only collisionless KDK base kernel (0 stack bytes; calls shared
-                         * core kick/drift factor helpers without spilling particle_data/gas_cell_data). */
+                        /* Split collisionless GPU base kernel: calls the exact shared core helper
+                         * ws_eval_macro_base_with_tables(..., nullptr, false, ..., nullptr) without
+                         * allocating gas_cell_data or all_act[TIMEBINS] on each thread's local stack. */
                         Kokkos::parallel_reduce("ws_gpu_decode_base_cl_tile", Kokkos::RangePolicy<int>(0, n_tile),
                             KOKKOS_LAMBDA(const int t, long long &dem) {
                                 if(!d_fok[t]) {return;}
                                 const int i = d_idx[t];
-                                if(!d_o[t] || kp[i].Type == 0 || !(kp[i].Mass > 0.0) || !isfinite((double)kp[i].Mass)) {
+                                if(!d_o[t]) {
                                     pm[i] = WS_OWN_NONE;
                                     dem++;
                                     return;
@@ -3389,61 +3399,32 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                                         dv[d] += cv * b.w[m][d];
                                     }
                                 }
-                                const double dil_i       = timestep_dilation_factor(i, kp);
-                                const double dtk_open_cl = get_gravkick_factor_impl(t0_step, tmid_step, dil_i, &tables_dev);
-                                const double dt_drift_cl = get_drift_factor_impl(t0_step, t1_step, dil_i, &tables_dev);
-                                double vx = (double)kp[i].Vel[0];
-                                double vy = (double)kp[i].Vel[1];
-                                double vz = (double)kp[i].Vel[2];
-#ifdef PMGRID
-                                if(pm_step_base > 0 && dtk_pm_open != 0.0) {
-                                    vx += (double)kp[i].GravPM[0] * dtk_pm_open;
-                                    vy += (double)kp[i].GravPM[1] * dtk_pm_open;
-                                    vz += (double)kp[i].GravPM[2] * dtk_pm_open;
-                                }
-#endif
-                                vx += (double)kp[i].GravAccel[0] * dtk_open_cl;
-                                vy += (double)kp[i].GravAccel[1] * dtk_open_cl;
-                                vz += (double)kp[i].GravAccel[2] * dtk_open_cl;
-                                double px = (double)kp[i].Pos[0] + vx * dt_drift_cl;
-                                double py = (double)kp[i].Pos[1] + vy * dt_drift_cl;
-                                double pz = (double)kp[i].Pos[2] + vz * dt_drift_cl;
-#if (NUMDIMS == 1)
-                                py = 0.0; pz = 0.0;
-#elif (NUMDIMS == 2)
-                                pz = 0.0;
-#endif
-#ifdef PMGRID
-                                if(pm_step_base > 0 && pm_step_base < dti_macro && dtk_pm_rem != 0.0) {
-                                    vx += (double)kp[i].GravPM[0] * dtk_pm_rem;
-                                    vy += (double)kp[i].GravPM[1] * dtk_pm_rem;
-                                    vz += (double)kp[i].GravPM[2] * dtk_pm_rem;
-                                }
-#endif
+                                particle_data p_base{};
+                                ws_eval_macro_base_with_tables(kp[i], nullptr, false,
+                                                               t0_step, t1_step, pm_step_base,
+                                                               tables_dev, eos_tables_hoist, d_all_act,
+                                                               dtk_pm_open, dtk_pm_rem, p_base, nullptr);
                                 WsResidual r_loc{};
-                                r_loc.x_tgt[0] = px + dx[0] * b.h_i;
-                                r_loc.x_tgt[1] = py + dx[1] * b.h_i;
-                                r_loc.x_tgt[2] = pz + dx[2] * b.h_i;
-                                r_loc.v_tgt[0] = vx + dv[0] * b.v_sig;
-                                r_loc.v_tgt[1] = vy + dv[1] * b.v_sig;
-                                r_loc.v_tgt[2] = vz + dv[2] * b.v_sig;
-                                r_loc.u_tgt    = 0.0;
-#ifdef MAGNETIC
-                                r_loc.B_tgt[0] = 0.0; r_loc.B_tgt[1] = 0.0; r_loc.B_tgt[2] = 0.0;
-#endif
-                                const bool row_ok =
-                                    isfinite(r_loc.x_tgt[0]) && isfinite(r_loc.x_tgt[1]) && isfinite(r_loc.x_tgt[2]) &&
-                                    isfinite(r_loc.v_tgt[0]) && isfinite(r_loc.v_tgt[1]) && isfinite(r_loc.v_tgt[2]);
+                                bool row_ok = true;
+                                for(int d = 0; d < 3; ++d) {
+                                    const double xt = (double)p_base.Pos[d] + dx[d] * b.h_i;
+                                    const double vt = (double)p_base.Vel[d] + dv[d] * b.v_sig;
+                                    if(!isfinite(xt) || !isfinite(vt)) {row_ok = false; break;}
+                                    r_loc.x_tgt[d] = xt;
+                                    r_loc.v_tgt[d] = vt;
+                                }
                                 if(row_ok) {
+                                    r_loc.u_tgt = 0.0;
+#ifdef MAGNETIC
+                                    for(int d = 0; d < 3; ++d) {r_loc.B_tgt[d] = 0.0;}
+#endif
                                     yres[i] = r_loc;
                                 } else {
                                     pm[i] = WS_OWN_NONE;
                                     dem++;
                                 }
                             }, tile_dem_base);
-                    } else
-#endif
-                    {
+                    } else {
                         Kokkos::parallel_reduce("ws_gpu_decode_base_tile", Kokkos::RangePolicy<int>(0, n_tile),
                             KOKKOS_LAMBDA(const int t, long long &dem) {
                                 if(!d_fok[t]) {return;}
@@ -3464,15 +3445,13 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                                         dv[d] += cv * b.w[m][d];
                                     }
                                 }
-                                int all_act[TIMEBINS];
-                                for(int bk = 0; bk < TIMEBINS; ++bk) {all_act[bk] = 1;}
                                 particle_data p_base{};
                                 gas_cell_data c_base{};
                                 const bool is_gas_row = (cls == 1 && kc != nullptr && i < ngas);
-                                ws_eval_macro_base_with_tables(kp[i], is_gas_row ? kc[i] : c_base, is_gas_row,
+                                ws_eval_macro_base_with_tables(kp[i], is_gas_row ? &kc[i] : nullptr, is_gas_row,
                                                                t0_step, t1_step, pm_step_base,
-                                                               tables_dev, eos_tables_hoist, all_act,
-                                                               dtk_pm_open, dtk_pm_rem, p_base, c_base);
+                                                               tables_dev, eos_tables_hoist, d_all_act,
+                                                               dtk_pm_open, dtk_pm_rem, p_base, &c_base);
                                 WsResidual r_loc{};
                                 bool row_ok = true;
                                 for(int d = 0; d < 3; ++d) {
@@ -3546,7 +3525,6 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
             struct DriftKickTableView tables_hoist = drift_kick_table_view_host();
             int all_active_hoist[TIMEBINS];
             for(int b = 0; b < TIMEBINS; ++b) {all_active_hoist[b] = 1;}
-            const gas_cell_data c_zero{};
             uint8_t    *pm   = g_wss.promoted_mask.data();
             WsResidual *yres = g_wss.y_res_host.data();
 
@@ -3615,10 +3593,10 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                         particle_data p_base{};
                         gas_cell_data c_base{};
                         const bool is_gas_row = (cls == 1 && CellP != nullptr && i < N_gas);
-                        ws_eval_macro_base_with_tables(P[i], is_gas_row ? CellP[i] : c_zero, is_gas_row,
+                        ws_eval_macro_base_with_tables(P[i], is_gas_row ? &CellP[i] : nullptr, is_gas_row,
                                                        t0_step, t1_step, pm_step_base,
                                                        tables_hoist, eos_tables_hoist, all_active_hoist,
-                                                       dtk_pm_open, dtk_pm_rem, p_base, c_base);
+                                                       dtk_pm_open, dtk_pm_rem, p_base, &c_base);
                         bool row_ok = true;
                         for(int d = 0; d < 3; ++d) {
                             const double xt = (double)p_base.Pos[d] + dx[d] * b.h_i;
@@ -4330,7 +4308,6 @@ static void ws_open_capture_slots(double dt_disp)
 
         slot.rows.clear();
         slot.rows.reserve(uniq_cand.size());
-        const gas_cell_data c_zero{};
         for(int i : uniq_cand) {
             const int st_i = ws_particle_stratum(i, dti_top);
             if(K == 1 && (st_i % WS_N_STRATA_CLASS) == 0) {continue;}
@@ -4356,9 +4333,9 @@ static void ws_open_capture_slots(double dt_disp)
             }
             particle_data p_base{};
             gas_cell_data c_base{};
-            ws_eval_macro_base_with_tables(P[i], rec.has_cell ? CellP[i] : c_zero, (rec.has_cell != 0),
+            ws_eval_macro_base_with_tables(P[i], rec.has_cell ? &CellP[i] : nullptr, (rec.has_cell != 0),
                                            t0, t1, pm_step_open, cap_tables, cap_eos, cap_all_active,
-                                           dtk_pm_open, dtk_pm_rem, p_base, c_base);
+                                           dtk_pm_open, dtk_pm_rem, p_base, &c_base);
             for(int d = 0; d < 3; ++d) {
                 rec.x_base[d] = (double)p_base.Pos[d];
                 rec.v_base[d] = (double)p_base.Vel[d];
@@ -6294,7 +6271,7 @@ static void ws_l1_open_capture_slots(double dt_disp)
         const long long l1_rows_tot = g_wss.l1_captured_rows_submitted[l1o0][s] +
                                       g_wss.l1_captured_rows_submitted[l1o1][s];
         const bool allow_cold_boot = !any_ret_cls && any_unpub_cls && (l1_rows_tot < 2048LL);
-        const bool eff_cold_boot   = allow_cold_boot && !(exp_reg == 2 && g_wss.l1_cap_suppressed_backoff[s]);
+        const bool eff_cold_boot   = allow_cold_boot && !g_wss.l1_cap_suppressed_backoff[s];
         if(!eff_cold_boot && !ret_backoff_reset && g_wss.l1_substeps_seen < g_wss.l1_next_cap_substep[s]) {
             continue;
         }
@@ -6434,7 +6411,6 @@ static void ws_l1_open_capture_slots(double dt_disp)
     struct EosTableView cap_eos          = eos_tables_view();
     int cap_all_active[TIMEBINS];
     for(int b = 0; b < TIMEBINS; ++b) {cap_all_active[b] = 1;}
-    const gas_cell_data c_zero{};
 
     for(int s = 0; s < WS_NL1; ++s) {
         if(!want_open[s]) {continue;}
@@ -6567,9 +6543,9 @@ static void ws_l1_open_capture_slots(double dt_disp)
                                     rec.x_in, rec.basis)) {continue;}
             particle_data p_base{};
             gas_cell_data c_base{};
-            ws_eval_macro_base_with_tables(P[i], is_gas ? CellP[i] : c_zero, (is_gas != 0),
+            ws_eval_macro_base_with_tables(P[i], is_gas ? &CellP[i] : nullptr, (is_gas != 0),
                                            t0, t1, pm_step_open, cap_tables, cap_eos, cap_all_active,
-                                           dtk_pm_open, dtk_pm_rem, p_base, c_base);
+                                           dtk_pm_open, dtk_pm_rem, p_base, &c_base);
             const int gp = (use_grav_base && (size_t)a < snap_pos_of_a.size()) ? snap_pos_of_a[(size_t)a] : -1;
             if(gp >= 0 && (size_t)gp < grav_res.x_t1.size()) {
                 rec.x_base[0] = grav_res.x_t1[(size_t)gp];
@@ -7180,7 +7156,6 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
             dtk_pm_open = get_gravkick_factor(t0_step, t0_step + dti_l1 / 2, -1, 0);
         }
 #endif
-        const gas_cell_data c_zero{};
 
         for(int cls = 0; cls < WS_N_CLASSES && all_ok_loc; ++cls) {
             const std::vector<int> &pv = cls_pos[cls];
@@ -7297,12 +7272,12 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
                     particle_data p_base{};
                     gas_cell_data c_base{};
                     const particle_data &p_src = from_snap ? hermite_snap->cohort_t0_P[(size_t)pos] : P[i];
-                    const gas_cell_data &c_src = is_gas_row ? (from_snap ? hermite_snap->cohort_t0_C[(size_t)pos] : CellP[i]) : c_zero;
+                    const gas_cell_data *c_src_ptr = is_gas_row ? (from_snap ? &hermite_snap->cohort_t0_C[(size_t)pos] : &CellP[i]) : nullptr;
                     if(!use_grav_base || is_gas_row) {
-                        ws_eval_macro_base_with_tables(p_src, c_src, is_gas_row,
+                        ws_eval_macro_base_with_tables(p_src, c_src_ptr, is_gas_row,
                                                        t0_step, t1_step, pm_step_base,
                                                        tables_hoist, eos_tables_hoist, all_active_hoist,
-                                                       dtk_pm_open, dtk_pm_rem, p_base, c_base);
+                                                       dtk_pm_open, dtk_pm_rem, p_base, &c_base);
                     }
                     double xb[3], vb[3];
                     if(use_grav_base && (size_t)pos < grav_res.x_t1.size()) {
@@ -9736,6 +9711,7 @@ static void ws_emit_summary(const char *tag)
     MPI_Allreduce(loc_l1_ok,  glob_l1_ok,  WS_NL1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(loc_l1_dis, glob_l1_dis, WS_NL1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 
+    static_assert(WS_N_OPS_L0 == 4, "dem_loc expects 4 L0 operators");
     long long dem_loc[3 + WS_N_OPS_L0] = {
         g_wss.n_ood_demoted_tot, g_wss.n_item1_ext_comp_tot, g_wss.n_ood_dem_ext,
         g_wss.n_ood_dem_op[0], g_wss.n_ood_dem_op[1], g_wss.n_ood_dem_op[2], g_wss.n_ood_dem_op[3]
@@ -13368,6 +13344,7 @@ void ml_whole_state_step_finalize(void)
     if(g_wss.d_eval_ood)     {gizmo_gpu_free_device(g_wss.d_eval_ood);     g_wss.d_eval_ood     = nullptr;}
     if(g_wss.d_eval_basis)   {gizmo_gpu_free_device(g_wss.d_eval_basis);   g_wss.d_eval_basis   = nullptr;}
     if(g_wss.d_eval_feat_ok) {gizmo_gpu_free_device(g_wss.d_eval_feat_ok); g_wss.d_eval_feat_ok = nullptr;}
+    if(g_wss.d_eval_all_act) {gizmo_gpu_free_device(g_wss.d_eval_all_act); g_wss.d_eval_all_act = nullptr;}
     if(g_wss.d_ident_ids)    {gizmo_gpu_free_device(g_wss.d_ident_ids);    g_wss.d_ident_ids    = nullptr;}
     if(g_wss.d_ident_counts) {gizmo_gpu_free_device(g_wss.d_ident_counts); g_wss.d_ident_counts = nullptr;}
     if(g_wss.d_ident_bloom)  {gizmo_gpu_free_device(g_wss.d_ident_bloom);  g_wss.d_ident_bloom  = nullptr;}

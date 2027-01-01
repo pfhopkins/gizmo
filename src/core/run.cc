@@ -725,11 +725,10 @@ void run(void)
 #ifdef ML_NEURAL_POTENTIAL
         if(domain_cadence_reached && !DomainReconstructFlag &&
            ((ml_whole_state_is_macro_active() && !ml_whole_state_is_macro_endpoint()) ||
-            (ml_whole_state_is_l1_active() && !ml_whole_state_is_l1_endpoint()) ||
-            ml_whole_state_has_pending_symp_close())) {
+            (ml_whole_state_is_l1_active() && !ml_whole_state_is_l1_endpoint()))) {
             /* Defer optional cadence-only domain rebalance during interior sub-steps of an
-             * active L0/L1 window or while a standalone L1 symplectic closing correction is
-             * pending at t1 (mandatory DomainReconstructFlag still runs immediately). */
+             * active L0/L1 window (mandatory DomainReconstructFlag still runs immediately;
+             * any cadence rebalance at t1 is handled by the hash-rendezvous remap). */
             domain_cadence_reached = 0;
             TreeReconstructFlag = 1;
         }
