@@ -532,6 +532,7 @@ int gizmo_memory_ledger_local_grew_hint(void)
     if(s_ledger_last_rank_base < 0.0) {return 1;}
     double b = 0.0, m = 0.0, l = 0.0;
     ledger_read_rank_growth_metrics(&b, &m, &l);
+    /* 0.01% rounding margin below the 1.1x node-sum growth threshold. */
     return (b > 1.0999 * s_ledger_last_rank_base
             || m > 1.0999 * s_ledger_last_rank_mid
             || l > 1.0999 * s_ledger_last_rank_let) ? 1 : 0;

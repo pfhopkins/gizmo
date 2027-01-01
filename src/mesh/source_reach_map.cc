@@ -473,8 +473,10 @@ template<class T, bool Direct = false> struct SrmBuildBuffer {
     void release()
     {
         if(data) {
-            if constexpr (Direct) {gizmo_gpu_free_mpi_direct(data);}
-            else {gizmo_gpu_free_device(data);}
+            if(Kokkos::is_initialized() && !Kokkos::is_finalized()) {
+                if constexpr (Direct) {gizmo_gpu_free_mpi_direct(data);}
+                else {gizmo_gpu_free_device(data);}
+            }
         }
         data = nullptr;
         capacity = 0;
@@ -483,8 +485,10 @@ template<class T, bool Direct = false> struct SrmBuildBuffer {
     void release_unfenced()
     {
         if(data) {
-            if constexpr (Direct) {gizmo_gpu_free_mpi_direct(data);}
-            else {gizmo_gpu_free_device_unfenced(data);}
+            if(Kokkos::is_initialized() && !Kokkos::is_finalized()) {
+                if constexpr (Direct) {gizmo_gpu_free_mpi_direct(data);}
+                else {gizmo_gpu_free_device_unfenced(data);}
+            }
         }
         data = nullptr;
         capacity = 0;
@@ -529,7 +533,14 @@ template<class T, bool Direct = false> struct SrmBuildBuffer {
 };
 
 static SrmBuildBuffer<SourceReachEntry, true> g_srm_device_outgoing;
-static bool g_srm_scratch_in_use = false;
+static int g_srm_scratch_in_use_depth = 0;
+
+struct SrmScratchInUseGuard {
+    SrmScratchInUseGuard() { ++g_srm_scratch_in_use_depth; }
+    ~SrmScratchInUseGuard() { --g_srm_scratch_in_use_depth; }
+    SrmScratchInUseGuard(const SrmScratchInUseGuard &) = delete;
+    SrmScratchInUseGuard &operator=(const SrmScratchInUseGuard &) = delete;
+};
 
 static inline size_t srm_scratch_retain_cap_bytes()
 {
@@ -1446,7 +1457,7 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                              SrmWideBounds &wb, SrmWideScratch &ws,
                              SrmBuildBuffer<SourceReachEntry> &b, SrmBuildBuffer<SourceReachEntry> &r)
             : exec(e), pairs_compact(pc), pairs(p), wide_bounds(wb), wide_scratch(ws), bounds(b), retained(r)
-        { g_srm_scratch_in_use = true; }
+        { ++g_srm_scratch_in_use_depth; }
         ~SrmScratchScopeGuard() {
             const bool need_transient = pairs_compact.data || pairs.data || wide_bounds.keys.data
                 || wide_bounds.bounds.data || bounds.data || retained.data
@@ -1456,8 +1467,10 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                 || wide_scratch.particles.data || wide_scratch.boxes.data;
             const bool over_cap = g_srm_build_scratch.total_bytes() > srm_scratch_retain_cap_bytes();
             if(need_transient || over_cap) {
-                try {exec.fence("srm_build_bulk_release");}
-                catch(...) {gizmo_fatal_fast_exit(90009201, "SRM build bulk release fence failed");}
+                if(Kokkos::is_initialized() && !Kokkos::is_finalized()) {
+                    try {exec.fence("srm_build_bulk_release");}
+                    catch(...) {gizmo_fatal_fast_exit(90009201, "SRM build bulk release fence failed");}
+                }
                 pairs_compact.release_unfenced();
                 pairs.release_unfenced();
                 wide_bounds.keys.release_unfenced();
@@ -1467,7 +1480,7 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                 retained.release_unfenced();
                 if(over_cap) {g_srm_build_scratch.release_all_unfenced();}
             }
-            g_srm_scratch_in_use = false;
+            --g_srm_scratch_in_use_depth;
         }
     } scratch_guard(exec, pairs_compact, pairs, wide_bounds, wide_scratch, bounds, retained);
     /* Declared AFTER scratch_guard so any early return/exception fences in-flight
@@ -3217,8 +3230,10 @@ struct SrmTopWorkspace {
     void release()
     {
         if(walk_buf.data || leaf_index_buf.data || widen_buf.data || growth_buf.data) {
-            try {Kokkos::fence("srm_top_workspace_release");}
-            catch(...) {gizmo_fatal_fast_exit(90009201, "SRM top workspace release fence failed");}
+            if(Kokkos::is_initialized() && !Kokkos::is_finalized()) {
+                try {Kokkos::fence("srm_top_workspace_release");}
+                catch(...) {gizmo_fatal_fast_exit(90009201, "SRM top workspace release fence failed");}
+            }
             release_unfenced();
         }
     }
@@ -3228,6 +3243,7 @@ static SrmTopWorkspace g_srm_top_workspace;
 
 bool srm_build_top_device(SrmTopWorkspace &w)
 {
+    SrmScratchInUseGuard top_in_use_guard;
     ForcePublishedGpuTree tree{};
     const size_t need_walk = (size_t) NTopnodes * sizeof(TopTreeWalkNode);
     const size_t need_li   = (size_t) NTopleaves * sizeof(int);
@@ -3249,6 +3265,7 @@ bool srm_build_top_device(SrmTopWorkspace &w)
         w.leaf_index = w.leaf_index_buf.data;
         w.widen = w.widen_buf.data;
         w.growth = w.growth_buf.data;
+        if(!w.walk || !w.leaf_index || !w.widen || !w.growth) {return false;}
         const Exec exec;
         SrmPinnedCursor pin(exec);
         const int base = tree.node_base, ntop = NTopnodes, ntl = NTopleaves;
@@ -3371,6 +3388,7 @@ struct SrmRecvScratch {
 static SrmRecvScratch g_srm_recv_scratch;
 
 struct SrmReceiveWorkspace {
+    SrmScratchInUseGuard recv_in_use_guard;
     SourceReachEntry *wire = nullptr;
     uint64_t *key = nullptr;
     int *permutation = nullptr;
@@ -3410,11 +3428,15 @@ struct SrmReceiveWorkspace {
         own_leaves = nullptr;
         const bool over_cap = g_srm_recv_scratch.total_bytes() > srm_scratch_retain_cap_bytes();
         if(over_cap || csr.entries || csr.offsets) {
-            try {Kokkos::fence("srm_recv_workspace_release");}
-            catch(...) {gizmo_fatal_fast_exit(90009201, "SRM recv workspace release fence failed");}
+            if(Kokkos::is_initialized() && !Kokkos::is_finalized()) {
+                try {Kokkos::fence("srm_recv_workspace_release");}
+                catch(...) {gizmo_fatal_fast_exit(90009201, "SRM recv workspace release fence failed");}
+                if(csr.entries) {gizmo_gpu_free_device_unfenced(csr.entries);}
+                if(csr.offsets) {gizmo_gpu_free_device_unfenced(csr.offsets);}
+            }
             if(over_cap) {g_srm_recv_scratch.release_all_unfenced();}
-            if(csr.entries) {gizmo_gpu_free_device_unfenced(csr.entries); csr.entries = nullptr;}
-            if(csr.offsets) {gizmo_gpu_free_device_unfenced(csr.offsets); csr.offsets = nullptr;}
+            csr.entries = nullptr;
+            csr.offsets = nullptr;
             csr.count = 0;
         }
     }
@@ -3637,6 +3659,7 @@ void build_now(int usable, bool try_contributions = false, bool allow_seed = fal
     std::vector<SourceReachEntry> outgoing;
     const SourceReachEntry *device_outgoing = nullptr;
     bool device_lists = false;
+    SrmScratchInUseGuard build_in_use_guard;
     SrmTopWorkspace &device_top = g_srm_top_workspace;
     bool top_resident = false;
     double t_counts_done = 0.0, t_exchange_done = 0.0, t_install_done = 0.0;
@@ -5325,13 +5348,15 @@ SourceReachCoverage source_reach_map_coverage()
 
 int source_reach_map_scratch_trim_if_idle(void)
 {
-    if(g_srm_scratch_in_use) {return 0;}
+    if(g_srm_scratch_in_use_depth > 0) {return 0;}
     const size_t held = g_srm_top_workspace.total_bytes()
                       + g_srm_build_scratch.total_bytes()
                       + g_srm_recv_scratch.total_bytes();
     if(held == 0) {return 0;}
-    try {Kokkos::fence("srm_scratch_trim");}
-    catch(...) {gizmo_fatal_fast_exit(90009201, "SRM scratch trim fence failed");}
+    if(Kokkos::is_initialized() && !Kokkos::is_finalized()) {
+        try {Kokkos::fence("srm_scratch_trim");}
+        catch(...) {gizmo_fatal_fast_exit(90009201, "SRM scratch trim fence failed");}
+    }
     g_srm_top_workspace.release_unfenced();
     g_srm_build_scratch.release_all_unfenced();
     g_srm_recv_scratch.release_all_unfenced();
