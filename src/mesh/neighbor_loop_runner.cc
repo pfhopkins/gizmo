@@ -2817,12 +2817,16 @@ static inline size_t mode_b_coop_min_per_q()
     return (size_t)std::max(64.0, std::ceil(2.0 * std::max(16.0, (double)All.DesNumNgb)));
 }
 
-/* S10 Pillar 2: under raw_ipc, lower cooperative GPU Mode-B walk floor from 256 -> 1 so
- * small-N batches (1..255) never force a 70 MiB full host-tree pack (Claude P2-1/P2-2). */
+/* S10 Pillar 2 + S10-v2: under raw_ipc when host tree is NOT materialized, lower cooperative
+ * GPU Mode-B walk floor to 1 so small-N batches (1..255) never force a 70 MiB full host-tree
+ * pack (Claude P2-1/P2-2). When host tree IS already materialized, keep the tiny-batch floor
+ * so N=1..50 batches don't pay unnecessary GPU fence latency. */
 template <typename Spec>
 static inline int nlr_spec_modeb_coop_min_n()
 {
-    return gpu_gravity_tree_slabs_are_raw_ipc() ? 1 : nlr_spec_modeb_fused_min_n<Spec>();
+    return (gpu_gravity_tree_slabs_are_raw_ipc() && !mode_b_host_tree_view_if_ready())
+               ? 1
+               : nlr_spec_modeb_fused_min_n<Spec>();
 }
 
 template <typename Spec>
@@ -7699,7 +7703,11 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                         q_exp[(size_t)mi].h_search = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
                     }
                     std::vector<int> exp_off, exp_leaves;
-                    if(mode_b_gpu_oneway_export_walk_device(q_exp.data(), n_miss, exp_off, exp_leaves)) {
+                    const bool exp_ok =
+                        ((n_miss < 256) &&
+                         mode_b_host_oneway_export_walk_top_tree(q_exp.data(), n_miss, topleaf_map, exp_off, exp_leaves)) ||
+                        mode_b_gpu_oneway_export_walk_device(q_exp.data(), n_miss, exp_off, exp_leaves);
+                    if(exp_ok) {
                         /* Stable group-by-peer from host DomainTask/DomainNodeIndex preserving exact DFS
                          * node order within each peer (P1-1 & P1-3). */
                         csr_recs.clear();

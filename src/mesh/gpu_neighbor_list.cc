@@ -891,9 +891,7 @@ int mode_b_gpu_filter_drift_enqueue_device(const ModeBDeviceQuery *queries_host,
 static bool gx_top_leaf_partition_acquire(const struct GxDeviceTreeView *tree,
                                           struct GxTopLeafMapView *leafmap_out,
                                           const int **local_nodes_out,
-                                          int *n_local_out,
-                                          const int **remote_leaves_out,
-                                          int *n_remote_out);
+                                          int *n_local_out);
 
 /* S9B-2 + S10 shared node-open predicate for cooperative GPU Mode-B walk.
  * Supports BOTH MODE_B_SEARCH_ONEWAY and MODE_B_SEARCH_SYMMETRIC (Claude P0-1 max(h_q, node_h),
@@ -1395,9 +1393,7 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
         int n_local_tl = 0;
         if(!has_peer_nl && NTask > 1) {
             struct GxTopLeafMapView tl_map{};
-            const int *dummy_rem = nullptr;
-            int dummy_nrem = 0;
-            if(gx_top_leaf_partition_acquire(&tree, &tl_map, &d_local_tl, &n_local_tl, &dummy_rem, &dummy_nrem)) {
+            if(gx_top_leaf_partition_acquire(&tree, &tl_map, &d_local_tl, &n_local_tl)) {
                 if(n_local_tl <= 0 || n_local_tl > 4096) { d_local_tl = nullptr; n_local_tl = 0; }
             }
         }
@@ -1720,9 +1716,7 @@ int mode_b_gpu_coop_walk_to_host_cands_device(const ModeBDeviceQuery *queries_ho
         int n_local_tl = 0;
         if(!has_peer_nl && NTask > 1) {
             struct GxTopLeafMapView tl_map{};
-            const int *dummy_rem = nullptr;
-            int dummy_nrem = 0;
-            if(gx_top_leaf_partition_acquire(&tree, &tl_map, &d_local_tl, &n_local_tl, &dummy_rem, &dummy_nrem)) {
+            if(gx_top_leaf_partition_acquire(&tree, &tl_map, &d_local_tl, &n_local_tl)) {
                 if(n_local_tl <= 0 || n_local_tl > 4096) { d_local_tl = nullptr; n_local_tl = 0; }
             }
         }
@@ -19262,14 +19256,11 @@ static long gx_top_leaf_map_tree_gen = -1; /* treebuild generation that built gx
 static uint64_t gx_top_leaf_map_dni_seq = 0; /* monotonic DomainNodeIndex upload seq consumed by gx_top_leaf_map */
 static int  gx_top_leaf_map_given_up = 0;   /* refused or discarded for the current tree */
 
-/* S10 / S9C-v2 cached local/remote top-leaf partition (in exact ascending/DFS leaf order),
+/* S10 / S9C-v2 cached owned local top-leaf node list (in exact ascending/DFS leaf order),
  * built lazily once per (tree_gen, dni_seq, dtask_seq) and freed alongside gx_top_leaf_map. */
 static int *gx_top_local_nodes       = NULL;
 static int  gx_top_local_nodes_cap   = 0;
 static int  gx_top_local_nodes_n     = 0;
-static int *gx_top_remote_leaves     = NULL;
-static int  gx_top_remote_leaves_cap = 0;
-static int  gx_top_remote_leaves_n   = 0;
 static long     gx_top_part_tree_gen = -1;
 static uint64_t gx_top_part_dni_seq  = 0;
 static uint64_t gx_top_part_dtask_seq = 0;
@@ -19278,17 +19269,15 @@ static int      gx_top_part_task     = -1;
 
 void gx_top_leaf_map_release(void)
 {
-    if(gx_top_leaf_map || gx_top_local_nodes || gx_top_remote_leaves) {
+    if(gx_top_leaf_map || gx_top_local_nodes) {
         Kokkos::fence("gx_top_leaf_map_release");
-        if(gx_top_leaf_map)      { gizmo_gpu_free_device_unfenced(gx_top_leaf_map); }
-        if(gx_top_local_nodes)   { gizmo_gpu_free_device_unfenced(gx_top_local_nodes); }
-        if(gx_top_remote_leaves) { gizmo_gpu_free_device_unfenced(gx_top_remote_leaves); }
+        if(gx_top_leaf_map)    { gizmo_gpu_free_device_unfenced(gx_top_leaf_map); }
+        if(gx_top_local_nodes) { gizmo_gpu_free_device_unfenced(gx_top_local_nodes); }
     }
     gx_top_leaf_map = NULL; gx_top_leaf_map_cap = 0; gx_top_leaf_map_span = 0; gx_top_leaf_map_built = 0;
     gx_top_leaf_map_tree_gen = -1;
     gx_top_leaf_map_dni_seq = 0;
     gx_top_local_nodes = NULL; gx_top_local_nodes_cap = 0; gx_top_local_nodes_n = 0;
-    gx_top_remote_leaves = NULL; gx_top_remote_leaves_cap = 0; gx_top_remote_leaves_n = 0;
     gx_top_part_tree_gen = -1; gx_top_part_dni_seq = 0; gx_top_part_dtask_seq = 0;
     gx_top_part_n_leaves = 0; gx_top_part_task = -1;
 }
@@ -19384,13 +19373,10 @@ int gx_top_leaf_map_acquire(const struct GxDeviceTreeView *tree, struct GxTopLea
 static bool gx_top_leaf_partition_acquire(const struct GxDeviceTreeView *tree,
                                           struct GxTopLeafMapView *leafmap_out,
                                           const int **local_nodes_out,
-                                          int *n_local_out,
-                                          const int **remote_leaves_out,
-                                          int *n_remote_out)
+                                          int *n_local_out)
 {
     *leafmap_out = GxTopLeafMapView{};
     *local_nodes_out = nullptr; *n_local_out = 0;
-    *remote_leaves_out = nullptr; *n_remote_out = 0;
 
     uint64_t cur_dni_seq = 0, cur_dtask_seq = 0;
     const bool dni_cur   = (gpu_peano_walk_domain_node_index_current(&cur_dni_seq) != 0);
@@ -19422,10 +19408,9 @@ static bool gx_top_leaf_partition_acquire(const struct GxDeviceTreeView *tree,
     if(gx_top_part_tree_gen != gen || gx_top_part_dni_seq != cur_dni_seq ||
        gx_top_part_dtask_seq != cur_dtask_seq || gx_top_part_n_leaves != n_leaves ||
        gx_top_part_task != ThisTask) {
-        std::vector<int> local_h, remote_h;
+        std::vector<int> local_h;
         try {
             local_h.reserve((size_t)(n_leaves / std::max(1, NTask) + 32));
-            remote_h.reserve((size_t)n_leaves);
         } catch(...) {
             return false;
         }
@@ -19434,10 +19419,8 @@ static bool gx_top_leaf_partition_acquire(const struct GxDeviceTreeView *tree,
             const int nd = DomainNodeIndex[l];
             if(nd < tbase || nd - tbase >= span) { return false; }
             if(DomainTask[l] == ThisTask) { local_h.push_back(nd); }
-            else                          { remote_h.push_back(l); }
         }
         const int nl = (int)local_h.size();
-        const int nr = (int)remote_h.size();
         if(nl > gx_top_local_nodes_cap) {
             if(gx_top_local_nodes) {
                 Kokkos::fence("gx_top_local_grow");
@@ -19449,17 +19432,6 @@ static bool gx_top_leaf_partition_acquire(const struct GxDeviceTreeView *tree,
             if(!gx_top_local_nodes) { return false; }
             gx_top_local_nodes_cap = ncap;
         }
-        if(nr > gx_top_remote_leaves_cap) {
-            if(gx_top_remote_leaves) {
-                Kokkos::fence("gx_top_remote_grow");
-                gizmo_gpu_free_device_unfenced(gx_top_remote_leaves);
-                gx_top_remote_leaves = nullptr; gx_top_remote_leaves_cap = 0;
-            }
-            const int ncap = std::max(nr, 64);
-            gx_top_remote_leaves = (int *)gizmo_gpu_alloc_device((size_t)ncap * sizeof(int), "gx_top_remote_leaves");
-            if(!gx_top_remote_leaves) { return false; }
-            gx_top_remote_leaves_cap = ncap;
-        }
         using Exec = Kokkos::DefaultExecutionSpace;
         using Dev  = GIZMO_KOKKOS_DEVICE_SPACE;
         using UV   = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
@@ -19467,26 +19439,19 @@ static bool gx_top_leaf_partition_acquire(const struct GxDeviceTreeView *tree,
         if(nl > 0) {
             Kokkos::deep_copy(exec, Kokkos::View<int*, Dev, UV>(gx_top_local_nodes, (size_t)nl),
                               Kokkos::View<const int*, Kokkos::HostSpace, UV>(local_h.data(), (size_t)nl));
+            exec.fence("gx_top_leaf_partition_upload");
         }
-        if(nr > 0) {
-            Kokkos::deep_copy(exec, Kokkos::View<int*, Dev, UV>(gx_top_remote_leaves, (size_t)nr),
-                              Kokkos::View<const int*, Kokkos::HostSpace, UV>(remote_h.data(), (size_t)nr));
-        }
-        exec.fence("gx_top_leaf_partition_upload");
-        gx_top_local_nodes_n   = nl;
-        gx_top_remote_leaves_n = nr;
-        gx_top_part_tree_gen   = gen;
-        gx_top_part_dni_seq    = cur_dni_seq;
-        gx_top_part_dtask_seq  = cur_dtask_seq;
-        gx_top_part_n_leaves   = n_leaves;
-        gx_top_part_task       = ThisTask;
+        gx_top_local_nodes_n  = nl;
+        gx_top_part_tree_gen  = gen;
+        gx_top_part_dni_seq   = cur_dni_seq;
+        gx_top_part_dtask_seq = cur_dtask_seq;
+        gx_top_part_n_leaves  = n_leaves;
+        gx_top_part_task      = ThisTask;
     }
 
-    *leafmap_out = lm;
-    *local_nodes_out   = gx_top_local_nodes;
-    *n_local_out       = gx_top_local_nodes_n;
-    *remote_leaves_out = gx_top_remote_leaves;
-    *n_remote_out      = gx_top_remote_leaves_n;
+    *leafmap_out     = lm;
+    *local_nodes_out = gx_top_local_nodes;
+    *n_local_out     = gx_top_local_nodes_n;
     return true;
 }
 
@@ -19636,18 +19601,12 @@ int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
     }
 
     struct GxTopLeafMapView leafmap{};
-    const int *d_local_tl_unused = nullptr;
-    int n_local_tl_unused = 0;
-    const int *d_remote_leaves = nullptr;
-    int n_remote_leaves = 0;
-    if(!gx_top_leaf_partition_acquire(&tree, &leafmap, &d_local_tl_unused, &n_local_tl_unused,
-                                      &d_remote_leaves, &n_remote_leaves)) {
-        return 0;
+    const int tl_rc = gx_top_leaf_map_acquire(&tree, &leafmap);
+    if(tl_rc == GX_TOP_LEAF_MAP_MALFORMED) {
+        gizmo_fatal_hard_exit_reviewed(7792, "mode_b_gpu_oneway_export_walk_device: malformed top-leaf map",
+                                       __FILE__, __LINE__, __FUNCTION__);
     }
-    if(n_remote_leaves <= 0) {
-        out_off.assign((size_t)n_queries + 1u, 0);
-        return 1;
-    }
+    if(tl_rc != GX_TOP_LEAF_MAP_OK) { return 0; }
 
     struct ModeBFilterBorrow {
         int &flag;
@@ -19706,87 +19665,14 @@ int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
         int *d_hdr = pool.d_hdr;
         const int this_task = ThisTask;
 
-        /* S9C-v2: For n_queries <= 2048 (all M13 + small/medium CAAR calls), use 1-team-per-query
-         * 64-lane cooperative flat scan over L2-resident remote top-leaves (eliminates 10-20ms
-         * scalar-thread straggler stalls on outer-halo queries with hundreds of overlapping leaves).
-         * For n_queries > 2048, top-tree DFS saturates all CUs with O(log NTopleaves) work/query. */
-        const bool use_flat_coop = (n_queries <= 2048 && d_remote_leaves != nullptr && n_remote_leaves > 0);
-#if defined(KOKKOS_ENABLE_HIP)
-        using ExpPol = Kokkos::TeamPolicy<Exec, Kokkos::LaunchBounds<64, 2>>;
-        constexpr int kExpTeam = 64;
-#else
-        using ExpPol = Kokkos::TeamPolicy<Exec>;
-        constexpr int kExpTeam = 32;
-#endif
-        using ExpScratchI = Kokkos::View<int *, Exec::scratch_memory_space, UV>;
-        using ExpMember = typename ExpPol::member_type;
-        constexpr int kExpLdsInts = 2 * kExpTeam + 2;
-        const size_t exp_shmem_b = ExpScratchI::shmem_size(kExpLdsInts);
-
-        /* Pass 1: Count exact remote top-leaf hits per query. */
-        if(use_flat_coop) {
-            Kokkos::parallel_for("modeb_oneway_exp_flat_count",
-                ExpPol(exec, n_queries, kExpTeam).set_scratch_size(0, Kokkos::PerTeam(exp_shmem_b)),
-                KOKKOS_LAMBDA(const ExpMember &team) {
-                    const int mi = team.league_rank();
-                    const int tid = team.team_rank();
-                    const ModeBDeviceQuery q = d_q[mi];
-                    const double h_q = q.h_search;
-                    if(!(h_q > 0.0)) {
-                        if(tid == 0) { d_cnt[mi] = 0; }
-                        return;
-                    }
-                    const double qx = q.pos[0], qy = q.pos[1], qz = q.pos[2];
-                    integertime last_widen_ti = -1;
-                    double last_widen_dt = 0.0;
-                    int my_cnt = 0;
-                    for(int idx = tid; idx < n_remote_leaves; idx += kExpTeam) {
-                        const int leaf = d_remote_leaves[idx];
-                        const int kn = leafmap.domain_node_index[leaf] - tree.node_base;
-                        if(kn < 0 || kn >= leafmap.span) {
-                            Kokkos::atomic_store(&d_hdr[3], 2);
-                            break;
-                        }
-                        double len_eff = (double)tree.node_len[kn];
-                        if(tree.node_vmax && tree.node_ti && tree.drift_tables_ok) {
-                            const integertime nti = tree.node_ti[kn];
-                            if(nti >= 0 && nti < tree.ti_now) {
-                                if(nti != last_widen_ti) {
-                                    last_widen_dt = get_drift_factor_impl(nti, tree.ti_now, 1.0, &tree.drift_tables);
-                                    last_widen_ti = nti;
-                                }
-                                const double dl = TREE_NODE_WIDENING_DELTA((double)tree.node_vmax[kn], last_widen_dt);
-                                if(!motion_bound_widening_is_valid(dl)) {
-                                    Kokkos::atomic_store(&d_hdr[3], 2);
-                                    break;
-                                }
-                                len_eff += dl;
-                            }
-                        }
-                        const double hw = 0.5 * len_eff;
-                        if(gx_extended_overlap_wrap_and_test(
-                               (double)tree.node_center[kn][0] - qx,
-                               (double)tree.node_center[kn][1] - qy,
-                               (double)tree.node_center[kn][2] - qz,
-                               hw, hw, hw, h_q)) {
-                            ++my_cnt;
-                        }
-                    }
-                    ExpScratchI s_buf(team.team_scratch(0), kExpLdsInts);
-                    s_buf[tid] = my_cnt;
-                    team.team_barrier();
-                    int tot = 0;
-                    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, 0, kExpTeam),
-                        [&](const int li, int &acc) { acc += s_buf[li]; }, tot);
-                    if(tid == 0) { d_cnt[mi] = tot; }
-                });
-        } else {
-            Kokkos::parallel_for("modeb_oneway_exp_count", Kokkos::RangePolicy<int>(exec, 0, n_queries),
-                KOKKOS_LAMBDA(const int mi) {
-                    const int c = mode_b_oneway_export_walk_query(d_q[mi], tree, leafmap, this_task, nullptr, 0, d_hdr);
-                    d_cnt[mi] = (c > 0) ? c : 0;
-                });
-        }
+        /* S10-v2: Always use O(log NTopleaves) top-tree DFS on GPU (brute-force flat remote-leaf
+         * scan blew up to O(N_q * 121,962) on 16N CAAR!). Small n_queries < 256 are handled
+         * host-side via ModeBTopTreeCache with 0 GPU launches and 0 fences. */
+        Kokkos::parallel_for("modeb_oneway_exp_count", Kokkos::RangePolicy<int>(exec, 0, n_queries),
+            KOKKOS_LAMBDA(const int mi) {
+                const int c = mode_b_oneway_export_walk_query(d_q[mi], tree, leafmap, this_task, nullptr, 0, d_hdr);
+                d_cnt[mi] = (c > 0) ? c : 0;
+            });
 
         /* Pass 2: Exclusive scan -> d_off[0..n_queries] & total_exp in d_hdr[1]. */
         Kokkos::parallel_scan("modeb_oneway_exp_scan", Kokkos::RangePolicy<int>(exec, 0, n_queries),
@@ -19868,93 +19754,16 @@ int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
             return 0;
         }
         int *d_exp_leaves = pool.exp_leaves;
-        if(use_flat_coop) {
-            Kokkos::parallel_for("modeb_oneway_exp_flat_fill",
-                ExpPol(exec, n_queries, kExpTeam).set_scratch_size(0, Kokkos::PerTeam(exp_shmem_b)),
-                KOKKOS_LAMBDA(const ExpMember &team) {
-                    const int mi = team.league_rank();
-                    const int lo = d_off[mi];
-                    const int hi = d_off[mi + 1];
-                    const int cnt = hi - lo;
-                    if(cnt <= 0) { return; }
-                    const int tid = team.team_rank();
-                    const ModeBDeviceQuery q = d_q[mi];
-                    const double h_q = q.h_search;
-                    const double qx = q.pos[0], qy = q.pos[1], qz = q.pos[2];
-                    ExpScratchI s_buf(team.team_scratch(0), kExpLdsInts);
-                    int *s_leaf = s_buf.data();
-                    int *s_acc  = s_leaf + kExpTeam;
-                    int *s_meta = s_acc + kExpTeam;
-                    integertime last_widen_ti = -1;
-                    double last_widen_dt = 0.0;
-                    int written = 0;
-                    for(int base = 0; base < n_remote_leaves; base += kExpTeam) {
-                        const int n_chunk = (n_remote_leaves - base < kExpTeam) ? (n_remote_leaves - base) : kExpTeam;
-                        if(tid < n_chunk) {
-                            const int leaf = d_remote_leaves[base + tid];
-                            s_leaf[tid] = leaf;
-                            const int kn = leafmap.domain_node_index[leaf] - tree.node_base;
-                            int hit = 0;
-                            if(kn < 0 || kn >= leafmap.span) {
-                                Kokkos::atomic_store(&d_hdr[3], 2);
-                            } else {
-                                double len_eff = (double)tree.node_len[kn];
-                                if(tree.node_vmax && tree.node_ti && tree.drift_tables_ok) {
-                                    const integertime nti = tree.node_ti[kn];
-                                    if(nti >= 0 && nti < tree.ti_now) {
-                                        if(nti != last_widen_ti) {
-                                            last_widen_dt = get_drift_factor_impl(nti, tree.ti_now, 1.0, &tree.drift_tables);
-                                            last_widen_ti = nti;
-                                        }
-                                        const double dl = TREE_NODE_WIDENING_DELTA((double)tree.node_vmax[kn], last_widen_dt);
-                                        if(!motion_bound_widening_is_valid(dl)) {
-                                            Kokkos::atomic_store(&d_hdr[3], 2);
-                                        } else {
-                                            len_eff += dl;
-                                        }
-                                    }
-                                }
-                                const double hw = 0.5 * len_eff;
-                                hit = gx_extended_overlap_wrap_and_test(
-                                    (double)tree.node_center[kn][0] - qx,
-                                    (double)tree.node_center[kn][1] - qy,
-                                    (double)tree.node_center[kn][2] - qz,
-                                    hw, hw, hw, h_q) ? 1 : 0;
-                            }
-                            s_acc[tid] = hit;
-                        }
-                        team.team_barrier();
-                        Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, 0, n_chunk),
-                            [&](const int li, int &pos, const bool final_pass) {
-                                const int keep = s_acc[li];
-                                if(final_pass) {
-                                    if(keep && (written + pos) < cnt) {
-                                        d_exp_leaves[lo + written + pos] = s_leaf[li];
-                                    }
-                                    if(li + 1 == n_chunk) { s_meta[0] = pos + keep; }
-                                }
-                                pos += keep;
-                            });
-                        team.team_barrier();
-                        written += s_meta[0];
-                        team.team_barrier();
-                    }
-                    if(tid == 0 && written != cnt) {
-                        Kokkos::atomic_store(&d_hdr[3], 2);
-                    }
-                });
-        } else {
-            Kokkos::parallel_for("modeb_oneway_exp_fill", Kokkos::RangePolicy<int>(exec, 0, n_queries),
-                KOKKOS_LAMBDA(const int mi) {
-                    const int lo = d_off[mi];
-                    const int hi = d_off[mi + 1];
-                    const int cnt = hi - lo;
-                    if(cnt <= 0) { return; }
-                    const int fcnt = mode_b_oneway_export_walk_query(
-                        d_q[mi], tree, leafmap, this_task, d_exp_leaves + lo, cnt, d_hdr);
-                    if(fcnt != cnt) { Kokkos::atomic_store(&d_hdr[3], 2); }
-                });
-        }
+        Kokkos::parallel_for("modeb_oneway_exp_fill", Kokkos::RangePolicy<int>(exec, 0, n_queries),
+            KOKKOS_LAMBDA(const int mi) {
+                const int lo = d_off[mi];
+                const int hi = d_off[mi + 1];
+                const int cnt = hi - lo;
+                if(cnt <= 0) { return; }
+                const int fcnt = mode_b_oneway_export_walk_query(
+                    d_q[mi], tree, leafmap, this_task, d_exp_leaves + lo, cnt, d_hdr);
+                if(fcnt != cnt) { Kokkos::atomic_store(&d_hdr[3], 2); }
+            });
 
         out_leaves.resize((size_t)total_exp);
         const size_t leaves_bytes = (size_t)total_exp * sizeof(int);

@@ -2049,6 +2049,92 @@ const ModeBHostNode *mode_b_top_tree_ensure(int *n_top_out)
     return g_top_tree.nodes.data();
 }
 
+int mode_b_host_oneway_export_walk_top_tree(const ModeBDeviceQuery *queries_host,
+                                            int n_queries,
+                                            const ModeBTopleafMap &topleaf_map,
+                                            std::vector<int>& out_off,
+                                            std::vector<int>& out_leaves)
+{
+    out_off.clear();
+    out_leaves.clear();
+    if(!queries_host || n_queries <= 0 || NTask <= 1 || !force_tree_is_allocated() ||
+       All.TreeNodeIndexBase <= 0 || NTopnodes <= 0 || NTopnodes > Numnodestree ||
+       !DomainTask || !DomainNodeIndex) {
+        return 0;
+    }
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    const ModeBHostNode *top_nodes = nullptr;
+    int n_top = 0;
+    if(hv && hv->num_nodes >= NTopnodes) {
+        top_nodes = hv->nodes;
+        n_top = NTopnodes;
+    } else if(gpu_gravity_tree_slabs_are_raw_ipc()) {
+        top_nodes = mode_b_top_tree_ensure(&n_top);
+    } else {
+        return 0;
+    }
+    if(!top_nodes || n_top <= 0) { return 0; }
+
+    const int tree_base = All.TreeNodeIndexBase;
+    const int foreign_base = tree_base + MaxNodes;
+    const int pseudo_start = tree_base + MaxNodes + MaxForeignNodes;
+    const int this_task = ThisTask;
+    const integertime ti_now = All.Ti_Current;
+    integertime last_ti = ti_now;
+    double last_dt_widen = 0.0;
+
+    out_off.resize((size_t)n_queries + 1u);
+    out_off[0] = 0;
+    for(int mi = 0; mi < n_queries; ++mi) {
+        const ModeBDeviceQuery &q = queries_host[mi];
+        const double h_q = q.h_search;
+        if(h_q > 0.0) {
+            int no = tree_base;
+            while(no >= 0) {
+                const int off = no - tree_base;
+                if(off < 0 || off >= n_top) {
+                    out_off.clear(); out_leaves.clear();
+                    return 0;
+                }
+                const ModeBHostNode &hn = top_nodes[off];
+                const int leaf = topleaf_map.topleaf_of(no, tree_base);
+                if(leaf >= 0) {
+                    if(leaf >= NTopleaves) {
+                        out_off.clear(); out_leaves.clear();
+                        return 0;
+                    }
+                    if(DomainTask[leaf] == this_task) {
+                        no = hn.sibling;
+                        continue;
+                    }
+                } else {
+                    if(!(hn.bitflags & (1u << BITFLAG_INTERNAL_TOPLEVEL))) {
+                        out_off.clear(); out_leaves.clear();
+                        return 0;
+                    }
+                }
+                double node_len = 0.0, node_h = 0.0;
+                mode_b_predict_host_node_bounds(hn, no, ti_now, /*oneway=*/1, 0u, 1.0,
+                                                &last_ti, &last_dt_widen, &node_len, &node_h);
+                const int do_open = sphere_aabb_overlap_center_len(q.pos, hn.center, node_len, h_q);
+                if(leaf >= 0) {
+                    if(do_open) { out_leaves.push_back(leaf); }
+                    no = hn.sibling;
+                    continue;
+                }
+                if(do_open) {
+                    const int child = hn.nextnode;
+                    no = (child >= foreign_base && child < pseudo_start) ? hn.sibling : child;
+                } else {
+                    no = hn.sibling;
+                }
+            }
+        }
+        out_off[(size_t)mi + 1u] = (int)out_leaves.size();
+    }
+    return 1;
+}
+
 int mode_b_oneway_node_overlaps_query(const double pos[3], double h_q, int node_no)
 {
     if(h_q <= 0.0) return 0;

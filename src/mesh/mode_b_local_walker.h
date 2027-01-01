@@ -555,14 +555,24 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
  * residency, arena, drift tables, pool, and tree-count preconditions hold; 0 on CPU/detector). */
 int mode_b_gpu_coop_walk_preconditions_ok(void);
 
-/* S9C/S10: GPU ONEWAY top-tree-only export discovery walk (64-lane cooperative flat scan for
- * n_queries <= 2048, top-tree DFS for > 2048; never descends into local subtrees or reads P[]/CellP[]).
+/* S9C/S10-v2: GPU ONEWAY top-tree-only export discovery walk (O(log NTopleaves) top-tree DFS;
+ * never descends into local subtrees or reads P[]/CellP[]).
  * Populates out_off[n_queries+1] and out_leaves[total_exp] with remote top-leaf indices (0..NTopleaves-1)
  * in exact ascending/DFS order. Returns 1 on success, 0 on clean pre-walk decline. */
 int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
                                          int n_queries,
                                          std::vector<int>& out_off,
                                          std::vector<int>& out_leaves);
+
+/* S10-v2: Zero-fence, zero-launch host ONEWAY top-tree export walk using ModeBTopTreeCache
+ * (or already-ready ModeBHostTreeView), never triggering full host-tree pack. Used for small
+ * query batches (n_queries < 256) so tiny steps incur 0 GPU launches/fences AND 0 full packs.
+ * Returns 1 on success, 0 on clean decline (caller falls back to GPU export walk). */
+int mode_b_host_oneway_export_walk_top_tree(const ModeBDeviceQuery *queries_host,
+                                            int n_queries,
+                                            const ModeBTopleafMap &topleaf_map,
+                                            std::vector<int>& out_off,
+                                            std::vector<int>& out_leaves);
 
 /* S10 Pillar 3: Generic cooperative GPU candidate walk returning filtered pre-drift local particle
  * indices to host (supports BOTH ONEWAY and SYMMETRIC via mode_b_coop_walk_query_team +
