@@ -142,6 +142,28 @@ DOMAIN_COST_FUNCTION double domain_subcycle_base_raw_work_core(int i, struct par
     return (n_need > 1) ? (double)(n_need - 1) : 0.0;
 }
 
+/* Per-step hydro neighbour-count weight of gas cell i relative to All.DesNumNgb (floored at 0.5). */
+DOMAIN_COST_FUNCTION double domain_gas_ngb_weight_core(int i, struct particle_data *pp)
+{
+    const double nngb_reduced = pp[i].NumNgb; /* stored as the cube root (density.cc), so cube it back */
+#if (NUMDIMS==3)
+    double weight = nngb_reduced*nngb_reduced*nngb_reduced / All.DesNumNgb;
+#elif (NUMDIMS==2)
+    double weight = nngb_reduced*nngb_reduced / All.DesNumNgb;
+#else
+    double weight = nngb_reduced / All.DesNumNgb;
+#endif
+    if(weight < 0.5) {weight = 0.5;}
+    return weight;
+}
+
+/* Effective timebin for attributing accumulated work: finest bin where work was recorded if valid,
+ * otherwise the particle's current TimeBin (matches DOMAIN_TIMEBINS==1 bin attribution). */
+DOMAIN_COST_FUNCTION int domain_work_bin_core(int min_bin, int cur_bin)
+{
+    return (min_bin >= 0 && min_bin < TIMEBINS) ? min_bin : cur_bin;
+}
+
 /* Smooth multiplier in [1.0, 8.0] from persistent CellP[i].KickStiffnessHint
  * (EMA of 4x mean excess RT dust-solve evals per s>0 substep) so illuminated stiff RT clumps
  * split cleanly across ranks in domainWorkSubcycle without perturbing Peano cuts. */
@@ -159,13 +181,29 @@ DOMAIN_COST_FUNCTION double domain_subcycle_stiff_mult_core(int i, struct gas_ce
     return 1.0;
 }
 
-/* Per-step s>0 transport subcycle raw work for gas cell i: base (n_eff - 1) scaled by the
- * conservative RT kick stiffness multiplier when RT_INFRARED is active. */
+/* Single-source-of-truth per-step s>0 transport subcycle raw work from unweighted base (n_eff - 1):
+ * on DOMAIN_TIMEBINS != 1, includes deterministic neighbour weighting (NumNgb^NUMDIMS / DesNumNgb)
+ * moved out of domain_gas_work_weight_core() so hydro domainWorkGas is not distorted while
+ * domainWorkSubcycle accounts for both face/neighbour count and RT kick stiffness. On
+ * DOMAIN_TIMEBINS == 1 (where domainWorkSubcycle is a single unbanded scalar), neighbour-weighted
+ * subcycle cost stays in domain_gas_work_weight_core() so per-bin bin_HydroCost retains it. */
+DOMAIN_COST_FUNCTION double domain_subcycle_raw_work_from_base(int i, struct particle_data *pp,
+                                                               struct gas_cell_data *cp, double base)
+{
+    if(base <= 0.0) {return 0.0;}
+#if !(DOMAIN_TIMEBINS == 1)
+    return base * domain_gas_ngb_weight_core(i, pp) * domain_subcycle_stiff_mult_core(i, cp);
+#else
+    (void) pp;
+    return base * domain_subcycle_stiff_mult_core(i, cp);
+#endif
+}
+
+/* Per-step s>0 transport subcycle raw work for gas cell i. */
 DOMAIN_COST_FUNCTION double domain_subcycle_raw_work_core(int i, struct particle_data *pp, struct gas_cell_data *cp)
 {
     const double base = domain_subcycle_base_raw_work_core(i, pp, cp);
-    if(base <= 0.0) {return 0.0;}
-    return base * domain_subcycle_stiff_mult_core(i, cp);
+    return domain_subcycle_raw_work_from_base(i, pp, cp, base);
 }
 
 DOMAIN_COST_FUNCTION double domain_subcycle_freq_scale(int tb, int ref_bin)
@@ -192,7 +230,7 @@ DOMAIN_COST_FUNCTION double domain_subcycle_hifreq_raw_work_core(int i, struct p
 {
     const double base = domain_subcycle_base_raw_work_core(i, pp, cp);
     if(base <= 0.0) {return 0.0;}
-    return domain_subcycle_hifreq_raw_work_from_base(base, base * domain_subcycle_stiff_mult_core(i, cp));
+    return domain_subcycle_hifreq_raw_work_from_base(base, domain_subcycle_raw_work_from_base(i, pp, cp, base));
 }
 
 /* Unified time-invariant s>0 transport subcycle work predicate shared by host and device totals/leaf sums. */
@@ -206,18 +244,10 @@ DOMAIN_COST_FUNCTION double domain_subcycle_work_core(int i, struct particle_dat
 #endif
 
 /* Per-step hydro work weight of gas cell i: its neighbour count relative to the target, with the
- * chemistry / spectral-CR / transport-subcycling multipliers. */
+ * chemistry / spectral-CR / (DOMAIN_TIMEBINS==1) transport-subcycling multipliers. */
 DOMAIN_COST_FUNCTION double domain_gas_work_weight_core(int i, struct particle_data *pp, struct gas_cell_data *cp)
 {
-    double nngb_reduced = pp[i].NumNgb; /* stored as the cube root (density.cc), so cube it back */
-#if (NUMDIMS==3)
-    double weight = nngb_reduced*nngb_reduced*nngb_reduced / All.DesNumNgb;
-#elif (NUMDIMS==2)
-    double weight = nngb_reduced*nngb_reduced / All.DesNumNgb;
-#else
-    double weight = nngb_reduced / All.DesNumNgb;
-#endif
-    if(weight < 0.5) {weight = 0.5;} // floor //
+    double weight = domain_gas_ngb_weight_core(i, pp);
 #ifdef CHIMES
     /* With CHIMES, cost is dominated by the chemistry, particularly in dense gas. We therefore boost the cost factor of gas particles with nH >~ 1 cm^-3. */
     {double nH_cgs = cp[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS; if(nH_cgs > 1) {weight = 10.0;}}
@@ -225,7 +255,7 @@ DOMAIN_COST_FUNCTION double domain_gas_work_weight_core(int i, struct particle_d
 #ifdef CRFLUID_EVOLVE_SPECTRUM // again, cost totally dominated by dense gas here, this helps significantly
     {double nH_cgs = cp[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS; if(nH_cgs > 1) {weight *= 100.;} else {weight *= 10.;}}
 #endif
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && (DOMAIN_TIMEBINS == 1)
     {
         const int n_need = domain_transport_subcycle_need_core(i, pp, cp);
         if(n_need > 1) {weight *= (1.0 + 0.5 * (double)(n_need - 1));}
@@ -257,7 +287,7 @@ DOMAIN_COST_FUNCTION void domain_particle_record_fill(struct domain_particle_rec
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     if(is_gas) {
         const double base_w = domain_subcycle_base_raw_work_core(i, pp, cp);
-        const float raw_w = (base_w > 0.0) ? (float)(base_w * domain_subcycle_stiff_mult_core(i, cp)) : 0.0f;
+        const float raw_w = (base_w > 0.0) ? (float) domain_subcycle_raw_work_from_base(i, pp, cp, base_w) : 0.0f;
         const bool is_hi = (raw_w > 0.0f && TRANSPORT_SUBCYCLE >= 4 && base_w >= domain_subcycle_hifreq_threshold());
         r->subcycle_work = is_hi ? -raw_w : raw_w;
     } else {

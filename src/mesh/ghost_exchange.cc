@@ -6217,12 +6217,6 @@ static void ghost_refresh_stride_plan_report_balance_window_impl(void)
     g_tsub_balance_halo_s = 0.;
 }
 
-static double ghost_refresh_subcycle_work_scale_impl(void)
-{
-    if(NTask == 1 || !std::isfinite(g_tsub_work_scale)) {return 1.0;}
-    return std::max(0.5, std::min(2.0, g_tsub_work_scale));
-}
-
 static void gx_stride_free_buf(char *&buf, size_t &cap, int &pinned)
 {
     if(buf) {
@@ -6685,11 +6679,6 @@ double ghost_refresh_stride_plan_wait_cum_s(void)
 void ghost_refresh_stride_plan_report_balance_window(void)
 {
     ghost_refresh_stride_plan_report_balance_window_impl();
-}
-
-double ghost_refresh_subcycle_work_scale(void)
-{
-    return ghost_refresh_subcycle_work_scale_impl();
 }
 
 static bool ghost_plan_device_recv_any_in_use(void)

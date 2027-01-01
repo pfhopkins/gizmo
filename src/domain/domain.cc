@@ -11894,8 +11894,7 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
                         } \
                     } \
                     if(add_to_wk) { \
-                        const double base_s_ = g_dprec ? raw_s_ : domain_subcycle_base_raw_work_core((n), P, CellP); \
-                        wk[no] += (float)(SubcycleWorkNormFactor * base_s_ * domain_subcycle_freq_scale(tb_, SubcycleWorkRefBin)); \
+                        wk[no] += (float)(SubcycleWorkNormFactor * raw_s_ * domain_subcycle_freq_scale(tb_, SubcycleWorkRefBin)); \
                     } \
                 } \
             } \

@@ -837,7 +837,7 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)
                     const double base_w = domain_subcycle_base_raw_work_core(i, pp, cp);
                     if(base_w > 0.0) {
-                        const double rw = base_w * domain_subcycle_stiff_mult_core(i, cp);
+                        const double rw = domain_subcycle_raw_work_from_base(i, pp, cp, base_w);
                         Kokkos::atomic_add(&s_bin(tb), rw);
                         const double rhi = domain_subcycle_hifreq_raw_work_from_base(base_w, rw);
                         if(rhi > 0.0) {Kokkos::atomic_add(&s_bin(TIMEBINS + tb), rhi);}
@@ -1255,7 +1255,7 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
                                 if(sub_multi) {
                                     const double base_s = domain_subcycle_base_raw_work_core(p, pp, cp);
                                     if(base_s > 0.0) {
-                                        const double raw_s = base_s * domain_subcycle_stiff_mult_core(p, cp);
+                                        const double raw_s = domain_subcycle_raw_work_from_base(p, pp, cp, base_s);
                                         sub_w = raw_s;
                                         sb = sb_map.lookup(tb, nsub_tot);
                                         if(nsub_hi > 0) {
@@ -1463,7 +1463,7 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
                     if(sub_multi) {
                         const double base_s = domain_subcycle_base_raw_work_core(p, pp, cp);
                         if(base_s > 0.0) {
-                            const double raw_s = base_s * domain_subcycle_stiff_mult_core(p, cp);
+                            const double raw_s = domain_subcycle_raw_work_from_base(p, pp, cp, base_s);
                             const int sb = sb_map.lookup(tb, nsub_tot);
                             if(sb >= 0) {Kokkos::atomic_add(&d_work_sub[(size_t) sb * (size_t) ntl + (size_t) leaf], raw_s);}
                             if(nsub_hi > 0) {
@@ -1474,7 +1474,7 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
                                 }
                             }
 #if (DOMAIN_TIMEBINS != 1)
-                            if(add_sub_to_work) {total += sub_norm * base_s * domain_subcycle_freq_scale(tb, sub_ref_bin);}
+                            if(add_sub_to_work) {total += sub_norm * raw_s * domain_subcycle_freq_scale(tb, sub_ref_bin);}
 #endif
                         }
                     } else {
