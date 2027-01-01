@@ -85,11 +85,11 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp);
  * bookkeeping. Returns false if rolled back to t_0. */
 bool ml_whole_state_after_drift_apply_item1(void);
 
-/* Post-closing-kick symplectic hook for standalone L1 Neural Potential commits: replaces the
- * macro closing half-kick error (dtk_m * (a_nat - a_theta)) with the exact fine-substep
- * symplectic closing half-kick (dtk_sub_i * (a_nat - a_theta)) without altering P[i].TimeBin/dt_step. */
+/* Pre-closing-kick symplectic hook for standalone L1 Neural Potential commits: adjusts
+ * P[i].Vel/dp by -(dtk_m - dtk_sub_i)*(a_nat - a_theta) immediately before do_second_halfstep_kick()
+ * so the closing kick produces v_roll + dtk_sub_i*(a_nat - a_theta) prior to boundary handling. */
 bool ml_whole_state_has_pending_symp_close(void);
-void ml_whole_state_after_closing_kick(void);
+void ml_whole_state_before_closing_kick(void);
 
 /* Post-Hermite step-end hook (after do_hermite_correction()):
  * - On active macro-step: checks transactional discrete-event invariance, conservation,

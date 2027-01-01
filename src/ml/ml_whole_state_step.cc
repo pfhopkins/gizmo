@@ -798,6 +798,7 @@ struct WsStepState {
     bool                      l1_symp_close_pending   = false;
     long long                 l1_symp_ident_epoch     = 0;
     long long                 l1_symp_gas_elig_epoch  = 0;
+    long long                 l1_symp_dup_skips       = 0;
     std::vector<int>          l1_symp_idx;
     std::vector<WsIdentKey>   l1_symp_keys;
     std::vector<Vec3<double>> l1_symp_a_roll;
@@ -10254,27 +10255,26 @@ void ml_whole_state_on_controlled_stop(void)
     }
 }
 bool ml_whole_state_has_pending_symp_close(void) {return g_wss.l1_symp_close_pending;}
-void ml_whole_state_after_closing_kick(void)
+void ml_whole_state_before_closing_kick(void)
 {
     if(!g_wss.l1_symp_close_pending) {return;}
     g_wss.l1_symp_close_pending = false;
-    auto apply_one = [](int i, const double ar[3], double dtk_ex) -> bool {
+    auto eval_dv = [](int i, const double ar[3], double dtk_ex, double dv_out[3]) -> bool {
         if(i < 0 || i >= NumPart || !ws_symp_close_eligible(P[i])) {return false;}
         double a_nat[3];
         if(!ws_extract_grav_sr_part(P[i], nullptr, a_nat)) {return false;}
-        const double dv[3] = {
-            -dtk_ex * (a_nat[0] - ar[0]),
-            -dtk_ex * (a_nat[1] - ar[1]),
-            -dtk_ex * (a_nat[2] - ar[2])
-        };
-        if(!std::isfinite(dv[0]) || !std::isfinite(dv[1]) || !std::isfinite(dv[2])) {return false;}
+        dv_out[0] = -dtk_ex * (a_nat[0] - ar[0]);
+        dv_out[1] = -dtk_ex * (a_nat[1] - ar[1]);
+        dv_out[2] = -dtk_ex * (a_nat[2] - ar[2]);
+        return std::isfinite(dv_out[0]) && std::isfinite(dv_out[1]) && std::isfinite(dv_out[2]);
+    };
+    auto apply_one = [&](int i, const double ar[3], double dtk_ex) -> bool {
+        double dv[3];
+        if(!eval_dv(i, ar, dtk_ex, dv)) {return false;}
         for(int d = 0; d < 3; ++d) {
             P[i].Vel[d] += (MyFloat)dv[d];
             P[i].dp[d]  += (double)P[i].Mass * dv[d];
         }
-#if defined(CBE_INTEGRATOR_OWN_MESH)
-        if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type)) {cbe_sync_pred_to_conserved(i);}
-#endif
         host_walk_shadow_update_particle(i);
         return true;
     };
@@ -10282,32 +10282,39 @@ void ml_whole_state_after_closing_kick(void)
                                                   g_wss.l1_symp_gas_elig_epoch, true);
     if(topo_ok) {
         int fast_ok_loc = 1;
-        if(!g_wss.l1_symp_idx.empty()) {
+        const size_t ns = g_wss.l1_symp_idx.size();
+        if(ns > 0) {
             gizmo_gpu_sync_all();
-            bool any_mod = false;
-            const size_t ns = g_wss.l1_symp_idx.size();
+            /* Validate all staged entries before mutating any particle so failure is atomic. */
             for(size_t k = 0; k < ns; ++k) {
                 const double ar[3] = {g_wss.l1_symp_a_roll[k][0], g_wss.l1_symp_a_roll[k][1], g_wss.l1_symp_a_roll[k][2]};
-                if(!apply_one(g_wss.l1_symp_idx[k], ar, g_wss.l1_symp_dtk_ex[k])) {
+                double dv_chk[3];
+                if(!eval_dv(g_wss.l1_symp_idx[k], ar, g_wss.l1_symp_dtk_ex[k], dv_chk)) {
                     fast_ok_loc = 0;
                     break;
                 }
-                any_mod = true;
             }
-            if(any_mod) {gpu_particles_arena_invalidate();}
         }
         int fast_ok_all = 0;
         MPI_Allreduce(&fast_ok_loc, &fast_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
         if(!fast_ok_all) {
             gizmo_request_controlled_stop(90001106,
-                "ml_whole_state_after_closing_kick: local closing-kick application failed on committed L1 cohort",
+                "ml_whole_state_before_closing_kick: local pre-kick validation failed on committed L1 cohort",
                 __FILE__, __LINE__, __FUNCTION__);
+        } else if(ns > 0) {
+            for(size_t k = 0; k < ns; ++k) {
+                const double ar[3] = {g_wss.l1_symp_a_roll[k][0], g_wss.l1_symp_a_roll[k][1], g_wss.l1_symp_a_roll[k][2]};
+                (void)apply_one(g_wss.l1_symp_idx[k], ar, g_wss.l1_symp_dtk_ex[k]);
+            }
+            gpu_particles_arena_invalidate();
         }
     } else {
         /* Domain decomposition (cadence endpoint rebalance or mandatory extent/load rebuild) occurred
          * between Item-1 and closing kick at t1: pre-screen ActiveParticleList with a compact global
-         * Bloom filter over committed keys (<=32 KB Allreduce-OR) so hash-rendezvous MPI_Alltoallv
-         * scales as O(n_glob_e) rather than O(N_active) while preserving exact coverage & uniqueness. */
+         * Bloom filter (capped at 128 KB / 1,048,576 bits via Allreduce-OR, scaling near O(n_glob_e)
+         * for typical cohorts and degrading cleanly to ActiveParticleList if saturated). Unique keys
+         * are verified exact; degenerate duplicate identities (e.g. spawned winds) safely skip the
+         * correction instead of aborting. */
         long long n_loc_e = (long long)g_wss.l1_symp_keys.size(), n_glob_e = 0;
         MPI_Allreduce(&n_loc_e, &n_glob_e, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         if(n_glob_e > 0) {
@@ -10340,7 +10347,7 @@ void ml_whole_state_after_closing_kick(void)
                 return (int)(key_hash64(k) % (uint64_t)std::max(1, NTask));
             };
             size_t bloom_bits = 4096u;
-            const size_t bloom_target = (size_t)std::min<long long>(262144LL, std::max<long long>(4096LL, n_glob_e * 16LL));
+            const size_t bloom_target = (size_t)std::min<long long>(1048576LL, std::max<long long>(4096LL, n_glob_e * 16LL));
             while(bloom_bits < bloom_target) {bloom_bits <<= 1;}
             const uint64_t bloom_mask = (uint64_t)(bloom_bits - 1u);
             const size_t   bloom_words = bloom_bits >> 6;
@@ -10409,42 +10416,44 @@ void ml_whole_state_after_closing_kick(void)
                     std::sort(recv_e.begin(), recv_e.end(), [](const WsSympEntry &a, const WsSympEntry &b) {
                         return ws_ident_less(a.key, b.key);
                     });
-                    /* Reject any ambiguous duplicate keys collectively so no committed correction is silently lost. */
+                    /* Skip degenerate duplicate keys safely instead of aborting on spawned-particle collisions. */
                     std::vector<WsSympEntry> uniq_e;
+                    long long dup_skip_loc = 0;
                     int ok2_loc = 1;
                     try {
                         uniq_e.reserve(recv_e.size());
                         for(size_t k = 0; k < recv_e.size(); ) {
                             size_t j = k + 1;
                             while(j < recv_e.size() && ws_ident_eq(recv_e[k].key, recv_e[j].key)) {++j;}
-                            if(j > k + 1) {ok2_loc = 0; break;}
-                            uniq_e.push_back(recv_e[k]);
+                            if(j > k + 1) {
+                                dup_skip_loc += (long long)(j - k);
+                            } else {
+                                uniq_e.push_back(recv_e[k]);
+                            }
                             k = j;
                         }
-                        if(ok2_loc) {
-                            std::fill(sc.begin(), sc.end(), 0);
-                            const int n_act = (int)ActiveParticleList.size();
-                            for(int a = 0; a < n_act; ++a) {
-                                const int i = ActiveParticleList[(size_t)a];
-                                if(i < 0 || i >= NumPart || !ws_symp_close_eligible(P[i])) {continue;}
-                                const WsIdentKey pk{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
-                                                    (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
-                                if(!bloom_may_contain(pk)) {continue;}
-                                sc[hash_owner(pk)]++;
-                            }
-                            int tot_sq = 0;
-                            for(int r = 0; r < NTask; ++r) {sd[r] = tot_sq; tot_sq += sc[r];}
-                            send_q.resize((size_t)tot_sq);
-                            std::vector<int> cur = sd;
-                            for(int a = 0; a < n_act; ++a) {
-                                const int i = ActiveParticleList[(size_t)a];
-                                if(i < 0 || i >= NumPart || !ws_symp_close_eligible(P[i])) {continue;}
-                                const WsIdentKey pk{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
-                                                    (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
-                                if(!bloom_may_contain(pk)) {continue;}
-                                const int dst = hash_owner(pk);
-                                send_q[(size_t)cur[dst]++] = WsSympQuery{pk, (int32_t)i, (int32_t)ThisTask};
-                            }
+                        std::fill(sc.begin(), sc.end(), 0);
+                        const int n_act = (int)ActiveParticleList.size();
+                        for(int a = 0; a < n_act; ++a) {
+                            const int i = ActiveParticleList[(size_t)a];
+                            if(i < 0 || i >= NumPart || !ws_symp_close_eligible(P[i])) {continue;}
+                            const WsIdentKey pk{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
+                                                (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
+                            if(!bloom_may_contain(pk)) {continue;}
+                            sc[hash_owner(pk)]++;
+                        }
+                        int tot_sq = 0;
+                        for(int r = 0; r < NTask; ++r) {sd[r] = tot_sq; tot_sq += sc[r];}
+                        send_q.resize((size_t)tot_sq);
+                        std::vector<int> cur = sd;
+                        for(int a = 0; a < n_act; ++a) {
+                            const int i = ActiveParticleList[(size_t)a];
+                            if(i < 0 || i >= NumPart || !ws_symp_close_eligible(P[i])) {continue;}
+                            const WsIdentKey pk{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
+                                                (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
+                            if(!bloom_may_contain(pk)) {continue;}
+                            const int dst = hash_owner(pk);
+                            send_q[(size_t)cur[dst]++] = WsSympQuery{pk, (int32_t)i, (int32_t)ThisTask};
                         }
                     } catch(...) {
                         ok2_loc = 0;
@@ -10463,38 +10472,51 @@ void ml_whole_state_after_closing_kick(void)
                             MPI_Alltoallv(send_q.empty() ? nullptr : send_q.data(), sc.data(), sd.data(), dt_q,
                                           recv_q.empty() ? nullptr : recv_q.data(), rc.data(), rd.data(), dt_q, MPI_COMM_WORLD);
                             std::fill(sc.begin(), sc.end(), 0);
-                            std::vector<size_t> hit_q_idx, hit_e_idx;
-                            std::vector<uint8_t> entry_matched;
+                            std::vector<uint8_t> entry_cnt;
+                            std::vector<size_t>  entry_first_q;
                             int ok4_loc = 1;
                             try {
-                                hit_q_idx.reserve(recv_q.size());
-                                hit_e_idx.reserve(recv_q.size());
-                                entry_matched.assign(uniq_e.size(), 0u);
+                                entry_cnt.assign(uniq_e.size(), 0u);
+                                entry_first_q.assign(uniq_e.size(), 0u);
                                 for(size_t qi = 0; qi < recv_q.size(); ++qi) {
                                     WsSympEntry qk{}; qk.key = recv_q[qi].key;
                                     auto it = std::lower_bound(uniq_e.begin(), uniq_e.end(), qk,
                                         [](const WsSympEntry &a, const WsSympEntry &b) {return ws_ident_less(a.key, b.key);});
                                     if(it != uniq_e.end() && ws_ident_eq(it->key, qk.key)) {
                                         const size_t ei = (size_t)(it - uniq_e.begin());
-                                        if(entry_matched[ei] != 0u) {ok4_loc = 0; break;} /* duplicate active key */
-                                        entry_matched[ei] = 1u;
-                                        const int dst = recv_q[qi].src_rank;
-                                        if(dst >= 0 && dst < NTask) {
-                                            sc[dst]++;
-                                            hit_q_idx.push_back(qi);
-                                            hit_e_idx.push_back(ei);
+                                        if(entry_cnt[ei] == 0u) {
+                                            entry_cnt[ei]     = 1u;
+                                            entry_first_q[ei] = qi;
+                                        } else if(entry_cnt[ei] == 1u) {
+                                            entry_cnt[ei] = 2u; /* ambiguous duplicate active key: skip safely */
                                         }
                                     }
                                 }
-                                if(ok4_loc && hit_q_idx.size() != uniq_e.size()) {ok4_loc = 0;}
+                                for(size_t ei = 0; ei < uniq_e.size(); ++ei) {
+                                    if(entry_cnt[ei] == 0u) {
+                                        ok4_loc = 0;
+                                        break;
+                                    } else if(entry_cnt[ei] > 1u) {
+                                        dup_skip_loc++;
+                                    } else {
+                                        const int dst = recv_q[entry_first_q[ei]].src_rank;
+                                        if(dst >= 0 && dst < NTask) {
+                                            sc[dst]++;
+                                        } else {
+                                            ok4_loc = 0;
+                                            break;
+                                        }
+                                    }
+                                }
                                 if(ok4_loc) {
                                     int tot_sr = 0;
                                     for(int r = 0; r < NTask; ++r) {sd[r] = tot_sr; tot_sr += sc[r];}
                                     send_r.resize((size_t)tot_sr);
                                     std::vector<int> cur = sd;
-                                    for(size_t h = 0; h < hit_q_idx.size(); ++h) {
-                                        const WsSympQuery &qq = recv_q[hit_q_idx[h]];
-                                        const WsSympEntry &ee = uniq_e[hit_e_idx[h]];
+                                    for(size_t ei = 0; ei < uniq_e.size(); ++ei) {
+                                        if(entry_cnt[ei] != 1u) {continue;}
+                                        const WsSympQuery &qq = recv_q[entry_first_q[ei]];
+                                        const WsSympEntry &ee = uniq_e[ei];
                                         WsSympReply &rep = send_r[(size_t)cur[qq.src_rank]++];
                                         rep.local_idx = qq.local_idx;
                                         rep.pad       = 0;
@@ -10528,9 +10550,17 @@ void ml_whole_state_after_closing_kick(void)
                                         }
                                         if(applied_loc > 0) {gpu_particles_arena_invalidate();}
                                     }
-                                    long long applied_glob = 0;
-                                    MPI_Allreduce(&applied_loc, &applied_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-                                    remap_ok = (applied_glob == n_glob_e);
+                                    long long cnt_loc[2] = {applied_loc, dup_skip_loc};
+                                    long long cnt_glob[2]{};
+                                    MPI_Allreduce(cnt_loc, cnt_glob, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+                                    if(cnt_glob[1] > 0) {
+                                        g_wss.l1_symp_dup_skips += cnt_glob[1];
+                                        if(ThisTask == 0) {
+                                            printf("[ML_WS_STEP] symp_close_remap: skipped %lld duplicate-identity particles (tot=%lld)\n",
+                                                   cnt_glob[1], g_wss.l1_symp_dup_skips);
+                                        }
+                                    }
+                                    remap_ok = (cnt_glob[0] + cnt_glob[1] == n_glob_e);
                                 }
                             }
                         }
@@ -10542,7 +10572,7 @@ void ml_whole_state_after_closing_kick(void)
             }
             if(!remap_ok) {
                 gizmo_request_controlled_stop(90001105,
-                    "ml_whole_state_after_closing_kick: collective remap/coverage failure after mandatory domain decomp",
+                    "ml_whole_state_before_closing_kick: collective remap/coverage failure after domain decomp",
                     __FILE__, __LINE__, __FUNCTION__);
             }
         }
@@ -12372,23 +12402,25 @@ bool ml_whole_state_step_end(void)
                                 }
 #endif
                             }
+                            if(!has_cell && ws_symp_close_eligible(P[i]) &&
+                               sm.dtk_excess != 0.0 && std::isfinite(sm.dtk_excess)) {
+                                /* Apply pre-closing-kick correction BEFORE ws_eval_macro_close so
+                                 * special boundary conditions act on the final corrected velocity,
+                                 * matching ml_whole_state_before_closing_kick() (shadow convention:
+                                 * native GravAccel at native position). */
+                                double a_nat_sh[3];
+                                if(ws_extract_grav_sr_part(P[i], nullptr, a_nat_sh)) {
+                                    for(int d = 0; d < 3; ++d) {
+                                        p_pred.Vel[d] -= (MyFloat)(sm.dtk_excess * (a_nat_sh[d] - sm.a_roll[d]));
+                                    }
+                                }
+                            }
                             particle_data p_closed{};
                             gas_cell_data c_closed{};
                             if(!ws_eval_macro_close(p_pred, c_pred, has_cell, P[i], has_cell ? CellP[i] : c_zero_sh,
                                                     g_wss.l1_shadow_t0, g_wss.l1_shadow_t1, g_wss.l1_shadow_ti_pm_close,
                                                     p_closed, c_closed)) {
                                 continue;
-                            }
-                            if(!has_cell && ws_symp_close_eligible(P[i]) &&
-                               sm.dtk_excess != 0.0 && std::isfinite(sm.dtk_excess)) {
-                                /* Shadow-audit convention (matching ws_eval_macro_close): evaluate the
-                                 * closing-kick correction with native GravAccel at the native position. */
-                                double a_nat_sh[3];
-                                if(ws_extract_grav_sr_part(P[i], nullptr, a_nat_sh)) {
-                                    for(int d = 0; d < 3; ++d) {
-                                        p_closed.Vel[d] -= (MyFloat)(sm.dtk_excess * (a_nat_sh[d] - sm.a_roll[d]));
-                                    }
-                                }
                             }
                             matched_loc++;
                             double d0 = (double)P[i].Pos[0] - sm.pos[0];

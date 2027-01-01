@@ -936,12 +936,12 @@ void run(void)
 #ifdef ML_SUPERSTEP
         ml_superstep_before_closing_kick();
 #endif
-        do_second_halfstep_kick();	/* this does the half-step kick at the end of the timestep */
 #ifdef ML_NEURAL_POTENTIAL
         if(g_ml_whole_state_mode_param >= 2 && ml_whole_state_has_pending_symp_close()) {
-            ml_whole_state_after_closing_kick();
+            ml_whole_state_before_closing_kick();
         }
 #endif
+        do_second_halfstep_kick();	/* this does the half-step kick at the end of the timestep */
 #ifdef ML_SUPERSTEP
         ml_superstep_clear_closing_suppression();
 #endif
