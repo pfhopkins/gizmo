@@ -5902,12 +5902,14 @@ struct PmRocfftPool {
     int grid = 0, device = -1;
     ptrdiff_t nx = 0, nx_active = 0, x_first = 0, ny = 0, y_first = 0;
     size_t real_bytes = 0;
-    bool direct = false, half_grid = false, uniform = false, ready = false, in_use = false, slab_resident = false;
+    bool direct = false, hybrid_direct = false, half_grid = false, uniform = false, ready = false, in_use = false, slab_resident = false;
     bool recv_pin_inflight = false;
     int x_elements = 0, x_active_elements = 0, y_elements = 0, y_active_elements = 0;  // Counts in MPI real scalars.
     int sparse_count = 0;
     size_t sparse_off_bytes = 0;
     std::vector<int> x_counts, x_displs, y_counts, y_displs;
+    std::vector<int> exch_recv_peers, exch_send_peers, exch_done_idx;
+    std::vector<MPI_Request> exch_recv_reqs, exch_send_reqs;
     PmFftSlabOwner *y_owners = nullptr;
     void *buf_a = nullptr, *buf_b = nullptr, *work = nullptr;
     void *send_pin = nullptr, *recv_pin = nullptr;
@@ -6030,16 +6032,19 @@ static bool pm_rocfft_make_plans(rocfft_plan (&plans)[pm_plan_count], rocfft_pre
                                  size_t grid, size_t z_batch, size_t y_batch, size_t x_batch)
 {
     const size_t nz = grid / 2 + 1;
+    /* Unit-stride batched Y plans (stride=1, dist=grid, batch=nx_active*nz) match X plans
+     * and hit ROCm's precompiled system cache, avoiding ~0.85s rank-0 hiprtc JIT for
+     * non-power-of-2 stride=nz (e.g. 513). */
     return pm_rocfft_make_plan(plans[pm_z_forward], precision, rocfft_transform_type_real_forward,
                                grid, z_batch, 1, 2 * nz, nz)
         && pm_rocfft_make_plan(plans[pm_y_forward], precision, rocfft_transform_type_complex_forward,
-                               grid, y_batch, nz, 1, 1)
+                               grid, y_batch, 1, grid, grid)
         && pm_rocfft_make_plan(plans[pm_x_forward], precision, rocfft_transform_type_complex_forward,
                                grid, x_batch, 1, grid, grid)
         && pm_rocfft_make_plan(plans[pm_x_inverse], precision, rocfft_transform_type_complex_inverse,
                                grid, x_batch, 1, grid, grid)
         && pm_rocfft_make_plan(plans[pm_y_inverse], precision, rocfft_transform_type_complex_inverse,
-                               grid, y_batch, nz, 1, 1)
+                               grid, y_batch, 1, grid, grid)
         && pm_rocfft_make_plan(plans[pm_z_inverse], precision, rocfft_transform_type_real_inverse,
                                grid, z_batch, 1, nz, 2 * nz);
 }
@@ -6048,7 +6053,9 @@ static bool pm_rocfft_warm_plans(const GpuPmFftGeometry &g, rocfft_precision pre
 {
     const size_t grid = g.grid, nz = grid / 2 + 1;
     const ptrdiff_t local_nx_act = pm_rocfft_active_nx(g.nx, g.x_first, g.grid, half_grid);
-    const size_t local_z_batch = static_cast<size_t>(local_nx_act) * grid, local_x_batch = static_cast<size_t>(g.ny) * nz;
+    const size_t local_z_batch = static_cast<size_t>(local_nx_act) * grid;
+    const size_t local_y_batch = static_cast<size_t>(local_nx_act) * nz;
+    const size_t local_x_batch = static_cast<size_t>(g.ny) * nz;
     std::set<size_t> z_batches, x_batches;
     for(int rank = 0; rank < NTask; ++rank) {
         const ptrdiff_t nx = g.x_counts[rank], ny = g.y_slabs[2 * (size_t) rank];
@@ -6057,24 +6064,20 @@ static bool pm_rocfft_warm_plans(const GpuPmFftGeometry &g, rocfft_precision pre
         if(nx_act > 0) {z_batches.insert(static_cast<size_t>(nx_act) * grid);}
         if(ny > 0) {x_batches.insert(static_cast<size_t>(ny) * nz);}
     }
-    const size_t local_y_batch = local_z_batch ? nz : 0;
     if(!pm_rocfft_make_plans(pm_rocfft.plans, precision, grid, local_z_batch, local_y_batch, local_x_batch)) {
         return false;
     }
     variants = (local_z_batch > 0) + (local_x_batch > 0);
     z_batches.erase(local_z_batch);
     x_batches.erase(local_x_batch);
-    // Y uses one plan pair per grid. Warm it with the first remote Z batch if rank 0 has no active X slabs.
-    size_t remaining_y_batch = local_z_batch ? 0 : nz;
     for(const auto *batches : {&z_batches, &x_batches}) {
         for(const size_t batch : *batches) {
             rocfft_plan plans[pm_plan_count] = {};
             const bool z = batches == &z_batches;
-            const bool ok = pm_rocfft_make_plans(plans, precision, grid, z ? batch : 0,
-                                                  z ? remaining_y_batch : 0, z ? 0 : batch);
+            const size_t yb = z ? ((batch / grid) * nz) : 0;
+            const bool ok = pm_rocfft_make_plans(plans, precision, grid, z ? batch : 0, yb, z ? 0 : batch);
             for(auto plan : plans) {if(plan) {rocfft_plan_destroy(plan);}}
             if(!ok) {return false;}
-            if(z) {remaining_y_batch = 0;}
             ++variants;
         }
     }
@@ -6082,7 +6085,7 @@ static bool pm_rocfft_warm_plans(const GpuPmFftGeometry &g, rocfft_precision pre
 }
 
 static bool pm_rocfft_setup_pool(const GpuPmFftGeometry &g, size_t real_bytes, int device, bool direct,
-                                 bool half_grid, hipStream_t stream)
+                                 bool hybrid_direct, bool half_grid, hipStream_t stream)
 {
     auto &p = pm_rocfft;
     p.grid = g.grid;
@@ -6091,6 +6094,7 @@ static bool pm_rocfft_setup_pool(const GpuPmFftGeometry &g, size_t real_bytes, i
     p.ny = g.ny; p.y_first = g.y_first;
     p.real_bytes = real_bytes;
     p.direct = direct;
+    p.hybrid_direct = hybrid_direct;
     p.half_grid = half_grid;
     p.nx_active = pm_rocfft_active_nx(g.nx, g.x_first, g.grid, half_grid);
     const size_t nz = g.grid / 2 + 1;
@@ -6453,6 +6457,104 @@ static void pm_rocfft_exchange(bool forward, hipStream_t stream, GpuPmFftTimes &
         return;
     }
 
+    char *send_pin = static_cast<char *>(p.send_pin);
+    char *recv_pin = static_cast<char *>(p.recv_pin);
+    const int tag = forward ? TAG_PM_ROCFFT_FWD : TAG_PM_ROCFFT_REV;
+
+    auto &recv_peers = p.exch_recv_peers;
+    auto &send_peers = p.exch_send_peers;
+    recv_peers.clear();
+    send_peers.clear();
+    for(int step = 1; step < NTask; ++step) {
+        const int peer = (ThisTask + step) % NTask;
+        if(rc[peer] > 0) {recv_peers.push_back(peer);}
+        if(sc[peer] > 0) {send_peers.push_back(peer);}
+    }
+    const int n_recv = static_cast<int>(recv_peers.size());
+    const int n_send = static_cast<int>(send_peers.size());
+    auto &recv_reqs = p.exch_recv_reqs;
+    auto &send_reqs = p.exch_send_reqs;
+    recv_reqs.assign(static_cast<size_t>(n_recv), MPI_REQUEST_NULL);
+    send_reqs.assign(static_cast<size_t>(n_send), MPI_REQUEST_NULL);
+
+    if(p.hybrid_direct) {
+        /* Hybrid Frontier transport: inter-node peers use zero-copy GPU-Direct RDMA directly on
+         * mpi_direct buf_a/buf_b; intra-node peers batch into one pinned XPMEM D2H/H2D so
+         * Cray MPICH 9.1.0 never invokes intra-node GPU-IPC under MPICH_GPU_IPC_ENABLED=0. */
+        const double t_exch0 = ThisTask == 0 ? MPI_Wtime() : 0.0;
+        if(p.recv_pin_inflight) {
+            const double t_h2d_w0 = ThisTask == 0 ? MPI_Wtime() : 0.0;
+            pm_rocfft_require(hipEventSynchronize(p.recv_done_event) == hipSuccess, "wait prior hybrid recv_pin H2D");
+            if(ThisTask == 0) {times.h2d += MPI_Wtime() - t_h2d_w0;}
+            p.recv_pin_inflight = false;
+        }
+        /* Queue self-rank HBM D2D and batched intra-node D2H on stream before one sync. */
+        if(sc[ThisTask] > 0) {
+            pm_rocfft_require(hipMemcpyAsync(recv + static_cast<size_t>(rd[ThisTask]) * rb,
+                                             send + static_cast<size_t>(sd[ThisTask]) * rb,
+                                             static_cast<size_t>(sc[ThisTask]) * rb,
+                                             hipMemcpyDeviceToDevice, stream) == hipSuccess, "hybrid self D2D");
+        }
+        for(int s = 0; s < n_send; ++s) {
+            const int peer = send_peers[s];
+            if(gizmo_peer_is_same_node(peer)) {
+                pm_rocfft_require(hipMemcpyAsync(send_pin + static_cast<size_t>(sd[peer]) * rb,
+                                                 send + static_cast<size_t>(sd[peer]) * rb,
+                                                 static_cast<size_t>(sc[peer]) * rb,
+                                                 hipMemcpyDeviceToHost, stream) == hipSuccess, "hybrid local D2H");
+            }
+        }
+        /* Wait for preceding permute + batched local D2H (also guarantees recv buffer is free
+         * before posting direct GPU-Direct Irecv into recv!). */
+        const double t_sync0 = ThisTask == 0 ? MPI_Wtime() : 0.0;
+        pm_rocfft_require(hipStreamSynchronize(stream) == hipSuccess, "hybrid pre-MPI sync");
+        const double t_d2h_wait = ThisTask == 0 ? (MPI_Wtime() - t_sync0) : 0.0;
+
+        for(int r = 0; r < n_recv; ++r) {
+            const int peer = recv_peers[r];
+            char *dst = gizmo_peer_is_same_node(peer)
+                ? (recv_pin + static_cast<size_t>(rd[peer]) * rb)
+                : (recv + static_cast<size_t>(rd[peer]) * rb);
+            pm_rocfft_require(MPI_Irecv(dst, rc[peer], datatype, peer, tag, MPI_COMM_WORLD, &recv_reqs[r]) == MPI_SUCCESS,
+                              "PM hybrid Irecv");
+        }
+        for(int s = 0; s < n_send; ++s) {
+            const int peer = send_peers[s];
+            char *src = gizmo_peer_is_same_node(peer)
+                ? (send_pin + static_cast<size_t>(sd[peer]) * rb)
+                : (send + static_cast<size_t>(sd[peer]) * rb);
+            pm_rocfft_require(MPI_Isend(src, sc[peer], datatype, peer, tag, MPI_COMM_WORLD, &send_reqs[s]) == MPI_SUCCESS,
+                              "PM hybrid Isend");
+        }
+        if(n_recv > 0) {
+            pm_rocfft_require(MPI_Waitall(n_recv, recv_reqs.data(), MPI_STATUSES_IGNORE) == MPI_SUCCESS, "PM hybrid Waitall recvs");
+        }
+        if(n_send > 0) {
+            pm_rocfft_require(MPI_Waitall(n_send, send_reqs.data(), MPI_STATUSES_IGNORE) == MPI_SUCCESS, "PM hybrid Waitall sends");
+        }
+        bool any_local_recv = false;
+        for(int r = 0; r < n_recv; ++r) {
+            const int peer = recv_peers[r];
+            if(gizmo_peer_is_same_node(peer)) {
+                pm_rocfft_require(hipMemcpyAsync(recv + static_cast<size_t>(rd[peer]) * rb,
+                                                 recv_pin + static_cast<size_t>(rd[peer]) * rb,
+                                                 static_cast<size_t>(rc[peer]) * rb,
+                                                 hipMemcpyHostToDevice, stream) == hipSuccess, "hybrid local H2D");
+                any_local_recv = true;
+            }
+        }
+        if(any_local_recv) {
+            pm_rocfft_require(hipEventRecord(p.recv_done_event, stream) == hipSuccess, "hybrid record recv H2D");
+            p.recv_pin_inflight = true;
+        }
+        if(ThisTask == 0) {
+            const double total_exch = MPI_Wtime() - t_exch0;
+            times.d2h += t_d2h_wait;
+            times.mpi_a2a += std::max(0.0, total_exch - t_d2h_wait);
+        }
+        return;
+    }
+
     /* Pipelined pinned-host exchange with self-rank D2D bypass:
      *   - Wait for any prior recv_pin H2D before posting new MPI_Irecv into recv_pin.
      *   - Order p.recv_stream after stream's preceding permute via permute_done_event
@@ -6477,24 +6579,8 @@ static void pm_rocfft_exchange(bool forward, hipStream_t stream, GpuPmFftTimes &
                                          hipMemcpyDeviceToDevice, stream) == hipSuccess, "self D2D transpose");
     }
 
-    char *send_pin = static_cast<char *>(p.send_pin);
-    char *recv_pin = static_cast<char *>(p.recv_pin);
-    const int tag = forward ? TAG_PM_ROCFFT_FWD : TAG_PM_ROCFFT_REV;
-
-    std::vector<int> recv_peers, send_peers;
-    recv_peers.reserve(static_cast<size_t>(NTask));
-    send_peers.reserve(static_cast<size_t>(NTask));
-    for(int step = 1; step < NTask; ++step) {
-        const int peer = (ThisTask + step) % NTask;
-        if(rc[peer] > 0) {recv_peers.push_back(peer);}
-        if(sc[peer] > 0) {send_peers.push_back(peer);}
-    }
-
-    const int n_recv = static_cast<int>(recv_peers.size());
-    const int n_send = static_cast<int>(send_peers.size());
-    std::vector<MPI_Request> recv_reqs(static_cast<size_t>(n_recv), MPI_REQUEST_NULL);
-    std::vector<MPI_Request> send_reqs(static_cast<size_t>(n_send), MPI_REQUEST_NULL);
-    std::vector<int> done_indices(static_cast<size_t>(std::max(1, n_recv)));
+    auto &done_indices = p.exch_done_idx;
+    done_indices.resize(static_cast<size_t>(std::max(1, n_recv)));
 
     for(int r = 0; r < n_recv; ++r) {
         const int peer = recv_peers[r];
@@ -6735,24 +6821,80 @@ static void pm_rocfft_eval_stencil_device(const PmFftExec &exec, int eval_mode,
         });
 }
 
+template<class Real, bool ToContigY>
+static void pm_rocfft_yz_transpose(const PmFftExec &exec)
+{
+    const auto &p = pm_rocfft;
+    if(p.nx_active <= 0) {return;}
+    using Complex = PmFftComplex<Real>;
+    using TeamPolicy = Kokkos::TeamPolicy<PmFftExec>;
+    using Scratch = Kokkos::View<Complex *, typename PmFftExec::scratch_memory_space, Kokkos::MemoryUnmanaged>;
+    constexpr int tile_width = 16;
+    constexpr int tile_pitch = tile_width + 1;
+    const int grid = p.grid;
+    const int nz = grid / 2 + 1;
+    const int nx_act = static_cast<int>(p.nx_active);
+    const int y_tiles = (grid + tile_width - 1) / tile_width;
+    const int z_tiles = (nz + tile_width - 1) / tile_width;
+    const int n_teams = nx_act * y_tiles * z_tiles;
+    auto *slab_yz = static_cast<Complex *>(p.buf_a);
+    auto *slab_zy = static_cast<Complex *>(p.buf_b);
+    const size_t shmem = Scratch::shmem_size(tile_width * tile_pitch);
+    Kokkos::parallel_for(ToContigY ? "pm_rocfft_yz_to_contig_y" : "pm_rocfft_yz_from_contig_y",
+        TeamPolicy(exec, n_teams, tile_width * tile_width).set_scratch_size(0, Kokkos::PerTeam(shmem)),
+        KOKKOS_LAMBDA(const typename TeamPolicy::member_type &team) {
+            Scratch tile(team.team_scratch(0), tile_width * tile_pitch);
+            const int l = team.league_rank();
+            const int tz = l % z_tiles;
+            const int ty = (l / z_tiles) % y_tiles;
+            const int x  = l / (z_tiles * y_tiles);
+            const int y0 = ty * tile_width, z0 = tz * tile_width;
+            const int y_base = x * grid, z_base = x * nz;
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, tile_width * tile_width), [&](int i) {
+                const int row = i / tile_width, col = i % tile_width;
+                const int y = y0 + (ToContigY ? row : col);
+                const int z = z0 + (ToContigY ? col : row);
+                if(y < grid && z < nz) {
+                    if constexpr(ToContigY) {
+                        tile(row * tile_pitch + col) = slab_yz[static_cast<size_t>(y_base + y) * nz + z];
+                    } else {
+                        tile(row * tile_pitch + col) = slab_zy[static_cast<size_t>(z_base + z) * grid + y];
+                    }
+                }
+            });
+            team.team_barrier();
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, tile_width * tile_width), [&](int i) {
+                const int row = i / tile_width, col = i % tile_width;
+                const int y = y0 + (ToContigY ? col : row);
+                const int z = z0 + (ToContigY ? row : col);
+                if(y < grid && z < nz) {
+                    if constexpr(ToContigY) {
+                        slab_zy[static_cast<size_t>(z_base + z) * grid + y] = tile(col * tile_pitch + row);
+                    } else {
+                        slab_yz[static_cast<size_t>(y_base + y) * nz + z] = tile(col * tile_pitch + row);
+                    }
+                }
+            });
+        });
+}
+
 template<class Real>
 static void pm_rocfft_run_core(void *density, int id, const PmFftExec &exec, GpuPmFftTimes &times,
                                bool do_upload, bool do_download, bool have_upload_event = false)
 {
     auto &p = pm_rocfft;
     const auto stream = exec.hip_stream();
-    const size_t plane_bytes = static_cast<size_t>(p.grid) * (p.grid / 2 + 1) * 2 * p.real_bytes;
-    auto *x_slab = static_cast<char *>(p.buf_a);
     if(do_upload) {
         pm_rocfft_copy(pm_density_upload, p.buf_a, density, p.x_active_elements, hipMemcpyHostToDevice, stream);
     }
     if(p.x_active_elements > 0) {
         pm_rocfft_mark(p.stage_start[pm_forward_local], stream);
         // The separable Y-Z transform keeps the same unnormalized scaling and padded slab layout.
+        // Transpose [x,y,z] -> [x,z,y] into free buf_b for one batched unit-stride Y FFT.
         pm_rocfft_execute(pm_z_forward, p.buf_a);
-        for(ptrdiff_t x = 0; x < p.nx_active; ++x) {
-            pm_rocfft_execute(pm_y_forward, x_slab + static_cast<size_t>(x) * plane_bytes);
-        }
+        pm_rocfft_yz_transpose<Real, true>(exec);
+        pm_rocfft_execute(pm_y_forward, p.buf_b);
+        pm_rocfft_yz_transpose<Real, false>(exec);
         pm_rocfft_x_permute<Real, true>(exec);
         pm_rocfft_mark(p.stage_end[pm_forward_local], stream);
     }
@@ -6769,9 +6911,9 @@ static void pm_rocfft_run_core(void *density, int id, const PmFftExec &exec, Gpu
     if(p.x_active_elements > 0) {
         pm_rocfft_mark(p.stage_start[pm_inverse_local], stream);
         pm_rocfft_x_permute<Real, false>(exec);
-        for(ptrdiff_t x = 0; x < p.nx_active; ++x) {
-            pm_rocfft_execute(pm_y_inverse, x_slab + static_cast<size_t>(x) * plane_bytes);
-        }
+        pm_rocfft_yz_transpose<Real, true>(exec);
+        pm_rocfft_execute(pm_y_inverse, p.buf_b);
+        pm_rocfft_yz_transpose<Real, false>(exec);
         pm_rocfft_execute(pm_z_inverse, p.buf_a);
         pm_rocfft_mark(p.stage_end[pm_inverse_local], stream);
     }
@@ -6806,11 +6948,14 @@ static int pm_rocfft_ensure_ready(const GpuPmFftGeometry &g, const void *green, 
 {
     auto &p = pm_rocfft;
 #if defined(CRAY_MPICH_VERSION)
-    /* Cray MPICH 9.1.0 GTL GPU-IPC Alltoall triggers intermittent S291 HSA faults on device FFT slabs;
-     * pinned-host staging costs ~5 ms/PM-step (~0.05 s/run) while keeping full rocFFT speedup & global IPC. */
+    /* Cray MPICH 9.1.0 GTL GPU-IPC Alltoall triggers intermittent S291 HSA faults on intra-node
+     * device FFT slabs; use hybrid inter-node GPU-Direct RDMA + intra-node pinned XPMEM staging
+     * whenever GPU-Direct is enabled, falling back to full pinned staging otherwise. */
     const bool direct = false;
+    const bool hybrid_direct = (gizmo_mpi_gpu_direct_enabled() != 0 && gizmo_use_intranode_xpmem_pin() != 0);
 #else
     const bool direct = gizmo_mpi_gpu_direct_enabled() != 0;
+    const bool hybrid_direct = false;
 #endif
     times = {};
     const double start = ThisTask == 0 ? MPI_Wtime() : 0;
@@ -6830,7 +6975,7 @@ static int pm_rocfft_ensure_ready(const GpuPmFftGeometry &g, const void *green, 
                        && (real_bytes == sizeof(float) || real_bytes == sizeof(double))
                        && !gizmo_gpu_default_space_is_host() && hipGetDevice(&device) == hipSuccess;
     const bool pool_matches = eligible && p.ready && p.grid == g.grid && p.device == device
-                           && p.real_bytes == real_bytes && p.direct == direct && p.half_grid == half_grid
+                           && p.real_bytes == real_bytes && p.direct == direct && p.hybrid_direct == hybrid_direct && p.half_grid == half_grid
                            && p.nx == g.nx && p.x_first == g.x_first && p.ny == g.ny && p.y_first == g.y_first;
     try {
         if(pool_matches) {
@@ -6891,11 +7036,11 @@ static int pm_rocfft_ensure_ready(const GpuPmFftGeometry &g, const void *green, 
                         const ptrdiff_t nx_act = pm_rocfft_active_nx(g.nx, g.x_first, g.grid, half_grid);
                         const bool plans_ok = pm_rocfft_make_plans(p.plans, precision, g.grid,
                                                                   static_cast<size_t>(nx_act) * (size_t) g.grid,
-                                                                  nx_act ? nz : 0, g.ny * nz);
+                                                                  static_cast<size_t>(nx_act) * nz, g.ny * nz);
                         phase[pm_init_plans] += MPI_Wtime() - plans_start;
                         if(plans_ok) {
                             const double pool_start = MPI_Wtime();
-                            p.ready = pm_rocfft_setup_pool(g, real_bytes, device, direct, half_grid, exec.hip_stream());
+                            p.ready = pm_rocfft_setup_pool(g, real_bytes, device, direct, hybrid_direct, half_grid, exec.hip_stream());
                             phase[pm_init_pool] += MPI_Wtime() - pool_start;
                             if(p.ready) {ready = prepare_green();}
                         }
@@ -6972,7 +7117,8 @@ int gpu_pm_nonperiodic_rocfft_convolve_sparse(const GpuPmFftGeometry &g,
         && (NTask <= 1 || (recv_counts && recv_displs && ptask >= 0 && ptask < 30));
     const size_t off_bytes = valid_args ? static_cast<size_t>(total_recv) * offset_bytes : 0;
     const size_t val_bytes = valid_args ? static_cast<size_t>(total_recv) * real_bytes : 0;
-    const size_t pin_need = std::max(off_bytes, val_bytes);
+    const size_t off_aligned = (off_bytes + 15ULL) & ~15ULL;
+    const size_t pin_need = off_aligned + val_bytes;
     int sparse_ok = valid_args
         && pm_rocfft_grow_dev(p.d_sparse_off, p.d_sparse_off_cap, off_bytes, "pm_rocfft_sp_off")
         && pm_rocfft_grow_dev(p.d_sparse_val, p.d_sparse_val_cap, val_bytes, "pm_rocfft_sp_val")
@@ -6992,12 +7138,12 @@ int gpu_pm_nonperiodic_rocfft_convolve_sparse(const GpuPmFftGeometry &g,
                               "sparse density slab zero");
         }
         if(total_recv > 0) {
-            memcpy(p.h_sparse_pin, import_slab_off, off_bytes);
-            pm_rocfft_require(hipMemcpyAsync(p.d_sparse_off, p.h_sparse_pin, off_bytes, hipMemcpyHostToDevice, stream) == hipSuccess,
+            char *pin_base = static_cast<char *>(p.h_sparse_pin);
+            memcpy(pin_base, import_slab_off, off_bytes);
+            memcpy(pin_base + off_aligned, import_buf, val_bytes);
+            pm_rocfft_require(hipMemcpyAsync(p.d_sparse_off, pin_base, off_bytes, hipMemcpyHostToDevice, stream) == hipSuccess,
                               "sparse offset upload");
-            pm_rocfft_require(hipStreamSynchronize(stream) == hipSuccess, "sparse offset sync");
-            memcpy(p.h_sparse_pin, import_buf, val_bytes);
-            pm_rocfft_require(hipMemcpyAsync(p.d_sparse_val, p.h_sparse_pin, val_bytes, hipMemcpyHostToDevice, stream) == hipSuccess,
+            pm_rocfft_require(hipMemcpyAsync(p.d_sparse_val, pin_base + off_aligned, val_bytes, hipMemcpyHostToDevice, stream) == hipSuccess,
                               "sparse value upload");
         }
         if(total_recv > 0) {

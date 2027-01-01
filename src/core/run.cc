@@ -1142,11 +1142,8 @@ void run(void)
         {
             gizmo_stop_poll_local_drains();
 #ifndef KETJU_REGULARIZATION
-            const bool can_prepoll_moments = !reconstructed_tree
-#ifdef PMGRID
-                && (All.PM_Ti_endstep != All.Ti_Current)
-#endif
-                ;
+            /* PM gravity never mutates TreeMomentsStaleFlag, so fold the poll on PM steps too. */
+            const bool can_prepoll_moments = !reconstructed_tree;
             if(can_prepoll_moments) {
                 int vote_loc[2] = {gizmo_controlled_stop_local_reason() != NULL ? 1 : 0, TreeMomentsStaleFlag};
                 int vote_glob[2] = {0, 0};

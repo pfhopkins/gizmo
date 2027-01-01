@@ -6313,14 +6313,15 @@ static inline bool grav_ipc_close_handle(void *ptr)
 
 static constexpr int       GRAV_S3_MAX_NODE_RANKS = 32;
 static constexpr int       GRAV_S3_MAX_IPC_SLOTS  = 7; /* 0=tree/aux, 1=io, 2=walk, 3=build, 4=foreign, 5=leaf_pack, 6=src_slab */
-static constexpr int       GRAV_S3_MIN_DONOR_ACT  = 256;
-static constexpr int       GRAV_S3_MIN_SLICE_ACT  = 64;
+static constexpr int       GRAV_S3_MAX_HELPERS_PER_DONOR = 4; /* avoid XGMI/HBM pileups on donor raw-IPC slabs */
+static constexpr int       GRAV_S3_MIN_DONOR_ACT  = 128;
+static constexpr int       GRAV_S3_MIN_SLICE_ACT  = 32;
 static constexpr long long GRAV_S3_MIN_DONOR_WORK = 1500000LL; /* cold fallback floor */
-static constexpr long long GRAV_S3_MIN_DONOR_WORK_WARM = 250000LL; /* zero-copy always-warm floor */
+static constexpr long long GRAV_S3_MIN_DONOR_WORK_WARM = 80000LL; /* zero-copy always-warm floor */
 static constexpr long long GRAV_S3_MIN_EXCESS_WORK = 800000LL; /* cold fallback excess */
-static constexpr long long GRAV_S3_MIN_EXCESS_WORK_WARM = 150000LL; /* zero-copy always-warm excess */
+static constexpr long long GRAV_S3_MIN_EXCESS_WORK_WARM = 40000LL; /* zero-copy always-warm excess */
 static constexpr long long GRAV_S3_MIN_SLICE_WORK = 350000LL;  /* cold fallback slice */
-static constexpr long long GRAV_S3_MIN_SLICE_WORK_WARM = 80000LL; /* zero-copy always-warm slice */
+static constexpr long long GRAV_S3_MIN_SLICE_WORK_WARM = 25000LL; /* zero-copy always-warm slice */
 static constexpr int       GRAV_S3_TAG_READY      = 7101;
 static constexpr int       GRAV_S3_TAG_DONE       = 7102;
 
@@ -6354,6 +6355,7 @@ struct GravS3OfferMsg {
     double    prep_work;    /* estimated prep duration in owner work units (prefetch + fixed + bytes/BW) */
     double    result_work;  /* measured commit duration in owner work units */
     double    helper_eff;   /* bit-identical EWMA XGMI helper throughput ratio carried from donor */
+    double    sec_per_work; /* rank EWMA walk seconds per work unit (0 if uncalibrated) */
     uint64_t  live_gen[GRAV_S3_MAX_IPC_SLOTS]; /* 0=aux, 1=io, 2=walk, 3=build, 4=foreign, 5=leaf_pack, 6=src_slab */
 };
 
@@ -6492,6 +6494,7 @@ struct GravS3State {
     double         prep_fixed_work;
     double         result_work;
     double         helper_eff;
+    double         local_sec_per_work;
 
     /* Persistent donor raw-device IPC slabs (slot 0 = tree/aux_buf, slot 1 = io_buf) */
     char    *tree_buf;      size_t tree_cap;
@@ -7164,7 +7167,10 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
             const size_t off_next_o = grav_s3_align256(offer_desc.node_nextnode_bytes);
             cm_pred = grav_s3_tree_cache_match(offer_desc, MaxNodes, 0, 0,
                                                All.TreeParticleSlots, 0, 0, off_nn_o, off_next_o);
-            will_prefetch = ((s3_pf_mask_pred & GIZMO_TREE_S3_PF_NEXTNODE) != 0u);
+            /* Direct zero-copy IPC never invokes synchronous hipMemPrefetchAsync on the
+             * tiny (~5 MiB) nextnode slabs: host-touched nextnode uses async SDMA deep_copy
+             * directly into slot 0, so will_prefetch is always false on direct_ipc_pred. */
+            will_prefetch = false;
             est_copy_bytes = cm_pred.nextnode_warm ? 0ULL
                            : (offer_desc.node_nextnode_bytes + (size_t) All.TreeParticleSlots * sizeof(int));
         } else {
@@ -7208,12 +7214,19 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
     }
     if(can_donor && !native_can_lp && NumPart > 0) {
         /* Charge O(NumPart) incremental eager source + leaf-pack preparation when S3 forces
-         * leaf-pack below the native_can_lp threshold (realistic 0.15 work/part initial default
+         * leaf-pack below the native_can_lp threshold (realistic 0.04 work/part initial default
          * for zero-copy HBM sweep, refined via EWMA from measured forced-prep wall time). */
-        const double flp_wpp = (g_s3.forced_lp_work_per_part > 0.0) ? g_s3.forced_lp_work_per_part : 0.15;
+        const double flp_wpp = (g_s3.forced_lp_work_per_part > 0.0) ? g_s3.forced_lp_work_per_part : 0.04;
         est_prep_work += flp_wpp * (double) NumPart;
     }
     const double cur_heff = (g_s3.helper_eff >= 0.35 && g_s3.helper_eff <= 0.95) ? g_s3.helper_eff : 0.70;
+    if(g_gpu_gravity_walk_work >= 50000.0 && g_gpu_gravity_walk_s >= 2.0e-4) {
+        const double obs_spw = g_gpu_gravity_walk_s / g_gpu_gravity_walk_work;
+        if(obs_spw > 1.0e-12 && obs_spw < 1.0e-3) {
+            g_s3.local_sec_per_work = (g_s3.local_sec_per_work > 0.0)
+                ? (0.75 * g_s3.local_sec_per_work + 0.25 * obs_spw) : obs_spw;
+        }
+    }
 
     GravS3OfferMsg my_offer{};
     my_offer.est_work        = my_work;
@@ -7229,6 +7242,7 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
     my_offer.prep_work       = est_prep_work;
     my_offer.result_work     = g_s3.result_work;
     my_offer.helper_eff      = cur_heff;
+    my_offer.sec_per_work    = g_s3.local_sec_per_work;
     my_offer.live_gen[0]     = g_s3.local_gen[0];
     my_offer.live_gen[1]     = g_s3.local_gen[1];
     my_offer.live_gen[2]     = (have_offer_desc && offer_desc.slabs_are_raw_ipc) ? offer_desc.walk_ipc_gen : 0;
@@ -7275,6 +7289,7 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
     long long sum_work = 0LL;
     long long max_donor_work = 0LL;
     int any_can_donor = 0;
+    int any_warm_donor = 0;
     int n_elig = 0;
     for(int r = 0; r < n_node; r++) {
         if(!offers[r].eligible) {continue;}
@@ -7282,6 +7297,7 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
         sum_work += offers[r].est_work;
         if(offers[r].can_donor && offers[r].est_work >= offers[r].min_donor_work) {
             any_can_donor = 1;
+            if(offers[r].warm_predicted) {any_warm_donor = 1;}
             if(offers[r].est_work > max_donor_work) {max_donor_work = offers[r].est_work;}
         }
     }
@@ -7289,8 +7305,11 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
         g_s3.win_declined_offers += can_donor;
         return;
     }
-    /* Gate: max_donor_work > 1.35 * node_mean_work across eligible ranks. */
-    if(20.0 * (double) n_elig * (double) max_donor_work <= 27.0 * (double) sum_work) {
+    /* Gate: 1.10x for zero-copy always-warm donors (makespan planner enforces net gain),
+     * keeping 1.35x for cold slab-copy fallback. */
+    const double gate_lhs = any_warm_donor ? 10.0 : 20.0;
+    const double gate_rhs = any_warm_donor ? 11.0 : 27.0;
+    if(gate_lhs * (double) n_elig * (double) max_donor_work <= gate_rhs * (double) sum_work) {
         g_s3.win_declined_offers += can_donor;
         return;
     }
@@ -7349,18 +7368,40 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
         for(int hi = 0; hi < n_helpers; hi++) {
             const int h = helpers[hi];
             if(helper_used[h] || offers[h].est_work >= donor.est_work) {continue;}
+            /* Convert helper's own walk duration into donor work units using measured per-rank
+             * sec_per_work ratio (clamped to [0.5, 2.5]), plus modest commit/fence arrival lag
+             * on non-idle helpers so busy/slow helpers get accurately sized slices. */
+            double rel_rate = 1.0;
+            if(donor.sec_per_work > 0.0 && offers[h].sec_per_work > 0.0) {
+                rel_rate = offers[h].sec_per_work / donor.sec_per_work;
+                if(rel_rate < 0.5) {rel_rate = 0.5;}
+                if(rel_rate > 2.5) {rel_rate = 2.5;}
+            }
+            const double h_fixed = (offers[h].n_active > 0) ? 20000.0 : 0.0;
+            const double h_own_in_donor = (double) offers[h].est_work * rel_rate + h_fixed;
+            if(h_own_in_donor >= d_work) {continue;}
             avail[m] = h;
-            avail_a[m] = std::max(ready, (double) offers[h].est_work);
+            avail_a[m] = std::max(ready, h_own_in_donor);
             m++;
         }
         if(m == 0) {continue;}
+        /* Keep helpers ordered by calibrated arrival time avail_a[] ascending. */
+        for(int a = 0; a < m; ++a) {
+            for(int b = a + 1; b < m; ++b) {
+                if(avail_a[b] < avail_a[a] || (avail_a[b] == avail_a[a] && avail[b] < avail[a])) {
+                    std::swap(avail[a], avail[b]);
+                    std::swap(avail_a[a], avail_a[b]);
+                }
+            }
+        }
+        const int max_k = (m < GRAV_S3_MAX_HELPERS_PER_DONOR) ? m : GRAV_S3_MAX_HELPERS_PER_DONOR;
 
         int best_k = 0;
         double best_finish = d_work;
         long long best_grants[GRAV_S3_MAX_NODE_RANKS] = {};
         double sum_a = 0.0;
         const double heff = (donor.helper_eff >= 0.35 && donor.helper_eff <= 0.95) ? donor.helper_eff : 0.70;
-        for(int k = 1; k <= m; k++) {
+        for(int k = 1; k <= max_k; k++) {
             sum_a += avail_a[k - 1];
             /* Closed-form equalized makespan T(k): (T - ready) + sum_{j<k} heff*(T - a_j) = donor.est_work. */
             const double T = (d_work + ready + heff * sum_a) / (1.0 + heff * (double) k);
@@ -7891,44 +7932,17 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
                                           off_walk, off_foreign, off_node_nextnode, off_nextnode);
             if(direct_ipc) {
                 /* Direct zero-copy IPC: walk/build/foreign/leaf_pack/src are always live in HBM.
-                 * Copy only the tiny (~5 MiB) SharedSpace node_nextnode + Nextnode slabs.
-                 * If host-touched, prefetch to HBM once (clearing PF_NEXTNODE only for verified
-                 * ok_idx ranges) and copy via fast HBM GravS3CopySegBatch; fall back to
-                 * Kokkos::deep_copy only if prefetch failed/declined. */
+                 * Copy only the tiny (~5 MiB) SharedSpace node_nextnode + Nextnode slabs into
+                 * raw-IPC slot 0. When host-touched, use async SDMA Kokkos::deep_copy directly
+                 * instead of synchronous ~2 ms hipMemPrefetchAsync page-table migration; once
+                 * copied into slot 0, cm.nextnode_warm stays true for the whole tree generation. */
                 cm.local_warm = true;
                 cm.foreign_warm = cm.nextnode_warm;
                 if(!cm.nextnode_warm) {grav_s3_invalidate_tree_cache();}
                 if(!cm.nextnode_warm) {
-                    bool use_hbm_kernel = true;
                     const bool nextnode_host_touched =
                         (gpu_gravity_tree_slabs_need_s3_prefetch() & GIZMO_TREE_S3_PF_NEXTNODE) != 0u;
-                    if(nextnode_host_touched) {
-                        const double t_pf0 = my_second();
-                        void *pf_ptrs[2];
-                        size_t pf_lens[2];
-                        int npf = 0;
-                        if(desc.node_nextnode_slab && node_nextnode_bytes > 0) {
-                            pf_ptrs[npf] = const_cast<void *>((const void *) desc.node_nextnode_slab);
-                            pf_lens[npf++] = node_nextnode_bytes;
-                        }
-                        if(ctx.tree_soa.nextnode_aux && nextnode_bytes > 0) {
-                            pf_ptrs[npf] = const_cast<void *>((const void *) ctx.tree_soa.nextnode_aux);
-                            pf_lens[npf++] = nextnode_bytes;
-                        }
-                        if(npf > 0) {
-                            const unsigned int all_ok_mask = (1u << npf) - 1u;
-                            const unsigned int ok_idx = gizmo_gpu_prefetch_shared_to_device_mask(
-                                npf, pf_ptrs, pf_lens, "grav_s3_nextnode_ipc");
-                            if((ok_idx & all_ok_mask) == all_ok_mask) {
-                                gpu_gravity_tree_note_slabs_device_migrated(GIZMO_TREE_S3_PF_NEXTNODE);
-                                prefetched_mask |= GIZMO_TREE_S3_PF_NEXTNODE;
-                                use_hbm_kernel = true;
-                            } else {
-                                use_hbm_kernel = false;
-                            }
-                            prefetch_dt = timediff(t_pf0, my_second());
-                        }
-                    }
+                    const bool use_hbm_kernel = !nextnode_host_touched;
                     const double t_copy0 = my_second();
                     copy_t0_recorded = t_copy0;
                     if(!use_hbm_kernel) {

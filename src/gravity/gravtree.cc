@@ -553,6 +553,10 @@ void gravity_tree(bool allow_active_horizon)
         report_memory_ledger_on_growth("post-treebuild");  /* after force_treebuild (LET exchange ran); rebuild-only all-rank boundary */
         TreeReconstructFlag = 0;
         TreeMomentsStaleFlag = 0;
+        /* TreeReconstructFlag and HermiteOnlyFlag are identical across all ranks here,
+         * so every rank just cleared TreeMomentsStaleFlag; skip the guaranteed-zero Allreduce below. */
+        have_prepolled_moments = true;
+        prepolled_moments_stale = 0;
         TypePresenceMaskTrusted = 1;   /* the build recomputed the per-node type bits exactly */
         All.NumForcesSinceLastTreeBuild = 0;   /* the counter this build answers */
         PRINT_STATUS(" ..Tree construction done.");

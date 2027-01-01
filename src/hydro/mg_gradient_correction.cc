@@ -414,6 +414,9 @@ static void mg_setup_exchange(void)
                   mg_xch_send_indices, mg_xch_send_counts, mg_xch_send_offsets, MPI_INT, MPI_COMM_WORLD);
     MG_ExchangeValues.assign((size_t)DMAX(mg_xch_n_recv, 1), 0.0);
     MG_RemoteSlot.resize(MG_RemoteCol.size());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(MG_RemoteCol.size() >= 4096)
+#endif
     for(size_t e = 0; e < MG_RemoteCol.size(); e++) {MG_RemoteSlot[e] = mg_request_slot(MG_RemoteCol[e]);}
     if(mg_xch_n_send > 0) {
         MGd_xch_send_indices = (int *) gizmo_gpu_alloc_device((size_t)mg_xch_n_send * sizeof(int), "mg_xch_send_idx");
@@ -814,13 +817,36 @@ static long long mg_count_asymmetric_entries(void)
         sbuf[k] = i; sbuf[k+1] = (double)(MG_RemoteCol[e] - MG_TaskRowOffsets[t]); sbuf[k+2] = MG_RemoteQ[e];
     }
     MPI_Alltoallv(sbuf.data(), scount.data(), soff.data(), MPI_DOUBLE, rbuf.data(), rcount.data(), roff.data(), MPI_DOUBLE, MPI_COMM_WORLD);
-    for(int t = 0; t < NTask; t++) for(int k = roff[t]; k < roff[t] + rcount[t]; k += 3) {
-        long long sender = mg_global_row(t, (int) rbuf[k]);
-        int j = (int) rbuf[k+1];
-        if(j < 0 || j >= n_gas) {bad++; continue;}
-        const long long *first = MG_RemoteCol.data() + MG_RemoteOff[j], *last = MG_RemoteCol.data() + MG_RemoteOff[j+1];
-        const long long *e = std::lower_bound(first, last, sender);
-        if(e == last || *e != sender || !close(MG_RemoteQ[e - MG_RemoteCol.data()], rbuf[k+2])) {bad++;}
+    const size_t n_rec_triples = (size_t)nr / 3;
+    std::vector<int> rec_task;
+    if(n_rec_triples >= 2048) {
+        rec_task.resize(n_rec_triples);
+        for(int t = 0; t < NTask; t++) {
+            const size_t b0 = (size_t)roff[t] / 3, b1 = (size_t)(roff[t] + rcount[t]) / 3;
+            for(size_t idx = b0; idx < b1; idx++) {rec_task[idx] = t;}
+        }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:bad)
+#endif
+        for(size_t idx = 0; idx < n_rec_triples; idx++) {
+            const size_t k = idx * 3;
+            const int t = rec_task[idx];
+            long long sender = mg_global_row(t, (int) rbuf[k]);
+            int j = (int) rbuf[k+1];
+            if(j < 0 || j >= n_gas) {bad++; continue;}
+            const long long *first = MG_RemoteCol.data() + MG_RemoteOff[j], *last = MG_RemoteCol.data() + MG_RemoteOff[j+1];
+            const long long *e = std::lower_bound(first, last, sender);
+            if(e == last || *e != sender || !close(MG_RemoteQ[e - MG_RemoteCol.data()], rbuf[k+2])) {bad++;}
+        }
+    } else {
+        for(int t = 0; t < NTask; t++) for(int k = roff[t]; k < roff[t] + rcount[t]; k += 3) {
+            long long sender = mg_global_row(t, (int) rbuf[k]);
+            int j = (int) rbuf[k+1];
+            if(j < 0 || j >= n_gas) {bad++; continue;}
+            const long long *first = MG_RemoteCol.data() + MG_RemoteOff[j], *last = MG_RemoteCol.data() + MG_RemoteOff[j+1];
+            const long long *e = std::lower_bound(first, last, sender);
+            if(e == last || *e != sender || !close(MG_RemoteQ[e - MG_RemoteCol.data()], rbuf[k+2])) {bad++;}
+        }
     }
     long long bad_global = 0;
     MPI_Allreduce(&bad, &bad_global, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
@@ -1510,8 +1536,15 @@ static int mg_solve_backend(double *x_host_out, double *d_x_out)
     }
 #endif
 #ifdef MG_HYPRE_ON_DEVICE
-    /* Drain cached device blocks before HYPRE allocates its ParCSR matrix and AMG workspace directly on the device. */
-    gizmo_gpu_device_cache_drain();
+    /* Drain cached device blocks only when free device HBM is below a conservative
+     * nnz-scaled estimate of HYPRE's ParCSR + BoomerAMG workspace need (+ 256 MiB margin). */
+    const size_t hypre_need_bytes = (size_t)ins.nnz * 160ULL + (size_t)N_gas * 1024ULL + (256ULL << 20);
+    {
+        size_t free_b = 0, total_b = 0;
+        if(!gizmo_gpu_device_memory(&free_b, &total_b) || free_b < hypre_need_bytes) {
+            gizmo_gpu_device_cache_drain();
+        }
+    }
 #endif
     HYPRE_IJMatrix A;
     HYPRE_IJMatrixCreate(MPI_COMM_WORLD, ilower, iupper, ilower, iupper, &A);
@@ -1525,7 +1558,12 @@ static int mg_solve_backend(double *x_host_out, double *d_x_out)
     Kokkos::fence("mg_hypre_pre_free_ins");
     mg_device_free_unfenced(ins.ncols); mg_device_free_unfenced(ins.cols); mg_device_free_unfenced(ins.vals);
 #ifdef MG_HYPRE_ON_DEVICE
-    gizmo_gpu_device_cache_drain();
+    {
+        size_t free_b = 0, total_b = 0;
+        if(!gizmo_gpu_device_memory(&free_b, &total_b) || free_b < hypre_need_bytes) {
+            gizmo_gpu_device_cache_drain();
+        }
+    }
 #endif
 #ifndef MG_HYPRE_ON_DEVICE
     ncols_host.clear(); ncols_host.shrink_to_fit(); cols_host.clear(); cols_host.shrink_to_fit(); vals_host.clear(); vals_host.shrink_to_fit();
