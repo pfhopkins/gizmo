@@ -521,8 +521,9 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                               + (n_loc > 0 ? 1LL : 0LL);
 
     /* Zero-GPU fast budget pre-check when every populated rank already has a calibrated
-     * per-(gen, batch-bucket) latency EMA; every 16th deferral runs a fresh t0 re-probe that
-     * resets the bucket EMA directly so recovery from a transient contention spike takes 1 probe. */
+     * per-(gen, batch-bucket) latency EMA; every 4th precheck deferral (matched to the caller's
+     * 4-substep cooldown -> ~16 substeps total) runs a fresh t0 re-probe that resets the bucket
+     * EMA directly so recovery from a transient contention spike takes 1 probe. */
     const int bkt_t0 = batch_size_bucket(n_loc);
     bool is_reprobe = false;
     if(cfg.max_rollout_ms > 0.0) {
@@ -536,7 +537,7 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
         MPI_Allreduce(pre_bud_loc, pre_bud_glob, 3, MPI_DOUBLE, MPI_MAX, comm);
         if(pre_bud_glob[2] == 0.0 && pre_bud_glob[1] > cfg.max_rollout_ms) {
             g_pre_defer_cnt++;
-            if((g_pre_defer_cnt % 16ULL) != 0ULL) {
+            if((g_pre_defer_cnt % 4ULL) != 0ULL) {
                 diag.launches_planned = (int64_t)pre_bud_glob[0];
                 diag.budget_deferred  = true;
                 diag.budget_precheck  = true;

@@ -5655,16 +5655,17 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
         const SchemaOpState &op = g_ops[static_cast<size_t>(sl.op_id)];
         if(op.deferred) {continue;}
         const int stg = (sl.dag_stage >= 0 && sl.dag_stage < 4) ? sl.dag_stage : 0;
-        /* Completion-first priority scheduling on the shared Engine 1 priority scale: gently
-         * prefer finishing PUBLISH -> VALIDATE -> in-flight TRAIN while keeping 0.05*age
-         * unbounded aging and cross-aging with legacy DAG slots so no operator starves. */
-        const double prog_bonus = (stg == ML_DAG_PUBLISH) ? 2.0
-                                : (stg == ML_DAG_VALIDATE) ? 1.2
+        /* Completion-first priority scheduling on the shared Engine 1 priority scale: strongly
+         * prefer finishing PUBLISH -> VALIDATE -> active high-priority TRAIN so the highest-ROI
+         * operators (cooling, neural potential) publish early instead of splitting steps N-ways,
+         * while keeping unbounded 0.02*age aging so lower-priority operators never starve. */
+        const double prog_bonus = (stg == ML_DAG_PUBLISH) ? 2.5
+                                : (stg == ML_DAG_VALIDATE) ? 1.8
                                 : (stg == ML_DAG_TRAIN_QUANTUM && sl.train_steps_total > 0)
-                                    ? (0.4 + 0.4 * static_cast<double>(sl.train_steps_done) /
+                                    ? (1.0 + 1.0 * static_cast<double>(sl.train_steps_done) /
                                                    static_cast<double>(sl.train_steps_total))
                                     : 0.0;
-        const double age_bonus = 0.05 * static_cast<double>(sl.age_dispatches);
+        const double age_bonus = 0.02 * static_cast<double>(sl.age_dispatches);
         const double score     = op.spec.priority + prog_bonus + age_bonus;
         double est = sl.est_stage_ms[stg];
         int q_steps = 1;
@@ -5673,12 +5674,12 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
             const int rem = std::max(1, sl.train_steps_total - sl.train_steps_done);
             if(check_budget) {
                 /* Keep single-dispatch GPU training bursts <= 2 ms on short phases (preventing SM/HBM
-                 * contention with GPU treebuild/hydro), scaling proportionally up to 24 ms (<= 35% of
-                 * measured idle window, <= 256 steps) ONLY inside verified host-only phases (DOMAIN /
-                 * TREEBUILD with q_budget_ms >= 25 ms). */
-                const bool allow_long_burst = long_idle_host_phase && sl.train_lat_measured && (q_budget_ms >= 25.00);
+                 * contention with GPU treebuild/hydro), scaling proportionally up to 120 ms (<= 70% of
+                 * conservative p10-derived q_budget_ms, <= 1024 steps) ONLY inside verified host-only
+                 * phases (DOMAIN / TREEBUILD with q_budget_ms >= 8 ms). */
+                const bool allow_long_burst = long_idle_host_phase && sl.train_lat_measured && (q_budget_ms >= 8.00);
                 const double kMaxSchemaSingleLaunchMs =
-                    allow_long_burst ? std::min(24.00, 0.35 * q_budget_ms) : 2.00;
+                    allow_long_burst ? std::min(120.00, 0.70 * q_budget_ms) : 2.00;
                 const double eff_budget_ms = std::min(q_budget_ms, kMaxSchemaSingleLaunchMs);
                 const double eff_hard_ms   = std::min(q_hard_ms,   kMaxSchemaSingleLaunchMs);
                 const double per_step = std::max(0.02, sl.est_stage_ms[ML_DAG_TRAIN_QUANTUM]);
@@ -5693,7 +5694,7 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                         sl.cost_refusals = 0;
                     }
                 } else {
-                    const int max_q = sl.train_lat_measured ? (allow_long_burst ? 256 : 64) : 1;
+                    const int max_q = sl.train_lat_measured ? (allow_long_burst ? 1024 : 64) : 1;
                     q_steps = std::min(rem, std::min(fit, max_q));
                     est     = per_step * static_cast<double>(q_steps);
                 }
@@ -5706,8 +5707,8 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
             const int host_cap = std::max(1, sl.freeze_batch_size);
             if(check_budget) {
                 const double kMaxFreezeLaunchMs =
-                    (long_idle_host_phase && sl.freeze_lat_measured && q_budget_ms >= 25.00)
-                    ? std::min(16.00, 0.35 * q_budget_ms) : 2.00;
+                    (long_idle_host_phase && sl.freeze_lat_measured && q_budget_ms >= 8.00)
+                    ? std::min(32.00, 0.45 * q_budget_ms) : 2.00;
                 const double eff_budget_ms = std::min(q_budget_ms, kMaxFreezeLaunchMs);
                 const double eff_hard_ms   = std::min(q_hard_ms,   kMaxFreezeLaunchMs);
                 const double per_pass = std::max(0.01, sl.est_stage_ms[ML_DAG_FREEZE]);

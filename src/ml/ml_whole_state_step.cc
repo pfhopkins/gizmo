@@ -991,6 +991,7 @@ struct WsStepState {
     uint64_t     l1_pot_frame_pending_tok = 0ULL;
     bool         l1_pot_frame_pending_is_full = false;
     bool         l1_pot_frame_active_is_full  = false;
+    integertime  l1_pot_full_dti_ceil         = 0;
     ml_neural_pot::NeuralPotFrame l1_pot_frame_pending{};
     ml_neural_pot::NeuralPotFrame l1_pot_frame_active{};
     uint64_t     l1_npot_ood_rejects    = 0ULL;
@@ -5189,7 +5190,7 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
             long long dc_exp = 0, rr_exp = 0;
             ghost_exchange_topology_stamp(&dc_exp, &rr_exp);
             const uint64_t topo_exp = ml_engine_pack_topology_epoch(dc_exp, rr_exp);
-            int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 2048, topo_exp, false, 0ULL) ? 1 : 0;
+            int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 1536, topo_exp, false, 0ULL) ? 1 : 0;
             int trig_glob = 0;
             MPI_Allreduce(&trig_loc, &trig_glob, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
             g_wss.l1_pot_accum_rows = 0;
@@ -5517,7 +5518,7 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
     if(g_wss.l1_pot_accum_rows >= min_freeze_rows) {
         /* Use Engine 1's clean monotonic request token (custom_req_tok = 0ULL); frame identity is bound
          * via pool_context_hash = fhash, and trigger status is MPI_LOR-synced across all ranks. */
-        int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 2048, topo, false, 0ULL) ? 1 : 0;
+        int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 1536, topo, false, 0ULL) ? 1 : 0;
         int trig_glob = 0;
         MPI_Allreduce(&trig_loc, &trig_glob, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
         if(trig_glob) {
@@ -6181,10 +6182,12 @@ static void ws_l1_open_capture_slots(double dt_disp)
      * shrinking the full S=2..32 bounding envelope before the next full-step refresh). */
 #if ML_ANY_GRAVITY_ACTIVE
     {
+        const integertime full_dti_ref = (g_wss.l1_pot_full_dti_ceil > 0)
+                                       ? g_wss.l1_pot_full_dti_ceil : g_wss.ro_dti_top;
         const bool defer_to_full_seed = (g_wss.l1_pot_frame_active.valid &&
                                          g_wss.l1_pot_frame_active_is_full &&
-                                         g_wss.ro_dti_top > 0 &&
-                                         g_wss.l1_pot_frame_active.ref_dti_ceil >= (int64_t)g_wss.ro_dti_top);
+                                         full_dti_ref > 0 &&
+                                         g_wss.l1_pot_frame_active.ref_dti_ceil >= (int64_t)full_dti_ref);
         const int b_pot_dom = (b_dom > 0) ? b_dom : b_hi;
         integertime pot_dti_ceil = (g_wss.ro_dti_top > 0) ? g_wss.ro_dti_top : 0;
         if(pot_dti_ceil <= 0 && b_pot_dom > 0) {
@@ -6364,6 +6367,24 @@ static void ws_l1_open_capture_slots(double dt_disp)
             }
         }
 #endif
+        /* Avoid redundant slot_reg=0 (macro-base) re-capture and retraining when exp_reg==2
+         * fell back due to neural-potential rollout rejection while slot_reg=0 is already published. */
+        if(exp_reg == 2 && !use_grav_base) {
+            bool reg0_all_pub = true;
+            for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
+                if(!cls_present_glob[cls]) {continue;}
+                const int l1o0 = ws_l1_op_sub(0, cls);
+                const int op0  = WS_N_OPS_L0 + l1o0;
+                uint64_t pgen0 = 0, pcm0 = 0, ptok0 = 0;
+                if(g_wss.op_id[op0] < 0 ||
+                   !ml_schema_dag::get_slot_published_info(g_wss.op_id[op0], s, pgen0, pcm0, ptok0) ||
+                   pgen0 == 0ULL || pcm0 == 0ULL || ws_l1_slot_is_retired_sub(l1o0, s, pgen0)) {
+                    reg0_all_pub = false;
+                    break;
+                }
+            }
+            if(reg0_all_pub) {continue;}
+        }
         slot.rows.clear();
         slot.rows.reserve(uniq_a.size());
         for(int a : uniq_a) {
@@ -7961,10 +7982,12 @@ static void ws_l1_before_find_timesteps(double dt_disp)
                     }
                 }
             }
+            const integertime full_dti_ref = (g_wss.l1_pot_full_dti_ceil > 0)
+                                           ? g_wss.l1_pot_full_dti_ceil : g_wss.ro_dti_top;
             const bool defer_sub_pot = (g_wss.l1_pot_frame_active.valid &&
                                         g_wss.l1_pot_frame_active_is_full &&
-                                        g_wss.ro_dti_top > 0 &&
-                                        g_wss.l1_pot_frame_active.ref_dti_ceil >= (int64_t)g_wss.ro_dti_top);
+                                        full_dti_ref > 0 &&
+                                        g_wss.l1_pot_frame_active.ref_dti_ceil >= (int64_t)full_dti_ref);
             if((!defer_sub_pot || g_wss.l1_pot_retrain_needed) && !g_wss.macro_active && !g_wss.l1_pending_audit.active && !g_wss.l1_shadow_active &&
                n_act_check >= 2 && !pot_pend_all &&
                (!pot_ready_all || g_wss.l1_pot_retrain_needed) &&
@@ -9641,7 +9664,7 @@ void ml_whole_state_step_register(void)
             pspec.shape_spec.derivative_inputs = 3ULL;
             pspec.shape_spec.value_targets     = 0ULL;
             pspec.shape_spec.gradient_targets  = 3ULL;
-            pspec.shape_spec.schema            = 286ULL;
+            pspec.shape_spec.schema            = 287ULL;
             pspec.shape_spec.units             = 1ULL;
             pspec.shape_spec.context           = 1ULL;
             pspec.shape_spec.extra_auxiliary   = 4ULL;
@@ -9649,13 +9672,14 @@ void ml_whole_state_step_register(void)
              * ws_submit_live_neural_pot_samples; disable weighted g_rms output re-standardization
              * so relative-accuracy row weights never collapse g_rms or clip inner-cusp gradients. */
             pspec.standardize_outputs          = false;
-            /* C-infinity AsinhRadial(3->4) + 1/w-damped F4 + H=52 SiLU ResNet (4733 <= 5120 params, fast-reverse<64,8> GPU kernel). */
+            /* C-infinity AsinhRadial(3->4) + 1/w-damped F3 + H=48 SiLU ResNet (3793 <= 5120 params,
+             * 30.3 KB shmem, fast-reverse<64,8> GPU kernel without F4 high-frequency gradient ringing). */
             pspec.layers = {
                 {ml_schema::LayerKind::AsinhRadial,   ml_schema::Activation::Linear, 3ULL,  4ULL,  0ULL},
-                {ml_schema::LayerKind::FourierDamped, ml_schema::Activation::Linear, 4ULL,  36ULL, 4ULL},
-                {ml_schema::LayerKind::Dense,         ml_schema::Activation::Silu,   36ULL, 52ULL, 0ULL},
-                {ml_schema::LayerKind::Residual,      ml_schema::Activation::Silu,   52ULL, 52ULL, 0ULL},
-                {ml_schema::LayerKind::Dense,         ml_schema::Activation::Linear, 52ULL, 1ULL,  0ULL}
+                {ml_schema::LayerKind::FourierDamped, ml_schema::Activation::Linear, 4ULL,  28ULL, 3ULL},
+                {ml_schema::LayerKind::Dense,         ml_schema::Activation::Silu,   28ULL, 48ULL, 0ULL},
+                {ml_schema::LayerKind::Residual,      ml_schema::Activation::Silu,   48ULL, 48ULL, 0ULL},
+                {ml_schema::LayerKind::Dense,         ml_schema::Activation::Linear, 48ULL, 1ULL,  0ULL}
             };
             pspec.n_global_target    = 4096;
             pspec.n_slots            = 1;
@@ -9666,7 +9690,9 @@ void ml_whole_state_step_register(void)
             pspec.learning_rate      = 0.005;
             pspec.weight_decay       = 0.0;
             pspec.grad_clip_norm     = 10.0;
-            pspec.huber_delta        = 25.0;
+            /* Row weights w_row = 1/(|g| + 0.1) already scale residuals to O(1) relative error across
+             * all radii; keep huber_delta large so raw |a_pred - gt| clipping never starves inner cusps. */
+            pspec.huber_delta        = 1.0e6;
             pspec.gate_tol_med       = 0.05;
             pspec.gate_tol_p95       = 0.20;
             pspec.gate_tol_max       = 1.00;
@@ -10956,17 +10982,20 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                 double cap_t_p_glob[3]{};
                 MPI_Allreduce(cap_t_p_loc, cap_t_p_glob, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
                 const bool bud_ok_full = ws_l1_cap_budget_allows(cap_t_p_glob[0], cap_t_p_glob[2], cap_t_p_glob[1],
-                                                                 0.02, 0, 1, (g_wss.l1_pot_last_pub_gen == 0ULL));
+                                                                 0.005, 0, 1, (g_wss.l1_pot_last_pub_gen == 0ULL)) ||
+                                         (g_wss.l1_pot_retrain_needed &&
+                                          (cap_t_p_glob[0] + 0.005) <= 0.0025 * cap_t_p_glob[1]);
                 if(bud_ok_full) {
                     int pend_loc = ml_schema_dag::slot_has_pending_work(g_wss.op_id[WS_OP_L1_POT], 0) ? 1 : 0;
                     int pend_glob = 0;
                     MPI_Allreduce(&pend_loc, &pend_glob, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
                     if(pend_glob == 0) {
                         gizmo_gpu_sync_all();
-                        long long n_elig_loc = 0;
-                        int first_elig_loc = NumPart;
+                        long long n_elig_all_loc = 0, n_elig_in_loc = 0;
+                        int first_all_loc = NumPart, first_in_loc = NumPart;
+                        int min_bin_loc = TIMEBINS;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:n_elig_loc) reduction(min:first_elig_loc)
+#pragma omp parallel for schedule(static) reduction(+:n_elig_all_loc,n_elig_in_loc) reduction(min:first_all_loc,first_in_loc,min_bin_loc)
 #endif
                         for(int i = 0; i < NumPart; ++i) {
                             if(P[i].Mass <= 0.0) {continue;}
@@ -10975,13 +11004,44 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
 #endif
                             const int tb = (int)P[i].TimeBin;
                             if(tb > 0 && tb < g_wss.ro_top_bin) {
-                                n_elig_loc++;
-                                if(i < first_elig_loc) {first_elig_loc = i;}
+                                n_elig_all_loc++;
+                                if(i < first_all_loc) {first_all_loc = i;}
+                                if(tb < min_bin_loc)  {min_bin_loc = tb;}
+                                if(tb < g_wss.ro_top_bin - 1) {
+                                    n_elig_in_loc++;
+                                    if(i < first_in_loc) {first_in_loc = i;}
+                                }
                             }
                         }
-                        long long n_elig_glob = 0;
-                        MPI_Allreduce(&n_elig_loc, &n_elig_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-                        if(n_elig_glob >= 2) {
+                        long long nel_loc[2] = {n_elig_all_loc, n_elig_in_loc};
+                        long long nel_glob[2]{};
+                        int min_bin_glob = TIMEBINS;
+                        MPI_Allreduce(nel_loc, nel_glob, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+                        MPI_Allreduce(&min_bin_loc, &min_bin_glob, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                        /* On deep hierarchies (>= 3 active levels below ro_top_bin), particles in
+                         * TimeBin == ro_top_bin - 1 can never enter an L1 substep (S >= 2 would
+                         * require dti_l1 >= ro_dti_top); exclude them so outer-halo scales never
+                         * dilute inner-cusp normalization (r0, a0) or training capacity. */
+                        const bool use_inner_ceil = (min_bin_glob < TIMEBINS &&
+                                                     (g_wss.ro_top_bin - min_bin_glob) >= 3 &&
+                                                     nel_glob[1] >= 64);
+                        const int pot_bin_ceil = use_inner_ceil ? (g_wss.ro_top_bin - 1) : g_wss.ro_top_bin;
+                        const integertime pot_dti_ceil = (pot_bin_ceil > 0 && pot_bin_ceil < TIMEBINS)
+                                                       ? GET_INTEGERTIME_FROM_TIMEBIN(pot_bin_ceil)
+                                                       : g_wss.ro_dti_top;
+                        const long long n_elig_loc  = use_inner_ceil ? n_elig_in_loc : n_elig_all_loc;
+                        const long long n_elig_glob = use_inner_ceil ? nel_glob[1]   : nel_glob[0];
+                        const int first_elig_loc    = use_inner_ceil ? first_in_loc  : first_all_loc;
+                        if(n_elig_glob >= 2 && pot_dti_ceil > 0) {
+                            g_wss.l1_pot_full_dti_ceil = pot_dti_ceil;
+                            auto is_l1_pot_elig = [&](int i) -> bool {
+                                if(P[i].Mass <= 0.0) {return false;}
+#ifdef KETJU_REGULARIZATION
+                                if(P[i].KetjuIntegrated != 0) {return false;}
+#endif
+                                const int tb = (int)P[i].TimeBin;
+                                return (tb > 0 && tb < pot_bin_ceil);
+                            };
                             /* Compute full-cohort periodic origin x0 before thinning so retained extrema
                              * bound NEAREST_XYZ(Pos - x0) displacements across periodic boundaries. */
                             double anc_s[3] = {0.0, 0.0, 0.0};
@@ -11002,12 +11062,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
 #pragma omp parallel for schedule(static) reduction(+:c0,c1,c2,c3,c5,c6,c7,c8)
 #endif
                             for(int i = 0; i < NumPart; ++i) {
-                                if(P[i].Mass <= 0.0) {continue;}
-#ifdef KETJU_REGULARIZATION
-                                if(P[i].KetjuIntegrated != 0) {continue;}
-#endif
-                                const int tb = (int)P[i].TimeBin;
-                                if(tb <= 0 || tb >= g_wss.ro_top_bin) {continue;}
+                                if(!is_l1_pot_elig(i)) {continue;}
                                 double dx = (double)P[i].Pos[0] - anc_s[0];
                                 double dy = (double)P[i].Pos[1] - anc_s[1];
                                 double dz = (double)P[i].Pos[2] - anc_s[2];
@@ -11042,14 +11097,6 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                                 x0_s[0] = (double)x0_w[0]; x0_s[1] = (double)x0_w[1]; x0_s[2] = (double)x0_w[2];
                             }
                             /* Ceiling division guarantees <= 65536 strided samples plus 7 periodic extrema. */
-                            auto is_l1_pot_elig = [&](int i) -> bool {
-                                if(P[i].Mass <= 0.0) {return false;}
-#ifdef KETJU_REGULARIZATION
-                                if(P[i].KetjuIntegrated != 0) {return false;}
-#endif
-                                const int tb = (int)P[i].TimeBin;
-                                return (tb > 0 && tb < g_wss.ro_top_bin);
-                            };
                             const long long stride = std::max(1LL, (n_elig_loc + 65535LL) / 65536LL);
                             std::vector<int> pot_idx;
                             pot_idx.reserve((size_t)std::min(n_elig_loc, 65536LL) + 8u);
@@ -11125,7 +11172,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                                 g_wss.l1_pot_accum_ti0  = -1;
                             }
                             if(np_seed_glob >= 2) {
-                                ws_submit_live_neural_pot_samples(pot_idx, g_wss.ro_dti_top, x0_s);
+                                ws_submit_live_neural_pot_samples(pot_idx, pot_dti_ceil, x0_s);
                             }
                         }
                     }

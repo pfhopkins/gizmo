@@ -441,7 +441,7 @@ static inline double ml_phase_max_cap_ms(int phase_id)
      *   launch multi-millisecond quanta that overrun subsequent short waits.
      * - TIMESTEP/EXPLICIT: locked at 0.10 ms because helper call sites lack paired window ends. */
     if(phase_id == ML_IDLE_PHASE_DOMAIN || phase_id == ML_IDLE_PHASE_TREEBUILD) {
-        return 64.00;
+        return 180.00;
     }
     if(phase_id == ML_IDLE_PHASE_COOLING || phase_id == ML_IDLE_PHASE_GHOST) {
         return 48.00;
@@ -461,7 +461,13 @@ static inline void ml_phase_step_cap_toward_p10(int phase_id, double max_cap, do
     }
     const double p10_allow = std::min(eff_ceil, ml_phase_p10_frac() * ml_phase_p10_ms(phase_id));
     if(p10_allow > g_phase_cap_ms[phase_id]) {
-        const double grown = std::min(eff_ceil, std::max(0.25, growth_mult * g_phase_cap_ms[phase_id]));
+        const bool clean_long_host =
+            (phase_id == ML_IDLE_PHASE_DOMAIN || phase_id == ML_IDLE_PHASE_TREEBUILD) &&
+            g_phase_overrun_cap_ms[phase_id] <= 0.0 && g_phase_overrun_backoff[phase_id] == 0;
+        const double step_target = clean_long_host
+            ? std::max(growth_mult * g_phase_cap_ms[phase_id], 0.50 * p10_allow)
+            : (growth_mult * g_phase_cap_ms[phase_id]);
+        const double grown = std::min(eff_ceil, std::max(0.25, step_target));
         g_phase_cap_ms[phase_id] = std::min(grown, p10_allow);
     }
 }
