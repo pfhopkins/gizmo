@@ -87,6 +87,35 @@ static inline void wrap_periodic_pos(double pos[3], bool periodic, double box_si
 #endif
 }
 
+/* Wrap a carried particle state (pos, vel) to the primary image, applying GIZMO's native
+ * BOX_SHEARING Shearing_Box_Vel_Offset for every x-boundary fold (matching core/predict.cc). */
+static inline void wrap_particle_pos_and_vel(double pos[3], double vel[3], bool periodic, double box_size)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    (void)periodic;
+    (void)box_size;
+    Vec3<MyDouble> pw{(MyDouble)pos[0], (MyDouble)pos[1], (MyDouble)pos[2]};
+    const struct box_wrap_x_folds folds = box_wrap_position_to_primary_image(pw);
+    pos[0] = (double)pw[0];
+    pos[1] = (double)pw[1];
+    pos[2] = (double)pw[2];
+#ifdef BOX_SHEARING
+    if(folds.up_from_below > 0) {
+        vel[BOX_SHEARING_PHI_COORDINATE] -= (double)folds.up_from_below * (double)Shearing_Box_Vel_Offset;
+    }
+    if(folds.down_from_above > 0) {
+        vel[BOX_SHEARING_PHI_COORDINATE] += (double)folds.down_from_above * (double)Shearing_Box_Vel_Offset;
+    }
+#else
+    (void)folds;
+    (void)vel;
+#endif
+#else
+    (void)vel;
+    wrap_periodic_pos(pos, periodic, box_size);
+#endif
+}
+
 static inline void min_image_disp(const double pos[3], const double ref[3], double disp[3])
 {
     double dx = pos[0] - ref[0];
@@ -492,9 +521,10 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                               + (n_loc > 0 ? 1LL : 0LL);
 
     /* Zero-GPU fast budget pre-check when every populated rank already has a calibrated
-     * per-(gen, batch-bucket) latency EMA; probe t0 once every 16 deferrals so transient
-     * contention spikes can never lock out future rollouts. */
+     * per-(gen, batch-bucket) latency EMA; every 16th deferral runs a fresh t0 re-probe that
+     * resets the bucket EMA directly so recovery from a transient contention spike takes 1 probe. */
     const int bkt_t0 = batch_size_bucket(n_loc);
+    bool is_reprobe = false;
     if(cfg.max_rollout_ms > 0.0) {
         const bool have_ema = (n_loc <= 0) ||
                               (g_eval_lat_bkt[bkt_t0].valid &&
@@ -509,8 +539,10 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
             if((g_pre_defer_cnt % 16ULL) != 0ULL) {
                 diag.launches_planned = (int64_t)pre_bud_glob[0];
                 diag.budget_deferred  = true;
+                diag.budget_precheck  = true;
                 return false;
             }
+            is_reprobe = true;
         }
     }
 
@@ -542,12 +574,17 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
         } else {
             ax_cur = ax; ay_cur = ay; az_cur = az;
         }
+        if(is_reprobe && ok_t0_loc && t0_ev_ms > 0.0) {
+            g_eval_lat_bkt[bkt_t0].gen   = cfg.frame.generation;
+            g_eval_lat_bkt[bkt_t0].ms    = t0_ev_ms;
+            g_eval_lat_bkt[bkt_t0].valid = true;
+        }
     }
     const int64_t planned_rem_loc = std::max<int64_t>(0LL, planned_loc - (n_loc > 0 ? 1LL : 0LL));
-    const double rank_launch_ms = (n_loc > 0)
-        ? ((g_eval_lat_bkt[bkt_t0].valid && g_eval_lat_bkt[bkt_t0].gen == cfg.frame.generation)
-           ? g_eval_lat_bkt[bkt_t0].ms : t0_ev_ms)
-        : 0.0;
+    const double ema_ms = (n_loc > 0 && g_eval_lat_bkt[bkt_t0].valid &&
+                           g_eval_lat_bkt[bkt_t0].gen == cfg.frame.generation)
+                        ? g_eval_lat_bkt[bkt_t0].ms : t0_ev_ms;
+    const double rank_launch_ms = (n_loc > 0 && t0_ev_ms > 0.0) ? std::min(ema_ms, t0_ev_ms) : ema_ms;
     const double est_rollout_ms_loc = (n_loc > 0)
         ? (t0_ev_ms + (double)planned_rem_loc * rank_launch_ms) : 0.0;
 
@@ -630,11 +667,14 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                     py[i] + dt * vy[i] + dt2 * (a_eff[1] + a_ng[1]) + dt3 * jy_cur[i],
                     pz[i] + dt * vz[i] + dt2 * (a_eff[2] + a_ng[2]) + dt3 * jz_cur[i]
                 };
-                wrap_periodic_pos(pos, cfg.periodic, cfg.BoxSize);
+                double vel_p[3] = {
+                    vx[i] + dt * a_eff[0] + dv_ng[0] + dt2 * jx_cur[i],
+                    vy[i] + dt * a_eff[1] + dv_ng[1] + dt2 * jy_cur[i],
+                    vz[i] + dt * a_eff[2] + dv_ng[2] + dt2 * jz_cur[i]
+                };
+                wrap_particle_pos_and_vel(pos, vel_p, cfg.periodic, cfg.BoxSize);
                 px[i] = pos[0]; py[i] = pos[1]; pz[i] = pos[2];
-                vx[i] += dt * a_eff[0] + dv_ng[0] + dt2 * jx_cur[i];
-                vy[i] += dt * a_eff[1] + dv_ng[1] + dt2 * jy_cur[i];
-                vz[i] += dt * a_eff[2] + dv_ng[2] + dt2 * jz_cur[i];
+                vx[i] = vel_p[0]; vy[i] = vel_p[1]; vz[i] = vel_p[2];
                 continue;
             }
             const double dtk1 = cfg.hooks.get_gravkick_factor(cfg.hooks.user_ctx, i, ti_a, ti_mid);
@@ -654,13 +694,15 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
             if(in.has_gas && in.has_gas[i] && cfg.hooks.eval_nongrav_gas_kick != nullptr) {
                 cfg.hooks.eval_nongrav_gas_kick(cfg.hooks.user_ctx, i, ti_a, ti_mid, dv_ng);
             }
-            vx[i] += dtk1 * a_eff[0] + dv_ng[0];
-            vy[i] += dtk1 * a_eff[1] + dv_ng[1];
-            vz[i] += dtk1 * a_eff[2] + dv_ng[2];
-
-            double pos[3] = {px[i] + dtd * vx[i], py[i] + dtd * vy[i], pz[i] + dtd * vz[i]};
-            wrap_periodic_pos(pos, cfg.periodic, cfg.BoxSize);
+            double vel_k[3] = {
+                vx[i] + dtk1 * a_eff[0] + dv_ng[0],
+                vy[i] + dtk1 * a_eff[1] + dv_ng[1],
+                vz[i] + dtk1 * a_eff[2] + dv_ng[2]
+            };
+            double pos[3] = {px[i] + dtd * vel_k[0], py[i] + dtd * vel_k[1], pz[i] + dtd * vel_k[2]};
+            wrap_particle_pos_and_vel(pos, vel_k, cfg.periodic, cfg.BoxSize);
             px[i] = pos[0]; py[i] = pos[1]; pz[i] = pos[2];
+            vx[i] = vel_k[0]; vy[i] = vel_k[1]; vz[i] = vel_k[2];
         }
     };
 
@@ -686,17 +728,19 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                 if(in.has_gas && in.has_gas[i] && cfg.hooks.eval_nongrav_gas_kick != nullptr) {
                     cfg.hooks.eval_nongrav_gas_kick(cfg.hooks.user_ctx, i, ti_a, ti_b, dv_ng);
                 }
-                const double v1x = vx0_sub[i] + 0.5 * dt * (a0_eff[0] + a1_eff[0]) + dv_ng[0] + (dt2 / 12.0) * (jx_cur[i] - jx_new[i]);
-                const double v1y = vy0_sub[i] + 0.5 * dt * (a0_eff[1] + a1_eff[1]) + dv_ng[1] + (dt2 / 12.0) * (jy_cur[i] - jy_new[i]);
-                const double v1z = vz0_sub[i] + 0.5 * dt * (a0_eff[2] + a1_eff[2]) + dv_ng[2] + (dt2 / 12.0) * (jz_cur[i] - jz_new[i]);
-                double pos[3] = {
-                    x0_sub[i] + 0.5 * dt * (vx0_sub[i] + v1x) + (dt2 / 12.0) * (a0_eff[0] - a1_eff[0]),
-                    y0_sub[i] + 0.5 * dt * (vy0_sub[i] + v1y) + (dt2 / 12.0) * (a0_eff[1] - a1_eff[1]),
-                    z0_sub[i] + 0.5 * dt * (vz0_sub[i] + v1z) + (dt2 / 12.0) * (a0_eff[2] - a1_eff[2])
+                double v1[3] = {
+                    vx0_sub[i] + 0.5 * dt * (a0_eff[0] + a1_eff[0]) + dv_ng[0] + (dt2 / 12.0) * (jx_cur[i] - jx_new[i]),
+                    vy0_sub[i] + 0.5 * dt * (a0_eff[1] + a1_eff[1]) + dv_ng[1] + (dt2 / 12.0) * (jy_cur[i] - jy_new[i]),
+                    vz0_sub[i] + 0.5 * dt * (a0_eff[2] + a1_eff[2]) + dv_ng[2] + (dt2 / 12.0) * (jz_cur[i] - jz_new[i])
                 };
-                wrap_periodic_pos(pos, cfg.periodic, cfg.BoxSize);
+                double pos[3] = {
+                    x0_sub[i] + 0.5 * dt * (vx0_sub[i] + v1[0]) + (dt2 / 12.0) * (a0_eff[0] - a1_eff[0]),
+                    y0_sub[i] + 0.5 * dt * (vy0_sub[i] + v1[1]) + (dt2 / 12.0) * (a0_eff[1] - a1_eff[1]),
+                    z0_sub[i] + 0.5 * dt * (vz0_sub[i] + v1[2]) + (dt2 / 12.0) * (a0_eff[2] - a1_eff[2])
+                };
+                wrap_particle_pos_and_vel(pos, v1, cfg.periodic, cfg.BoxSize);
                 px[i] = pos[0]; py[i] = pos[1]; pz[i] = pos[2];
-                vx[i] = v1x; vy[i] = v1y; vz[i] = v1z;
+                vx[i] = v1[0]; vy[i] = v1[1]; vz[i] = v1[2];
                 ax_cur[i] = ax[i]; ay_cur[i] = ay[i]; az_cur[i] = az[i];
                 jx_cur[i] = jx_new[i]; jy_cur[i] = jy_new[i]; jz_cur[i] = jz_new[i];
                 continue;
@@ -915,7 +959,7 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                         ok_loc = 0;
                         break;
                     }
-                    wrap_periodic_pos(p3, cfg.periodic, cfg.BoxSize);
+                    wrap_particle_pos_and_vel(p3, v3, cfg.periodic, cfg.BoxSize);
                     px[i] = p3[0]; py[i] = p3[1]; pz[i] = p3[2];
                     vx[i] = v3[0]; vy[i] = v3[1]; vz[i] = v3[2];
                     cdx1[i] = cdx[0]; cdy1[i] = cdx[1]; cdz1[i] = cdx[2];

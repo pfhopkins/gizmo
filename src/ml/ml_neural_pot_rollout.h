@@ -11,13 +11,18 @@
 #include "../declarations/precompiler_logic.h"
 #endif
 
-/* Single-Source-of-Truth gravity admission predicate (Law 1: off ONLY when literally zero gravity exists). */
-#if !defined(SELFGRAVITY_OFF) || defined(GRAVITY_ANALYTIC) || \
+/* Single-Source-of-Truth gravity admission predicates (Law 1: off ONLY when literally zero gravity exists). */
+#if defined(GRAVITY_ANALYTIC) || defined(GRAVITY_ANALYTIC_HARMONIC) || \
+    defined(GRAVITY_ANALYTIC_3D_KEPLER) || defined(GRAVITY_ANALYTIC_3D_CUSPQ)
+#define ML_ANALYTIC_GRAVITY_ACTIVE 1
+#else
+#define ML_ANALYTIC_GRAVITY_ACTIVE 0
+#endif
+
+#if !defined(SELFGRAVITY_OFF) || ML_ANALYTIC_GRAVITY_ACTIVE || \
     defined(STARFORGE_GMC_TURBINIT) || defined(STARFORGE_FILAMENT_TURBINIT) || \
     defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES) || \
-    defined(BOX_SHEARING) || defined(GRAIN_RDI_TESTPROBLEM) || \
-    defined(GRAVITY_ANALYTIC_HARMONIC) || defined(GRAVITY_ANALYTIC_3D_KEPLER) || \
-    defined(GRAVITY_ANALYTIC_3D_CUSPQ)
+    defined(BOX_SHEARING) || defined(GRAIN_RDI_TESTPROBLEM)
 #define ML_ANY_GRAVITY_ACTIVE 1
 #else
 #define ML_ANY_GRAVITY_ACTIVE 0
@@ -119,6 +124,7 @@ struct RolloutDiag {
     bool     da_t0_measured       = false;
     bool     da_t0_rejected       = false;
     bool     budget_deferred      = false;
+    bool     budget_precheck      = false;
     bool     substep_unrepresentable = false;
     int64_t  launches_planned     = 0;
     double   da_t0_rms            = 0.0; /* RMS |a_theta(x0) - a_nat(x0)| / |a_nat(x0)| */

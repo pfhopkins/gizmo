@@ -998,6 +998,7 @@ struct WsStepState {
     uint64_t     l1_npot_bdet_rejects   = 0ULL;
     uint64_t     l1_npot_budget_defers  = 0ULL;
     uint64_t     l1_npot_unrep_defers   = 0ULL;
+    uint64_t     l1_npot_uncal_defers   = 0ULL;
     long long    l1_npot_wins           = 0;
     double       l1_npot_da_t0_last     = 0.0;
     long long    l1_audit_signed_n[WS_N_OPS_L1][WS_NL1]{};
@@ -5166,10 +5167,18 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
     MPI_Allreduce(&pend_loc, &pend_glob, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(pend_glob != 0) {return;}
 
+    const bool need_full_upgrade = (precomputed_x0 != nullptr && !g_wss.l1_pot_frame_active_is_full);
     const bool need_train = (g_wss.l1_pot_last_pub_gen == 0ULL) ||
                             !g_wss.l1_pot_frame_active.valid ||
+                            need_full_upgrade ||
                             g_wss.l1_pot_retrain_needed;
     if(!need_train) {return;}
+
+    /* Never append a full-hierarchy seed into a previously opened partial mid-step accumulation frame. */
+    if(precomputed_x0 != nullptr && g_wss.l1_pot_accum_rows > 0 && !g_wss.l1_pot_frame_pending_is_full) {
+        g_wss.l1_pot_accum_rows = 0;
+        g_wss.l1_pot_accum_ti0  = -1;
+    }
 
     const int n_act = (int)active_idx.size();
     const integertime pot_accum_max_dt = (ref_dti_ceil <= TIMEBASE / 2) ? (2 * ref_dti_ceil) : TIMEBASE;
@@ -5789,9 +5798,7 @@ static bool ws_run_neural_pot_rollout_collective(
             live_frame.x0[0] = (double)x0_wrap[0];
             live_frame.x0[1] = (double)x0_wrap[1];
             live_frame.x0[2] = (double)x0_wrap[2];
-#if !defined(SELFGRAVITY_OFF) && !defined(GRAVITY_ANALYTIC) && \
-    !defined(GRAVITY_ANALYTIC_HARMONIC) && !defined(GRAVITY_ANALYTIC_3D_KEPLER) && \
-    !defined(GRAVITY_ANALYTIC_3D_CUSPQ)
+#if !defined(SELFGRAVITY_OFF) && !ML_ANALYTIC_GRAVITY_ACTIVE
             if(!cfg.box_shearing) {
                 /* Enable co-moving frame drift v0 ONLY for self-gravitating cohorts where bulk
                  * motion is statistically resolved (>= 2*sigma_v0) AND its velocity standard error
@@ -6680,7 +6687,8 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
                                           integertime dti_l1, integertime dti_dom,
                                           uint64_t cert_cl, uint64_t cert_gas,
                                           bool pm_synced, integertime ti_pm_nat,
-                                          const WsModeBStage *hermite_snap = nullptr)
+                                          const WsModeBStage *hermite_snap = nullptr,
+                                          bool *out_no_backoff = nullptr)
 {
     const double t0 = MPI_Wtime();
     const bool from_snap = (hermite_snap != nullptr);
@@ -6844,6 +6852,8 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
             }
         }
         if(!(est_native_win_s > 0.0)) {
+            g_wss.l1_npot_uncal_defers++;
+            if(out_no_backoff) {*out_no_backoff = true;}
             ws_l1_release_context_only();
             g_wss.wall_prop_s += (MPI_Wtime() - t0);
             return false;
@@ -6854,8 +6864,8 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
             All.Ti_Current, All.Ti_Current + dti_l1, dti_l1, S_base, pm_kick_open_np, dtk_pm_open_np,
             g_wss.l1_pot_binding_set[s_idx], g_wss.l1_pot_gen_bound[s_idx], deploy_rollout_cap_ms, grav_res);
         if(!ok_npot) {
-            if(grav_res.diag.budget_deferred) {
-                ws_note_l1_slot_reject(s_idx);
+            if(grav_res.diag.budget_precheck && out_no_backoff) {
+                *out_no_backoff = true;
             }
             if(grav_res.pot_gen_superseded) {
                 ws_l1_bind_pot_context(s_idx, 0ULL, true);
@@ -8370,10 +8380,12 @@ static void ws_l1_before_find_timesteps(double dt_disp)
 #endif
 
     const double t_roll0 = MPI_Wtime();
+    bool no_backoff = false;
     if(!ws_l1_eval_residuals_pre_move(chosen_s, chosen_regime, l1_bin, dti_l1, dti_dom,
-                                      chosen_cm[0], chosen_cm[1], pm_synced, ti_pm_nat)) {
+                                      chosen_cm[0], chosen_cm[1], pm_synced, ti_pm_nat,
+                                      nullptr, &no_backoff)) {
         g_wss.l1_rej_pre[chosen_s]++;
-        ws_note_l1_slot_reject(chosen_s);
+        if(!no_backoff) {ws_note_l1_slot_reject(chosen_s);}
         return;
     }
     {
@@ -9552,13 +9564,14 @@ static void ws_emit_summary(const char *tag)
         printf("[ML_WS_STEP] l1_modeb_gate: min_rank_frac=%.3f frac_vetos=%lld ema_ckpt=%.3fs ema_substep_rate=%.3e\n",
                g_wss.l1_modeb_min_rank_frac_seen, g_wss.l1_modeb_frac_vetos,
                g_wss.ema_ckpt_s, g_wss.ema_substep_s_per_pstep);
-        printf("[ML_WS_STEP] l1_neural_pot: wins=%lld rejects(ood=%llu nonfin=%llu bdet=%llu bdef=%llu unrep=%llu) da_t0=%.3e pot(rows=%lld gen=%llu frame=%d)\n",
+        printf("[ML_WS_STEP] l1_neural_pot: wins=%lld rejects(ood=%llu nonfin=%llu bdet=%llu bdef=%llu unrep=%llu uncal=%llu) da_t0=%.3e pot(rows=%lld gen=%llu frame=%d)\n",
                g_wss.l1_npot_wins,
                (unsigned long long)g_wss.l1_npot_ood_rejects,
                (unsigned long long)g_wss.l1_npot_nonfin_rejects,
                (unsigned long long)g_wss.l1_npot_bdet_rejects,
                (unsigned long long)g_wss.l1_npot_budget_defers,
                (unsigned long long)g_wss.l1_npot_unrep_defers,
+               (unsigned long long)g_wss.l1_npot_uncal_defers,
                g_wss.l1_npot_da_t0_last,
                g_wss.l1_pot_rows_submitted,
                (unsigned long long)g_wss.l1_pot_last_pub_gen,
@@ -10193,16 +10206,17 @@ void ml_whole_state_after_hermite_opening_pass(void)
     const int s = g_wss.modeb.s_idx;
     int reg = g_wss.modeb.regime;
     const double t_roll0 = MPI_Wtime();
+    bool no_backoff = false;
     if(!ws_l1_eval_residuals_pre_move(s, reg, g_wss.modeb.l1_bin,
                                       g_wss.modeb.dti_l1, g_wss.modeb.dti_dom,
                                       g_wss.modeb.cert_mask[0], g_wss.modeb.cert_mask[1],
                                       g_wss.modeb.pm_synced_at_t0, g_wss.modeb.ti_pm_nat_at_t0,
-                                      &g_wss.modeb)) {
+                                      &g_wss.modeb, &no_backoff)) {
         g_wss.modeb.clear();
         ws_l1_release_context_only();
         if(s >= 0 && s < WS_NL1) {
             g_wss.l1_rej_pre[s]++;
-            ws_note_l1_slot_reject(s);
+            if(!no_backoff) {ws_note_l1_slot_reject(s);}
         }
         return;
     }
