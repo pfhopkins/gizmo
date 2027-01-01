@@ -3829,6 +3829,10 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
             gpu_particles_arena_prefetch_after_rearrange(device_only_append);
         }
     }
+    if(repair_walk_links && !zc_out && gpu_gravity_tree_slabs_are_raw_ipc()
+       && mode_b_host_tree_view_if_ready() == nullptr && !gizmo_controlled_stop_local_reason()) {
+        mode_b_host_tree_ensure_for_host_fallback();
+    }
 }
 
 
