@@ -311,11 +311,13 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                         } else {
                             const int64_t r = (cfg.dti_l1 + in.dti_i[i] - 1) / in.dti_i[i];
                             int64_t p = std::max<int64_t>((int64_t)S, 1LL);
-                            while(p < r && p <= (cfg.dti_l1 / 2) && (cfg.dti_l1 % (p * 2)) == 0) {p *= 2;}
+                            while(p < r && p <= (cfg.dti_l1 / 4) && (cfg.dti_l1 % (p * 2)) == 0) {p *= 2;}
                             n_sub_i = p;
                         }
                     }
-                    if(n_sub_i <= 0 || (cfg.dti_l1 % n_sub_i) != 0) {
+                    const int64_t dti_sub_i = (n_sub_i > 0 && (cfg.dti_l1 % n_sub_i) == 0)
+                                            ? (cfg.dti_l1 / n_sub_i) : 0;
+                    if(dti_sub_i < 2 || (dti_sub_i & 1) != 0) {
                         pre_ok_loc = 0;
                         break;
                     }
@@ -724,9 +726,15 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
             if(out.jerk_z) {out.jerk_z[i] = jz_cur[i];}
         }
         if(cfg.single_star_binary) {
-            if(out.com_grav_x) {out.com_grav_x[i] = com_ax[i]; out.com_grav_y[i] = com_ay[i]; out.com_grav_z[i] = com_az[i];}
-            if(out.comp_dx1)   {out.comp_dx1[i]   = cdx1[i];   out.comp_dy1[i]   = cdy1[i];   out.comp_dz1[i]   = cdz1[i];}
-            if(out.comp_dvx1)  {out.comp_dvx1[i]  = cdvx1[i];  out.comp_dvy1[i]  = cdvy1[i];  out.comp_dvz1[i]  = cdvz1[i];}
+            if(out.com_grav_x) {out.com_grav_x[i] = com_ax[i];}
+            if(out.com_grav_y) {out.com_grav_y[i] = com_ay[i];}
+            if(out.com_grav_z) {out.com_grav_z[i] = com_az[i];}
+            if(out.comp_dx1)   {out.comp_dx1[i]   = cdx1[i];}
+            if(out.comp_dy1)   {out.comp_dy1[i]   = cdy1[i];}
+            if(out.comp_dz1)   {out.comp_dz1[i]   = cdz1[i];}
+            if(out.comp_dvx1)  {out.comp_dvx1[i]  = cdvx1[i];}
+            if(out.comp_dvy1)  {out.comp_dvy1[i]  = cdvy1[i];}
+            if(out.comp_dvz1)  {out.comp_dvz1[i]  = cdvz1[i];}
         }
     }
     return true;

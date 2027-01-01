@@ -5146,10 +5146,11 @@ static inline bool ws_extract_grav_sr_part(const particle_data &p, const gas_cel
  * center x0_a2, scale-covariant acceleration-weighted geometric radius r_a2 & unweighted RMS a0,
  * stratifies across 8 empirical log-radius bins with 1/(|g| + 0.1) weighting + 7 bbox extrema,
  * and queues idle-GPU training immediately (collective-safe for 0-particle ranks). */
-static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx, integertime ref_dti_ceil)
+static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx, integertime ref_dti_ceil,
+                                              const double *precomputed_x0 = nullptr)
 {
 #if !ML_ANY_GRAVITY_ACTIVE
-    (void)active_idx; (void)ref_dti_ceil;
+    (void)active_idx; (void)ref_dti_ceil; (void)precomputed_x0;
     return;
 #else
     if(g_ml_whole_state_mode_param != 2 || g_wss.op_id[WS_OP_L1_POT] < 0) {return;}
@@ -5227,64 +5228,71 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
         MPI_Allreduce(&rmax_loc, &rmax_glob, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         if(!(rmax_glob > 0.0)) {rmax_glob = r0;}
     } else {
-        /* Pass 1: empirical mass-weighted cohort origin x0 (handling periodic wrap cleanly). */
-        double anchor_loc[4] = {0.0, 0.0, 0.0, 0.0};
-        for(int a = 0; a < n_act; ++a) {
-            const int i = active_idx[(size_t)a];
-            if(i >= 0 && i < NumPart && P[i].Mass > 0.0) {
-                anchor_loc[0] = (double)P[i].Pos[0];
-                anchor_loc[1] = (double)P[i].Pos[1];
-                anchor_loc[2] = (double)P[i].Pos[2];
-                anchor_loc[3] = 1.0;
-                break;
-            }
-        }
-        int src_rank_loc = (anchor_loc[3] > 0.5) ? ThisTask : NTask;
-        int src_rank_glob = NTask;
-        MPI_Allreduce(&src_rank_loc, &src_rank_glob, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if(src_rank_glob >= NTask) {return;}
-        MPI_Bcast(anchor_loc, 3, MPI_DOUBLE, src_rank_glob, MPI_COMM_WORLD);
-
-        double com_loc[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-        for(int a = 0; a < n_act; ++a) {
-            const int i = active_idx[(size_t)a];
-            if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
-            double dx = (double)P[i].Pos[0] - anchor_loc[0];
-            double dy = (double)P[i].Pos[1] - anchor_loc[1];
-            double dz = (double)P[i].Pos[2] - anchor_loc[2];
-            NEAREST_XYZ(dx, dy, dz, -1);
-            const double m = (double)P[i].Mass;
-            com_loc[0] += m * dx; com_loc[1] += m * dy; com_loc[2] += m * dz;
-            com_loc[3] += m;
-            com_loc[4] += 1.0;
-            double ag[3];
-            const gas_cell_data *ci = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? &CellP[i] : nullptr;
-            if(ws_extract_grav_sr_part(P[i], ci, ag)) {
-                const double wa2 = m * (ag[0] * ag[0] + ag[1] * ag[1] + ag[2] * ag[2]);
-                if(std::isfinite(wa2) && wa2 > 0.0) {
-                    com_loc[5] += wa2 * dx; com_loc[6] += wa2 * dy; com_loc[7] += wa2 * dz;
-                    com_loc[8] += wa2;
+        if(precomputed_x0 != nullptr &&
+           std::isfinite(precomputed_x0[0]) && std::isfinite(precomputed_x0[1]) && std::isfinite(precomputed_x0[2])) {
+            x0[0] = precomputed_x0[0];
+            x0[1] = precomputed_x0[1];
+            x0[2] = precomputed_x0[2];
+        } else {
+            /* Pass 1: empirical mass-weighted cohort origin x0 (handling periodic wrap cleanly). */
+            double anchor_loc[4] = {0.0, 0.0, 0.0, 0.0};
+            for(int a = 0; a < n_act; ++a) {
+                const int i = active_idx[(size_t)a];
+                if(i >= 0 && i < NumPart && P[i].Mass > 0.0) {
+                    anchor_loc[0] = (double)P[i].Pos[0];
+                    anchor_loc[1] = (double)P[i].Pos[1];
+                    anchor_loc[2] = (double)P[i].Pos[2];
+                    anchor_loc[3] = 1.0;
+                    break;
                 }
             }
-        }
-        double com_glob[9]{};
-        MPI_Allreduce(com_loc, com_glob, 9, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        if(!(com_glob[3] > 0.0) || com_glob[4] < 2.0) {return;}
+            int src_rank_loc = (anchor_loc[3] > 0.5) ? ThisTask : NTask;
+            int src_rank_glob = NTask;
+            MPI_Allreduce(&src_rank_loc, &src_rank_glob, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            if(src_rank_glob >= NTask) {return;}
+            MPI_Bcast(anchor_loc, 3, MPI_DOUBLE, src_rank_glob, MPI_COMM_WORLD);
 
-        /* Scale-free Galilean |a|^2-weighted potential center (cohort-radius invariant across S=2..32). */
-        if(com_glob[8] > 0.0 && std::isfinite(com_glob[8])) {
-            x0[0] = anchor_loc[0] + com_glob[5] / com_glob[8];
-            x0[1] = anchor_loc[1] + com_glob[6] / com_glob[8];
-            x0[2] = anchor_loc[2] + com_glob[7] / com_glob[8];
-        } else {
-            x0[0] = anchor_loc[0] + com_glob[0] / com_glob[3];
-            x0[1] = anchor_loc[1] + com_glob[1] / com_glob[3];
-            x0[2] = anchor_loc[2] + com_glob[2] / com_glob[3];
-        }
-        {
-            Vec3<MyDouble> x0_wrap{(MyDouble)x0[0], (MyDouble)x0[1], (MyDouble)x0[2]};
-            (void)box_wrap_position_to_primary_image(x0_wrap);
-            x0[0] = (double)x0_wrap[0]; x0[1] = (double)x0_wrap[1]; x0[2] = (double)x0_wrap[2];
+            double com_loc[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            for(int a = 0; a < n_act; ++a) {
+                const int i = active_idx[(size_t)a];
+                if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+                double dx = (double)P[i].Pos[0] - anchor_loc[0];
+                double dy = (double)P[i].Pos[1] - anchor_loc[1];
+                double dz = (double)P[i].Pos[2] - anchor_loc[2];
+                NEAREST_XYZ(dx, dy, dz, -1);
+                const double m = (double)P[i].Mass;
+                com_loc[0] += m * dx; com_loc[1] += m * dy; com_loc[2] += m * dz;
+                com_loc[3] += m;
+                com_loc[4] += 1.0;
+                double ag[3];
+                const gas_cell_data *ci = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? &CellP[i] : nullptr;
+                if(ws_extract_grav_sr_part(P[i], ci, ag)) {
+                    const double wa2 = m * (ag[0] * ag[0] + ag[1] * ag[1] + ag[2] * ag[2]);
+                    if(std::isfinite(wa2) && wa2 > 0.0) {
+                        com_loc[5] += wa2 * dx; com_loc[6] += wa2 * dy; com_loc[7] += wa2 * dz;
+                        com_loc[8] += wa2;
+                    }
+                }
+            }
+            double com_glob[9]{};
+            MPI_Allreduce(com_loc, com_glob, 9, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            if(!(com_glob[3] > 0.0) || com_glob[4] < 2.0) {return;}
+
+            /* Scale-free Galilean |a|^2-weighted potential center (cohort-radius invariant across S=2..32). */
+            if(com_glob[8] > 0.0 && std::isfinite(com_glob[8])) {
+                x0[0] = anchor_loc[0] + com_glob[5] / com_glob[8];
+                x0[1] = anchor_loc[1] + com_glob[6] / com_glob[8];
+                x0[2] = anchor_loc[2] + com_glob[7] / com_glob[8];
+            } else {
+                x0[0] = anchor_loc[0] + com_glob[0] / com_glob[3];
+                x0[1] = anchor_loc[1] + com_glob[1] / com_glob[3];
+                x0[2] = anchor_loc[2] + com_glob[2] / com_glob[3];
+            }
+            {
+                Vec3<MyDouble> x0_wrap{(MyDouble)x0[0], (MyDouble)x0[1], (MyDouble)x0[2]};
+                (void)box_wrap_position_to_primary_image(x0_wrap);
+                x0[0] = (double)x0_wrap[0]; x0[1] = (double)x0_wrap[1]; x0[2] = (double)x0_wrap[2];
+            }
         }
 
         /* Pass 2: empirical max radius r_max and empirical RMS short-range acceleration a0. */
@@ -10925,7 +10933,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                                 g_wss.l1_pot_accum_ti0  = -1;
                             }
                             if(np_seed_glob >= 2) {
-                                ws_submit_live_neural_pot_samples(pot_idx, g_wss.ro_dti_top);
+                                ws_submit_live_neural_pot_samples(pot_idx, g_wss.ro_dti_top, x0_s);
                             }
                         }
                     }
