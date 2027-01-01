@@ -434,6 +434,9 @@ struct SchemaSlotState {
     int            cost_refusals       = 0;
     bool           train_lat_measured  = false;
     bool           freeze_lat_measured = false;
+    bool           split_lat_measured  = false;
+    bool           last_freeze_was_split = false;
+    double         est_split_ms        = 0.15;
     double         est_stage_ms[4]     = {0.05, 0.25, 0.12, 0.05}; /* FREEZE, TRAIN(per-step), VALIDATE, PUBLISH */
     int            active_ab           = -1; /* -1 = none, 0 or 1 = current retained A/B buffer */
     uint64_t       active_ab_rows      = 0;
@@ -1965,9 +1968,10 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
         });
 
     /* Data-driven MultiAsinhRadial anchor discovery strictly on GPU training rows:
-     * Anchor 0 captures the global |g|^2-weighted centroid & outer scale; anchors 1..M-1 run
-     * deterministic |g|^2-weighted furthest-point seeding + 4 Lloyd steps so multi-halo/cluster
-     * and single-cusp potentials both get well-conditioned local C-infinity coordinate frames. */
+     * Anchor 0 captures the plain-weighted global centroid & outer RMS scale; anchors 1..M-1 run
+     * team-parallel |g|^2-weighted furthest-point seeding + 4 Lloyd steps with scale-free
+     * g2_eps = 1e-12 * g2_max so multi-halo/cluster and single-cusp potentials both get
+     * well-conditioned local C-infinity coordinate frames inside the SplitTH budget. */
     const bool has_lead_multi_asinh = (!keep_warm_aux && sv.layers.count > 0 &&
                                        sv.layers.data[0].spec.kind == ml_schema::LayerKind::MultiAsinhRadial &&
                                        work_aux != nullptr &&
@@ -1977,171 +1981,309 @@ static bool freeze_split_th_device(SchemaSlotState &sl, const SchemaOpState &op,
         const uint64_t n_anc   = sv.layers.data[0].spec.frequencies;
         const bool use_grad_w  = (sv.spec.head == ml_schema::Head::Potential && sv.spec.gradient_targets >= 3ULL);
         const uint64_t g_off   = D_in + sv.spec.value_targets;
-        Kokkos::parallel_for("ml_split_multi_asinh",
-            Kokkos::RangePolicy<ExecSpace>(bg_exec, 0, 1),
-            KOKKOS_LAMBDA(const int64_t) {
-                const uint64_t nt = d_rcpt->n_train < max_rows ? d_rcpt->n_train : max_rows;
-                if(nt == 0ULL) {
+        using MarTeamPol = Kokkos::TeamPolicy<ExecSpace>;
+        using MarTeamMem = typename MarTeamPol::member_type;
+        auto mar_kernel = KOKKOS_LAMBDA(const MarTeamMem &team) {
+            const int tid = team.team_rank();
+            const int tsz = team.team_size();
+            const size_t scr_elems = static_cast<size_t>(148 + 2 * tsz);
+            Kokkos::View<double*, typename ExecSpace::scratch_memory_space,
+                         Kokkos::MemoryTraits<Kokkos::Unmanaged>> scr(team.team_scratch(0), scr_elems);
+            double *sm_cen   = scr.data() + 0;    /* 48: [15][3] + global c0 at [45..47] */
+            double *sm_sum_x = scr.data() + 48;   /* 48: [16][3] */
+            double *sm_w_k   = scr.data() + 96;   /* 16 */
+            double *sm_r2_k  = scr.data() + 112;  /* 16 */
+            double *sm_cnt_k = scr.data() + 128;  /* 16 */
+            double *sm_meta  = scr.data() + 144;  /* 4: {g2_eps, s_floor, s_ceil, s_glob} */
+            double *sm_sc    = scr.data() + 148;  /* tsz */
+            double *sm_idx   = sm_sc + tsz;       /* tsz */
+
+            const uint64_t nt = d_rcpt->n_train < max_rows ? d_rcpt->n_train : max_rows;
+            if(nt == 0ULL) {
+                Kokkos::single(Kokkos::PerTeam(team), [&]() {
                     for(uint64_t m = 0; m < n_anc; m++) {
                         work_aux[mar_off + 4ULL * m + 0ULL] = 0.0;
                         work_aux[mar_off + 4ULL * m + 1ULL] = 0.0;
                         work_aux[mar_off + 4ULL * m + 2ULL] = 0.0;
                         work_aux[mar_off + 4ULL * m + 3ULL] = 1.0;
                     }
-                    return;
-                }
-                auto row_wt = [&](uint64_t r) -> double {
-                    const double *row = dst_train + r * stride;
-                    double w = row[stride - 1ULL];
-                    if(!(w > 0.0) || !(w == w)) {w = 1.0;}
-                    if(use_grad_w) {
-                        const double gx = row[g_off + 0ULL], gy = row[g_off + 1ULL], gz = row[g_off + 2ULL];
-                        const double g2 = gx * gx + gy * gy + gz * gz;
-                        if(g2 == g2 && g2 >= 0.0) {w *= (g2 + 1.0e-12);}
-                    }
-                    return (w > 0.0 && w == w) ? w : 1.0e-12;
-                };
+                });
+                return;
+            }
 
-                double c0[3] = {0.0, 0.0, 0.0};
-                double wsum  = 0.0;
-                uint64_t best_r0 = 0ULL;
-                double best_w0   = -1.0;
-                for(uint64_t r = 0; r < nt; r++) {
+            /* Pass 0: scale-free g2_max across all training rows */
+            double loc_g2max = 0.0;
+            if(use_grad_w) {
+                for(uint64_t r = static_cast<uint64_t>(tid); r < nt; r += static_cast<uint64_t>(tsz)) {
                     const double *row = dst_train + r * stride;
-                    const double w    = row_wt(r);
-                    wsum += w;
-                    c0[0] += w * row[0]; c0[1] += w * row[1]; c0[2] += w * row[2];
-                    if(w > best_w0) {best_w0 = w; best_r0 = r;}
+                    const double gx = row[g_off + 0ULL], gy = row[g_off + 1ULL], gz = row[g_off + 2ULL];
+                    const double g2 = gx * gx + gy * gy + gz * gz;
+                    if(g2 == g2 && g2 > loc_g2max) {loc_g2max = g2;}
                 }
-                if(wsum > 0.0) {c0[0] /= wsum; c0[1] /= wsum; c0[2] /= wsum;}
+            }
+            sm_sc[tid] = loc_g2max;
+            if(tid == 0) {
+                sm_sum_x[0] = 0.0; sm_sum_x[1] = 0.0; sm_sum_x[2] = 0.0;
+                sm_w_k[0]   = 0.0; sm_r2_k[0]  = 0.0;
+            }
+            team.team_barrier();
+            if(tid == 0) {
+                double gm = 0.0;
+                for(int t = 0; t < tsz; t++) {if(sm_sc[t] > gm) {gm = sm_sc[t];}}
+                sm_meta[0] = (gm > 0.0) ? (1.0e-12 * gm) : 1.0;
+            }
+            team.team_barrier();
+            const double g2_eps = sm_meta[0];
 
-                double r2_wsum = 0.0, r_span = 0.0;
-                for(uint64_t r = 0; r < nt; r++) {
-                    const double *row = dst_train + r * stride;
-                    const double dx = row[0] - c0[0], dy = row[1] - c0[1], dz = row[2] - c0[2];
-                    const double d2 = dx * dx + dy * dy + dz * dz;
-                    const double d1 = ::sqrt(d2);
-                    if(d1 > r_span) {r_span = d1;}
-                    r2_wsum += row_wt(r) * d2;
+            auto row_wt_plain = [&](uint64_t r) -> double {
+                const double w = dst_train[r * stride + (stride - 1ULL)];
+                return (w > 0.0 && w == w) ? w : 1.0;
+            };
+            auto row_wt_grad = [&](uint64_t r) -> double {
+                const double *row = dst_train + r * stride;
+                double w = row[stride - 1ULL];
+                if(!(w > 0.0) || !(w == w)) {w = 1.0;}
+                if(use_grad_w) {
+                    const double gx = row[g_off + 0ULL], gy = row[g_off + 1ULL], gz = row[g_off + 2ULL];
+                    const double g2 = gx * gx + gy * gy + gz * gz;
+                    if(g2 == g2 && g2 >= 0.0) {w *= (g2 + g2_eps);}
+                    else {w *= g2_eps;}
                 }
-                const double s_floor = (1.0e-6 * r_span > 1.0e-12) ? (1.0e-6 * r_span) : 1.0e-12;
-                const double s_ceil  = (r_span > 1.0) ? r_span : 1.0;
-                double s_glob = (wsum > 0.0 && r2_wsum > 0.0) ? ::sqrt(r2_wsum / wsum) : s_ceil;
+                return (w > 0.0 && w == w) ? w : g2_eps;
+            };
+
+            /* Pass 1: plain-weighted global centroid (Anchor 0) + argmax(w_grad) for local seed 0 */
+            double lp_w = 0.0, lp_x = 0.0, lp_y = 0.0, lp_z = 0.0;
+            double lb_w = -1.0;
+            uint64_t lb_r = 0ULL;
+            for(uint64_t r = static_cast<uint64_t>(tid); r < nt; r += static_cast<uint64_t>(tsz)) {
+                const double *row = dst_train + r * stride;
+                const double wp   = row_wt_plain(r);
+                lp_w += wp; lp_x += wp * row[0]; lp_y += wp * row[1]; lp_z += wp * row[2];
+                const double wg = row_wt_grad(r);
+                if(wg > lb_w) {lb_w = wg; lb_r = r;}
+            }
+            Kokkos::atomic_add(&sm_w_k[0],   lp_w);
+            Kokkos::atomic_add(&sm_sum_x[0], lp_x);
+            Kokkos::atomic_add(&sm_sum_x[1], lp_y);
+            Kokkos::atomic_add(&sm_sum_x[2], lp_z);
+            sm_sc[tid]  = lb_w;
+            sm_idx[tid] = static_cast<double>(lb_r);
+            team.team_barrier();
+            if(tid == 0) {
+                const double wsum = sm_w_k[0];
+                if(wsum > 0.0) {
+                    sm_cen[45] = sm_sum_x[0] / wsum;
+                    sm_cen[46] = sm_sum_x[1] / wsum;
+                    sm_cen[47] = sm_sum_x[2] / wsum;
+                } else {
+                    sm_cen[45] = 0.0; sm_cen[46] = 0.0; sm_cen[47] = 0.0;
+                }
+                double bw = -1.0; uint64_t br = 0ULL;
+                for(int t = 0; t < tsz; t++) {
+                    const uint64_t tr = static_cast<uint64_t>(sm_idx[t]);
+                    if(sm_sc[t] > bw || (sm_sc[t] == bw && tr < br)) {bw = sm_sc[t]; br = tr;}
+                }
+                const double *r0p = dst_train + br * stride;
+                sm_cen[0] = r0p[0]; sm_cen[1] = r0p[1]; sm_cen[2] = r0p[2];
+            }
+            team.team_barrier();
+
+            /* Pass 2: plain-weighted global outer RMS radius & r_span around Anchor 0 */
+            const double c0x = sm_cen[45], c0y = sm_cen[46], c0z = sm_cen[47];
+            double loc_r2 = 0.0, loc_span = 0.0;
+            for(uint64_t r = static_cast<uint64_t>(tid); r < nt; r += static_cast<uint64_t>(tsz)) {
+                const double *row = dst_train + r * stride;
+                const double dx = row[0] - c0x, dy = row[1] - c0y, dz = row[2] - c0z;
+                const double d2 = dx * dx + dy * dy + dz * dz;
+                const double d1 = ::sqrt(d2);
+                if(d1 > loc_span) {loc_span = d1;}
+                loc_r2 += row_wt_plain(r) * d2;
+            }
+            Kokkos::atomic_add(&sm_r2_k[0], loc_r2);
+            sm_sc[tid] = loc_span;
+            team.team_barrier();
+            if(tid == 0) {
+                double r_span = 0.0;
+                for(int t = 0; t < tsz; t++) {if(sm_sc[t] > r_span) {r_span = sm_sc[t];}}
+                const double s_floor = (r_span > 0.0) ? (1.0e-6 * r_span) : 1.0;
+                const double s_ceil  = (r_span > 0.0) ? r_span : 1.0;
+                const double wsum    = sm_w_k[0];
+                double s_glob = (wsum > 0.0 && sm_r2_k[0] > 0.0) ? ::sqrt(sm_r2_k[0] / wsum) : s_ceil;
                 if(s_glob < s_floor) {s_glob = s_floor;}
                 if(s_glob > s_ceil)  {s_glob = s_ceil;}
-
-                work_aux[mar_off + 0ULL] = c0[0];
-                work_aux[mar_off + 1ULL] = c0[1];
-                work_aux[mar_off + 2ULL] = c0[2];
+                work_aux[mar_off + 0ULL] = c0x;
+                work_aux[mar_off + 1ULL] = c0y;
+                work_aux[mar_off + 2ULL] = c0z;
                 work_aux[mar_off + 3ULL] = 1.0 / s_glob;
-                if(n_anc <= 1ULL) {return;}
+                sm_meta[1] = s_floor;
+                sm_meta[2] = s_ceil;
+                sm_meta[3] = s_glob;
+            }
+            team.team_barrier();
+            if(n_anc <= 1ULL) {return;}
 
-                const uint64_t K = n_anc - 1ULL;
-                double cen[16][3];
+            const uint64_t K = n_anc - 1ULL;
+            /* Pass 3: team-parallel weighted furthest-point seeding for local anchors k=1..K-1 */
+            for(uint64_t k = 1; k < K; k++) {
+                double lsc = -1.0;
+                uint64_t lr = k % nt;
+                for(uint64_t r = static_cast<uint64_t>(tid); r < nt; r += static_cast<uint64_t>(tsz)) {
+                    const double *row = dst_train + r * stride;
+                    double min_d2 = 1.0e300;
+                    for(uint64_t j = 0; j < k; j++) {
+                        const double dx = row[0] - sm_cen[3ULL * j + 0ULL];
+                        const double dy = row[1] - sm_cen[3ULL * j + 1ULL];
+                        const double dz = row[2] - sm_cen[3ULL * j + 2ULL];
+                        const double d2 = dx * dx + dy * dy + dz * dz;
+                        if(d2 < min_d2) {min_d2 = d2;}
+                    }
+                    const double sc = row_wt_grad(r) * min_d2;
+                    if(sc > lsc) {lsc = sc; lr = r;}
+                }
+                sm_sc[tid]  = lsc;
+                sm_idx[tid] = static_cast<double>(lr);
+                team.team_barrier();
+                if(tid == 0) {
+                    double bsc = -1.0; uint64_t br = k % nt;
+                    for(int t = 0; t < tsz; t++) {
+                        const uint64_t tr = static_cast<uint64_t>(sm_idx[t]);
+                        if(sm_sc[t] > bsc || (sm_sc[t] == bsc && tr < br)) {bsc = sm_sc[t]; br = tr;}
+                    }
+                    const double *rp = dst_train + br * stride;
+                    sm_cen[3ULL * k + 0ULL] = rp[0];
+                    sm_cen[3ULL * k + 1ULL] = rp[1];
+                    sm_cen[3ULL * k + 2ULL] = rp[2];
+                }
+                team.team_barrier();
+            }
+
+            /* Pass 4: 4 iterations of team-parallel |g|^2-weighted Lloyd refinement */
+            for(int it = 0; it < 4; it++) {
+                if(tid == 0) {
+                    for(uint64_t k = 0; k < K; k++) {
+                        sm_sum_x[3ULL * k + 0ULL] = 0.0;
+                        sm_sum_x[3ULL * k + 1ULL] = 0.0;
+                        sm_sum_x[3ULL * k + 2ULL] = 0.0;
+                        sm_w_k[k] = 0.0;
+                    }
+                }
+                team.team_barrier();
+                double lx[16][3], lw[16];
                 for(uint64_t k = 0; k < K; k++) {
-                    cen[k][0] = c0[0]; cen[k][1] = c0[1]; cen[k][2] = c0[2];
+                    lx[k][0] = 0.0; lx[k][1] = 0.0; lx[k][2] = 0.0; lw[k] = 0.0;
                 }
-                /* Seed k=0 at deepest |g|^2 well; seed k=1..K-1 via weighted furthest-point */
-                {
-                    const double *row = dst_train + best_r0 * stride;
-                    cen[0][0] = row[0]; cen[0][1] = row[1]; cen[0][2] = row[2];
-                }
-                for(uint64_t k = 1; k < K; k++) {
-                    uint64_t best_r = k % nt;
-                    double best_sc  = -1.0;
-                    for(uint64_t r = 0; r < nt; r++) {
-                        const double *row = dst_train + r * stride;
-                        double min_d2 = 1.0e300;
-                        for(uint64_t j = 0; j < k; j++) {
-                            const double dx = row[0] - cen[j][0];
-                            const double dy = row[1] - cen[j][1];
-                            const double dz = row[2] - cen[j][2];
-                            const double d2 = dx * dx + dy * dy + dz * dz;
-                            if(d2 < min_d2) {min_d2 = d2;}
-                        }
-                        const double sc = row_wt(r) * min_d2;
-                        if(sc > best_sc) {best_sc = sc; best_r = r;}
-                    }
-                    const double *row = dst_train + best_r * stride;
-                    cen[k][0] = row[0]; cen[k][1] = row[1]; cen[k][2] = row[2];
-                }
-                /* 4 iterations of |g|^2-weighted Lloyd refinement */
-                double sum_x[16][3], w_k[16];
-                for(int it = 0; it < 4; it++) {
-                    for(uint64_t k = 0; k < K; k++) {
-                        sum_x[k][0] = 0.0; sum_x[k][1] = 0.0; sum_x[k][2] = 0.0;
-                        w_k[k] = 0.0;
-                    }
-                    for(uint64_t r = 0; r < nt; r++) {
-                        const double *row = dst_train + r * stride;
-                        uint64_t best_k = 0ULL;
-                        double min_d2   = 1.0e300;
-                        for(uint64_t k = 0; k < K; k++) {
-                            const double dx = row[0] - cen[k][0];
-                            const double dy = row[1] - cen[k][1];
-                            const double dz = row[2] - cen[k][2];
-                            const double d2 = dx * dx + dy * dy + dz * dz;
-                            if(d2 < min_d2) {min_d2 = d2; best_k = k;}
-                        }
-                        const double w = row_wt(r);
-                        w_k[best_k] += w;
-                        sum_x[best_k][0] += w * row[0];
-                        sum_x[best_k][1] += w * row[1];
-                        sum_x[best_k][2] += w * row[2];
-                    }
-                    for(uint64_t k = 0; k < K; k++) {
-                        if(w_k[k] > 0.0) {
-                            cen[k][0] = sum_x[k][0] / w_k[k];
-                            cen[k][1] = sum_x[k][1] / w_k[k];
-                            cen[k][2] = sum_x[k][2] / w_k[k];
-                        }
-                    }
-                }
-                /* Per-cluster local RMS scale with nearest-anchor fallback for singleton clusters */
-                double r2_k[16];
-                uint64_t cnt_k[16];
-                for(uint64_t k = 0; k < K; k++) {w_k[k] = 0.0; r2_k[k] = 0.0; cnt_k[k] = 0ULL;}
-                for(uint64_t r = 0; r < nt; r++) {
+                for(uint64_t r = static_cast<uint64_t>(tid); r < nt; r += static_cast<uint64_t>(tsz)) {
                     const double *row = dst_train + r * stride;
                     uint64_t best_k = 0ULL;
                     double min_d2   = 1.0e300;
                     for(uint64_t k = 0; k < K; k++) {
-                        const double dx = row[0] - cen[k][0];
-                        const double dy = row[1] - cen[k][1];
-                        const double dz = row[2] - cen[k][2];
+                        const double dx = row[0] - sm_cen[3ULL * k + 0ULL];
+                        const double dy = row[1] - sm_cen[3ULL * k + 1ULL];
+                        const double dz = row[2] - sm_cen[3ULL * k + 2ULL];
                         const double d2 = dx * dx + dy * dy + dz * dz;
                         if(d2 < min_d2) {min_d2 = d2; best_k = k;}
                     }
-                    const double w = row_wt(r);
-                    w_k[best_k]  += w;
-                    r2_k[best_k] += w * min_d2;
-                    cnt_k[best_k]++;
+                    const double w = row_wt_grad(r);
+                    lw[best_k]    += w;
+                    lx[best_k][0] += w * row[0];
+                    lx[best_k][1] += w * row[1];
+                    lx[best_k][2] += w * row[2];
                 }
                 for(uint64_t k = 0; k < K; k++) {
+                    if(lw[k] > 0.0) {
+                        Kokkos::atomic_add(&sm_w_k[k], lw[k]);
+                        Kokkos::atomic_add(&sm_sum_x[3ULL * k + 0ULL], lx[k][0]);
+                        Kokkos::atomic_add(&sm_sum_x[3ULL * k + 1ULL], lx[k][1]);
+                        Kokkos::atomic_add(&sm_sum_x[3ULL * k + 2ULL], lx[k][2]);
+                    }
+                }
+                team.team_barrier();
+                if(tid == 0) {
+                    for(uint64_t k = 0; k < K; k++) {
+                        if(sm_w_k[k] > 0.0) {
+                            sm_cen[3ULL * k + 0ULL] = sm_sum_x[3ULL * k + 0ULL] / sm_w_k[k];
+                            sm_cen[3ULL * k + 1ULL] = sm_sum_x[3ULL * k + 1ULL] / sm_w_k[k];
+                            sm_cen[3ULL * k + 2ULL] = sm_sum_x[3ULL * k + 2ULL] / sm_w_k[k];
+                        }
+                    }
+                }
+                team.team_barrier();
+            }
+
+            /* Pass 5: team-parallel per-cluster local RMS scale with nearest-anchor fallback */
+            if(tid == 0) {
+                for(uint64_t k = 0; k < K; k++) {sm_w_k[k] = 0.0; sm_r2_k[k] = 0.0; sm_cnt_k[k] = 0.0;}
+            }
+            team.team_barrier();
+            double lw[16], lr2[16], lcnt[16];
+            for(uint64_t k = 0; k < K; k++) {lw[k] = 0.0; lr2[k] = 0.0; lcnt[k] = 0.0;}
+            for(uint64_t r = static_cast<uint64_t>(tid); r < nt; r += static_cast<uint64_t>(tsz)) {
+                const double *row = dst_train + r * stride;
+                uint64_t best_k = 0ULL;
+                double min_d2   = 1.0e300;
+                for(uint64_t k = 0; k < K; k++) {
+                    const double dx = row[0] - sm_cen[3ULL * k + 0ULL];
+                    const double dy = row[1] - sm_cen[3ULL * k + 1ULL];
+                    const double dz = row[2] - sm_cen[3ULL * k + 2ULL];
+                    const double d2 = dx * dx + dy * dy + dz * dz;
+                    if(d2 < min_d2) {min_d2 = d2; best_k = k;}
+                }
+                const double w = row_wt_grad(r);
+                lw[best_k]   += w;
+                lr2[best_k]  += w * min_d2;
+                lcnt[best_k] += 1.0;
+            }
+            for(uint64_t k = 0; k < K; k++) {
+                if(lcnt[k] > 0.0) {
+                    Kokkos::atomic_add(&sm_w_k[k],   lw[k]);
+                    Kokkos::atomic_add(&sm_r2_k[k],  lr2[k]);
+                    Kokkos::atomic_add(&sm_cnt_k[k], lcnt[k]);
+                }
+            }
+            team.team_barrier();
+            if(tid == 0) {
+                const double s_fl   = sm_meta[1];
+                const double s_ce   = sm_meta[2];
+                const double s_glob = sm_meta[3];
+                for(uint64_t k = 0; k < K; k++) {
                     double sk = 0.0;
-                    if(cnt_k[k] >= 2ULL && w_k[k] > 0.0 && r2_k[k] > 0.0) {
-                        sk = ::sqrt(r2_k[k] / w_k[k]);
+                    if(sm_cnt_k[k] >= 2.0 && sm_w_k[k] > 0.0 && sm_r2_k[k] > 0.0) {
+                        sk = ::sqrt(sm_r2_k[k] / sm_w_k[k]);
                     } else {
                         double nn2 = 1.0e300;
                         for(uint64_t j = 0; j < K; j++) {
                             if(j == k) {continue;}
-                            const double dx = cen[k][0] - cen[j][0];
-                            const double dy = cen[k][1] - cen[j][1];
-                            const double dz = cen[k][2] - cen[j][2];
+                            const double dx = sm_cen[3ULL * k + 0ULL] - sm_cen[3ULL * j + 0ULL];
+                            const double dy = sm_cen[3ULL * k + 1ULL] - sm_cen[3ULL * j + 1ULL];
+                            const double dz = sm_cen[3ULL * k + 2ULL] - sm_cen[3ULL * j + 2ULL];
                             const double d2 = dx * dx + dy * dy + dz * dz;
                             if(d2 > 0.0 && d2 < nn2) {nn2 = d2;}
                         }
                         sk = (nn2 < 1.0e299) ? (0.5 * ::sqrt(nn2)) : s_glob;
                     }
-                    if(!(sk > s_floor) || !(sk == sk)) {sk = s_floor;}
-                    if(sk > s_ceil) {sk = s_ceil;}
+                    if(!(sk > s_fl) || !(sk == sk)) {sk = s_fl;}
+                    if(sk > s_ce) {sk = s_ce;}
                     const uint64_t m = k + 1ULL;
-                    work_aux[mar_off + 4ULL * m + 0ULL] = cen[k][0];
-                    work_aux[mar_off + 4ULL * m + 1ULL] = cen[k][1];
-                    work_aux[mar_off + 4ULL * m + 2ULL] = cen[k][2];
+                    work_aux[mar_off + 4ULL * m + 0ULL] = sm_cen[3ULL * k + 0ULL];
+                    work_aux[mar_off + 4ULL * m + 1ULL] = sm_cen[3ULL * k + 1ULL];
+                    work_aux[mar_off + 4ULL * m + 2ULL] = sm_cen[3ULL * k + 2ULL];
                     work_aux[mar_off + 4ULL * m + 3ULL] = 1.0 / sk;
                 }
-            });
+            }
+        };
+        int team_sz = kExecIsDevice ? 128 : 1;
+        size_t scr_bytes = static_cast<size_t>(148 + 2 * team_sz) * sizeof(double);
+        if(kExecIsDevice) {
+            MarTeamPol probe(bg_exec, 1, Kokkos::AUTO());
+            probe.set_scratch_size(0, Kokkos::PerTeam(scr_bytes));
+            const int tmax = std::max(1, probe.team_size_max(mar_kernel, Kokkos::ParallelForTag()));
+            team_sz   = std::min(128, tmax);
+            scr_bytes = static_cast<size_t>(148 + 2 * team_sz) * sizeof(double);
+        }
+        MarTeamPol mpol(bg_exec, 1, team_sz);
+        mpol.set_scratch_size(0, Kokkos::PerTeam(scr_bytes));
+        Kokkos::parallel_for("ml_split_multi_asinh", mpol, mar_kernel);
     }
 
     /* Per-output target standardization (mean, std, active) computed strictly on GPU training rows:
@@ -2280,6 +2422,12 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
     double *d_m1             = slice_ptr(abase, slay.work.moment1);
     double *d_m2             = slice_ptr(abase, slay.work.moment2);
     const double *d_aux      = slice_ptr(abase, slay.work.auxiliary);
+    if(!d_aux) {
+        for(uint64_t l = 0; l < sv.layers.count; l++) {
+            const auto lk = sv.layers.data[l].spec.kind;
+            if(lk == ml_schema::LayerKind::Affine || lk == ml_schema::LayerKind::MultiAsinhRadial) {return false;}
+        }
+    }
     const double *d_train    = slice_ptr(abase, slay.samples[0]);
     double *d_pgrad          = slice_ptr(abase, slay.partial_gradient);
     double *d_lgrad          = slice_ptr(abase, slay.lane_gradients);
@@ -3151,6 +3299,12 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
 
     const double *d_params     = slice_ptr(abase, slay.work.parameters);
     const double *d_aux        = slice_ptr(abase, slay.work.auxiliary);
+    if(!d_aux) {
+        for(uint64_t l = 0; l < sv.layers.count; l++) {
+            const auto lk = sv.layers.data[l].spec.kind;
+            if(lk == ml_schema::LayerKind::Affine || lk == ml_schema::LayerKind::MultiAsinhRadial) {return false;}
+        }
+    }
     const double *d_hold       = slice_ptr(abase, slay.samples[1]);
     const ml_schema::Count *d_hst = slice_ptr(abase, slay.group_keys[1]);
     double *d_inf_tape         = slice_ptr(abase, slay.inference_tape);
@@ -5985,8 +6139,14 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                 est     = std::max(0.01, sl.est_stage_ms[ML_DAG_FREEZE]) * static_cast<double>(q_steps);
             }
         } else if(stg == ML_DAG_FREEZE) {
-            /* Non-enqueue freeze substates (Begin/ReceiptD2H/Adopt/SplitTH) are lightweight fixed steps. */
-            est = 0.15;
+            if(sl.freeze_sub == FreezeSubstate::SplitTH) {
+                const auto sv_split = op.agreed_shape.view();
+                const bool has_mar  = (sv_split.layers.count > 0 &&
+                                       sv_split.layers.data[0].spec.kind == ml_schema::LayerKind::MultiAsinhRadial);
+                est = sl.split_lat_measured ? std::max(0.15, sl.est_split_ms) : (has_mar ? 0.50 : 0.15);
+            } else {
+                est = 0.15;
+            }
             if(check_budget && est > q_hard_ms) {can = false;}
         } else if(check_budget && est > q_hard_ms) {
             can = false;
@@ -6023,7 +6183,13 @@ void report_quantum_latency_ms(int gslot, int stage, int steps_done, double gpu_
     if(stage < 0 || stage >= 4 || !(gpu_ms > 0.0) || !std::isfinite(gpu_ms)) {return;}
     SchemaSlotState &sl = g_slots[static_cast<size_t>(gslot)];
     if(stage == ML_DAG_FREEZE && steps_done <= 0) {
-        /* Only EnqueuePass updates per-pass freeze GPU pricing; non-enqueue substates use fixed est. */
+        if(sl.last_freeze_was_split) {
+            sl.est_split_ms = sl.split_lat_measured
+                            ? (0.70 * sl.est_split_ms + 0.30 * std::max(0.15, gpu_ms))
+                            : std::max(0.15, gpu_ms);
+            sl.split_lat_measured = true;
+            sl.last_freeze_was_split = false;
+        }
         sl.cost_refusals = 0;
         return;
     }
@@ -6208,6 +6374,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
             return finish_return(true);
         }
         if(sl.freeze_sub == FreezeSubstate::Adopt) {
+            sl.last_freeze_was_split = false;
             if(sl.freeze_ev_pending) {
                 const int st = poll_ev(sl.freeze_ev, ML_DAG_FREEZE);
                 if(st == GIZMO_GPU_EVENT_NOT_READY) {return false;}
@@ -6219,6 +6386,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
         }
         if(sl.freeze_sub == FreezeSubstate::SplitTH) {
             if(!sl.split_ev_pending) {
+                sl.last_freeze_was_split = true;
                 if(!freeze_split_th_device(sl, op, bg_exec)) {
                     if(sl.quarantined) {
                         out_entered_quarantine = true;
@@ -6734,6 +6902,12 @@ bool eval_batch_device(const SchemaModelLease &lease,
     double *fb_scr = use_shmem ? nullptr : d_fallback_scr.data();
     const double *d_par   = lease.d_params;
     const double *d_aux   = lease.d_aux;
+    if(!d_aux) {
+        for(uint64_t l = 0; l < lease.shape.layers.count; l++) {
+            const auto lk = lease.shape.layers.data[l].spec.kind;
+            if(lk == ml_schema::LayerKind::Affine || lk == ml_schema::LayerKind::MultiAsinhRadial) {return false;}
+        }
+    }
     const double *d_lo    = lease.d_lower;
     const double *d_hi    = lease.d_upper;
     const ml_schema::Layer *d_lay = lease.d_layers;
@@ -7299,6 +7473,12 @@ bool eval_potential_batch_device(const SchemaModelLease &lease,
     double *fb_scr = use_shmem ? nullptr : d_fallback_scr.data();
     const double *d_par   = lease.d_params;
     const double *d_aux   = lease.d_aux;
+    if(!d_aux) {
+        for(uint64_t l = 0; l < lease.shape.layers.count; l++) {
+            const auto lk = lease.shape.layers.data[l].spec.kind;
+            if(lk == ml_schema::LayerKind::Affine || lk == ml_schema::LayerKind::MultiAsinhRadial) {return false;}
+        }
+    }
     const double *d_lo    = lease.d_lower;
     const double *d_hi    = lease.d_upper;
     const ml_schema::Layer *d_lay = lease.d_layers;
@@ -8563,13 +8743,14 @@ bool self_test_phase41_all(MPI_Comm comm)
                 {-3.5,  4.0, -2.5},
                 { 3.0,  3.5,  3.5}
             };
+            const double hm[4] = {4.0, 2.0, 1.0, 0.4}; /* 10:1 unequal halo mass ratio */
             const double a_soft = 0.25;
             auto eval_4halo = [&](double x, double y, double z, double a_out[3]) {
                 a_out[0] = a_out[1] = a_out[2] = 0.0;
                 for(int h = 0; h < 4; h++) {
                     const double dx = x - hc[h][0], dy = y - hc[h][1], dz = z - hc[h][2];
                     const double r2 = dx * dx + dy * dy + dz * dz + a_soft * a_soft;
-                    const double inv3 = -2.0 / (r2 * std::sqrt(r2));
+                    const double inv3 = -hm[h] / (r2 * std::sqrt(r2));
                     a_out[0] += inv3 * dx; a_out[1] += inv3 * dy; a_out[2] += inv3 * dz;
                 }
             };
@@ -8626,11 +8807,11 @@ bool self_test_phase41_all(MPI_Comm comm)
             if(!acquire_lease(mop, 0, pl)) {ok = 0;}
             else {
                 /* Verify exact curl-free conservation -(Phi(x+e*h)-Phi(x-e*h))/(2h) == a_pred
-                 * AND accuracy inside two distinct halos (halo 0 & halo 2). */
+                 * AND accuracy inside both the largest (m=4.0, halo 0) and smallest (m=0.4, halo 3) halos. */
                 const double eps = 1.0e-6;
                 const double qpts[2][3] = {
                     {hc[0][0] + 0.20, hc[0][1] - 0.15, hc[0][2] + 0.12},
-                    {hc[2][0] - 0.18, hc[2][1] + 0.22, hc[2][2] - 0.10}
+                    {hc[3][0] - 0.18, hc[3][1] + 0.22, hc[3][2] - 0.10}
                 };
                 for(int qp = 0; qp < 2; qp++) {
                     Kokkos::View<double*, ExecSpace> q_in("t7_qin", 7 * 3);
@@ -8660,7 +8841,7 @@ bool self_test_phase41_all(MPI_Comm comm)
                         err_sq += (h_acc(d) - a_true[d]) * (h_acc(d) - a_true[d]);
                         ref_sq += a_true[d] * a_true[d];
                     }
-                    if(std::sqrt(err_sq / std::max(1.0e-30, ref_sq)) > 0.25) {ok = 0;}
+                    if(std::sqrt(err_sq / std::max(1.0e-30, ref_sq)) > 0.15) {ok = 0;}
                 }
                 (void)release_lease(pl);
             }
