@@ -991,8 +991,11 @@ struct WsStepState {
     uint64_t     l1_pot_frame_pending_tok = 0ULL;
     bool         l1_pot_frame_pending_is_full = false;
     bool         l1_pot_frame_active_is_full  = false;
+    integertime  l1_pot_pending_full_dti_ceil = 0;
+    int          l1_pot_pending_full_top_bin  = 0;
     integertime  l1_pot_full_dti_ceil         = 0;
     int          l1_pot_full_top_bin          = 0;
+    bool         l1_cap_suppressed_backoff[WS_NL1]{};
     ml_neural_pot::NeuralPotFrame l1_pot_frame_pending{};
     ml_neural_pot::NeuralPotFrame l1_pot_frame_active{};
     uint64_t     l1_npot_ood_rejects    = 0ULL;
@@ -5067,6 +5070,17 @@ static void ws_sync_neural_pot_published_frame(void)
             g_wss.l1_pot_frame_active         = g_wss.l1_pot_frame_pending;
             g_wss.l1_pot_frame_active.generation = min_gen;
             g_wss.l1_pot_frame_active_is_full = g_wss.l1_pot_frame_pending_is_full;
+            if(g_wss.l1_pot_frame_pending_is_full) {
+                g_wss.l1_pot_full_dti_ceil = g_wss.l1_pot_pending_full_dti_ceil;
+                g_wss.l1_pot_full_top_bin  = g_wss.l1_pot_pending_full_top_bin;
+            }
+            for(int s = 0; s < WS_NL1; ++s) {
+                if(g_wss.l1_cap_suppressed_backoff[s]) {
+                    g_wss.l1_cap_suppressed_backoff[s] = false;
+                    g_wss.l1_cap_backoff_gap[s]        = 1;
+                    g_wss.l1_next_cap_substep[s]       = 0;
+                }
+            }
             g_wss.l1_pot_retrain_needed       = false;
             g_wss.l1_pot_accum_rows           = 0;
             g_wss.l1_pot_accum_ti0            = -1;
@@ -5169,7 +5183,9 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
     MPI_Allreduce(&pend_loc, &pend_glob, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(pend_glob != 0) {return;}
 
-    const bool need_full_upgrade = (precomputed_x0 != nullptr && !g_wss.l1_pot_frame_active_is_full);
+    const bool need_full_upgrade = (precomputed_x0 != nullptr) &&
+                                   (!g_wss.l1_pot_frame_active_is_full ||
+                                    (g_wss.l1_pot_full_top_bin > 0 && g_wss.ro_top_bin > g_wss.l1_pot_full_top_bin));
     const bool need_train = (g_wss.l1_pot_last_pub_gen == 0ULL) ||
                             !g_wss.l1_pot_frame_active.valid ||
                             need_full_upgrade ||
@@ -5495,6 +5511,10 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
         g_wss.l1_pot_frame_pending.ref_dti_ceil = (int64_t)ref_dti_ceil;
         g_wss.l1_pot_frame_pending.valid        = true;
         g_wss.l1_pot_frame_pending_is_full      = (precomputed_x0 != nullptr);
+        if(precomputed_x0 != nullptr) {
+            g_wss.l1_pot_pending_full_dti_ceil  = ref_dti_ceil;
+            g_wss.l1_pot_pending_full_top_bin   = g_wss.ro_top_bin;
+        }
         g_wss.l1_pot_frame_pending_tok          = fhash;
         g_wss.l1_pot_accum_ti0                  = All.Ti_Current;
     }
@@ -6159,7 +6179,8 @@ static void ws_l1_open_capture_slots(double dt_disp)
         const long long l1_rows_tot = g_wss.l1_captured_rows_submitted[l1o0][s] +
                                       g_wss.l1_captured_rows_submitted[l1o1][s];
         const bool allow_cold_boot = !any_ret_cls && any_unpub_cls && (l1_rows_tot < 2048LL);
-        if(!allow_cold_boot && !ret_backoff_reset && g_wss.l1_substeps_seen < g_wss.l1_next_cap_substep[s]) {
+        const bool eff_cold_boot   = allow_cold_boot && !g_wss.l1_cap_suppressed_backoff[s];
+        if(!eff_cold_boot && !ret_backoff_reset && g_wss.l1_substeps_seen < g_wss.l1_next_cap_substep[s]) {
             continue;
         }
         if(!ws_l1_cap_budget_allows(cap_t_glob[0], cap_t_glob[2], cap_t_glob[1],
@@ -6184,7 +6205,7 @@ static void ws_l1_open_capture_slots(double dt_disp)
 #if ML_ANY_GRAVITY_ACTIVE
     {
         const integertime full_dti_ref = (g_wss.l1_pot_full_dti_ceil > 0 &&
-                                          g_wss.l1_pot_full_top_bin == g_wss.ro_top_bin)
+                                          g_wss.ro_top_bin <= g_wss.l1_pot_full_top_bin)
                                        ? g_wss.l1_pot_full_dti_ceil : g_wss.ro_dti_top;
         const bool defer_to_full_seed = (g_wss.l1_pot_frame_active.valid &&
                                          g_wss.l1_pot_frame_active_is_full &&
@@ -6401,11 +6422,13 @@ static void ws_l1_open_capture_slots(double dt_disp)
             int reg0_pub_loc = reg0_all_pub ? 1 : 0, reg0_pub_all = 0;
             MPI_Allreduce(&reg0_pub_loc, &reg0_pub_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
             if(reg0_pub_all) {
+                g_wss.l1_cap_suppressed_backoff[s] = true;
                 g_wss.l1_cap_backoff_gap[s]  = std::min(32, std::max(1, g_wss.l1_cap_backoff_gap[s] * 2));
                 g_wss.l1_next_cap_substep[s] = g_wss.l1_substeps_seen + (long long)g_wss.l1_cap_backoff_gap[s];
                 continue;
             }
         }
+        g_wss.l1_cap_suppressed_backoff[s] = false;
         slot.rows.clear();
         slot.rows.reserve(uniq_a.size());
         for(int a : uniq_a) {
@@ -7980,7 +8003,8 @@ static void ws_l1_before_find_timesteps(double dt_disp)
                 const long long l1_rows_tot = g_wss.l1_captured_rows_submitted[l1o0][s] +
                                               g_wss.l1_captured_rows_submitted[l1o1][s];
                 const bool allow_cold_boot  = !slot_any_ret && slot_any_unpub && (l1_rows_tot < 2048LL);
-                const bool backoff_ok       = allow_cold_boot || slot_ret_rst ||
+                const bool eff_cold_boot    = allow_cold_boot && !g_wss.l1_cap_suppressed_backoff[s];
+                const bool backoff_ok       = eff_cold_boot || slot_ret_rst ||
                                               (g_wss.l1_substeps_seen >= g_wss.l1_next_cap_substep[s]);
                 if(backoff_ok && ws_l1_cap_budget_allows(cap_t_glob[0], cap_t_glob[2], cap_t_glob[1],
                                                          est_slot_cap_s, n_active_l1_slots, 1, allow_cold_boot)) {
@@ -8004,7 +8028,7 @@ static void ws_l1_before_find_timesteps(double dt_disp)
                 }
             }
             const integertime full_dti_ref = (g_wss.l1_pot_full_dti_ceil > 0 &&
-                                              g_wss.l1_pot_full_top_bin == g_wss.ro_top_bin)
+                                              g_wss.ro_top_bin <= g_wss.l1_pot_full_top_bin)
                                            ? g_wss.l1_pot_full_dti_ceil : g_wss.ro_dti_top;
             const bool defer_sub_pot = (g_wss.l1_pot_frame_active.valid &&
                                         g_wss.l1_pot_frame_active_is_full &&
@@ -10992,7 +11016,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
             const bool need_full_pot = (g_wss.l1_pot_last_pub_gen == 0ULL) ||
                                        !g_wss.l1_pot_frame_active.valid ||
                                        !g_wss.l1_pot_frame_active_is_full ||
-                                       (g_wss.l1_pot_full_top_bin > 0 && g_wss.l1_pot_full_top_bin != g_wss.ro_top_bin) ||
+                                       (g_wss.l1_pot_full_top_bin > 0 && g_wss.ro_top_bin > g_wss.l1_pot_full_top_bin) ||
                                        g_wss.l1_pot_retrain_needed;
             if(need_full_pot) {
                 double snap_delta_p = (ThisTask == 0) ? DMAX(0.0, All.CPU_Sum[CPU_SNAPSHOT] - g_wss.cpu_snap_at_register) : 0.0;
@@ -11054,8 +11078,6 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                         const long long n_elig_glob = use_inner_ceil ? nel_glob[1]   : nel_glob[0];
                         const int first_elig_loc    = use_inner_ceil ? first_in_loc  : first_all_loc;
                         if(n_elig_glob >= 2 && pot_dti_ceil > 0) {
-                            g_wss.l1_pot_full_dti_ceil = pot_dti_ceil;
-                            g_wss.l1_pot_full_top_bin  = g_wss.ro_top_bin;
                             auto is_l1_pot_elig = [&](int i) -> bool {
                                 if(P[i].Mass <= 0.0) {return false;}
 #ifdef KETJU_REGULARIZATION
