@@ -99,9 +99,6 @@ void long_range_init_regionsize(void)
 }
 
 
-#ifdef ML_NEURAL_POTENTIAL
-#include "../ml/ml_pm_predictor.h"
-#endif
 
 /*! This function computes the long-range PM force for all particles.
  */
@@ -131,13 +128,6 @@ void long_range_force(void)
 
 #ifdef SELFGRAVITY_OFF
   return;
-#endif
-
-#ifdef ML_NEURAL_POTENTIAL
-  if(ml_pm_before_native())
-    {
-      goto ml_pm_after_mesh_label;
-    }
 #endif
 
 
@@ -222,11 +212,6 @@ void long_range_force(void)
   if(i != 0)
     endrun(68688);
 #endif
-#endif
-
-#ifdef ML_NEURAL_POTENTIAL
-  ml_pm_after_native();
-ml_pm_after_mesh_label:
 #endif
 
 #ifndef BOX_PERIODIC

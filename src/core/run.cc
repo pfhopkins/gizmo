@@ -39,7 +39,6 @@
 #include "../ml/ml_engine.h"
 #include "../ml/ml_deploy_engine.h"
 #include "../ml/ml_op_cooling.h"
-#include "../ml/ml_pm_predictor.h"
 #include "../ml/ml_whole_state_census.h"
 #include "../ml/ml_whole_state_step.h"
 #endif
@@ -171,7 +170,6 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 #ifdef ML_SUPERSTEP
     ml_superstep_finalize();
 #endif
-    ml_pm_finalize();
     ml_whole_state_step_finalize();
     ml_whole_state_census_finalize();
     ml_op_cooling_finalize();

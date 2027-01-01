@@ -7,9 +7,6 @@ extern ALIGN(32) struct particle_data
 {
     short int Type;                 /*!< flags particle type.  0=gas, 1=halo/high-res dm, 2=alt dm/disk/collisionless, 3=pic/dust/bulge/alt dm, 4=new stars, 5=sink */
     short int TimeBin;
-#if defined(ML_NEURAL_POTENTIAL) && defined(PMGRID)
-    unsigned char PM_AnchorState;   /*!< Stage 4B-PM anchor readiness: 0=unready, 1=anchor, 2=anchor+jerk */
-#endif
 #ifdef HYDRO_MULTIFLUID
     unsigned char FluidType;        /* Lagrangian-fluid partition ID for Type=0; placed in existing alignment padding (see multifluid_helpers.h) */
 #endif
@@ -43,11 +40,6 @@ extern ALIGN(32) struct particle_data
 #endif
 #ifdef PMGRID
     Vec3<MyFloat> GravPM;           /*!< particle acceleration due to long-range PM gravity force */
-#ifdef ML_NEURAL_POTENTIAL
-    Vec3<float>    GravPM_Anchor;   /*!< Stage 4B-PM cached native mesh acceleration at last anchor */
-    Vec3<float>    GravPM_Jerk;     /*!< Stage 4B-PM cached d(GravPM)/d(tau) at last anchor */
-    Vec3<MyDouble> PM_Disp_Anchor;  /*!< Stage 4B-PM exact cumulative unwrapped drift displacement since anchor */
-#endif
 #endif
     MyFloat OldAcc;                    /*!< acceleration scale the relative tree-opening criterion is measured against:
                                             the magnitude of the previous gravity-tree (+Ewald+PM) acceleration, in the
@@ -84,10 +76,6 @@ extern ALIGN(32) struct particle_data
     MyFloat Potential;        /*!< gravitational potential */
 #if defined(EVALPOTENTIAL) && defined(PMGRID)
     MyFloat PM_Potential;
-#ifdef ML_NEURAL_POTENTIAL
-    float   PM_Pot_Anchor;
-    float   PM_Pot_Rate;
-#endif
 #endif
 #endif
 #if defined(GALSF_SFR_TIDAL_HILL_CRITERION) || defined(TIDAL_TIMESTEP_CRITERION) || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(OUTPUT_TIDAL_TENSOR) || (defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)) || defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)
@@ -101,10 +89,6 @@ extern ALIGN(32) struct particle_data
 #endif
 #ifdef PMGRID
     SymmetricTensor2<MyFloat> tidal_tensorpsPM;          /*!< for TreePM simulations, long range tidal field */
-#ifdef ML_NEURAL_POTENTIAL
-    float                     tidal_PM_Anchor[6];
-    float                     tidal_PM_Rate[6];
-#endif
 #endif
 #endif
     

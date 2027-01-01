@@ -2045,11 +2045,6 @@ static double dl_apply_close_residual_member(const DlLiveMemberPod &m,
         kp[i].Vel[d] += dv[d];
         kp[i].dp[d]  += mi * dv[d];
     }
-#if defined(ML_NEURAL_POTENTIAL) && defined(PMGRID)
-    if(kp[i].PM_AnchorState != 0u) {
-        for(int d = 0; d < 3; d++) {kp[i].PM_Disp_Anchor[d] += dx[d];}
-    }
-#endif
     if(kp[i].Type == 0 && i < n_g) {
         for(int d = 0; d < 3; d++) {
             kc[i].VelPred[d] += dv[d];

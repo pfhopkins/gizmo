@@ -10,7 +10,6 @@
 #if defined(ML_NEURAL_POTENTIAL)
 #include "../ml/ml_whole_state_step.h"
 #if defined(PMGRID)
-#include "../ml/ml_pm_predictor.h"
 #endif
 #endif
 #include "../hydro/hydro_corridor.h" /* gizmo_hydro_corridor_mg_step */
@@ -82,9 +81,6 @@ void compute_grav_accelerations(void)
 #endif
 #ifdef KETJU_REGULARIZATION
     ketju_record_tree_mass();
-#endif
-#if defined(ML_NEURAL_POTENTIAL) && defined(PMGRID)
-    ml_pm_after_gravtree();
 #endif
   }
 

@@ -29,7 +29,6 @@
 #ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"
 #include "../ml/ml_op_cooling.h"
-#include "../ml/ml_pm_predictor.h"
 #include "../ml/ml_whole_state_census.h"
 #include "../ml/ml_whole_state_step.h"
 #endif
@@ -309,7 +308,6 @@ int main(int argc, char **argv)
   cr_implicit_schur_finalize();
 #endif
 #ifdef ML_NEURAL_POTENTIAL
-  ml_pm_finalize();
   ml_whole_state_step_finalize();
   ml_whole_state_census_finalize();
   ml_op_cooling_finalize();

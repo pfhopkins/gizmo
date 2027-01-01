@@ -31,7 +31,6 @@
 #include "ml_engine_schema_dag.h"
 #include "ml_state_registry.h"
 #include "ml_deploy_engine.h"
-#include "ml_pm_predictor.h"
 #include "ml_op_cooling.h"
 #include "../core/kick_functions.h"
 #include "../core/drift_particle_functions.h"
@@ -1334,7 +1333,6 @@ static inline bool ws_slot_is_retired(int op, int k, uint64_t pgen)
 static void ws_sync_coexistence_overrides(void)
 {
     const bool need_native = ws_any_capture_or_audit_active();
-    ml_pm_set_native_only_override(need_native);
     ml_op_cooling_set_native_only_override(need_native);
 }
 
@@ -2581,10 +2579,6 @@ static bool ws_restore_rollback_ckpt(uint64_t expected_serial)
 #endif
     domain_Decomposition(0, 0, 1, 1);
     gpu_particles_arena_invalidate();
-#ifdef PMGRID
-    /* Reset PM predictor anchors after rollback so Stage 4B-PM never uses post-t0 anchors. */
-    ml_pm_reset_anchors_after_init();
-#endif
 
     const bool was_modea_reject = g_wss.macro_active && g_wss.l1_active && !g_wss.l1_is_standalone;
     const int  was_l1_s         = g_wss.l1_s_idx;
@@ -13604,7 +13598,6 @@ void ml_whole_state_step_finalize(void)
     g_wss.l0_hermite_epoch = 0ULL;
     g_wss.l1_hermite_epoch = 0ULL;
     ws_clear_k1_hermite_ids();
-    ml_pm_set_native_only_override(false);
     ml_op_cooling_set_native_only_override(false);
 
     if(g_ml_whole_state_mode_param >= 2) {
