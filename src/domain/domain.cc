@@ -864,17 +864,19 @@ static void domain_select_cumulative_bands(const double glob_raw[TIMEBINS], int 
             cum_subthresh_raw += glob_raw[b];
             continue;
         }
+        const bool was_active = (b < 64) && (((*prev_mask >> b) & 1ULL) != 0ULL);
         /* Reject cumulative fine-bin cuts whose work is still dominated by un-splittable
          * sub-threshold ultra-fine bins (e.g. a small cluster of sinks/dense-core particles
-         * accumulating GravWork across hundreds of fine substeps inside 1-2 top leaves). */
+         * accumulating GravWork across hundreds of fine substeps inside 1-2 top leaves),
+         * with a +5% stay hysteresis margin to prevent boundary flicker near the threshold. */
+        const double subthresh_lim = was_active ? DMIN(1.0, max_subthresh_cum_frac + 0.05) : max_subthresh_cum_frac;
         if(ref_bin >= 0 && b < ref_bin && max_subthresh_cum_frac < 1.0
-           && cum_subthresh_raw > max_subthresh_cum_frac * cum_raw_seen)
+           && cum_subthresh_raw > subthresh_lim * cum_raw_seen)
         {
             continue;
         }
         const double r_sh = glob_raw[b] / tot_raw;
         const double w_sh = wtd[b] / tot_wtd;
-        const bool was_active = (b < 64) && (((*prev_mask >> b) & 1ULL) != 0ULL);
         const bool keep = was_active
             ? (r_sh >= GAS_BAND_STAY_RAW_SHARE || w_sh >= GAS_BAND_STAY_WTD_SHARE)
             : (r_sh >= GAS_BAND_ENTER_RAW_SHARE || w_sh >= GAS_BAND_ENTER_WTD_SHARE);

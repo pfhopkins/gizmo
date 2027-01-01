@@ -44,8 +44,9 @@
 KOKKOS_INLINE_FUNCTION double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
 #endif
 
-/* Inlined on HIP (verified gfx90a ISA: transport_substep_kick_launch_slice drops 48->3 s_swappc_b64
- * at vgpr=198 <= 256, vsp=0, priv=8 under LaunchBounds<64,2>, zero new spills across cooling/RT). */
+/* Inlined on HIP (verified gfx90a ISA: transport_substep_kick_launch_slice under LaunchBounds<64,2>
+ * drops 48->3 s_swappc_b64 at vgpr=198 <= 256, vsp=0, priv=8; fallback InplaceKickPolicy uses <64,1>;
+ * zero new spills across cooling/RT). */
 template <typename T>
 static KOKKOS_INLINE_FUNCTION
 auto rt_dust_exp(T value) -> decltype(exp(value))

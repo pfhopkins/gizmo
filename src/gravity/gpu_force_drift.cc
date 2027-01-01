@@ -114,6 +114,7 @@ static KOKKOS_INLINE_FUNCTION uint64_t sender_routing_node(
 
 static GxSenderRoutingNode *sender_routing_pin_ = NULL;
 static int sender_routing_pin_cap_ = 0;
+static bool sender_routing_pin_failed_ = false;
 
 extern "C" int gpu_build_sender_routing_nodes(GxSenderRoutingNode *out, int count)
 {
@@ -144,7 +145,7 @@ extern "C" int gpu_build_sender_routing_nodes(GxSenderRoutingNode *out, int coun
         GxSenderRoutingNode *packed = NULL;
         std::unique_ptr<GxSenderRoutingNode[]> heap_packed;
         bool use_pinned = false;
-        if(count > sender_routing_pin_cap_ || !sender_routing_pin_) {
+        if(!sender_routing_pin_failed_ && (count > sender_routing_pin_cap_ || !sender_routing_pin_)) {
             GxSenderRoutingNode *fresh = static_cast<GxSenderRoutingNode *>(
                 gizmo_gpu_alloc_pinned_host((size_t) count * sizeof(GxSenderRoutingNode), "gx_sender_routing_pin"));
             if(fresh) {
@@ -154,6 +155,8 @@ extern "C" int gpu_build_sender_routing_nodes(GxSenderRoutingNode *out, int coun
                 }
                 sender_routing_pin_ = fresh;
                 sender_routing_pin_cap_ = count;
+            } else {
+                sender_routing_pin_failed_ = true;
             }
         }
         if(sender_routing_pin_ && sender_routing_pin_cap_ >= count) {
@@ -1557,6 +1560,7 @@ extern "C" void gpu_force_drift_release(void)
         sender_routing_pin_ = NULL;
         sender_routing_pin_cap_ = 0;
     }
+    sender_routing_pin_failed_ = false;
     if(drift_kick_table_dev_) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drift_kick_table_dev_);
         drift_kick_table_dev_ = NULL;

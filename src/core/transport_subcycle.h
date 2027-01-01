@@ -63,7 +63,8 @@ bool transport_gradients_evaluate_gpu_slice(
     int num_total, int num_active_full, int64_t csr_total_pairs,
     int n_slice, const int *d_row_map,
     int transport_sub, struct transport_grad_pair_weight *grad_weights, int64_t grad_weight_pairs);
-int transport_substep_cr_inplace_get_export_split(int n_rows, const int **exp_rows_out,
+int transport_substep_cr_inplace_get_export_split(int n_rows, const int *expected_active_d,
+                                                  const int **exp_rows_out,
                                                   int *n_exp_out, const int **int_rows_out,
                                                   int *n_int_out);
 void hydro_transport_gradients_release(void);   /* free its row scratch after the last sub-step */

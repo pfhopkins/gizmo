@@ -1427,7 +1427,10 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
         bin_geom = &local_bin_geom;
     }
 #else
-    if(!bin_geom) {return false;}
+    if(!bin_geom) {
+        gizmo_gpu_device_record_error(90009002, __FILE__, __LINE__, 0u);
+        return false;
+    }
 #endif
     const double *E_GeV_bin         = bin_geom->E_GeV_bin;
     const double *xm_bin            = bin_geom->xm_bin;

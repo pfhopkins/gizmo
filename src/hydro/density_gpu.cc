@@ -13495,6 +13495,17 @@ bool transport_gradients_evaluate_gpu(
     if(!exec_on_host) {gpu_particles_arena_invalidate();}
     return device_opacity;
 }
+#else
+bool transport_gradients_evaluate_gpu_slice(
+    struct particle_data *P_host, struct gas_cell_data *CellP_host,
+    int num_total, int num_active_full, int64_t csr_total_pairs,
+    int n_slice, const int *d_row_map,
+    int transport_sub, struct transport_grad_pair_weight *grad_weights, int64_t grad_weight_pairs)
+{
+    (void)P_host; (void)CellP_host; (void)num_total; (void)num_active_full; (void)csr_total_pairs;
+    (void)n_slice; (void)d_row_map; (void)transport_sub; (void)grad_weights; (void)grad_weight_pairs;
+    return false;
+}
 #endif /* TRANSPORT_GRADIENTS_DIRECT_FASTPATH */
 #if defined(TSUB_CR_GPU_PIPELINE_ELIGIBLE) && defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !defined(TSUB_CR_BIN_GRAD_GPU)
 static_assert(false, "TSUB_CR_GPU_PIPELINE_ELIGIBLE with TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS requires TSUB_CR_BIN_GRAD_GPU");

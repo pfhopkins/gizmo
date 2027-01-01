@@ -8348,6 +8348,7 @@ static int g_tsub_inplace_n_bounds = 0;
 static int g_tsub_inplace_part_valid = 0;
 static int g_tsub_inplace_has_sink_cr = 1;
 static unsigned long long g_tsub_inplace_part_epoch = 0;
+static const int *g_tsub_inplace_part_active_ptr = nullptr;
 #endif
 #endif
 
@@ -8369,6 +8370,7 @@ static void transport_substep_kick_inplace_gpu_release(void)
     g_tsub_inplace_n_bounds = 0;
     g_tsub_inplace_part_valid = 0;
     g_tsub_inplace_part_epoch = 0;
+    g_tsub_inplace_part_active_ptr = nullptr;
 #endif
 }
 
@@ -8396,6 +8398,7 @@ void transport_substep_kick_inplace_gpu_invalidate(void)
     g_tsub_inplace_n_bounds = 0;
     g_tsub_inplace_part_valid = 0;
     g_tsub_inplace_part_epoch = 0;
+    g_tsub_inplace_part_active_ptr = nullptr;
     if(g_tsub_inplace_part_cap > TSUB_INPLACE_ACTIVE_RETAIN_CAP) {
         if(g_tsub_inplace_exp_rows) {gizmo_gpu_free_device(g_tsub_inplace_exp_rows); g_tsub_inplace_exp_rows = nullptr;}
         if(g_tsub_inplace_int_rows) {gizmo_gpu_free_device(g_tsub_inplace_int_rows); g_tsub_inplace_int_rows = nullptr;}
@@ -8619,11 +8622,13 @@ static void transport_substep_cr_inplace_prepare_partition(const int *active_d, 
         g_tsub_inplace_bound_exp[bk]  = g_tsub_inplace_part_meta_pin[bk];
     }
     g_tsub_inplace_part_epoch = ghost_provenance_epoch();
+    g_tsub_inplace_part_active_ptr = active_d;
     g_tsub_inplace_has_sink_cr = (g_tsub_inplace_part_meta_pin[TSUB_CR_INPLACE_MAX_BOUNDS] != 0) ? 1 : 0;
     g_tsub_inplace_part_valid = 1;
 }
 
-int transport_substep_cr_inplace_get_export_split(int n_rows, const int **exp_rows_out,
+int transport_substep_cr_inplace_get_export_split(int n_rows, const int *expected_active_d,
+                                                  const int **exp_rows_out,
                                                   int *n_exp_out, const int **int_rows_out,
                                                   int *n_int_out)
 {
@@ -8632,6 +8637,7 @@ int transport_substep_cr_inplace_get_export_split(int n_rows, const int **exp_ro
     if(int_rows_out) {*int_rows_out = nullptr;}
     if(n_int_out)    {*n_int_out = 0;}
     if(!g_tsub_inplace_part_valid || n_rows <= 0 || n_rows > g_tsub_inplace_active_n) {return 0;}
+    if(!g_tsub_inplace_borrow_dev_csr || !expected_active_d || g_tsub_inplace_part_active_ptr != expected_active_d) {return 0;}
     if(g_tsub_inplace_part_epoch != ghost_provenance_epoch()) {return 0;}
     if(!g_tsub_inplace_exp_rows || !g_tsub_inplace_int_rows) {return 0;}
     int n_exp = -1;
@@ -8654,11 +8660,12 @@ int transport_substep_cr_inplace_get_export_split(int n_rows, const int **exp_ro
 #endif
 #endif /* TSUB_CR_BIN_KICK_GPU */
 #if !defined(TSUB_CR_INPLACE_ASYNC_OVERLAP)
-int transport_substep_cr_inplace_get_export_split(int n_rows, const int **exp_rows_out,
+int transport_substep_cr_inplace_get_export_split(int n_rows, const int *expected_active_d,
+                                                  const int **exp_rows_out,
                                                   int *n_exp_out, const int **int_rows_out,
                                                   int *n_int_out)
 {
-    (void)n_rows;
+    (void)n_rows; (void)expected_active_d;
     if(exp_rows_out) {*exp_rows_out = nullptr;}
     if(n_exp_out)    {*n_exp_out = 0;}
     if(int_rows_out) {*int_rows_out = nullptr;}

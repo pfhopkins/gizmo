@@ -3788,30 +3788,34 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         const int64_t grad_pairs = transport_subcycle_prefix_pairs(n_rows_grad);
         const int *d_exp_rows = nullptr, *d_int_rows = nullptr;
         int n_exp_grad = 0, n_int_grad = 0;
-        if(grad_pairs <= g_substep_geom_pairs && grad_pairs <= g_substep_grad_weight_pairs
-           && transport_substep_cr_inplace_get_export_split(n_rows_grad, &d_exp_rows, &n_exp_grad,
+        const int *dev_active_cur = transport_substep_device_active();
+        if(dev_active_cur != nullptr && grad_pairs <= g_substep_geom_pairs && grad_pairs <= g_substep_grad_weight_pairs
+           && transport_substep_cr_inplace_get_export_split(n_rows_grad, dev_active_cur,
+                                                            &d_exp_rows, &n_exp_grad,
                                                             &d_int_rows, &n_int_grad)) {
-            const int plan_key = refresh.gradient_class;
-            const int *d_send_slots = nullptr;
-            char *d_send_buf = nullptr;
-            int tot_send = 0;
-            if(ghost_refresh_stride_plan_async_prepare_send(plan_key, gradient_record.bytes,
-                                                            &d_send_slots, &d_send_buf, &tot_send)) {
-                const bool b_ok = (n_exp_grad == 0)
-                    || transport_gradients_evaluate_gpu_slice(P, CellP, NumPart, n_rows_grad, grad_pairs,
-                                                              n_exp_grad, d_exp_rows, transport_sub,
-                                                              g_substep_grad_weights, g_substep_grad_weight_pairs);
-                if(b_ok) {
-                    if(n_exp_grad > 0) {transport_mark_hbm_mirror_dirty_rows(n_rows_grad);}
-                    if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
+            /* Launch B_send BEFORE prepare_send() so any precondition decline or launch failure
+             * leaves zero MPI_Irecv / async_prepared state orphaned on this rank (1-to-1 collective lockstep). */
+            const bool b_ok = (n_exp_grad == 0)
+                || transport_gradients_evaluate_gpu_slice(P, CellP, NumPart, n_rows_grad, grad_pairs,
+                                                          n_exp_grad, d_exp_rows, transport_sub,
+                                                          g_substep_grad_weights, g_substep_grad_weight_pairs);
+            if(b_ok) {
+                if(n_exp_grad > 0) {transport_mark_hbm_mirror_dirty_rows(n_rows_grad);}
+                if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
+                const int plan_key = refresh.gradient_class;
+                const int *d_send_slots = nullptr;
+                char *d_send_buf = nullptr;
+                int tot_send = 0;
+                if(!g_transport_substep_flush_failed
+                   && ghost_refresh_stride_plan_async_prepare_send(plan_key, gradient_record.bytes,
+                                                                   &d_send_slots, &d_send_buf, &tot_send)) {
                     cpu_charge(CPU_TRANSPORT_FLUXN, measure_time());
-                    int pack_aborted = g_transport_substep_flush_failed ? 1 : 0;
-                    if(!pack_aborted) {
-                        (void)ghost_refresh_stride_plan_async_pack_stage_fence(
-                            &gradient_record, plan_key, gradient_record.bytes,
-                            d_send_slots, d_send_buf, tot_send, &pack_aborted);
-                    }
+                    int pack_aborted = 0;
+                    (void)ghost_refresh_stride_plan_async_pack_stage_fence(
+                        &gradient_record, plan_key, gradient_record.bytes,
+                        d_send_slots, d_send_buf, tot_send, &pack_aborted);
                     if(gizmo_controlled_stop_local_reason() != NULL) {pack_aborted = 1;}
+                    /* Always complete begin_async() once prepare_send() succeeded. */
                     (void)ghost_refresh_stride_plan_begin_async(plan_key, gradient_record.bytes, pack_aborted);
                     async_grad.rec = &gradient_record;
                     async_grad.active = true;
