@@ -2711,6 +2711,7 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
         constexpr bool pin_dev_ok =
             Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
         int *h_cnt_out = pin_dev_ok ? g_cool_sc.h_cnt : nullptr;
+        if(h_cnt_out) {*h_cnt_out = 0;}
         auto *d_p = g_cool_sc.d_p;
         auto *d_c = g_cool_sc.d_c;
         constexpr int kFusedMaxActive = 4096;
@@ -2976,10 +2977,11 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
         const int *d_ids = g_cool_sc.d_ids;
         constexpr bool pin_dev_ok =
             Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
-        const auto *src_p = pin_dev_ok ? hp : g_cool_sc.d_p;
-        const auto *src_c = pin_dev_ok ? hc : g_cool_sc.d_c;
+        const bool direct_scatter = pin_dev_ok && n_elig <= 4096;
+        const auto *src_p = direct_scatter ? hp : g_cool_sc.d_p;
+        const auto *src_c = direct_scatter ? hc : g_cool_sc.d_c;
         try {
-            if constexpr (!pin_dev_ok) {
+            if(!direct_scatter) {
                 Kokkos::deep_copy(exec, DevP(g_cool_sc.d_p, (size_t)n_elig), PinP(hp, (size_t)n_elig));
                 Kokkos::deep_copy(exec, DevC(g_cool_sc.d_c, (size_t)n_elig), PinC(hc, (size_t)n_elig));
             }

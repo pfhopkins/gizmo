@@ -3413,8 +3413,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                     {
                         if(have_fresh_task && g_last_fresh_task_share[(size_t) q] > 0.0 && tot_q[(size_t) q] > 0.0)
                         {
-                            const double fair_q = fast_floor_q[(size_t) q];
-                            const double fresh_t = DMIN(1.10 * fair_q, g_last_fresh_task_share[(size_t) q] * tot_q[(size_t) q]);
+                            const double floor_q = fast_floor_q[(size_t) q];
+                            const double fresh_t = DMIN(1.10 * floor_q, g_last_fresh_task_share[(size_t) q] * tot_q[(size_t) q]);
                             if(fresh_t > fast_floor_q[(size_t) q]) {fast_floor_q[(size_t) q] = fresh_t;}
                         }
                     }
@@ -4496,7 +4496,7 @@ static inline void domain_keep_owners_select_array(int q, int base_quantities, i
  * Every rank reads identical globally reduced leaf arrays. */
 static void domain_keep_owners_baseline_bounds(int n_quantities, int base_quantities, int has_subcycle, int has_cooling,
                                                int has_grav, double fair_share_floor, std::vector<double> &bound,
-                                               std::vector<double> &roundoff)
+                                               std::vector<double> &roundoff, bool record_fresh_share = false)
 {
     bound.assign((size_t) n_quantities, 0.0);
     roundoff.assign((size_t) n_quantities, 0.0);
@@ -4560,9 +4560,9 @@ static void domain_keep_owners_baseline_bounds(int n_quantities, int base_quanti
         }
     }
 #ifdef SUBFIND
-    const bool record_fresh = (GrNr < 0) && (fair_share_floor == DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR);
+    const bool record_fresh = (GrNr < 0) && record_fresh_share;
 #else
-    const bool record_fresh = (fair_share_floor == DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR);
+    const bool record_fresh = record_fresh_share;
 #endif
     if(record_fresh)
     {
@@ -6815,7 +6815,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
             }
 
             domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, has_cooling, has_grav,
-                                               DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR, bound, roundoff);
+                                               DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR, bound, roundoff, /*record_fresh_share=*/true);
             domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, has_cooling, has_grav,
                                                DOMAIN_KEEP_OWNERS_INCUMBENT_FLOOR, incumbent_bound, incumbent_roundoff);
 
@@ -7263,7 +7263,7 @@ static int domain_full_keep_owners(int multipledomains, const int *fresh_start, 
         if(total_pref > 0.0)
         {
             domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, has_cooling, has_grav,
-                                               DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR, bound, roundoff);
+                                               DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR, bound, roundoff, /*record_fresh_share=*/true);
             domain_keep_owners_fill_seg_table(n_segments, fresh_start, fresh_end, n_quantities, base_quantities, has_subcycle, has_cooling, has_grav, seg_fresh);
             int cf_ok = 0;
             if(domain_seed_owners_from_prefs(multipledomains, seg_fresh, n_quantities, bound, roundoff, pref_owner, pref_bytes, init_owner))

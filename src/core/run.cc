@@ -203,6 +203,9 @@ void gizmo_reduce_step_control_with_zoom(StepControlReduction &values, double *z
         StepControlReduction ctrl;
         double zoom[N];
     };
+    static_assert(sizeof(StepControlReduction) == 5 * sizeof(long long) &&
+                  offsetof(StepControlReduction, stop) == 4 * sizeof(long long),
+                  "StepControlReduction layout must be 5 contiguous long longs for MPI_LONG_LONG");
     static StepControlWithZoomHandles handles;
     static const bool registered = [] {
         int initialized = 0, finalized = 0;
