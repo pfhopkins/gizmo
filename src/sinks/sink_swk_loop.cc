@@ -178,6 +178,7 @@ struct SinkSwkSnap {
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     MyDouble MassTrue;
+    MyDouble HydroMassPending;
 #endif
     MyDouble VelPred[3];
     MyDouble InternalEnergy;
@@ -209,6 +210,7 @@ struct SinkSwkDelta {
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     MyDouble dMassTrue;
+    MyDouble dHydroMassPending;
 #endif
     MyDouble dVelPred[3];
     MyDouble dInternalEnergy;
@@ -253,6 +255,7 @@ static void snapshot_fn(void *vctx, int num_ghosts, int num_local)
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         s.MassTrue = CellP[j].MassTrue;
+        s.HydroMassPending = CellP[j].dMass;
 #endif
         for(int k = 0; k < 3; k++) s.VelPred[k] = CellP[j].VelPred[k];
         s.InternalEnergy     = CellP[j].InternalEnergy;
@@ -313,6 +316,9 @@ static int delta_for_ghost_fn(void *vctx, int g, int num_local)
         }
     }
 #endif
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    if(CellP[j].MassTrue != s.MassTrue || CellP[j].dMass != s.HydroMassPending) {modified = 1;}
+#endif
     return modified ? 1 : 0;
 }
 
@@ -336,6 +342,7 @@ static void pack_fn(void *vctx, int g, int num_local, void *out_delta)
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     d->dMassTrue = CellP[j].MassTrue - s.MassTrue;
+    d->dHydroMassPending = CellP[j].dMass - s.HydroMassPending;
 #endif
     for(int k = 0; k < 3; k++) d->dVelPred[k] = CellP[j].VelPred[k] - s.VelPred[k];
     d->dInternalEnergy     = CellP[j].InternalEnergy     - s.InternalEnergy;
@@ -383,6 +390,7 @@ static void apply_fn(void *vctx, const void *in_delta)
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     CellP[idx].MassTrue += d->dMassTrue;
+    CellP[idx].dMass += d->dHydroMassPending;
     if(CellP[idx].MassTrue < 0 || CellP[idx].MassTrue != CellP[idx].MassTrue) CellP[idx].MassTrue = 0;
 #endif
     for(int k = 0; k < 3; k++) CellP[idx].VelPred[k] += d->dVelPred[k];
