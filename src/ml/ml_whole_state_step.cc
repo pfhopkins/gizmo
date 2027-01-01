@@ -3998,13 +3998,15 @@ static void ws_open_capture_slots(double dt_disp)
                               g_wss.wall_item1_s + g_wss.wall_restore_s + g_wss.wall_capture_s +
                               g_wss.wall_pm_track_s;
     const double exio_non_ml_loc = DMAX(0.0, (MPI_Wtime() - g_wss.t_register_wtime) - snap_delta - ml_tot_loc);
-    double cap_t_loc[2] = {DMAX(0.0, g_wss.wall_capture_s - std::min(g_wss.wall_cap_boot_s, WS_CAP_BOOT_MAX_S)), exio_non_ml_loc};
-    double cap_t_glob[2]{};
-    MPI_Allreduce(cap_t_loc, cap_t_glob, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    /* Shared Law 2 steady-state capture budget (L0 + L1 + potential seed combined). */
+    double cap_t_loc[3] = {DMAX(0.0, g_wss.wall_capture_s - std::min(g_wss.wall_cap_boot_s, WS_CAP_BOOT_MAX_S)),
+                           exio_non_ml_loc, g_wss.wall_capture_s};
+    double cap_t_glob[3]{};
+    MPI_Allreduce(cap_t_loc, cap_t_glob, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    /* Shared Law 2 steady-state capture budget (L0 + L1 + potential seed combined); the per-slot
+     * cost estimate uses raw (non-exempt) capture time so boot exemption never under-prices slots. */
     const double l0_cap_lim = WS_CAP_COMBINED_FRAC * cap_t_glob[1];
     const double est_slot_cap_s = (g_wss.n_cap_harvests_done > 0)
-                                ? (cap_t_glob[0] / (double)g_wss.n_cap_harvests_done) : 0.10;
+                                ? (cap_t_glob[2] / (double)g_wss.n_cap_harvests_done) : 0.10;
     int n_active_slots = 0;
     for(int k = 0; k < WS_NK_ALL; ++k) {if(g_wss.cap_slots[k].active) {n_active_slots++;}}
 
