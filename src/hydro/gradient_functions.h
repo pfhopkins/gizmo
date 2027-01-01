@@ -166,6 +166,7 @@ double median_density_from_counts(const int *count, double rho_i)
     for(int b = 0; b < DENSITY_COUNT_BINS; b++)
     {
         const double n = count[b] + ((b == b_i) ? 1 : 0);
+        if((b == 0) && (n >= half)) {return 1.e-10 * rho_i;} /* below all bins: any small value, as the decisions only need to know that it is far below */
         if(below + n >= half) {return rho_i * exp(0.5*M_LN2 * (b + (half - below)/n - 0.5*DENSITY_COUNT_BINS - 0.5));}
         below += n;
     }
