@@ -9532,13 +9532,13 @@ void ml_whole_state_step_register(void)
              * ws_submit_live_neural_pot_samples; disable weighted g_rms output re-standardization
              * so relative-accuracy row weights never collapse g_rms or clip inner-cusp gradients. */
             pspec.standardize_outputs          = false;
-            /* C-infinity AsinhRadial(3->4) + 1/w-damped F4 + H=64 SiLU ResNet (fast-reverse<64,8> GPU kernel). */
+            /* C-infinity AsinhRadial(3->4) + 1/w-damped F4 + H=52 SiLU ResNet (4733 <= 5120 params, fast-reverse<64,8> GPU kernel). */
             pspec.layers = {
                 {ml_schema::LayerKind::AsinhRadial,   ml_schema::Activation::Linear, 3ULL,  4ULL,  0ULL},
                 {ml_schema::LayerKind::FourierDamped, ml_schema::Activation::Linear, 4ULL,  36ULL, 4ULL},
-                {ml_schema::LayerKind::Dense,         ml_schema::Activation::Silu,   36ULL, 64ULL, 0ULL},
-                {ml_schema::LayerKind::Residual,      ml_schema::Activation::Silu,   64ULL, 64ULL, 0ULL},
-                {ml_schema::LayerKind::Dense,         ml_schema::Activation::Linear, 64ULL, 1ULL,  0ULL}
+                {ml_schema::LayerKind::Dense,         ml_schema::Activation::Silu,   36ULL, 52ULL, 0ULL},
+                {ml_schema::LayerKind::Residual,      ml_schema::Activation::Silu,   52ULL, 52ULL, 0ULL},
+                {ml_schema::LayerKind::Dense,         ml_schema::Activation::Linear, 52ULL, 1ULL,  0ULL}
             };
             pspec.n_global_target    = 4096;
             pspec.n_slots            = 1;

@@ -83,7 +83,22 @@ static inline void min_image_disp(const double pos[3], const double ref[3], doub
     disp[0] = dx; disp[1] = dy; disp[2] = dz;
 }
 
-static double g_ema_eval_launch_ms = 0.08;
+struct EvalLatencyEma {
+    uint64_t gen      = 0ULL;
+    int      n_bucket = -1;
+    double   ms       = 0.0;
+    bool     valid    = false;
+};
+
+static EvalLatencyEma g_eval_lat_ema{};
+
+static inline int batch_size_bucket(int n_loc)
+{
+    int b = 0;
+    unsigned int u = (n_loc > 1) ? (unsigned int)n_loc : 1u;
+    while(u >= 4u) {u >>= 2u; ++b;}
+    return b;
+}
 
 static inline void eval_frame_origin_at_ti(const RolloutConfig &cfg, int64_t ti, double x0_out[3])
 {
@@ -104,9 +119,13 @@ static bool eval_neural_accel_batch(const RolloutConfig &cfg,
                                     const double *px, const double *py, const double *pz,
                                     int n_loc,
                                     double *ax_out, double *ay_out, double *az_out,
-                                    uint64_t &ood_cnt, uint64_t &nonfin_cnt)
+                                    uint64_t &ood_cnt, uint64_t &nonfin_cnt,
+                                    double *out_ev_ms = nullptr)
 {
-    if(n_loc <= 0) {return true;}
+    if(n_loc <= 0) {
+        if(out_ev_ms) {*out_ev_ms = 0.0;}
+        return true;
+    }
     if(!cfg.pot_lease || !cfg.frame.valid || !(cfg.frame.r0 > 0.0) || !(cfg.frame.a0 > 0.0)) {
         nonfin_cnt += (uint64_t)n_loc;
         return false;
@@ -140,8 +159,20 @@ static bool eval_neural_accel_batch(const RolloutConfig &cfg,
         return false;
     }
     const double ev_ms = (MPI_Wtime() - t_ev0) * 1000.0;
-    if(ev_ms > 0.0 && std::isfinite(ev_ms)) {
-        g_ema_eval_launch_ms = 0.85 * g_ema_eval_launch_ms + 0.15 * std::max(0.01, ev_ms);
+    if(ev_ms >= 0.0 && std::isfinite(ev_ms)) {
+        const double meas_ms = std::max(0.005, ev_ms);
+        if(out_ev_ms) {*out_ev_ms = meas_ms;}
+        const int nb = batch_size_bucket(n_loc);
+        if(!g_eval_lat_ema.valid || g_eval_lat_ema.gen != cfg.frame.generation || g_eval_lat_ema.n_bucket != nb) {
+            g_eval_lat_ema.gen      = cfg.frame.generation;
+            g_eval_lat_ema.n_bucket = nb;
+            g_eval_lat_ema.ms       = meas_ms;
+            g_eval_lat_ema.valid    = true;
+        } else {
+            g_eval_lat_ema.ms = 0.80 * g_eval_lat_ema.ms + 0.20 * meas_ms;
+        }
+    } else if(out_ev_ms) {
+        *out_ev_ms = 0.0;
     }
     bool all_ok = true;
     for(int i = 0; i < n_loc; ++i) {
@@ -286,6 +317,7 @@ static inline bool invert_boris_closing_kick(const double v_roll[3], const doubl
 void release_workspace(void)
 {
     g_ws.release();
+    g_eval_lat_ema = EvalLatencyEma{};
 }
 
 bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
@@ -312,7 +344,7 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
     std::vector<double> x0_sub, y0_sub, z0_sub, vx0_sub, vy0_sub, vz0_sub;
     std::vector<double> vpre_x, vpre_y, vpre_z;
     std::vector<double> com_ax, com_ay, com_az, cdx1, cdy1, cdz1, cdvx1, cdvy1, cdvz1;
-    std::vector<int> hermite_idx;
+    std::vector<int> hermite_idx, eval_idx, eval_herm_idx;
     std::map<int64_t, std::vector<int>> sub_buckets;
     std::map<int64_t, std::vector<int>> herm_buckets;
     std::vector<double> sub_px, sub_py, sub_pz, sub_ax, sub_ay, sub_az;
@@ -374,6 +406,8 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                 sub_px.resize((size_t)n_loc); sub_py.resize((size_t)n_loc); sub_pz.resize((size_t)n_loc);
                 sub_ax.resize((size_t)n_loc); sub_ay.resize((size_t)n_loc); sub_az.resize((size_t)n_loc);
             }
+            if(sub_buckets.size() > 1 || n_bin_expected > 0) {eval_idx.reserve((size_t)n_loc);}
+            if(any_hermite_loc) {eval_herm_idx.reserve(hermite_idx.size());}
             if(cfg.single_star_binary) {
                 com_ax.assign(n_loc, 0.0); com_ay.assign(n_loc, 0.0); com_az.assign(n_loc, 0.0);
                 cdx1.assign(n_loc, 0.0);   cdy1.assign(n_loc, 0.0);   cdz1.assign(n_loc, 0.0);
@@ -387,8 +421,8 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
     MPI_Allreduce(&pre_ok_loc, &pre_ok_all, 1, MPI_INT, MPI_LAND, comm);
     if(!pre_ok_all) {return false;}
 
-    /* Compute planned synchronous GPU launches across ranks and enforce Law 2 measured-cost budget
-     * BEFORE paying for any drift or force evaluation (cost deferral, not a physics/depth refusal). */
+    /* Compute exact planned synchronous GPU launches across ranks (including +2 initial Hermite
+     * jerk force evaluations and exact union of Hermite endpoint ticks). */
     int64_t n_sub_max_loc = 0, sum_n_sub_loc = 0, herm_max_loc = 0, herm_sum_loc = 0;
     for(const auto &kv : sub_buckets) {
         if(kv.first > n_sub_max_loc) {n_sub_max_loc = kv.first;}
@@ -404,28 +438,52 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
     for(const auto &kv : sub_buckets) {
         if(kv.first <= 0 || (n_sub_max_loc % kv.first) != 0) {can_sweep_loc = false; break;}
     }
-    const int64_t planned_loc = (can_sweep_loc ? (n_sub_max_loc + 2LL * herm_max_loc)
-                                               : (sum_n_sub_loc + 2LL * herm_sum_loc))
-                              + (n_bin_expected > 0 ? 1LL : 0LL) + (n_loc > 0 ? 1LL : 0LL);
-    long long planned_loc_ll = (long long)planned_loc, planned_glob_ll = 0;
-    MPI_Allreduce(&planned_loc_ll, &planned_glob_ll, 1, MPI_LONG_LONG, MPI_MAX, comm);
-    double ema_loc = g_ema_eval_launch_ms, ema_glob = 0.0;
-    MPI_Allreduce(&ema_loc, &ema_glob, 1, MPI_DOUBLE, MPI_MAX, comm);
-    diag.launches_planned = (int64_t)planned_glob_ll;
-    if(cfg.max_rollout_ms > 0.0 && (double)planned_glob_ll * ema_glob > cfg.max_rollout_ms) {
-        diag.budget_deferred = true;
-        return false;
+    int64_t herm_ticks_loc = 0;
+    if(any_hermite_loc) {
+        if(can_sweep_loc) {
+            bool herm_nested = (herm_max_loc > 0);
+            for(const auto &kv : herm_buckets) {
+                if(!kv.second.empty() && (herm_max_loc % kv.first) != 0) {
+                    herm_nested = false;
+                    break;
+                }
+            }
+            if(herm_nested) {
+                herm_ticks_loc = herm_max_loc;
+            } else if(n_sub_max_loc <= 65536LL) {
+                for(int64_t s1 = 1; s1 <= n_sub_max_loc; ++s1) {
+                    for(const auto &kv : herm_buckets) {
+                        if(kv.second.empty()) {continue;}
+                        const int64_t stride_b = n_sub_max_loc / kv.first;
+                        if((s1 % stride_b) == 0) {herm_ticks_loc++; break;}
+                    }
+                }
+            } else {
+                herm_ticks_loc = std::min(n_sub_max_loc, herm_sum_loc);
+            }
+        } else {
+            herm_ticks_loc = herm_sum_loc;
+        }
     }
+    const int64_t herm_launches_loc = any_hermite_loc ? (2LL + 2LL * herm_ticks_loc) : 0LL;
+    const int64_t planned_loc = (can_sweep_loc ? n_sub_max_loc : sum_n_sub_loc)
+                              + herm_launches_loc
+                              + (n_bin_expected > 0 ? 1LL : 0LL)
+                              + (n_loc > 0 ? 1LL : 0LL);
 
-    /* Evaluate Neural Potential at t0 (in live Galilean frame x0(t0)) BEFORE paying for substeps. */
+    /* Evaluate Neural Potential ONCE at t0 (in live Galilean frame x0(t0)) BEFORE paying for
+     * multi-substep work; this single call simultaneously verifies da_t0_rms and live-calibrates
+     * per-launch GPU latency for this exact model generation and batch size (preventing any
+     * stale or cold-start uncalibrated budget veto). */
     double x0_t0[3];
     eval_frame_origin_at_ti(cfg, cfg.ti_start, x0_t0);
     int ok_t0_loc = 1;
     double da_sq_loc = 0.0, a_sq_loc = 0.0;
+    double t0_ev_ms = 0.0;
     if(n_loc > 0) {
         if(!eval_neural_accel_batch(cfg, x0_t0, px.data(), py.data(), pz.data(), n_loc,
                                     ax.data(), ay.data(), az.data(),
-                                    diag.ood_rejects, diag.nonfinite_rejects)) {
+                                    diag.ood_rejects, diag.nonfinite_rejects, &t0_ev_ms)) {
             ok_t0_loc = 0;
         } else if(in.ax0 && in.ay0 && in.az0) {
             for(int i = 0; i < n_loc; ++i) {
@@ -443,15 +501,30 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
             ax_cur = ax; ay_cur = ay; az_cur = az;
         }
     }
+    const int64_t planned_rem_loc = std::max<int64_t>(0LL, planned_loc - (n_loc > 0 ? 1LL : 0LL));
+    const double rank_launch_ms = (n_loc > 0)
+        ? ((g_eval_lat_ema.valid && g_eval_lat_ema.gen == cfg.frame.generation) ? g_eval_lat_ema.ms : t0_ev_ms)
+        : 0.0;
+    const double est_rollout_ms_loc = (n_loc > 0)
+        ? (t0_ev_ms + (double)planned_rem_loc * rank_launch_ms) : 0.0;
+
     int ok_t0_all = 0;
     MPI_Allreduce(&ok_t0_loc, &ok_t0_all, 1, MPI_INT, MPI_LAND, comm);
     double da_loc_arr[2] = {da_sq_loc, a_sq_loc};
     double da_glob[2]    = {0.0, 0.0};
     MPI_Allreduce(da_loc_arr, da_glob, 2, MPI_DOUBLE, MPI_SUM, comm);
+    double budget_loc[2] = {(double)planned_loc, est_rollout_ms_loc};
+    double budget_glob[2] = {0.0, 0.0};
+    MPI_Allreduce(budget_loc, budget_glob, 2, MPI_DOUBLE, MPI_MAX, comm);
+    diag.launches_planned = (int64_t)budget_glob[0];
     diag.da_t0_rms = (da_glob[1] > 0.0) ? std::sqrt(da_glob[0] / da_glob[1]) : 0.0;
     if(!ok_t0_all) {return false;}
     if(cfg.max_da_t0_rms > 0.0 && diag.da_t0_rms > cfg.max_da_t0_rms) {
         diag.da_t0_rejected = true;
+        return false;
+    }
+    if(cfg.max_rollout_ms > 0.0 && budget_glob[1] > cfg.max_rollout_ms) {
+        diag.budget_deferred = true;
         return false;
     }
 
@@ -608,9 +681,6 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
 
     if(ok_loc && can_sweep_loc && n_sub_max_loc > 0) {
         const int64_t dti_finest = cfg.dti_l1 / n_sub_max_loc;
-        std::vector<int> eval_idx, eval_herm_idx;
-        if(sub_buckets.size() > 1 || n_bin_expected > 0) {eval_idx.reserve((size_t)n_loc);}
-        if(any_hermite_loc) {eval_herm_idx.reserve(hermite_idx.size());}
 
         for(int64_t step = 0; step < n_sub_max_loc && ok_loc; ++step) {
             /* 1. Opening half-kick + drift for every bucket starting at finest tick `step`. */
