@@ -3470,12 +3470,11 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
     if(g_cool_ctx.cap_saw_fullstep == 1) {g_cool_ctx.cap_saw_fullstep = 2;}
     if(Flag_FullStep != 0) {
         const int hi_bin = All.HighestActiveTimeBin;
-        if(hi_bin > 0) {
+        if(hi_bin > 1) {
             if(All.NumCurrentTiStep == 0) {
                 g_cool_ctx.cap_prev_full_bin = hi_bin;
             } else if(g_cool_ctx.cap_saw_fullstep == 0) {
-                const bool multi_bin_ready = (LowestOccupiedTimeBinGlobal > 0 &&
-                                              hi_bin > LowestOccupiedTimeBinGlobal);
+                const bool multi_bin_ready = (hi_bin > LowestOccupiedTimeBinGlobal);
                 if((g_cool_ctx.cap_prev_full_bin > 0 && hi_bin <= g_cool_ctx.cap_prev_full_bin) ||
                    (g_cool_ctx.cap_prev_full_bin < 0 && multi_bin_ready)) {
                     g_cool_ctx.cap_saw_fullstep = 1;

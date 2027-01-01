@@ -5555,8 +5555,8 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
         a0 = sqrt(asq_glob[0] / (3.0 * asq_glob[1]));
         if(!(a0 > 1.0e-30) || !std::isfinite(a0)) {return;}
 
-        /* Compute scale-covariant, acceleration-weighted geometric radius r_a2 so AsinhRadial
-         * enters logarithmic scaling at the inner cusp even when sampling across all L1 bins. */
+        /* Compute scale-covariant, acceleration-weighted geometric radius r_a2 so MultiAsinhRadial
+         * input coordinates stay well-conditioned across single-cusp and multi-halo hierarchies. */
         double ra2_loc[2] = {0.0, 0.0};
         const double r_floor = 1.0e-6 * rmax_glob;
         for(int a = 0; a < n_act; ++a) {

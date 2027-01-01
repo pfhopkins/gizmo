@@ -1023,6 +1023,7 @@ static bool allocate_slot_backing(SchemaSlotState &sl, const SchemaOpState &op, 
     if(!sl.pub_h2d_ev_created)    {sl.pub_h2d_ev_created    = (sl.pub_h2d_ev.create() == 0);}
     if(!sl.dev_submit_ev_created) {sl.dev_submit_ev_created = (sl.dev_submit_ev.create() == 0);}
     sl.freeze_ev_pending = sl.split_ev_pending = sl.train_ev_pending = sl.val_ev_pending = sl.pub_ev_pending = false;
+    sl.last_freeze_was_split = false;
     sl.pub_h2d_local_busy = sl.pub_h2d_local_ev_err = sl.pub_h2d_ev_valid = sl.pub_h2d_semantic_pending = false;
     sl.pub_h2d_dst_idx = -1;
     sl.pending_pub_idx = -1;
@@ -4990,6 +4991,7 @@ void release_device_pools(void)
         if(sl.pub_h2d_ev_created)    {sl.pub_h2d_ev.destroy();    sl.pub_h2d_ev_created    = false;}
         if(sl.dev_submit_ev_created) {sl.dev_submit_ev.destroy(); sl.dev_submit_ev_created = false;}
         sl.freeze_ev_pending = sl.split_ev_pending = sl.train_ev_pending = sl.val_ev_pending = sl.pub_ev_pending = false;
+    sl.last_freeze_was_split = false;
         sl.pub_h2d_local_busy = false;
         sl.pub_h2d_ev_valid   = false;
         sl.pub_h2d_dst_idx    = -1;
@@ -5693,6 +5695,7 @@ bool trigger_freeze_attempt(int op_id, int slot_id, int total_train_steps,
     sl.credit_backoff_calls     = 1u;
     sl.credit_skip_rem          = 0u;
     sl.freeze_ev_pending = sl.split_ev_pending = sl.train_ev_pending = sl.val_ev_pending = sl.pub_ev_pending = false;
+    sl.last_freeze_was_split = false;
     return true;
 }
 
@@ -5718,6 +5721,7 @@ void cancel_slot_attempt(int op_id, int slot_id)
     sl.sealing                  = false;
     sl.freeze_wait_remote_polls = 0;
     sl.freeze_ev_pending = sl.split_ev_pending = sl.train_ev_pending = sl.val_ev_pending = sl.pub_ev_pending = false;
+    sl.last_freeze_was_split = false;
 }
 
 bool get_slot_published_info(int op_id, int slot_id,
@@ -5844,6 +5848,7 @@ void quarantine_recover_complete(void)
         sl.freeze_wait_remote_polls  = 0;
         sl.freeze_sub                = FreezeSubstate::Idle;
         sl.freeze_ev_pending = sl.split_ev_pending = sl.train_ev_pending = sl.val_ev_pending = sl.pub_ev_pending = false;
+    sl.last_freeze_was_split = false;
         sl.pub_h2d_local_busy = false;
         sl.pub_h2d_ev_valid   = false;
         sl.pub_h2d_dst_idx    = -1;
@@ -5872,6 +5877,7 @@ static void abort_slot_attempt(SchemaSlotState &sl, bool count_freeze_fail)
     sl.dag_stage  = -1;
     sl.freeze_sub = FreezeSubstate::Idle;
     sl.freeze_ev_pending = sl.split_ev_pending = sl.train_ev_pending = sl.val_ev_pending = sl.pub_ev_pending = false;
+    sl.last_freeze_was_split = false;
     if(count_freeze_fail) {g_stats.freeze_attempts_fail++;}
     maybe_advance_split_tick_after_attempt(sl);
 }
@@ -6147,7 +6153,15 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
             } else {
                 est = 0.15;
             }
-            if(check_budget && est > q_hard_ms) {can = false;}
+            if(check_budget && est > q_hard_ms) {
+                can = false;
+                if(sl.freeze_sub == FreezeSubstate::SplitTH && sl.split_lat_measured &&
+                   q_hard_ms >= 1.00 && ++sl.cost_refusals >= 64) {
+                    sl.est_split_ms       = std::max(0.15, 0.5 * sl.est_split_ms);
+                    sl.split_lat_measured = false;
+                    sl.cost_refusals      = 0;
+                }
+            }
         } else if(check_budget && est > q_hard_ms) {
             can = false;
             if(q_hard_ms >= 1.00 && ++sl.cost_refusals >= 64) {
@@ -8000,6 +8014,10 @@ static bool restore_staged_v3_to_backings(MPI_Comm comm)
             sl.last_committed_req_tok = pr.last_req;
             sl.published_cert_mask    = sl.pending_restart_cert_mask;
             sl.work_params            = pr.env->canonical.parameters;
+            sl.work_aux               = pr.env->canonical.auxiliary;
+            sl.work_lower             = pr.env->canonical.metadata.lower;
+            sl.work_upper             = pr.env->canonical.metadata.upper;
+            sl.work_frame             = pr.env->canonical.metadata.frame;
             if(sl.owner_rank == g_my_rank && !sl.owner_changed_on_restart &&
                pr.env->canonical.moment1.size() == sl.work_params.size() &&
                pr.env->canonical.moment2.size() == sl.work_params.size()) {
