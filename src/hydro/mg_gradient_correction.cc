@@ -818,35 +818,23 @@ static long long mg_count_asymmetric_entries(void)
     }
     MPI_Alltoallv(sbuf.data(), scount.data(), soff.data(), MPI_DOUBLE, rbuf.data(), rcount.data(), roff.data(), MPI_DOUBLE, MPI_COMM_WORLD);
     const size_t n_rec_triples = (size_t)nr / 3;
-    std::vector<int> rec_task;
-    if(n_rec_triples >= 2048) {
-        rec_task.resize(n_rec_triples);
-        for(int t = 0; t < NTask; t++) {
-            const size_t b0 = (size_t)roff[t] / 3, b1 = (size_t)(roff[t] + rcount[t]) / 3;
-            for(size_t idx = b0; idx < b1; idx++) {rec_task[idx] = t;}
-        }
+    std::vector<int> rec_task(n_rec_triples);
+    for(int t = 0; t < NTask; t++) {
+        const size_t b0 = (size_t)roff[t] / 3, b1 = (size_t)(roff[t] + rcount[t]) / 3;
+        for(size_t idx = b0; idx < b1; idx++) {rec_task[idx] = t;}
+    }
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:bad)
+#pragma omp parallel for schedule(static) reduction(+:bad) if(n_rec_triples >= 2048)
 #endif
-        for(size_t idx = 0; idx < n_rec_triples; idx++) {
-            const size_t k = idx * 3;
-            const int t = rec_task[idx];
-            long long sender = mg_global_row(t, (int) rbuf[k]);
-            int j = (int) rbuf[k+1];
-            if(j < 0 || j >= n_gas) {bad++; continue;}
-            const long long *first = MG_RemoteCol.data() + MG_RemoteOff[j], *last = MG_RemoteCol.data() + MG_RemoteOff[j+1];
-            const long long *e = std::lower_bound(first, last, sender);
-            if(e == last || *e != sender || !close(MG_RemoteQ[e - MG_RemoteCol.data()], rbuf[k+2])) {bad++;}
-        }
-    } else {
-        for(int t = 0; t < NTask; t++) for(int k = roff[t]; k < roff[t] + rcount[t]; k += 3) {
-            long long sender = mg_global_row(t, (int) rbuf[k]);
-            int j = (int) rbuf[k+1];
-            if(j < 0 || j >= n_gas) {bad++; continue;}
-            const long long *first = MG_RemoteCol.data() + MG_RemoteOff[j], *last = MG_RemoteCol.data() + MG_RemoteOff[j+1];
-            const long long *e = std::lower_bound(first, last, sender);
-            if(e == last || *e != sender || !close(MG_RemoteQ[e - MG_RemoteCol.data()], rbuf[k+2])) {bad++;}
-        }
+    for(size_t idx = 0; idx < n_rec_triples; idx++) {
+        const size_t k = idx * 3;
+        const int t = rec_task[idx];
+        long long sender = mg_global_row(t, (int) rbuf[k]);
+        int j = (int) rbuf[k+1];
+        if(j < 0 || j >= n_gas) {bad++; continue;}
+        const long long *first = MG_RemoteCol.data() + MG_RemoteOff[j], *last = MG_RemoteCol.data() + MG_RemoteOff[j+1];
+        const long long *e = std::lower_bound(first, last, sender);
+        if(e == last || *e != sender || !close(MG_RemoteQ[e - MG_RemoteCol.data()], rbuf[k+2])) {bad++;}
     }
     long long bad_global = 0;
     MPI_Allreduce(&bad, &bad_global, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
@@ -1537,8 +1525,8 @@ static int mg_solve_backend(double *x_host_out, double *d_x_out)
 #endif
 #ifdef MG_HYPRE_ON_DEVICE
     /* Drain cached device blocks only when free device HBM is below a conservative
-     * nnz-scaled estimate of HYPRE's ParCSR + BoomerAMG workspace need (+ 256 MiB margin). */
-    const size_t hypre_need_bytes = (size_t)ins.nnz * 160ULL + (size_t)N_gas * 1024ULL + (256ULL << 20);
+     * nnz-scaled estimate of HYPRE's ParCSR + BoomerAMG workspace need (+ 1 GiB margin). */
+    const size_t hypre_need_bytes = (size_t)ins.nnz * 256ULL + (size_t)N_gas * 2048ULL + (1024ULL << 20);
     {
         size_t free_b = 0, total_b = 0;
         if(!gizmo_gpu_device_memory(&free_b, &total_b) || free_b < hypre_need_bytes) {
