@@ -533,6 +533,24 @@ int mode_b_gpu_filter_drift_enqueue_device(const ModeBDeviceQuery *queries_host,
                                            size_t min_raw_override,
                                            ModeBDeviceFilteredLease &lease_out);
 
+/* S9B-2: Enqueue cooperative 1-team-per-query threaded-DFS + wide-lane leaf-accept GPU Mode-B
+ * tree walk (ONEWAY) directly into the shared ModeBFilterPool + post-drift re-check/compaction
+ * core, returning the exact same ModeBDeviceFilteredLease. If peer_nodelist_flat & peer_nnodes
+ * are non-null, resumes from exported start-nodes when peer_nnodes[k] > 0 (or local root when 0).
+ * On pre-drift capacity decline (total_raw > call_raw_cap), zeroes d_hdr[0] before drift, sets
+ * d_hdr[3] = kModeBHdrDeclinedPreDrift and d_hdr[4] = total_raw so caller can grow and retry once. */
+int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_host,
+                                             int n_queries,
+                                             const int *peer_nodelist_flat,
+                                             const int *peer_nnodes,
+                                             size_t call_raw_cap,
+                                             double env_radius_scale,
+                                             unsigned int type_mask,
+                                             int search_mode,
+                                             mode_b_radius_policy_t radius_policy,
+                                             double j_reach_scale,
+                                             ModeBDeviceFilteredLease &lease_out);
+
 /* Exact one-way overlap test between query sphere (pos, h_q) and a single tree
  * node's widened AABB at All.Ti_Current. Used to prune cached export start-nodes
  * when an iterative one-way search shrinks h_q below its cached envelope radius. */

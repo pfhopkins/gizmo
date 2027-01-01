@@ -2464,148 +2464,56 @@ static void launch_modeb_pair_eval_local_epoch_kernel(const Kokkos::DefaultExecu
  * enqueues async D2H of the exact post-drift filtered offsets/candidates before that same single
  * fence so SymStepCacheProducer (SinkEnv1->SinkSwk) and envelope iter_cache stay populated with
  * zero extra fences. */
+/* Shared 1-fence GPU eval + local_epoch + cache-copyback core for any active ModeBDeviceFilteredLease
+ * (sourced from either host-raw H2D or S9B-2 cooperative GPU tree walk). */
 template <typename Spec>
-static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContext& ctx,
-                                               const typename Spec::ActiveData *actives,
-                                               int N,
-                                               const ModeBDeviceQuery *queries_host,
-                                               const int *raw_row_off_host,
-                                               const int *raw_leaves_host,
-                                               size_t n_raw,
-                                               unsigned int neighbor_type_mask,
-                                               mode_b_radius_policy_t radius_policy,
-                                               double j_reach_scale,
-                                               typename Spec::AccumData *accums,
-                                               const typename Spec::CallScalars& cs,
-                                               size_t min_raw,
-                                               std::vector<int> *cache_off_out = nullptr,
-                                               std::vector<int> *cache_cands_out = nullptr,
-                                               ModeBFusedLocalEpochKernelIO<Spec> *local_epoch_io = nullptr)
+static bool evaluate_pairs_mode_b_device_leased(const typename Spec::DeviceContext& ctx,
+                                                const typename Spec::ActiveData *actives,
+                                                int N,
+                                                ModeBDeviceFilteredLease &lease,
+                                                void *raw_buf,
+                                                size_t active_b,
+                                                size_t out_b,
+                                                size_t scratch_b,
+                                                size_t off_active,
+                                                size_t off_out,
+                                                size_t off_scratch,
+                                                bool run_local_epoch,
+                                                size_t off_le_pidx,
+                                                size_t off_le_cslot,
+                                                size_t off_le_interior,
+                                                size_t off_le_cached_r,
+                                                size_t off_le_cached_pos,
+                                                size_t off_le_radii,
+                                                size_t off_le_scratch,
+                                                size_t off_le_next_iter,
+                                                size_t off_le_done,
+                                                size_t off_le_stop,
+                                                size_t le_total_b,
+                                                size_t le_out_b,
+                                                typename Spec::AccumData *accums,
+                                                const typename Spec::CallScalars& cs,
+                                                bool copy_cache_back,
+                                                std::vector<int> *cache_off_out,
+                                                std::vector<int> *cache_cands_out,
+                                                ModeBFusedLocalEpochKernelIO<Spec> *local_epoch_io,
+                                                int *hdr_status_out = nullptr,
+                                                size_t *needed_raw_out = nullptr)
 {
-    if(cache_off_out) { cache_off_out->clear(); }
-    if(cache_cands_out) { cache_cands_out->clear(); }
-    if constexpr (!nlr_spec_modeb_fused_filter_eval_eligible_v<Spec>) {
-        (void)ctx; (void)actives; (void)N; (void)queries_host; (void)raw_row_off_host;
-        (void)raw_leaves_host; (void)n_raw; (void)neighbor_type_mask; (void)radius_policy;
-        (void)j_reach_scale; (void)accums; (void)cs; (void)min_raw; (void)local_epoch_io;
-        return false;
-    } else {
 #if defined(GHOST_WRITE_DETECTOR) || !(defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
-    (void)ctx; (void)actives; (void)N; (void)queries_host; (void)raw_row_off_host;
-    (void)raw_leaves_host; (void)n_raw; (void)neighbor_type_mask; (void)radius_policy;
-    (void)j_reach_scale; (void)accums; (void)cs; (void)min_raw; (void)local_epoch_io;
+    (void)ctx; (void)actives; (void)N; (void)lease; (void)raw_buf;
+    (void)active_b; (void)out_b; (void)scratch_b; (void)off_active; (void)off_out; (void)off_scratch;
+    (void)run_local_epoch; (void)off_le_pidx; (void)off_le_cslot; (void)off_le_interior;
+    (void)off_le_cached_r; (void)off_le_cached_pos; (void)off_le_radii; (void)off_le_scratch;
+    (void)off_le_next_iter; (void)off_le_done; (void)off_le_stop; (void)le_total_b; (void)le_out_b;
+    (void)accums; (void)cs; (void)copy_cache_back; (void)cache_off_out; (void)cache_cands_out;
+    (void)local_epoch_io; (void)hdr_status_out; (void)needed_raw_out;
     return false;
 #else
     using DeviceCtx   = typename Spec::DeviceContext;
     using ActiveData  = typename Spec::ActiveData;
     using AccumData   = typename Spec::AccumData;
     using IterScratch = typename nlr_spec_iter_scratch_or_dummy<Spec>::type;
-    constexpr bool use_row_serial =
-        (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial) ||
-        (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly);
-    constexpr size_t kMaxRaw = (256ULL * 1024ULL * 1024ULL / 16ULL);
-    constexpr size_t kMaxCacheCopyRaw = 4194304u; /* <= 16 MiB async D2H (~0.3 ms over xGMI, 0 extra fences; keeps >16k iter_cache warm) */
-    if(gizmo_gpu_memory_is_host_coherent() || gizmo_gpu_default_space_is_host() ||
-       !gizmo_particle_storage_is_device_resident() || ctx.P != P ||
-       N < nlr_spec_modeb_fused_min_n<Spec>() || n_raw < min_raw || n_raw > kMaxRaw ||
-       !actives || !accums || !queries_host || !raw_row_off_host || !raw_leaves_host ||
-       !nlr_spec_mode_b_device_eval_allowed<Spec>(ctx)) {
-        return false;
-    }
-#ifdef _OPENMP
-    if(omp_in_parallel() || omp_get_level() != 0) {return false;}
-#endif
-
-    const bool run_local_epoch =
-        nlr_spec_modeb_fused_local_epoch_eligible_v<Spec> &&
-        local_epoch_io != nullptr &&
-        ctx.CellP == CellP &&
-        local_epoch_io->particle_idx != nullptr &&
-        local_epoch_io->call_slot != nullptr &&
-        local_epoch_io->is_interior != nullptr &&
-        local_epoch_io->cached_radius != nullptr &&
-        (!local_epoch_io->check_pos || local_epoch_io->cached_pos != nullptr) &&
-        local_epoch_io->radii != nullptr &&
-        local_epoch_io->scratch != nullptr &&
-        local_epoch_io->next_iter != nullptr &&
-        local_epoch_io->done != nullptr;
-
-    const size_t active_b  = (size_t)N * sizeof(ActiveData);
-    const size_t out_b     = (size_t)N * sizeof(AccumData);
-    const size_t scratch_b = use_row_serial ? 0u : ((size_t)N * 32u * sizeof(AccumData));
-    size_t total_b = 0;
-    const size_t off_active  = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + active_b);
-    const size_t off_out     = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + out_b);
-    const size_t off_scratch = total_b; if(scratch_b > 0) { total_b = ModeBDeviceEvalPool::align256(total_b + scratch_b); }
-    size_t off_le_pidx = 0, off_le_cslot = 0, off_le_interior = 0, off_le_cached_r = 0;
-    size_t off_le_cached_pos = 0, off_le_radii = 0, off_le_scratch = 0, off_le_next_iter = 0;
-    size_t off_le_done = 0, off_le_stop = 0;
-    size_t le_total_b = 0, le_out_b = 0;
-    if(run_local_epoch) {
-        off_le_pidx      = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(int));
-        off_le_cslot     = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(int));
-        off_le_interior  = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(unsigned char));
-        off_le_cached_r  = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(double));
-        if(local_epoch_io->check_pos) {
-            off_le_cached_pos = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * 3u * sizeof(double));
-        }
-        /* Contiguous In/Out + Out tail enables ONE async pinned H2D and ONE async pinned D2H DMA
-         * behind the same terminal fence (zero per-field pageable stream-sync stalls). */
-        off_le_radii     = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(double));
-        off_le_scratch   = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(IterScratch));
-        off_le_next_iter = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(int));
-        off_le_done      = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(unsigned char));
-        off_le_stop      = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + sizeof(unsigned long long));
-        le_total_b       = total_b - off_le_pidx;
-        le_out_b         = total_b - off_le_radii;
-    }
-
-    /* Budget eval + filter pools jointly when growing so acquiring eval_pool never evicts
-     * an already-warm filter pool under HBM pressure (P1-6). */
-    const bool need_grow = (g_mode_b_eval_pool.in_use || total_b > ModeBDeviceEvalPool::kRetainCapBytes ||
-                            total_b > g_mode_b_eval_pool.cap || !g_mode_b_eval_pool.buf);
-    const size_t est_filter_b = n_raw * 10u + (size_t)N * 48u;
-    if(need_grow && !gizmo_device_has_room(total_b + est_filter_b, 0.5)) {return false;}
-
-    bool from_pool = false;
-    void *raw_buf = g_mode_b_eval_pool.acquire(total_b, from_pool);
-    if(!raw_buf) {return false;}
-    struct EvalPoolGuard {
-        ModeBDeviceEvalPool &pool;
-        void *&ptr;
-        bool from_pool;
-        EvalPoolGuard(ModeBDeviceEvalPool &p, void *&r, bool fp) : pool(p), ptr(r), from_pool(fp) {
-            if(from_pool) { pool.in_use = true; }
-        }
-        ~EvalPoolGuard() {
-            if(from_pool) { pool.in_use = false; }
-            else if(ptr)  { gizmo_gpu_free_device(ptr); ptr = nullptr; }
-        }
-    } pool_guard(g_mode_b_eval_pool, raw_buf, from_pool);
-
-    /* Pre-size optional host cache copyback buffers BEFORE enqueueing drift so any host
-     * bad_alloc declines cleanly pre-drift without mutating particle state. */
-    const bool copy_cache_back = (cache_off_out != nullptr && cache_cands_out != nullptr &&
-                                  n_raw <= kMaxCacheCopyRaw);
-    if(copy_cache_back) {
-        try {
-            cache_off_out->resize((size_t)N + 1u);
-            cache_cands_out->resize(n_raw);
-        } catch(...) {
-            cache_off_out->clear();
-            cache_cands_out->clear();
-            return false;
-        }
-    }
-
-    ModeBDeviceFilteredLease lease;
-    if(!mode_b_gpu_filter_drift_enqueue_device(queries_host, N, raw_row_off_host, raw_leaves_host,
-                                               n_raw, neighbor_type_mask, Spec::search_mode,
-                                               radius_policy, j_reach_scale, min_raw, lease)) {
-        if(cache_off_out) { cache_off_out->clear(); }
-        if(cache_cands_out) { cache_cands_out->clear(); }
-        return false;
-    }
     lease.fused_eval = true;
 
     auto *base = static_cast<unsigned char *>(raw_buf);
@@ -2813,14 +2721,14 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
     } catch(...) {
         try { exec.fence("modeb_fused_filter_eval_unwind"); }
         catch(...) {
-            gizmo_fatal_hard_exit_reviewed(7791, "evaluate_pairs_mode_b_device_fused: recovery fence failed",
+            gizmo_fatal_hard_exit_reviewed(7791, "evaluate_pairs_mode_b_device_leased: recovery fence failed",
                                            __FILE__, __LINE__, __FUNCTION__);
         }
         eval_ok = false;
     }
     /* Note: lease.fused_eval == true, so any post-drift/post-launch eval_ok == false hard-aborts
      * inside mode_b_gpu_filter_drift_finish_device rather than replaying host fallback. */
-    const bool ok = mode_b_gpu_filter_drift_finish_device(lease, eval_ok);
+    const bool ok = mode_b_gpu_filter_drift_finish_device(lease, eval_ok, hdr_status_out, needed_raw_out);
     if(ok && pin_act_acc) {
         memcpy(accums, comb_pin + poff_acc, out_b);
     }
@@ -2858,6 +2766,336 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
         }
     }
     return ok;
+#endif
+}
+
+/* S9B-2: Cooperative GPU Mode-B tree walk + 1-fence fused drift/re-check/eval/cache-copyback,
+ * with 1x GPU grow-and-retry on clean pre-drift capacity decline (kModeBHdrDeclinedPreDrift)
+ * before falling back to CPU walk. */
+static size_t g_modeb_coop_est_per_q = 64u;
+
+template <typename Spec>
+static bool evaluate_pairs_mode_b_device_fused_coop_walk(
+    const typename Spec::DeviceContext& ctx,
+    const typename Spec::ActiveData *actives,
+    int N,
+    const ModeBDeviceQuery *queries_host,
+    const int *peer_nodelist_flat,
+    const int *peer_nnodes,
+    unsigned int neighbor_type_mask,
+    mode_b_radius_policy_t radius_policy,
+    double j_reach_scale,
+    typename Spec::AccumData *accums,
+    const typename Spec::CallScalars& cs,
+    double env_radius_scale = 1.0,
+    std::vector<int> *cache_off_out = nullptr,
+    std::vector<int> *cache_cands_out = nullptr,
+    ModeBFusedLocalEpochKernelIO<Spec> *local_epoch_io = nullptr)
+{
+    if(cache_off_out) { cache_off_out->clear(); }
+    if(cache_cands_out) { cache_cands_out->clear(); }
+    if constexpr (!nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> ||
+                  Spec::search_mode != MODE_B_SEARCH_ONEWAY) {
+        (void)ctx; (void)actives; (void)N; (void)queries_host; (void)peer_nodelist_flat;
+        (void)peer_nnodes; (void)neighbor_type_mask; (void)radius_policy; (void)j_reach_scale;
+        (void)accums; (void)cs; (void)env_radius_scale; (void)local_epoch_io;
+        return false;
+    } else {
+#if defined(GHOST_WRITE_DETECTOR) || !(defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+        (void)ctx; (void)actives; (void)N; (void)queries_host; (void)peer_nodelist_flat;
+        (void)peer_nnodes; (void)neighbor_type_mask; (void)radius_policy; (void)j_reach_scale;
+        (void)accums; (void)cs; (void)env_radius_scale; (void)local_epoch_io;
+        return false;
+#else
+        using ActiveData  = typename Spec::ActiveData;
+        using AccumData   = typename Spec::AccumData;
+        using IterScratch = typename nlr_spec_iter_scratch_or_dummy<Spec>::type;
+        constexpr bool use_row_serial =
+            (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial) ||
+            (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly);
+        constexpr size_t kMaxRaw = (256ULL * 1024ULL * 1024ULL / 16ULL);
+        constexpr size_t kMaxCacheCopyRaw = 4194304u;
+        if(gizmo_gpu_memory_is_host_coherent() || gizmo_gpu_default_space_is_host() ||
+           !gizmo_particle_storage_is_device_resident() || ctx.P != P ||
+           N < nlr_spec_modeb_fused_min_n<Spec>() ||
+           !actives || !accums || !queries_host ||
+           !nlr_spec_mode_b_device_eval_allowed<Spec>(ctx)) {
+            return false;
+        }
+#ifdef _OPENMP
+        if(omp_in_parallel() || omp_get_level() != 0) { return false; }
+#endif
+        const bool run_local_epoch =
+            nlr_spec_modeb_fused_local_epoch_eligible_v<Spec> &&
+            local_epoch_io != nullptr &&
+            ctx.CellP == CellP &&
+            local_epoch_io->particle_idx != nullptr &&
+            local_epoch_io->call_slot != nullptr &&
+            local_epoch_io->is_interior != nullptr &&
+            local_epoch_io->cached_radius != nullptr &&
+            (!local_epoch_io->check_pos || local_epoch_io->cached_pos != nullptr) &&
+            local_epoch_io->radii != nullptr &&
+            local_epoch_io->scratch != nullptr &&
+            local_epoch_io->next_iter != nullptr &&
+            local_epoch_io->done != nullptr;
+
+        const size_t active_b  = (size_t)N * sizeof(ActiveData);
+        const size_t out_b     = (size_t)N * sizeof(AccumData);
+        const size_t scratch_b = use_row_serial ? 0u : ((size_t)N * 32u * sizeof(AccumData));
+        size_t total_b = 0;
+        const size_t off_active  = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + active_b);
+        const size_t off_out     = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + out_b);
+        const size_t off_scratch = total_b; if(scratch_b > 0) { total_b = ModeBDeviceEvalPool::align256(total_b + scratch_b); }
+        size_t off_le_pidx = 0, off_le_cslot = 0, off_le_interior = 0, off_le_cached_r = 0;
+        size_t off_le_cached_pos = 0, off_le_radii = 0, off_le_scratch = 0, off_le_next_iter = 0;
+        size_t off_le_done = 0, off_le_stop = 0;
+        size_t le_total_b = 0, le_out_b = 0;
+        if(run_local_epoch) {
+            off_le_pidx      = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(int));
+            off_le_cslot     = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(int));
+            off_le_interior  = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(unsigned char));
+            off_le_cached_r  = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(double));
+            if(local_epoch_io->check_pos) {
+                off_le_cached_pos = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * 3u * sizeof(double));
+            }
+            off_le_radii     = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(double));
+            off_le_scratch   = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(IterScratch));
+            off_le_next_iter = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(int));
+            off_le_done      = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(unsigned char));
+            off_le_stop      = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + sizeof(unsigned long long));
+            le_total_b       = total_b - off_le_pidx;
+            le_out_b         = total_b - off_le_radii;
+        }
+
+        const size_t min_per_q = (size_t)std::max(64.0, std::ceil(2.0 * std::max(16.0, (double)All.DesNumNgb)));
+        const size_t est_per_q = std::max(min_per_q, g_modeb_coop_est_per_q);
+        size_t call_raw_cap = std::min(kMaxRaw, std::max<size_t>(256u, (size_t)N * est_per_q));
+
+        for(int attempt = 0; attempt < 2; ++attempt) {
+            const bool need_grow = (g_mode_b_eval_pool.in_use || total_b > ModeBDeviceEvalPool::kRetainCapBytes ||
+                                    total_b > g_mode_b_eval_pool.cap || !g_mode_b_eval_pool.buf);
+            const size_t est_filter_b = call_raw_cap * 10u + (size_t)N * 320u;
+            if(need_grow && !gizmo_device_has_room(total_b + est_filter_b, 0.5)) { return false; }
+
+            bool from_pool = false;
+            void *raw_buf = g_mode_b_eval_pool.acquire(total_b, from_pool);
+            if(!raw_buf) { return false; }
+            struct EvalPoolGuard {
+                ModeBDeviceEvalPool &pool;
+                void *&ptr;
+                bool from_pool;
+                EvalPoolGuard(ModeBDeviceEvalPool &p, void *&r, bool fp) : pool(p), ptr(r), from_pool(fp) {
+                    if(from_pool) { pool.in_use = true; }
+                }
+                ~EvalPoolGuard() {
+                    if(from_pool) { pool.in_use = false; }
+                    else if(ptr)  { gizmo_gpu_free_device(ptr); ptr = nullptr; }
+                }
+            } pool_guard(g_mode_b_eval_pool, raw_buf, from_pool);
+
+            const bool copy_cache_back = (cache_off_out != nullptr && cache_cands_out != nullptr &&
+                                          call_raw_cap <= kMaxCacheCopyRaw);
+            if(copy_cache_back) {
+                try {
+                    cache_off_out->resize((size_t)N + 1u);
+                    cache_cands_out->resize(call_raw_cap);
+                } catch(...) {
+                    cache_off_out->clear();
+                    cache_cands_out->clear();
+                    return false;
+                }
+            }
+
+            ModeBDeviceFilteredLease lease;
+            if(!mode_b_gpu_coop_tree_walk_enqueue_device(
+                   queries_host, N, peer_nodelist_flat, peer_nnodes, call_raw_cap, env_radius_scale,
+                   neighbor_type_mask, Spec::search_mode, radius_policy, j_reach_scale, lease)) {
+                if(cache_off_out) { cache_off_out->clear(); }
+                if(cache_cands_out) { cache_cands_out->clear(); }
+                return false;
+            }
+
+            int hdr_status = 0;
+            size_t needed_raw = 0;
+            const bool ok = evaluate_pairs_mode_b_device_leased<Spec>(
+                ctx, actives, N, lease, raw_buf, active_b, out_b, scratch_b,
+                off_active, off_out, off_scratch, run_local_epoch,
+                off_le_pidx, off_le_cslot, off_le_interior, off_le_cached_r, off_le_cached_pos,
+                off_le_radii, off_le_scratch, off_le_next_iter, off_le_done, off_le_stop,
+                le_total_b, le_out_b, accums, cs, copy_cache_back, cache_off_out, cache_cands_out,
+                local_epoch_io, &hdr_status, &needed_raw);
+            if(ok) {
+                if(needed_raw > 0u) {
+                    const size_t obs_per_q = (needed_raw + (size_t)N - 1u) / (size_t)N;
+                    const size_t target_per_q = std::min<size_t>(2048u, obs_per_q + (obs_per_q >> 2) + 8u);
+                    if(target_per_q > g_modeb_coop_est_per_q) { g_modeb_coop_est_per_q = target_per_q; }
+                }
+                return true;
+            }
+            if(attempt == 0 && hdr_status == kModeBHdrDeclinedPreDrift &&
+               needed_raw > call_raw_cap && needed_raw <= kMaxRaw) {
+                const size_t obs_per_q = (needed_raw + (size_t)N - 1u) / (size_t)N;
+                const size_t target_per_q = std::min<size_t>(2048u, obs_per_q + (obs_per_q >> 2) + 8u);
+                if(target_per_q > g_modeb_coop_est_per_q) { g_modeb_coop_est_per_q = target_per_q; }
+                call_raw_cap = std::min(kMaxRaw, needed_raw + (needed_raw >> 3) + 64u);
+                continue;
+            }
+            return false;
+        }
+        return false;
+#endif
+    }
+}
+
+template <typename Spec>
+static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContext& ctx,
+                                               const typename Spec::ActiveData *actives,
+                                               int N,
+                                               const ModeBDeviceQuery *queries_host,
+                                               const int *raw_row_off_host,
+                                               const int *raw_leaves_host,
+                                               size_t n_raw,
+                                               unsigned int neighbor_type_mask,
+                                               mode_b_radius_policy_t radius_policy,
+                                               double j_reach_scale,
+                                               typename Spec::AccumData *accums,
+                                               const typename Spec::CallScalars& cs,
+                                               size_t min_raw,
+                                               std::vector<int> *cache_off_out = nullptr,
+                                               std::vector<int> *cache_cands_out = nullptr,
+                                               ModeBFusedLocalEpochKernelIO<Spec> *local_epoch_io = nullptr)
+{
+    if(cache_off_out) { cache_off_out->clear(); }
+    if(cache_cands_out) { cache_cands_out->clear(); }
+    if constexpr (!nlr_spec_modeb_fused_filter_eval_eligible_v<Spec>) {
+        (void)ctx; (void)actives; (void)N; (void)queries_host; (void)raw_row_off_host;
+        (void)raw_leaves_host; (void)n_raw; (void)neighbor_type_mask; (void)radius_policy;
+        (void)j_reach_scale; (void)accums; (void)cs; (void)min_raw; (void)local_epoch_io;
+        return false;
+    } else {
+#if defined(GHOST_WRITE_DETECTOR) || !(defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    (void)ctx; (void)actives; (void)N; (void)queries_host; (void)raw_row_off_host;
+    (void)raw_leaves_host; (void)n_raw; (void)neighbor_type_mask; (void)radius_policy;
+    (void)j_reach_scale; (void)accums; (void)cs; (void)min_raw; (void)local_epoch_io;
+    return false;
+#else
+    using DeviceCtx   = typename Spec::DeviceContext;
+    using ActiveData  = typename Spec::ActiveData;
+    using AccumData   = typename Spec::AccumData;
+    using IterScratch = typename nlr_spec_iter_scratch_or_dummy<Spec>::type;
+    constexpr bool use_row_serial =
+        (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial) ||
+        (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly);
+    constexpr size_t kMaxRaw = (256ULL * 1024ULL * 1024ULL / 16ULL);
+    constexpr size_t kMaxCacheCopyRaw = 4194304u; /* <= 16 MiB async D2H (~0.3 ms over xGMI, 0 extra fences; keeps >16k iter_cache warm) */
+    if(gizmo_gpu_memory_is_host_coherent() || gizmo_gpu_default_space_is_host() ||
+       !gizmo_particle_storage_is_device_resident() || ctx.P != P ||
+       N < nlr_spec_modeb_fused_min_n<Spec>() || n_raw < min_raw || n_raw > kMaxRaw ||
+       !actives || !accums || !queries_host || !raw_row_off_host || !raw_leaves_host ||
+       !nlr_spec_mode_b_device_eval_allowed<Spec>(ctx)) {
+        return false;
+    }
+#ifdef _OPENMP
+    if(omp_in_parallel() || omp_get_level() != 0) {return false;}
+#endif
+
+    const bool run_local_epoch =
+        nlr_spec_modeb_fused_local_epoch_eligible_v<Spec> &&
+        local_epoch_io != nullptr &&
+        ctx.CellP == CellP &&
+        local_epoch_io->particle_idx != nullptr &&
+        local_epoch_io->call_slot != nullptr &&
+        local_epoch_io->is_interior != nullptr &&
+        local_epoch_io->cached_radius != nullptr &&
+        (!local_epoch_io->check_pos || local_epoch_io->cached_pos != nullptr) &&
+        local_epoch_io->radii != nullptr &&
+        local_epoch_io->scratch != nullptr &&
+        local_epoch_io->next_iter != nullptr &&
+        local_epoch_io->done != nullptr;
+
+    const size_t active_b  = (size_t)N * sizeof(ActiveData);
+    const size_t out_b     = (size_t)N * sizeof(AccumData);
+    const size_t scratch_b = use_row_serial ? 0u : ((size_t)N * 32u * sizeof(AccumData));
+    size_t total_b = 0;
+    const size_t off_active  = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + active_b);
+    const size_t off_out     = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + out_b);
+    const size_t off_scratch = total_b; if(scratch_b > 0) { total_b = ModeBDeviceEvalPool::align256(total_b + scratch_b); }
+    size_t off_le_pidx = 0, off_le_cslot = 0, off_le_interior = 0, off_le_cached_r = 0;
+    size_t off_le_cached_pos = 0, off_le_radii = 0, off_le_scratch = 0, off_le_next_iter = 0;
+    size_t off_le_done = 0, off_le_stop = 0;
+    size_t le_total_b = 0, le_out_b = 0;
+    if(run_local_epoch) {
+        off_le_pidx      = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(int));
+        off_le_cslot     = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(int));
+        off_le_interior  = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(unsigned char));
+        off_le_cached_r  = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(double));
+        if(local_epoch_io->check_pos) {
+            off_le_cached_pos = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * 3u * sizeof(double));
+        }
+        /* Contiguous In/Out + Out tail enables ONE async pinned H2D and ONE async pinned D2H DMA
+         * behind the same terminal fence (zero per-field pageable stream-sync stalls). */
+        off_le_radii     = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(double));
+        off_le_scratch   = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(IterScratch));
+        off_le_next_iter = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(int));
+        off_le_done      = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(unsigned char));
+        off_le_stop      = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + sizeof(unsigned long long));
+        le_total_b       = total_b - off_le_pidx;
+        le_out_b         = total_b - off_le_radii;
+    }
+
+    /* Budget eval + filter pools jointly when growing so acquiring eval_pool never evicts
+     * an already-warm filter pool under HBM pressure (P1-6). */
+    const bool need_grow = (g_mode_b_eval_pool.in_use || total_b > ModeBDeviceEvalPool::kRetainCapBytes ||
+                            total_b > g_mode_b_eval_pool.cap || !g_mode_b_eval_pool.buf);
+    const size_t est_filter_b = n_raw * 10u + (size_t)N * 48u;
+    if(need_grow && !gizmo_device_has_room(total_b + est_filter_b, 0.5)) {return false;}
+
+    bool from_pool = false;
+    void *raw_buf = g_mode_b_eval_pool.acquire(total_b, from_pool);
+    if(!raw_buf) {return false;}
+    struct EvalPoolGuard {
+        ModeBDeviceEvalPool &pool;
+        void *&ptr;
+        bool from_pool;
+        EvalPoolGuard(ModeBDeviceEvalPool &p, void *&r, bool fp) : pool(p), ptr(r), from_pool(fp) {
+            if(from_pool) { pool.in_use = true; }
+        }
+        ~EvalPoolGuard() {
+            if(from_pool) { pool.in_use = false; }
+            else if(ptr)  { gizmo_gpu_free_device(ptr); ptr = nullptr; }
+        }
+    } pool_guard(g_mode_b_eval_pool, raw_buf, from_pool);
+
+    /* Pre-size optional host cache copyback buffers BEFORE enqueueing drift so any host
+     * bad_alloc declines cleanly pre-drift without mutating particle state. */
+    const bool copy_cache_back = (cache_off_out != nullptr && cache_cands_out != nullptr &&
+                                  n_raw <= kMaxCacheCopyRaw);
+    if(copy_cache_back) {
+        try {
+            cache_off_out->resize((size_t)N + 1u);
+            cache_cands_out->resize(n_raw);
+        } catch(...) {
+            cache_off_out->clear();
+            cache_cands_out->clear();
+            return false;
+        }
+    }
+
+    ModeBDeviceFilteredLease lease;
+    if(!mode_b_gpu_filter_drift_enqueue_device(queries_host, N, raw_row_off_host, raw_leaves_host,
+                                               n_raw, neighbor_type_mask, Spec::search_mode,
+                                               radius_policy, j_reach_scale, min_raw, lease)) {
+        if(cache_off_out) { cache_off_out->clear(); }
+        if(cache_cands_out) { cache_cands_out->clear(); }
+        return false;
+    }
+    return evaluate_pairs_mode_b_device_leased<Spec>(
+        ctx, actives, N, lease, raw_buf, active_b, out_b, scratch_b,
+        off_active, off_out, off_scratch, run_local_epoch,
+        off_le_pidx, off_le_cslot, off_le_interior, off_le_cached_r, off_le_cached_pos,
+        off_le_radii, off_le_scratch, off_le_next_iter, off_le_done, off_le_stop,
+        le_total_b, le_out_b, accums, cs, copy_cache_back, cache_off_out, cache_cands_out,
+        local_epoch_io);
 #endif
     }
 }
@@ -4276,6 +4514,21 @@ static void run_mode_b_local(const neighbor_loop_args& args, const double *radii
         cand_modeB.assign(N, std::vector<int>{});
         bool fused_done = false;
         if(num_local > 0) {
+            if constexpr (Spec::search_mode == MODE_B_SEARCH_ONEWAY) {
+                std::vector<ModeBDeviceQuery> q_coop((size_t)N);
+                for(int aa = 0; aa < N; aa++) {
+                    const int i = args.active_list[aa];
+                    q_coop[(size_t)aa].pos[0] = (double)args.P[i].Pos[0];
+                    q_coop[(size_t)aa].pos[1] = (double)args.P[i].Pos[1];
+                    q_coop[(size_t)aa].pos[2] = (double)args.P[i].Pos[2];
+                    q_coop[(size_t)aa].h_search = radii[aa];
+                }
+                fused_done = evaluate_pairs_mode_b_device_fused_coop_walk<Spec>(
+                    ctx, actives.data(), N, q_coop.data(), nullptr, nullptr,
+                    modeb_type_mask, rpol, jscale, accums.data(), cs);
+            }
+        }
+        if(num_local > 0 && !fused_done) {
             if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
                 nlr_prepare_mode_b_particle_shadow<Spec>(N);
             }
@@ -5014,6 +5267,55 @@ struct NlrPeerAnswerHostWalk {
             nlr_spec_mode_b_device_eval_allowed<Spec>(ctx);
         if(try_fused_peer || have_raw_valid) {
             const int num_local = ghost_get_num_local();
+            if(try_fused_peer && !have_raw_valid && num_local > 0) {
+                if constexpr (Spec::search_mode == MODE_B_SEARCH_ONEWAY) {
+                    const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
+                    const mode_b_radius_policy_t rpol = nlr_spec_modeb_sym_step_cache_policy_v<Spec>;
+                    constexpr bool kPeerCacheSpec =
+                        nlr_spec_modeb_envelope_iter_cache_v<Spec> ||
+                        nlr_spec_modeb_sym_step_cache_producer_v<Spec> ||
+                        nlr_spec_modeb_sym_step_cache_consumer_v<Spec> ||
+                        nlr_spec_modeb_fixed_iter_peer_cache_v<Spec>;
+                    const bool want_peer_cache_out = kPeerCacheSpec &&
+                        peer_cache != nullptr && peer_cache_keys != nullptr &&
+                        (int)peer_cache_keys->size() == K && peer_cache_populate;
+                    std::vector<ModeBDeviceQuery> q_coop((size_t)K);
+                    for(int k = 0; k < K; k++) {
+                        q_coop[(size_t)k].pos[0] = (double)peer_actives[k].pos[0];
+                        q_coop[(size_t)k].pos[1] = (double)peer_actives[k].pos[1];
+                        q_coop[(size_t)k].pos[2] = (double)peer_actives[k].pos[2];
+                        q_coop[(size_t)k].h_search = (double)peer_actives[k].h_search;
+                    }
+                    std::vector<int> p_filt_off, p_filt_cands;
+                    if(evaluate_pairs_mode_b_device_fused_coop_walk<Spec>(
+                           ctx, peer_actives.data(), K, q_coop.data(),
+                           peer_nodelist_flat.data(), peer_nnodes.data(),
+                           neighbor_type_mask, rpol, jscale, peer_replies_out.data(), cs, 1.0,
+                           want_peer_cache_out ? &p_filt_off : nullptr,
+                           want_peer_cache_out ? &p_filt_cands : nullptr)) {
+                        if constexpr (kPeerCacheSpec) {
+                            if(want_peer_cache_out && p_filt_off.size() == (size_t)K + 1u) {
+                                for(int k = 0; k < K; k++) {
+                                    const NlrModeBPeerIterCache::Key &key = (*peer_cache_keys)[k];
+                                    const double h_q = (double)peer_actives[k].h_search;
+                                    if(key.valid() && h_q > 0.0) {
+                                        const int off0 = p_filt_off[(size_t)k];
+                                        const int cnt0 = p_filt_off[(size_t)k + 1u] - off0;
+                                        const double pos_k[3] = {
+                                            (double)peer_actives[k].pos[0],
+                                            (double)peer_actives[k].pos[1],
+                                            (double)peer_actives[k].pos[2]
+                                        };
+                                        (void) peer_cache->upsert_span(key, h_q, pos_k,
+                                            cnt0 > 0 ? (p_filt_cands.data() + off0) : nullptr, cnt0);
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
             std::vector<std::vector<int>> cand_peer_raw((size_t)K);
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             if(have_raw_valid) {
