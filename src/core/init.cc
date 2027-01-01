@@ -1163,6 +1163,10 @@ void init(void)
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
     if(RestartFlag != 1) {transport_substep_set_sink_cr_injection_pending(0);}
 #endif
+    /* Prefetch host-populated IC arrays (P[]/CellP[]) to device HBM before the initial
+     * domain_Decomposition() launches GPU kernels (e.g. domain_records_gather), since
+     * aligned startup capacity no longer forces a resize-driven bulk prefetch inside it. */
+    gpu_particles_arena_prefetch_to_device();
     domain_Decomposition(0, 0, 0, 0, /*prefer_host_rearrange=*/true);	/* do initial domain decomposition (gives equal numbers of particles) */
 
     set_softenings();

@@ -164,16 +164,16 @@ DOMAIN_COST_FUNCTION int domain_work_bin_core(int min_bin, int cur_bin)
     return (min_bin >= 0 && min_bin < cur_bin) ? min_bin : cur_bin;
 }
 
-/* Smooth multiplier in [1.0, 8.0] from persistent CellP[i].KickStiffnessHint
+/* Smooth conservative multiplier in [1.0, 3.0] from persistent CellP[i].KickStiffnessHint
  * (EMA of 4x mean excess RT dust-solve evals per s>0 substep) so illuminated stiff RT clumps
- * split cleanly across ranks in domainWorkSubcycle without perturbing Peano cuts. */
+ * split across ranks without over-correcting SIMT wavefront cost or fragmenting Peano cuts. */
 DOMAIN_COST_FUNCTION double domain_subcycle_stiff_mult_core(int i, struct gas_cell_data *cp)
 {
 #ifdef RT_INFRARED
     const unsigned char kh = cp[i].KickStiffnessHint;
     if(kh != (unsigned char) 0xFF && kh > 0) {
-        const double extra = (double) kh * (1.0 / 24.0);
-        return 1.0 + ((extra < 7.0) ? extra : 7.0);
+        const double extra = (double) kh * (1.0 / 64.0);
+        return 1.0 + ((extra < 2.0) ? extra : 2.0);
     }
 #else
     (void) i; (void) cp;
