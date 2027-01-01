@@ -1018,7 +1018,8 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
     const DriftKickTableView *tables,
     int *dst,
     int dst_cap,
-    int *d_hdr)
+    int *d_hdr,
+    bool accept_all_raw = false)
 {
     const int tid = team.team_rank();
     const double h_q = q.h_search;
@@ -1131,7 +1132,7 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
             if(err != 0) { return -1; }
             if(nl > 0) {
                 if(tid < nl) {
-                    s_acc[tid] = mode_b_gpu_leaf_accept(
+                    s_acc[tid] = accept_all_raw ? 1 : mode_b_gpu_leaf_accept(
                         q, s_leaf[tid], type_mask, search_mode, radius_policy, j_reach_scale,
                         growth_fac, min_kr, pp, cell, ti_now, tables, 1);
                 }
@@ -1572,15 +1573,17 @@ int mode_b_gpu_coop_walk_to_host_cands_device(const ModeBDeviceQuery *queries_ho
                                               mode_b_radius_policy_t radius_policy,
                                               double j_reach_scale,
                                               std::vector<int>& out_off,
-                                              std::vector<int>& out_cands)
+                                              std::vector<int>& out_cands,
+                                              int accept_all_raw)
 {
     out_off.clear();
     out_cands.clear();
 #if defined(GHOST_WRITE_DETECTOR) || !(defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
     (void)queries_host; (void)n_queries; (void)start_nodes_flat; (void)n_start_nodes;
-    (void)type_mask; (void)search_mode; (void)radius_policy; (void)j_reach_scale;
+    (void)type_mask; (void)search_mode; (void)radius_policy; (void)j_reach_scale; (void)accept_all_raw;
     return 0;
 #else
+    const bool keep_all_raw = (accept_all_raw != 0);
     constexpr size_t kMaxHostCands = (256ULL * 1024ULL * 1024ULL / 16ULL);
     if(!queries_host || n_queries <= 0 ||
        (search_mode != MODE_B_SEARCH_ONEWAY && search_mode != MODE_B_SEARCH_SYMMETRIC) ||
@@ -1760,7 +1763,7 @@ int mode_b_gpu_coop_walk_to_host_cands_device(const ModeBDeviceQuery *queries_ho
                     d_local_tl, n_local_tl, tree, sym_hmax_pt, sym_hmax_cap, sym_divVmax, max_kr,
                     type_mask, search_mode, radius_policy, j_reach_scale,
                     growth_fac, min_kr, pp, cell, ti_now, &tables,
-                    d_inline + (size_t)aa * (size_t)inline_cap, inline_cap, d_hdr);
+                    d_inline + (size_t)aa * (size_t)inline_cap, inline_cap, d_hdr, keep_all_raw);
                 if(team.team_rank() == 0) {
                     d_counts[aa] = (cnt > 0) ? cnt : 0;
                 }
@@ -1865,7 +1868,7 @@ int mode_b_gpu_coop_walk_to_host_cands_device(const ModeBDeviceQuery *queries_ho
                         d_local_tl, n_local_tl, tree, sym_hmax_pt, sym_hmax_cap, sym_divVmax, max_kr,
                         type_mask, search_mode, radius_policy, j_reach_scale,
                         growth_fac, min_kr, pp, cell, ti_now, &tables,
-                        d_leaves + raw_lo, cnt, d_hdr);
+                        d_leaves + raw_lo, cnt, d_hdr, keep_all_raw);
                     if(team.team_rank() == 0 && rcnt != cnt) {
                         Kokkos::atomic_store(&d_hdr[3], 2);
                     }
@@ -19501,7 +19504,8 @@ KOKKOS_INLINE_FUNCTION int mode_b_oneway_export_walk_query(
     int this_task,
     int *dst,
     int dst_cap,
-    int *d_hdr)
+    int *d_hdr,
+    bool accept_all_raw = false)
 {
     const double h_q = q.h_search;
     if(!(h_q > 0.0)) { return 0; } /* cleanly handles h_q <= 0 and NaN (P2-3) */

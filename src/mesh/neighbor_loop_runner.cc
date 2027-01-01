@@ -739,9 +739,6 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
         endrun(81033);
         return;
     }
-    if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
-        if(N > 0) {nlr_prepare_mode_b_particle_shadow<Spec>(N);}
-    }
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
     if(N > 0 && gpu_gravity_tree_slabs_are_raw_ipc() && !mode_b_host_tree_view_if_ready()) {
         std::vector<ModeBDeviceQuery> q_gpu((size_t)N);
@@ -762,6 +759,9 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
             }
             return;
         }
+    }
+    if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
+        if(N > 0) {nlr_prepare_mode_b_particle_shadow<Spec>(N);}
     }
     /* Thread the tree walk above the work threshold; below it stays serial. */
     const bool use_omp = (backend == DispatchPath::ModeB_HostWalker) &&
@@ -874,9 +874,6 @@ static void collect_candidates_for_remote_queries(
         endrun(81033);
         return;
     }
-    if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
-        if(K > 0) {nlr_prepare_mode_b_particle_shadow<Spec>(K);}
-    }
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
     if(K > 0 && gpu_gravity_tree_slabs_are_raw_ipc() && !mode_b_host_tree_view_if_ready()) {
         std::vector<ModeBDeviceQuery> q_gpu((size_t)K);
@@ -896,6 +893,9 @@ static void collect_candidates_for_remote_queries(
             }
             return;
         }
+    }
+    if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
+        if(K > 0) {nlr_prepare_mode_b_particle_shadow<Spec>(K);}
     }
     /* Thread the received-query tree walk above the work threshold; brute
      * below-threshold stays serial (byte-identical). */
@@ -5156,10 +5156,12 @@ static bool mode_b_native_prepare_peer(
                                 ? complete_raw_radii[(size_t)missing[(size_t)mi]] : 0.0;
                         }
                         std::vector<int> c_off, c_ids;
+                        /* P1-1: complete_raw requires unfiltered IgnoreForConservativeRaw coverage
+                         * (accept_all_raw=1 keeps every local leaf in opened subtrees). */
                         if(mode_b_gpu_coop_walk_to_host_cands_device(
                                q_gpu.data(), n_missing, missing_nodes.data(), missing_counts.data(),
                                type_mask, Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                               nlr_spec_symmetric_j_radius_scale<Spec>(), c_off, c_ids)) {
+                               nlr_spec_symmetric_j_radius_scale<Spec>(), c_off, c_ids, /*accept_all_raw=*/1)) {
                             for(int mi = 0; mi < n_missing; ++mi) {
                                 if(missing_counts[(size_t)mi] == 0) { continue; }
                                 const int lo = c_off[(size_t)mi], hi = c_off[(size_t)mi + 1u];
@@ -7429,7 +7431,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
      * do_exports == true:  combined local + export walk (standard CPU path).
      * do_exports == false: local-only walk into flat_self_cands/flat_self_refs (lazy fallback if
      *                      S9C deferred GPU cooperative self-walk declines pre-drift). */
-    auto run_cpu_self_walk_multi = [&](bool do_exports) {
+    auto run_cpu_self_walk_multi = [&](bool do_exports, bool skip_gpu = false) {
         if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
             nlr_prepare_mode_b_particle_shadow<Spec>(n_miss);
         }
@@ -7439,7 +7441,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
             csr_recs.clear();
             csr_nodes.clear();
         }
-        if(!do_exports && n_miss > 0 && gpu_gravity_tree_slabs_are_raw_ipc() && !mode_b_host_tree_view_if_ready()) {
+        if(!do_exports && !skip_gpu && n_miss > 0 && gpu_gravity_tree_slabs_are_raw_ipc() && !mode_b_host_tree_view_if_ready()) {
             std::vector<ModeBDeviceQuery> &q_gpu = ws.q_dev;
             if(q_gpu.size() != (size_t)n_miss) {
                 q_gpu.resize((size_t)n_miss);
@@ -7669,13 +7671,16 @@ static void mode_b_remote_evaluate_into_buffer_impl(
             bool gpu_oneway_self_done = false;
 #if !defined(GHOST_WRITE_DETECTOR) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
             if constexpr (Spec::search_mode == MODE_B_SEARCH_ONEWAY) {
+                const double env_s_pre = (use_envelope && iter_index > 0) ? 1.35 : 1.0;
+                const double env_vol_pre = std::min(4.0, env_s_pre * env_s_pre * env_s_pre);
+                const size_t min_per_q_pre = (size_t)std::ceil((double)mode_b_coop_min_per_q() * env_vol_pre);
                 const bool want_fused_defer =
                     nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> &&
                     try_fused_self && ctx.P == P &&
                     nlr_spec_mode_b_device_eval_allowed<Spec>(ctx) &&
                     mode_b_gpu_coop_walk_preconditions_ok() &&
-                    ((size_t)n_miss * mode_b_coop_min_per_q() <= kModeBCoopMaxRaw) &&
-                    gizmo_device_has_room((size_t)n_miss * mode_b_coop_min_per_q() * 10u + (size_t)n_miss * 512u, 0.5);
+                    ((size_t)n_miss * min_per_q_pre <= kModeBCoopMaxRaw) &&
+                    gizmo_device_has_room((size_t)n_miss * min_per_q_pre * 10u + (size_t)n_miss * 512u, 0.5);
                 const bool want_raw_ipc_nonfused =
                     !want_fused_defer &&
                     gpu_gravity_tree_slabs_are_raw_ipc() && !mode_b_host_tree_view_if_ready() &&
@@ -7781,7 +7786,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                                 }
                                 gpu_oneway_self_done = true;
                             } else {
-                                run_cpu_self_walk_multi(/*do_exports=*/false);
+                                run_cpu_self_walk_multi(/*do_exports=*/false, /*skip_gpu=*/true);
                                 gpu_oneway_self_done = true;
                             }
                         }

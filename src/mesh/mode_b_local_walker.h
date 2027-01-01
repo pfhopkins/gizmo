@@ -578,7 +578,8 @@ int mode_b_gpu_coop_walk_to_host_cands_device(const ModeBDeviceQuery *queries_ho
                                               mode_b_radius_policy_t radius_policy,
                                               double j_reach_scale,
                                               std::vector<int>& out_off,
-                                              std::vector<int>& out_cands);
+                                              std::vector<int>& out_cands,
+                                              int accept_all_raw = 0);
 
 /* S10 Pillar 1: Ensure lightweight top-tree-only ModeBHostNode cache (0..NTopnodes-1, ~0.1-2 MiB)
  * is current for raw_ipc top-node overlap pruning without triggering full host-tree pack.
