@@ -3054,7 +3054,8 @@ struct RtSrcCandPair {
 };
 constexpr int RT_SRC_CAND_FAST_PIN_CAP = 4096;
 struct RtSourceCandPool {
-    RtSrcCandPair *d_out = nullptr;
+    RtSrcCandPair *d_fast = nullptr;
+    int *d_out = nullptr;
     int *d_cnt = nullptr;
     int *h_cnt_pin = nullptr;
     RtSrcCandPair *h_pairs_pin = nullptr;
@@ -3062,6 +3063,7 @@ struct RtSourceCandPool {
     bool hook_registered = false;
 
     void release() {
+        if(d_fast)      {gizmo_gpu_free_device(d_fast); d_fast = nullptr;}
         if(d_out)       {gizmo_gpu_free_device(d_out); d_out = nullptr;}
         if(d_cnt)       {gizmo_gpu_free_device(d_cnt); d_cnt = nullptr;}
         if(h_cnt_pin)   {gizmo_gpu_free_pinned_host(h_cnt_pin); h_cnt_pin = nullptr;}
@@ -3077,9 +3079,8 @@ void release_rt_source_cand_pool()
     g_rt_src_cand_pool.release();
 }
 
-bool ensure_rt_source_cand_pool(int need)
+bool ensure_rt_source_cand_fast_pool()
 {
-    if(need <= 0) {return true;}
     if(!g_rt_src_cand_pool.hook_registered) {
         try {
             Kokkos::push_finalize_hook(release_rt_source_cand_pool);
@@ -3092,6 +3093,12 @@ bool ensure_rt_source_cand_pool(int need)
         g_rt_src_cand_pool.d_cnt = static_cast<int *>(gizmo_gpu_alloc_device(sizeof(int), "rt_src_cand_cnt_d"));
         if(!g_rt_src_cand_pool.d_cnt) {return false;}
     }
+    if(!g_rt_src_cand_pool.d_fast) {
+        const size_t bytes = (size_t) RT_SRC_CAND_FAST_PIN_CAP * sizeof(RtSrcCandPair);
+        if(!gizmo_device_has_room(bytes, 0.5)) {return false;}
+        g_rt_src_cand_pool.d_fast = static_cast<RtSrcCandPair *>(gizmo_gpu_alloc_device(bytes, "rt_src_cand_fast_d"));
+        if(!g_rt_src_cand_pool.d_fast) {return false;}
+    }
     if(!g_rt_src_cand_pool.h_cnt_pin) {
         g_rt_src_cand_pool.h_cnt_pin = static_cast<int *>(gizmo_gpu_alloc_pinned_host(sizeof(int), "rt_src_cand_cnt_h"));
         if(!g_rt_src_cand_pool.h_cnt_pin) {return false;}
@@ -3101,6 +3108,13 @@ bool ensure_rt_source_cand_pool(int need)
             gizmo_gpu_alloc_pinned_host((size_t) RT_SRC_CAND_FAST_PIN_CAP * sizeof(RtSrcCandPair), "rt_src_cand_pairs_h"));
         if(!g_rt_src_cand_pool.h_pairs_pin) {return false;}
     }
+    return true;
+}
+
+bool ensure_rt_source_cand_pool(int need)
+{
+    if(need <= 0) {return true;}
+    if(!ensure_rt_source_cand_fast_pool()) {return false;}
     if(need > g_rt_src_cand_pool.cap) {
         if(g_rt_src_cand_pool.d_out) {
             gizmo_gpu_free_device(g_rt_src_cand_pool.d_out);
@@ -3108,9 +3122,9 @@ bool ensure_rt_source_cand_pool(int need)
             g_rt_src_cand_pool.cap = 0;
         }
         const int grow = need + (need >> 3);
-        const size_t bytes = (size_t) grow * sizeof(RtSrcCandPair);
+        const size_t bytes = (size_t) grow * sizeof(int);
         if(!gizmo_device_has_room(bytes, 0.5)) {return false;}
-        g_rt_src_cand_pool.d_out = static_cast<RtSrcCandPair *>(gizmo_gpu_alloc_device(bytes, "rt_source_candidates"));
+        g_rt_src_cand_pool.d_out = static_cast<int *>(gizmo_gpu_alloc_device(bytes, "rt_source_candidates"));
         if(!g_rt_src_cand_pool.d_out) {return false;}
         g_rt_src_cand_pool.cap = grow;
     }
@@ -3182,21 +3196,20 @@ bool gpu_rt_source_candidates(std::vector<int> &candidates)
     int size = 0;
     bool ok = false;
     try {
-        if(ensure_rt_source_cand_pool(count)) {
-            RtSrcCandPair *selected = g_rt_src_cand_pool.d_out;
+        if(ensure_rt_source_cand_fast_pool()) {
+            RtSrcCandPair *fast_out = g_rt_src_cand_pool.d_fast;
             int *d_cnt = g_rt_src_cand_pool.d_cnt;
-            const int cap_sel = g_rt_src_cand_pool.cap;
             const int fast_n = std::min(count, RT_SRC_CAND_FAST_PIN_CAP);
             Kokkos::deep_copy(exec, Kokkos::View<int, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_cnt), 0);
-            /* Single-pass atomic compaction recording (order=j, idx=indices[j]); sorting by order
-             * on host preserves exact ActiveParticleList order (including stateful sink reinjection)
-             * with 1 kernel launch and 1 fence on all steps with <=4096 active RT sources. */
+            /* Single-pass atomic compaction into fixed 32 KiB buffer (order=j, idx=indices[j]);
+             * sorting by order on host preserves exact ActiveParticleList order with 1 launch
+             * and 1 fence on all steps with <=4096 active RT sources, with zero O(N_active) HBM. */
             Kokkos::parallel_for("gpu_rt_source_candidates", Kokkos::RangePolicy<>(exec, 0, count),
                 KOKKOS_LAMBDA(int j) {
                     const int i = indices[j];
                     if(rt_source_cand_eligible(i, pp)) {
                         const int pos = Kokkos::atomic_fetch_add(d_cnt, 1);
-                        if(pos < cap_sel) {selected[pos] = {j, i};}
+                        if(pos < RT_SRC_CAND_FAST_PIN_CAP) {fast_out[pos] = {j, i};}
                     }
                 });
             Kokkos::deep_copy(exec,
@@ -3204,11 +3217,11 @@ bool gpu_rt_source_candidates(std::vector<int> &candidates)
                 Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_cnt));
             Kokkos::deep_copy(exec,
                 Kokkos::View<RtSrcCandPair *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_rt_src_cand_pool.h_pairs_pin, (size_t) fast_n),
-                Kokkos::View<const RtSrcCandPair *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(selected, (size_t) fast_n));
+                Kokkos::View<const RtSrcCandPair *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(fast_out, (size_t) fast_n));
             exec.fence("gpu_rt_source_candidates");
             size = g_rt_src_cand_pool.h_cnt_pin[0];
             if(!gizmo_gpu_check_last_error("gpu_rt_source_candidates", count)
-               && size >= 0 && size <= count && size <= cap_sel) {
+               && size >= 0 && size <= count) {
                 if(size == 0) {
                     ok = true;
                 } else if(size <= fast_n) {
@@ -3221,17 +3234,29 @@ bool gpu_rt_source_candidates(std::vector<int> &candidates)
                     candidates.resize((size_t) size);
                     for(int k = 0; k < size; ++k) {candidates[(size_t) k] = hp[k].idx;}
                     ok = true;
-                } else {
-                    std::vector<RtSrcCandPair> host_pairs((size_t) size);
-                    if(gizmo_gpu_copy_from_device_staged(host_pairs.data(), selected,
-                                                         (size_t) size * sizeof(RtSrcCandPair))) {
-                        std::sort(host_pairs.begin(), host_pairs.end(),
-                                  [](const RtSrcCandPair &a, const RtSrcCandPair &b) {
-                                      return a.order < b.order;
-                                  });
+                } else if(ensure_rt_source_cand_pool(size)) {
+                    /* Rare >4096 active RT sources: size overflow buffer to exact `size` (not N_active)
+                     * and run stable parallel_scan (zero host sort). */
+                    int *selected = g_rt_src_cand_pool.d_out;
+                    const int cap_sel = size;
+                    Kokkos::parallel_scan("gpu_rt_source_candidates_overflow", Kokkos::RangePolicy<>(exec, 0, count),
+                        KOKKOS_LAMBDA(int j, int &offset, bool final) {
+                            const int i = indices[j];
+                            const int keep = rt_source_cand_eligible(i, pp);
+                            if(final) {
+                                if(keep && offset < cap_sel) {selected[offset] = i;}
+                                if(j == count - 1) {d_cnt[0] = offset + keep;}
+                            }
+                            offset += keep;
+                        });
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<int, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_rt_src_cand_pool.h_cnt_pin),
+                        Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_cnt));
+                    exec.fence("gpu_rt_source_candidates_overflow");
+                    if(!gizmo_gpu_check_last_error("gpu_rt_source_candidates_overflow", count)
+                       && g_rt_src_cand_pool.h_cnt_pin[0] == size) {
                         candidates.resize((size_t) size);
-                        for(int k = 0; k < size; ++k) {candidates[(size_t) k] = host_pairs[(size_t) k].idx;}
-                        ok = true;
+                        ok = gizmo_gpu_copy_from_device_staged(candidates.data(), selected, (size_t) size * sizeof(int));
                     }
                 }
             }

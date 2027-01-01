@@ -2193,6 +2193,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     bool prepack_hybrid_send_pin = false;
     size_t prepack_hybrid_send_bytes = 0;
     bool prepack_recv_iota_done = false;
+    int prepack_recv_base = 0;
     long long prepack_carried_send = 0;
     long long prepack_carried_recv = 0;
     auto drain_prepack_discard = [&]() {
@@ -2315,6 +2316,11 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 }
             } catch(...) {hybrid_pre = false;}
         }
+        const bool can_pre_iota = (carried_recv > 0 && carried_recv <= INT_MAX && recv_target_slots == NULL
+            && recv_disp_compact && (size_t)carried_recv * rb <= (size_t)GIZMO_LET_WINDOW_BYTES
+            && rec->unpack_device(nullptr, nullptr, 0, rb, nullptr, -1) != 0
+            && gx_ensure_dev_slots(g_forward_mpi_bufs.d_recv_slots, g_forward_mpi_bufs.d_recv_slots_cap,
+                                   (size_t)carried_recv * sizeof(int), "gx_fwd_dev_ridx"));
         int pack_rc = -1;
         bool pack_fenced_recover = false;
         try {
@@ -2340,15 +2346,13 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 prepack_hybrid_send_pin = hybrid_pre;
                 prepack_hybrid_send_bytes = hybrid_pre_bytes;
                 prepack_carried_send = carried_send;
-                /* Overlap recv slot iota on the same stream when single-round contiguous recv fits. */
-                if(carried_recv > 0 && carried_recv <= INT_MAX && recv_target_slots == NULL && recv_disp_compact
-                   && (size_t)carried_recv * rb <= (size_t)GIZMO_LET_WINDOW_BYTES
-                   && rec->unpack_device(nullptr, nullptr, 0, rb, nullptr, -1) != 0
-                   && gx_ensure_dev_slots(g_forward_mpi_bufs.d_recv_slots, g_forward_mpi_bufs.d_recv_slots_cap,
-                                          (size_t)carried_recv * sizeof(int), "gx_fwd_dev_ridx")) {
+                /* Overlap recv slot iota on the same stream (d_recv_slots already reserved before pack). */
+                if(can_pre_iota) {
+                    const int pre_base = (int)(dst_P - P);
                     if(gizmo_gpu_fill_iota(g_forward_mpi_bufs.d_recv_slots, (int)carried_recv,
-                                           (int)(dst_P - P), /*fence=*/false) != 0) {
+                                           pre_base, /*fence=*/false) != 0) {
                         prepack_recv_iota_done = true;
+                        prepack_recv_base = pre_base;
                         prepack_carried_recv = carried_recv;
                     }
                 }
@@ -2727,6 +2731,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     }
                     bool rslots_ok = false;
                     if(r == 0 && prepack_recv_iota_done && contig_ok
+                       && slot_base == prepack_recv_base
                        && (long long)staged_total == prepack_carried_recv
                        && d_recv_slots == g_forward_mpi_bufs.d_recv_slots) {
                         prepack_recv_iota_done = false;
@@ -2783,8 +2788,9 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 if(use_dev_send) {use_dev_send = false;}
                 if(use_dev_recv) {use_dev_recv = false;}
             }
-            const bool use_prepack = (r == 0 && prepack_in_flight && gpu_direct_elig && use_dev_send
-                && piggyback_home && (long long)staged == prepack_carried_send && d_sbuf == (char *)win.send[0]);
+            const bool use_prepack = (r == 0 && prepack_in_flight && gpu_direct_elig && !gpu_host_stage_elig
+                && use_dev_send && piggyback_home && (long long)staged == prepack_carried_send
+                && d_sbuf == (char *)win.send[0]);
             if(prepack_in_flight && !use_prepack) {drain_prepack_discard();}
             /* Small-payload pinned-host MPI staging on discrete GPU (MPICH_GPU_IPC_ENABLED=0):
              * keeps pack/unpack at full HBM bandwidth while moving <=128 KiB MPI traffic off
@@ -4496,6 +4502,7 @@ static void gx_walk_export_discover(
                                 sizeof(struct gx_export_envelope_t), MPI_COMM_WORLD);
     }
     bool env_hybrid_h2d_submitted = false;
+    bool env_hybrid_h2d_failed = false;
     if(hybrid_env_recv_pin) {
         try {
             const Kokkos::DefaultExecutionSpace env_exec;
@@ -4512,10 +4519,7 @@ static void gx_walk_export_discover(
             gizmo_request_controlled_stop(90009001,
                 "gx_walk_export_discover: hybrid envelope H2D failed",
                 __FILE__, __LINE__, __FUNCTION__);
-            gx_device_sender_result_release(&device_sender_result);
-            scratch.trim_if_large();
-            if(res) {res->status = GX_WALK_EXPORT_ALLOC_FAIL;}
-            return;
+            env_hybrid_h2d_failed = true;
         }
     }
     g_gx_corridor_diag.env_mpi += MPI_Wtime() - diag_env_t0;
@@ -4543,8 +4547,9 @@ static void gx_walk_export_discover(
                         || tot_r >= (discrete ? GX_RECV_HBM_SOA_MIN_ENVELOPES : GX_SENDER_MIN_QUERIES))
         && gx_prepare_dense_supply_pool();
     const int num_pool = dense ? g_glt_cache.num_pool : NumPart;
-    int receiver_ok = (gx_send_set_begin(send_set, dense ? g_glt_cache.mark : nullptr, num_pool,
-                                         dense ? g_glt_cache.j_to_pool : nullptr, NumPart) == 0);
+    int receiver_ok = (!env_hybrid_h2d_failed
+        && gx_send_set_begin(send_set, dense ? g_glt_cache.mark : nullptr, num_pool,
+                             dense ? g_glt_cache.j_to_pool : nullptr, NumPart) == 0);
     g_gx_corridor_diag.supply_cache += MPI_Wtime() - supply_cache_t0;
     int receiver_done_on_device = 0;
     const bool allow_lazy_resident_recv = recv_in_window && discrete && symmetric_gpu_receiver
