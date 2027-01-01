@@ -1161,6 +1161,8 @@ struct WsStepState {
     double    wall_capture_s  = 0.0;
     double    wall_l1_capture_s = 0.0;
     double    wall_pot_seed_s = 0.0;
+    double    wall_cap_boot_s = 0.0;
+    bool      l0_boot_cap_recorded = false;
     long long n_l1_cap_harvests_done = 0;
 };
 
@@ -4446,7 +4448,12 @@ static void ws_open_capture_slots(double dt_disp)
         slot.open_deploy_epoch = g_wss.deploy_audit_epoch;
     }
     ws_sync_coexistence_overrides();
-    g_wss.wall_capture_s += (MPI_Wtime() - t_start);
+    const double dt_open = MPI_Wtime() - t_start;
+    g_wss.wall_capture_s += dt_open;
+    if(!g_wss.l0_boot_cap_recorded) {
+        g_wss.wall_cap_boot_s += dt_open;
+        g_wss.l0_boot_cap_recorded = true;
+    }
 }
 
 static void ws_harvest_due_capture_slots(void)
@@ -4766,7 +4773,12 @@ static void ws_harvest_due_capture_slots(void)
         slot.global_keys.clear();
     }
     ws_sync_coexistence_overrides();
-    g_wss.wall_capture_s += (MPI_Wtime() - t_start);
+    const double dt_open = MPI_Wtime() - t_start;
+    g_wss.wall_capture_s += dt_open;
+    if(!g_wss.l0_boot_cap_recorded) {
+        g_wss.wall_cap_boot_s += dt_open;
+        g_wss.l0_boot_cap_recorded = true;
+    }
 }
 
 static bool ws_stratum_discard_gate_ok(int k_idx, uint64_t active_cl_mask, uint64_t active_gas_mask)
@@ -6301,7 +6313,8 @@ static void ws_l1_open_capture_slots(double dt_disp)
                               g_wss.wall_item1_s + g_wss.wall_restore_s + g_wss.wall_capture_s +
                               g_wss.wall_pm_track_s;
     const double exio_non_ml_loc = DMAX(0.0, (MPI_Wtime() - g_wss.t_register_wtime) - snap_delta - ml_tot_loc);
-    double cap_t_loc[3] = {g_wss.wall_l1_capture_s, exio_non_ml_loc, g_wss.wall_capture_s};
+    const double steady_cap_loc = DMAX(0.0, g_wss.wall_capture_s - g_wss.wall_cap_boot_s);
+    double cap_t_loc[3] = {g_wss.wall_l1_capture_s, exio_non_ml_loc, steady_cap_loc};
     double cap_t_glob[3]{};
     MPI_Allreduce(cap_t_loc, cap_t_glob, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     const double est_slot_cap_s = (g_wss.n_l1_cap_harvests_done > 0)
@@ -8162,7 +8175,8 @@ static void ws_l1_before_find_timesteps(double dt_disp)
                               g_wss.wall_item1_s + g_wss.wall_restore_s + g_wss.wall_capture_s +
                               g_wss.wall_pm_track_s;
     const double exio_non_ml_loc = DMAX(0.0, (MPI_Wtime() - g_wss.t_register_wtime) - snap_delta - ml_tot_loc);
-    double cap_t_loc[3] = {g_wss.wall_l1_capture_s, exio_non_ml_loc, g_wss.wall_capture_s};
+    const double steady_cap_loc = DMAX(0.0, g_wss.wall_capture_s - g_wss.wall_cap_boot_s);
+    double cap_t_loc[3] = {g_wss.wall_l1_capture_s, exio_non_ml_loc, steady_cap_loc};
     double cap_t_glob[3]{};
     MPI_Allreduce(cap_t_loc, cap_t_glob, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     const double est_slot_cap_s = (g_wss.n_l1_cap_harvests_done > 0)
@@ -11652,7 +11666,8 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                                         g_wss.wall_item1_s + g_wss.wall_restore_s + g_wss.wall_capture_s +
                                         g_wss.wall_pm_track_s;
                 const double exio_non_ml_p = DMAX(0.0, (MPI_Wtime() - g_wss.t_register_wtime) - snap_delta_p - ml_tot_p);
-                double cap_t_p_loc[3] = {g_wss.wall_pot_seed_s, exio_non_ml_p, g_wss.wall_capture_s};
+                const double steady_cap_p = DMAX(0.0, g_wss.wall_capture_s - g_wss.wall_cap_boot_s);
+                double cap_t_p_loc[3] = {g_wss.wall_pot_seed_s, exio_non_ml_p, steady_cap_p};
                 double cap_t_p_glob[3]{};
                 MPI_Allreduce(cap_t_p_loc, cap_t_p_glob, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
                 const bool bud_ok_full = ws_l1_cap_budget_allows(cap_t_p_glob[0], cap_t_p_glob[2], cap_t_p_glob[1],
@@ -11850,6 +11865,9 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                 }
             }
             const double dt_ps = MPI_Wtime() - t_pot_seed0;
+            if(g_wss.l1_pot_last_pub_gen == 0ULL && g_wss.wall_pot_seed_s == 0.0) {
+                g_wss.wall_cap_boot_s += dt_ps;
+            }
             g_wss.wall_capture_s  += dt_ps;
             g_wss.wall_pot_seed_s += dt_ps;
         }

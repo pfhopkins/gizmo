@@ -7003,15 +7003,14 @@ static bool eval_batch_device_impl(const SchemaModelLease &lease,
                                 }
                             });
                     } else if(L.spec.kind == ml_schema::LayerKind::AsinhRadial) {
-                        Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                            for(int bi = 0; bi < B_TILE; bi++) {
-                                const uint64_t boff = static_cast<uint64_t>(bi) * b_stride;
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, static_cast<uint64_t>(B_TILE)),
+                            [&](const uint64_t bi) {
+                                const uint64_t boff = bi * b_stride;
                                 const double xv[3] = {cur_base[boff + 0ULL], cur_base[boff + 1ULL], cur_base[boff + 2ULL]};
                                 double q[4], J[4][3];
                                 ml_schema::math::asinh_radial_3to4(xv, q, J);
                                 for(int o = 0; o < 4; o++) {nxt_base[boff + (uint64_t)o] = q[o];}
-                            }
-                        });
+                            });
                     } else if(L.spec.kind == ml_schema::LayerKind::MultiAsinhRadial && d_aux) {
                         const double *anc_base = d_aux + L.aux_offset;
                         const uint64_t n_anc   = L.spec.frequencies;
@@ -7147,7 +7146,7 @@ bool eval_batch_device(const SchemaModelLease &lease,
     }
 
     /* Compile-time micro-batch tile dispatch with GPU occupancy guard (>= 512 teams/tile):
-     * keeps zv[B_TILE] in pure scalar registers (zero local-memory spill) and uses B_TILE=1 on CPU. */
+     * exposes compile-time B_TILE for register weight reuse on GPU and uses B_TILE=1 scalar path on CPU. */
     const size_t row_scr_bytes = static_cast<size_t>(2ULL * mw) * sizeof(double);
     if(kExecIsDevice) {
         if(n_queries >= 8192ULL && 16u * row_scr_bytes <= 32768u) {

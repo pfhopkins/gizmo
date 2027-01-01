@@ -3104,7 +3104,7 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
                 const int n_gather = n_p0 + n_take;
                 if(g_cool_ctx.d_cap_sub_cap < n_gather) {
                     if(g_cool_ctx.d_cap_sub) {gizmo_gpu_free_device(g_cool_ctx.d_cap_sub); g_cool_ctx.d_cap_sub = nullptr;}
-                    g_cool_ctx.d_cap_sub = (int *)gizmo_gpu_alloc_device((size_t)n_gather * sizeof(int));
+                    g_cool_ctx.d_cap_sub = (int *)gizmo_gpu_alloc_device((size_t)n_gather * sizeof(int), "ml_cool_cap_sub");
                     g_cool_ctx.d_cap_sub_cap = g_cool_ctx.d_cap_sub ? n_gather : 0;
                 }
                 if(!g_cool_ctx.d_cap_sub) {return false;}
