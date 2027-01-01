@@ -6396,7 +6396,9 @@ static void ws_l1_open_capture_slots(double dt_disp)
                     break;
                 }
             }
-            if(reg0_all_pub) {continue;}
+            int reg0_pub_loc = reg0_all_pub ? 1 : 0, reg0_pub_all = 0;
+            MPI_Allreduce(&reg0_pub_loc, &reg0_pub_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(reg0_pub_all) {continue;}
         }
         slot.rows.clear();
         slot.rows.reserve(uniq_a.size());
