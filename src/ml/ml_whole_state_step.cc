@@ -10211,21 +10211,36 @@ void ml_whole_state_after_closing_kick(void)
             P[i].Vel[d] += (MyFloat)dv[d];
             P[i].dp[d]  += (double)P[i].Mass * dv[d];
         }
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+        if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type)) {cbe_sync_pred_to_conserved(i);}
+#endif
         host_walk_shadow_update_particle(i);
         return true;
     };
     const bool topo_ok = ws_check_topo_collective(g_wss.l1_symp_topo_decomps,
                                                   g_wss.l1_symp_topo_rearranges, true);
     if(topo_ok) {
+        int fast_ok_loc = 1;
         if(!g_wss.l1_symp_idx.empty()) {
             gizmo_gpu_sync_all();
             bool any_mod = false;
             const size_t ns = g_wss.l1_symp_idx.size();
             for(size_t k = 0; k < ns; ++k) {
                 const double ar[3] = {g_wss.l1_symp_a_roll[k][0], g_wss.l1_symp_a_roll[k][1], g_wss.l1_symp_a_roll[k][2]};
-                if(apply_one(g_wss.l1_symp_idx[k], ar, g_wss.l1_symp_dtk_ex[k])) {any_mod = true;}
+                if(!apply_one(g_wss.l1_symp_idx[k], ar, g_wss.l1_symp_dtk_ex[k])) {
+                    fast_ok_loc = 0;
+                    break;
+                }
+                any_mod = true;
             }
             if(any_mod) {gpu_particles_arena_invalidate();}
+        }
+        int fast_ok_all = 0;
+        MPI_Allreduce(&fast_ok_loc, &fast_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!fast_ok_all) {
+            gizmo_request_controlled_stop(90001106,
+                "ml_whole_state_after_closing_kick: local closing-kick application failed on committed L1 cohort",
+                __FILE__, __LINE__, __FUNCTION__);
         }
     } else {
         /* Rare mandatory domain decomposition occurred between Item-1 and closing kick at t1:
@@ -10259,12 +10274,13 @@ void ml_whole_state_after_closing_kick(void)
                 h ^= (h >> 31);
                 return (int)(h % (uint64_t)std::max(1, NTask));
             };
-            std::vector<int> sc(NTask, 0), rc(NTask, 0), sd(NTask, 0), rd(NTask, 0);
+            std::vector<int> sc, rc, sd, rd;
             std::vector<WsSympEntry> send_e, recv_e;
             std::vector<WsSympQuery> send_q, recv_q;
             std::vector<WsSympReply> send_r, recv_r;
             int alloc_loc = 1;
             try {
+                sc.assign(NTask, 0); rc.assign(NTask, 0); sd.assign(NTask, 0); rd.assign(NTask, 0);
                 const size_t ns = g_wss.l1_symp_keys.size();
                 for(size_t k = 0; k < ns; ++k) {sc[hash_owner(g_wss.l1_symp_keys[k])]++;}
                 int tot_se = 0;
@@ -10285,6 +10301,7 @@ void ml_whole_state_after_closing_kick(void)
             }
             int alloc_all = 0;
             MPI_Allreduce(&alloc_loc, &alloc_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            bool remap_ok = false;
             if(alloc_all) {
                 MPI_Datatype dt_e = MPI_DATATYPE_NULL, dt_q = MPI_DATATYPE_NULL, dt_r = MPI_DATATYPE_NULL;
                 MPI_Type_contiguous((int)sizeof(WsSympEntry), MPI_BYTE, &dt_e); MPI_Type_commit(&dt_e);
@@ -10304,7 +10321,7 @@ void ml_whole_state_after_closing_kick(void)
                     std::sort(recv_e.begin(), recv_e.end(), [](const WsSympEntry &a, const WsSympEntry &b) {
                         return ws_ident_less(a.key, b.key);
                     });
-                    /* Strip any ambiguous duplicate keys on owner. */
+                    /* Reject any ambiguous duplicate keys collectively so no committed correction is silently lost. */
                     std::vector<WsSympEntry> uniq_e;
                     int ok2_loc = 1;
                     try {
@@ -10312,29 +10329,32 @@ void ml_whole_state_after_closing_kick(void)
                         for(size_t k = 0; k < recv_e.size(); ) {
                             size_t j = k + 1;
                             while(j < recv_e.size() && ws_ident_eq(recv_e[k].key, recv_e[j].key)) {++j;}
-                            if(j == k + 1) {uniq_e.push_back(recv_e[k]);}
+                            if(j > k + 1) {ok2_loc = 0; break;}
+                            uniq_e.push_back(recv_e[k]);
                             k = j;
                         }
-                        std::fill(sc.begin(), sc.end(), 0);
-                        const int n_act = (int)ActiveParticleList.size();
-                        for(int a = 0; a < n_act; ++a) {
-                            const int i = ActiveParticleList[(size_t)a];
-                            if(i < 0 || i >= NumPart || P[i].Mass <= 0.0 || P[i].Type == 0) {continue;}
-                            const WsIdentKey pk{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
-                                                (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
-                            sc[hash_owner(pk)]++;
-                        }
-                        int tot_sq = 0;
-                        for(int r = 0; r < NTask; ++r) {sd[r] = tot_sq; tot_sq += sc[r];}
-                        send_q.resize((size_t)tot_sq);
-                        std::vector<int> cur = sd;
-                        for(int a = 0; a < n_act; ++a) {
-                            const int i = ActiveParticleList[(size_t)a];
-                            if(i < 0 || i >= NumPart || P[i].Mass <= 0.0 || P[i].Type == 0) {continue;}
-                            const WsIdentKey pk{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
-                                                (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
-                            const int dst = hash_owner(pk);
-                            send_q[(size_t)cur[dst]++] = WsSympQuery{pk, (int32_t)i, (int32_t)ThisTask};
+                        if(ok2_loc) {
+                            std::fill(sc.begin(), sc.end(), 0);
+                            const int n_act = (int)ActiveParticleList.size();
+                            for(int a = 0; a < n_act; ++a) {
+                                const int i = ActiveParticleList[(size_t)a];
+                                if(i < 0 || i >= NumPart || P[i].Mass <= 0.0 || P[i].Type == 0) {continue;}
+                                const WsIdentKey pk{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
+                                                    (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
+                                sc[hash_owner(pk)]++;
+                            }
+                            int tot_sq = 0;
+                            for(int r = 0; r < NTask; ++r) {sd[r] = tot_sq; tot_sq += sc[r];}
+                            send_q.resize((size_t)tot_sq);
+                            std::vector<int> cur = sd;
+                            for(int a = 0; a < n_act; ++a) {
+                                const int i = ActiveParticleList[(size_t)a];
+                                if(i < 0 || i >= NumPart || P[i].Mass <= 0.0 || P[i].Type == 0) {continue;}
+                                const WsIdentKey pk{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
+                                                    (uint64_t)P[i].ID_generation, (int32_t)P[i].Type, 0};
+                                const int dst = hash_owner(pk);
+                                send_q[(size_t)cur[dst]++] = WsSympQuery{pk, (int32_t)i, (int32_t)ThisTask};
+                            }
                         }
                     } catch(...) {
                         ok2_loc = 0;
@@ -10354,37 +10374,45 @@ void ml_whole_state_after_closing_kick(void)
                                           recv_q.empty() ? nullptr : recv_q.data(), rc.data(), rd.data(), dt_q, MPI_COMM_WORLD);
                             std::fill(sc.begin(), sc.end(), 0);
                             std::vector<size_t> hit_q_idx, hit_e_idx;
+                            std::vector<uint8_t> entry_matched;
                             int ok4_loc = 1;
                             try {
                                 hit_q_idx.reserve(recv_q.size());
                                 hit_e_idx.reserve(recv_q.size());
+                                entry_matched.assign(uniq_e.size(), 0u);
                                 for(size_t qi = 0; qi < recv_q.size(); ++qi) {
                                     WsSympEntry qk{}; qk.key = recv_q[qi].key;
                                     auto it = std::lower_bound(uniq_e.begin(), uniq_e.end(), qk,
                                         [](const WsSympEntry &a, const WsSympEntry &b) {return ws_ident_less(a.key, b.key);});
                                     if(it != uniq_e.end() && ws_ident_eq(it->key, qk.key)) {
+                                        const size_t ei = (size_t)(it - uniq_e.begin());
+                                        if(entry_matched[ei] != 0u) {ok4_loc = 0; break;} /* duplicate active key */
+                                        entry_matched[ei] = 1u;
                                         const int dst = recv_q[qi].src_rank;
                                         if(dst >= 0 && dst < NTask) {
                                             sc[dst]++;
                                             hit_q_idx.push_back(qi);
-                                            hit_e_idx.push_back((size_t)(it - uniq_e.begin()));
+                                            hit_e_idx.push_back(ei);
                                         }
                                     }
                                 }
-                                int tot_sr = 0;
-                                for(int r = 0; r < NTask; ++r) {sd[r] = tot_sr; tot_sr += sc[r];}
-                                send_r.resize((size_t)tot_sr);
-                                std::vector<int> cur = sd;
-                                for(size_t h = 0; h < hit_q_idx.size(); ++h) {
-                                    const WsSympQuery &qq = recv_q[hit_q_idx[h]];
-                                    const WsSympEntry &ee = uniq_e[hit_e_idx[h]];
-                                    WsSympReply &rep = send_r[(size_t)cur[qq.src_rank]++];
-                                    rep.local_idx = qq.local_idx;
-                                    rep.pad       = 0;
-                                    rep.a_roll[0] = ee.a_roll[0];
-                                    rep.a_roll[1] = ee.a_roll[1];
-                                    rep.a_roll[2] = ee.a_roll[2];
-                                    rep.dtk_ex    = ee.dtk_ex;
+                                if(ok4_loc && hit_q_idx.size() != uniq_e.size()) {ok4_loc = 0;}
+                                if(ok4_loc) {
+                                    int tot_sr = 0;
+                                    for(int r = 0; r < NTask; ++r) {sd[r] = tot_sr; tot_sr += sc[r];}
+                                    send_r.resize((size_t)tot_sr);
+                                    std::vector<int> cur = sd;
+                                    for(size_t h = 0; h < hit_q_idx.size(); ++h) {
+                                        const WsSympQuery &qq = recv_q[hit_q_idx[h]];
+                                        const WsSympEntry &ee = uniq_e[hit_e_idx[h]];
+                                        WsSympReply &rep = send_r[(size_t)cur[qq.src_rank]++];
+                                        rep.local_idx = qq.local_idx;
+                                        rep.pad       = 0;
+                                        rep.a_roll[0] = ee.a_roll[0];
+                                        rep.a_roll[1] = ee.a_roll[1];
+                                        rep.a_roll[2] = ee.a_roll[2];
+                                        rep.dtk_ex    = ee.dtk_ex;
+                                    }
                                 }
                             } catch(...) {
                                 ok4_loc = 0;
@@ -10402,14 +10430,17 @@ void ml_whole_state_after_closing_kick(void)
                                 if(ok5_all) {
                                     MPI_Alltoallv(send_r.empty() ? nullptr : send_r.data(), sc.data(), sd.data(), dt_r,
                                                   recv_r.empty() ? nullptr : recv_r.data(), rc.data(), rd.data(), dt_r, MPI_COMM_WORLD);
+                                    long long applied_loc = 0;
                                     if(!recv_r.empty()) {
                                         gizmo_gpu_sync_all();
-                                        bool any_mod = false;
                                         for(const auto &rep : recv_r) {
-                                            if(apply_one((int)rep.local_idx, rep.a_roll, rep.dtk_ex)) {any_mod = true;}
+                                            if(apply_one((int)rep.local_idx, rep.a_roll, rep.dtk_ex)) {applied_loc++;}
                                         }
-                                        if(any_mod) {gpu_particles_arena_invalidate();}
+                                        if(applied_loc > 0) {gpu_particles_arena_invalidate();}
                                     }
+                                    long long applied_glob = 0;
+                                    MPI_Allreduce(&applied_loc, &applied_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+                                    remap_ok = (applied_glob == n_glob_e);
                                 }
                             }
                         }
@@ -10418,6 +10449,11 @@ void ml_whole_state_after_closing_kick(void)
                 MPI_Type_free(&dt_e);
                 MPI_Type_free(&dt_q);
                 MPI_Type_free(&dt_r);
+            }
+            if(!remap_ok) {
+                gizmo_request_controlled_stop(90001105,
+                    "ml_whole_state_after_closing_kick: collective remap/coverage failure after mandatory domain decomp",
+                    __FILE__, __LINE__, __FUNCTION__);
             }
         }
     }
