@@ -1,4 +1,5 @@
 #ifndef GIZMO_ML_STANDALONE_TEST
+#include <mpi.h>
 #include <Kokkos_Core.hpp>
 #include "../declarations/gpu_all_mirror.h"
 #endif
@@ -391,6 +392,8 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
     std::vector<double> jx_cur, jy_cur, jz_cur, jx_new, jy_new, jz_new;
     std::vector<double> x0_sub, y0_sub, z0_sub, vx0_sub, vy0_sub, vz0_sub;
     std::vector<double> vpre_x, vpre_y, vpre_z;
+    std::vector<int64_t> dti_sub_arr;
+    std::vector<double> dtk_ex;
     std::vector<double> com_ax, com_ay, com_az, cdx1, cdy1, cdz1, cdvx1, cdvy1, cdvz1;
     std::vector<int> hermite_idx, eval_idx, eval_herm_idx;
     std::map<int64_t, std::vector<int>> sub_buckets;
@@ -411,6 +414,8 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
             ax.assign(n_loc, 0.0); ay.assign(n_loc, 0.0); az.assign(n_loc, 0.0);
             ax_cur.assign(n_loc, 0.0); ay_cur.assign(n_loc, 0.0); az_cur.assign(n_loc, 0.0);
             vpre_x.assign(n_loc, 0.0); vpre_y.assign(n_loc, 0.0); vpre_z.assign(n_loc, 0.0);
+            dti_sub_arr.assign(n_loc, 0LL);
+            dtk_ex.assign(n_loc, 0.0);
             for(int i = 0; i < n_loc; ++i) {
                 if(is_binary_superstep_particle(cfg, in, i)) {
                     n_bin_expected++;
@@ -442,6 +447,8 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                     if(is_hermite_particle(cfg, in, i)) {
                         hermite_idx.push_back(i);
                         herm_buckets[n_sub_i].push_back(i);
+                    } else {
+                        dti_sub_arr[i] = dti_sub_i;
                     }
                 }
             }
@@ -1036,6 +1043,13 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
                 vpre_x[i] = vx[i] - dtk_m * a_grav[0] - dv_ng[0];
                 vpre_y[i] = vy[i] - dtk_m * a_grav[1] - dv_ng[1];
                 vpre_z[i] = vz[i] - dtk_m * a_grav[2] - dv_ng[2];
+                if(dti_sub_arr[i] > 0 && dti_sub_arr[i] < cfg.dti_l1) {
+                    const double dtk_sub = cfg.hooks.get_gravkick_factor(
+                        cfg.hooks.user_ctx, i, cfg.ti_end - dti_sub_arr[i] / 2, cfg.ti_end);
+                    const double ex = dtk_m - dtk_sub;
+                    if(!std::isfinite(ex)) {ok_loc = 0; break;}
+                    dtk_ex[i] = ex;
+                }
             }
         }
     }
@@ -1055,9 +1069,10 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
         if(out.v_roll_x) {out.v_roll_x[i] = vx[i];}
         if(out.v_roll_y) {out.v_roll_y[i] = vy[i];}
         if(out.v_roll_z) {out.v_roll_z[i] = vz[i];}
-        if(out.a_grav_x) {out.a_grav_x[i] = ax_cur[i];}
-        if(out.a_grav_y) {out.a_grav_y[i] = ay_cur[i];}
-        if(out.a_grav_z) {out.a_grav_z[i] = az_cur[i];}
+        if(out.a_grav_x)   {out.a_grav_x[i]   = ax_cur[i];}
+        if(out.a_grav_y)   {out.a_grav_y[i]   = ay_cur[i];}
+        if(out.a_grav_z)   {out.a_grav_z[i]   = az_cur[i];}
+        if(out.dtk_excess) {out.dtk_excess[i] = dtk_ex[i];}
         if(any_hermite_loc) {
             if(out.jerk_x) {out.jerk_x[i] = jx_cur[i];}
             if(out.jerk_y) {out.jerk_y[i] = jy_cur[i];}

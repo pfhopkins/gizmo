@@ -725,9 +725,11 @@ void run(void)
 #ifdef ML_NEURAL_POTENTIAL
         if(domain_cadence_reached && !DomainReconstructFlag &&
            ((ml_whole_state_is_macro_active() && !ml_whole_state_is_macro_endpoint()) ||
-            (ml_whole_state_is_l1_active() && !ml_whole_state_is_l1_endpoint()))) {
+            (ml_whole_state_is_l1_active() && !ml_whole_state_is_l1_endpoint()) ||
+            ml_whole_state_has_pending_symp_close())) {
             /* Defer optional cadence-only domain rebalance during interior sub-steps of an
-             * active L0 or standalone L1 window (mandatory DomainReconstructFlag still runs). */
+             * active L0/L1 window or while a standalone L1 symplectic closing correction is
+             * pending at t1 (mandatory DomainReconstructFlag still runs immediately). */
             domain_cadence_reached = 0;
             TreeReconstructFlag = 1;
         }
@@ -936,6 +938,11 @@ void run(void)
         ml_superstep_before_closing_kick();
 #endif
         do_second_halfstep_kick();	/* this does the half-step kick at the end of the timestep */
+#ifdef ML_NEURAL_POTENTIAL
+        if(g_ml_whole_state_mode_param >= 2 && ml_whole_state_has_pending_symp_close()) {
+            ml_whole_state_after_closing_kick();
+        }
+#endif
 #ifdef ML_SUPERSTEP
         ml_superstep_clear_closing_suppression();
 #endif

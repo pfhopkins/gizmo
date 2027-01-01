@@ -426,7 +426,7 @@ static double ml_phase_p10_ms(int phase_id)
 
 static inline double ml_phase_p10_frac(void)
 {
-    return g_bg_stream.low_priority_active ? 0.50 : 0.25;
+    return g_bg_stream.low_priority_active ? 0.55 : 0.25;
 }
 
 static inline double ml_phase_max_cap_ms(int phase_id)
@@ -441,7 +441,7 @@ static inline double ml_phase_max_cap_ms(int phase_id)
      *   launch multi-millisecond quanta that overrun subsequent short waits.
      * - TIMESTEP/EXPLICIT: locked at 0.10 ms because helper call sites lack paired window ends. */
     if(phase_id == ML_IDLE_PHASE_DOMAIN || phase_id == ML_IDLE_PHASE_TREEBUILD) {
-        return 180.00;
+        return 220.00;
     }
     if(phase_id == ML_IDLE_PHASE_COOLING || phase_id == ML_IDLE_PHASE_GHOST) {
         return 48.00;
@@ -1004,7 +1004,7 @@ bool ml_engine_idle_tick_if_ready(int phase_id)
     (void)ml_engine_dag_poll();
     if(g_job_inflight || ml_engine_dag_is_inflight() || g_bg_stream_quarantined) {return false;}
     const double elapsed_ms = std::max(0.0, (MPI_Wtime() - g_phase_t0[phase_id]) * 1000.0);
-    const double rem_ms     = ml_phase_p10_ms(phase_id) - elapsed_ms;
+    const double rem_ms     = ml_phase_p10_frac() * ml_phase_p10_ms(phase_id) - elapsed_ms;
     if(rem_ms < 4.0) {return false;}
     if(!ml_primary_stream_is_idle()) {
         g_stat_primary_busy_skips++;

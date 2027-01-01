@@ -571,6 +571,8 @@ struct WsAuditSample {
     double     B_vec[3] = {0.0, 0.0, 0.0};
     double     h_scale = 1.0;
     double     v_scale = 1.0;
+    double     a_roll[3]  = {0.0, 0.0, 0.0};
+    double     dtk_excess = 0.0;
 };
 
 struct WsL1AuditGroupSnap {
@@ -763,6 +765,7 @@ struct WsStepState {
     int            l1_active_regime = 0;
     bool           l1_grav_used     = false;
     std::vector<Vec3<double>> l1_grav_a_roll;
+    std::vector<double>       l1_grav_dtk_excess;
     std::vector<Vec3<double>> l1_grav_jerk_roll;
     std::vector<Vec3<double>> l1_grav_com_roll;
     std::vector<Vec3<double>> l1_grav_comp_dx_roll;
@@ -790,6 +793,14 @@ struct WsStepState {
     uint64_t    l1_monitor_gen[WS_N_CLASSES]{};
     std::vector<WsIdentKey>   l1_monitor_keys;
     std::vector<Vec3<double>> l1_monitor_a_roll;
+    /* Exact fine-substep symplectic closing-kick correction staged at standalone Mode B Item-1
+     * and applied immediately after do_second_halfstep_kick() on unchanged t1 topology. */
+    bool                      l1_symp_close_pending   = false;
+    long long                 l1_symp_topo_decomps    = 0;
+    long long                 l1_symp_topo_rearranges = 0;
+    std::vector<int>          l1_symp_idx;
+    std::vector<Vec3<double>> l1_symp_a_roll;
+    std::vector<double>       l1_symp_dtk_ex;
     uint64_t l0_hermite_epoch     = 0ULL;
     uint64_t l1_hermite_epoch     = 0ULL;
     bool     macro_abort_pending   = false; /* strictly rank-uniform (only set after MPI_Allreduce) */
@@ -5018,6 +5029,7 @@ struct WsNeuralPotResult {
     std::vector<double> v_pre_x, v_pre_y, v_pre_z;
     std::vector<double> v_roll_x, v_roll_y, v_roll_z;
     std::vector<double> a_grav_x, a_grav_y, a_grav_z;
+    std::vector<double> dtk_excess;
     std::vector<double> jerk_x, jerk_y, jerk_z;
     std::vector<double> com_grav_x, com_grav_y, com_grav_z;
     std::vector<double> comp_dx1, comp_dy1, comp_dz1;
@@ -5471,9 +5483,9 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
             const double gx = ag[0] * inv_a0, gy = ag[1] * inv_a0, gz = ag[2] * inv_a0;
             if(!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz) ||
                !std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(gz)) {continue;}
-            /* Relative-accuracy row weighting w = 1 / (|g| + 0.1) balances inner cusps and outer cohort. */
-            const double gnorm = sqrt(gx * gx + gy * gy + gz * gz);
-            const double w_row = 1.0 / (gnorm + 0.1);
+            /* Uniform row weights pair with Head::Potential's exact relative-magnitude Huber loss
+             * |a_pred - gt| / sqrt(|gt|^2 + 0.04) across all radii and binary/cusp dynamic ranges. */
+            const double w_row = 1.0;
             /* 7 doubles/row: [x, y, z, gx, gy, gz, weight] matching value_targets=0, gradient_targets=3 */
             pot_vals.push_back(tx); pot_vals.push_back(ty); pot_vals.push_back(tz);
             pot_vals.push_back(gx); pot_vals.push_back(gy); pot_vals.push_back(gz);
@@ -5633,6 +5645,7 @@ static bool ws_run_neural_pot_rollout_collective(
         res.v_pre_x.assign((size_t)n_loc, 0.0);  res.v_pre_y.assign((size_t)n_loc, 0.0);  res.v_pre_z.assign((size_t)n_loc, 0.0);
         res.v_roll_x.assign((size_t)n_loc, 0.0); res.v_roll_y.assign((size_t)n_loc, 0.0); res.v_roll_z.assign((size_t)n_loc, 0.0);
         res.a_grav_x.assign((size_t)n_loc, 0.0); res.a_grav_y.assign((size_t)n_loc, 0.0); res.a_grav_z.assign((size_t)n_loc, 0.0);
+        res.dtk_excess.assign((size_t)n_loc, 0.0);
 #ifdef HERMITE_INTEGRATION
         res.jerk_x.assign((size_t)n_loc, 0.0);   res.jerk_y.assign((size_t)n_loc, 0.0);   res.jerk_z.assign((size_t)n_loc, 0.0);
 #endif
@@ -5916,9 +5929,10 @@ static bool ws_run_neural_pot_rollout_collective(
     out.v_roll_x = res.v_roll_x.empty() ? nullptr : res.v_roll_x.data();
     out.v_roll_y = res.v_roll_y.empty() ? nullptr : res.v_roll_y.data();
     out.v_roll_z = res.v_roll_z.empty() ? nullptr : res.v_roll_z.data();
-    out.a_grav_x = res.a_grav_x.empty() ? nullptr : res.a_grav_x.data();
-    out.a_grav_y = res.a_grav_y.empty() ? nullptr : res.a_grav_y.data();
-    out.a_grav_z = res.a_grav_z.empty() ? nullptr : res.a_grav_z.data();
+    out.a_grav_x   = res.a_grav_x.empty()   ? nullptr : res.a_grav_x.data();
+    out.a_grav_y   = res.a_grav_y.empty()   ? nullptr : res.a_grav_y.data();
+    out.a_grav_z   = res.a_grav_z.empty()   ? nullptr : res.a_grav_z.data();
+    out.dtk_excess = res.dtk_excess.empty() ? nullptr : res.dtk_excess.data();
 #ifdef HERMITE_INTEGRATION
     out.jerk_x   = res.jerk_x.empty() ? nullptr : res.jerk_x.data();
     out.jerk_y   = res.jerk_y.empty() ? nullptr : res.jerk_y.data();
@@ -6179,12 +6193,12 @@ static void ws_l1_open_capture_slots(double dt_disp)
         const long long l1_rows_tot = g_wss.l1_captured_rows_submitted[l1o0][s] +
                                       g_wss.l1_captured_rows_submitted[l1o1][s];
         const bool allow_cold_boot = !any_ret_cls && any_unpub_cls && (l1_rows_tot < 2048LL);
-        const bool eff_cold_boot   = allow_cold_boot && !g_wss.l1_cap_suppressed_backoff[s];
+        const bool eff_cold_boot   = allow_cold_boot && !(exp_reg == 2 && g_wss.l1_cap_suppressed_backoff[s]);
         if(!eff_cold_boot && !ret_backoff_reset && g_wss.l1_substeps_seen < g_wss.l1_next_cap_substep[s]) {
             continue;
         }
         if(!ws_l1_cap_budget_allows(cap_t_glob[0], cap_t_glob[2], cap_t_glob[1],
-                                    est_slot_cap_s, n_active_l1_slots, n_new + 1, allow_cold_boot)) {
+                                    est_slot_cap_s, n_active_l1_slots, n_new + 1, eff_cold_boot)) {
             continue;
         }
         g_wss.l1_cap_open_attempts[s]++;
@@ -6387,6 +6401,8 @@ static void ws_l1_open_capture_slots(double dt_disp)
                 if(!g_wss.l1_pot_binding_set[s]) {
                     ws_l1_bind_pot_context(s, grav_res.pot_gen_used, false);
                 }
+            } else if(grav_res.pot_gen_superseded) {
+                ws_l1_bind_pot_context(s, 0ULL, true);
             }
         }
 #endif
@@ -6766,6 +6782,7 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
     g_wss.l1_y_res.clear();
     g_wss.l1_grav_used = false;
     g_wss.l1_grav_a_roll.clear();
+    g_wss.l1_grav_dtk_excess.clear();
     g_wss.l1_grav_jerk_roll.clear();
     g_wss.l1_grav_com_roll.clear();
     g_wss.l1_grav_comp_dx_roll.clear();
@@ -6961,8 +6978,10 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
             int res_alloc_loc = 1;
             try {
                 g_wss.l1_grav_a_roll.resize(nc);
+                g_wss.l1_grav_dtk_excess.resize(nc);
                 for(size_t a = 0; a < nc; ++a) {
-                    g_wss.l1_grav_a_roll[a] = Vec3<double>{grav_res.a_grav_x[a], grav_res.a_grav_y[a], grav_res.a_grav_z[a]};
+                    g_wss.l1_grav_a_roll[a]     = Vec3<double>{grav_res.a_grav_x[a], grav_res.a_grav_y[a], grav_res.a_grav_z[a]};
+                    g_wss.l1_grav_dtk_excess[a] = (a < grav_res.dtk_excess.size()) ? grav_res.dtk_excess[a] : 0.0;
                 }
 #ifdef HERMITE_INTEGRATION
                 g_wss.l1_grav_jerk_roll.resize(nc);
@@ -7891,6 +7910,12 @@ static void ws_l1_capture_shadow_samples_and_ledger(int chosen_s, int chosen_reg
                 const int tp = (p0.Type >= 0 && p0.Type < 6) ? p0.Type : 0;
                 sm.h_scale = DMAX((double)p0.KernelRadius, DMAX(g_wss.h_med_type[tp], 1.0e-30));
                 sm.v_scale = DMAX(g_wss.v_rms_type[tp], 1.0e-30);
+                if(!is_gas && g_wss.l1_grav_used && a < g_wss.l1_grav_a_roll.size() && a < g_wss.l1_grav_dtk_excess.size()) {
+                    sm.a_roll[0]  = g_wss.l1_grav_a_roll[a][0];
+                    sm.a_roll[1]  = g_wss.l1_grav_a_roll[a][1];
+                    sm.a_roll[2]  = g_wss.l1_grav_a_roll[a][2];
+                    sm.dtk_excess = g_wss.l1_grav_dtk_excess[a];
+                }
                 g_wss.l1_shadow_samples.push_back(sm);
             }
         }
@@ -8688,6 +8713,12 @@ static void ws_l1_after_opening_kick(void)
                 g_wss.l1_monitor_a_roll.clear();
                 g_wss.l1_monitor_keys.reserve(64);
                 g_wss.l1_monitor_a_roll.reserve(64);
+                g_wss.l1_symp_idx.clear();
+                g_wss.l1_symp_a_roll.clear();
+                g_wss.l1_symp_dtk_ex.clear();
+                g_wss.l1_symp_idx.reserve(n_l1);
+                g_wss.l1_symp_a_roll.reserve(n_l1);
+                g_wss.l1_symp_dtk_ex.reserve(n_l1);
             } catch(...) {
                 cond_loc = 0;
             }
@@ -9130,6 +9161,15 @@ static bool ws_l1_after_drift_apply_item1(void)
         g_wss.modeb.item1_dirty_buf.clear();
         g_wss.l1_monitor_keys.clear();
         g_wss.l1_monitor_a_roll.clear();
+        g_wss.l1_symp_close_pending = false;
+        g_wss.l1_symp_idx.clear();
+        g_wss.l1_symp_a_roll.clear();
+        g_wss.l1_symp_dtk_ex.clear();
+        const bool stage_symp_close = (g_wss.l1_grav_used && g_wss.l1_active_regime == 2 &&
+                                       !g_wss.l1_grav_dtk_excess.empty());
+        if(stage_symp_close) {
+            ghost_exchange_topology_stamp(&g_wss.l1_symp_topo_decomps, &g_wss.l1_symp_topo_rearranges);
+        }
         for(size_t a = 0; a < n_l1; ++a) {
             if(g_wss.l1_own_state[a] != WS_OWN_ACTIVE) {continue;}
             const int i = g_wss.l1_active_idx[a];
@@ -9230,6 +9270,15 @@ static bool ws_l1_after_drift_apply_item1(void)
 #endif
             host_walk_shadow_update_particle(i);
             g_wss.modeb.item1_dirty_buf.push_back(i);
+            if(stage_symp_close && P[i].Type != 0 &&
+               a < g_wss.l1_grav_a_roll.size() && a < g_wss.l1_grav_dtk_excess.size()) {
+                const double dtk_ex_i = g_wss.l1_grav_dtk_excess[a];
+                if(dtk_ex_i != 0.0 && std::isfinite(dtk_ex_i)) {
+                    g_wss.l1_symp_idx.push_back(i);
+                    g_wss.l1_symp_a_roll.push_back(g_wss.l1_grav_a_roll[a]);
+                    g_wss.l1_symp_dtk_ex.push_back(dtk_ex_i);
+                }
+            }
             const size_t mon_cap_loc = (size_t)std::max(1, 64 / std::max(1, NTask));
             if(g_wss.l1_monitor_keys.size() < mon_cap_loc) {
                 WsIdentKey mk{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number,
@@ -9283,6 +9332,7 @@ static bool ws_l1_after_drift_apply_item1(void)
             }
         }
         g_wss.l1_committed_monitor_pending = true;
+        g_wss.l1_symp_close_pending        = stage_symp_close;
         g_wss.l1_monitor_s_idx             = s;
         g_wss.l1_monitor_regime            = g_wss.l1_active_regime;
         g_wss.l1_monitor_gen[0]            = g_wss.l1_active_gen[0];
@@ -9736,9 +9786,9 @@ void ml_whole_state_step_register(void)
             pspec.learning_rate      = 0.005;
             pspec.weight_decay       = 0.0;
             pspec.grad_clip_norm     = 10.0;
-            /* Row weights w_row = 1/(|g| + 0.1) already scale residuals to O(1) relative error across
-             * all radii; keep huber_delta large so raw |a_pred - gt| clipping never starves inner cusps. */
-            pspec.huber_delta        = 1.0e6;
+            /* Head::Potential uses scale-free relative-magnitude Huber loss in pot_fwd_bwd_kernel
+             * (|a_pred - gt| / sqrt(|gt|^2 + 0.04)), bounding extreme binary/clump outliers at 50%. */
+            pspec.huber_delta        = 0.50;
             pspec.gate_tol_med       = 0.05;
             pspec.gate_tol_p95       = 0.20;
             pspec.gate_tol_max       = 1.00;
@@ -10125,10 +10175,49 @@ bool ml_whole_state_is_l1_active(void)      {return g_wss.l1_active;}
 bool ml_whole_state_has_modeb_staged(void)  {return g_wss.modeb.staged;}
 void ml_whole_state_on_controlled_stop(void)
 {
+    g_wss.l1_symp_close_pending = false;
+    g_wss.l1_symp_idx.clear();
+    g_wss.l1_symp_a_roll.clear();
+    g_wss.l1_symp_dtk_ex.clear();
     if(g_wss.modeb.staged) {
         g_wss.modeb.clear();
         ws_l1_release_context_only();
     }
+}
+bool ml_whole_state_has_pending_symp_close(void) {return g_wss.l1_symp_close_pending;}
+void ml_whole_state_after_closing_kick(void)
+{
+    if(!g_wss.l1_symp_close_pending) {return;}
+    g_wss.l1_symp_close_pending = false;
+    const bool topo_ok = ws_check_topo_collective(g_wss.l1_symp_topo_decomps,
+                                                  g_wss.l1_symp_topo_rearranges, true);
+    if(topo_ok && !g_wss.l1_symp_idx.empty()) {
+        gizmo_gpu_sync_all();
+        const size_t ns = g_wss.l1_symp_idx.size();
+        for(size_t k = 0; k < ns; ++k) {
+            const int i = g_wss.l1_symp_idx[k];
+            if(i < 0 || i >= NumPart || P[i].Mass <= 0.0 || P[i].Type == 0) {continue;}
+            double a_nat[3];
+            if(!ws_extract_grav_sr_part(P[i], nullptr, a_nat)) {continue;}
+            const double dtk_ex = g_wss.l1_symp_dtk_ex[k];
+            const Vec3<double> &ar = g_wss.l1_symp_a_roll[k];
+            double dv[3] = {
+                -dtk_ex * (a_nat[0] - ar[0]),
+                -dtk_ex * (a_nat[1] - ar[1]),
+                -dtk_ex * (a_nat[2] - ar[2])
+            };
+            if(!std::isfinite(dv[0]) || !std::isfinite(dv[1]) || !std::isfinite(dv[2])) {continue;}
+            for(int d = 0; d < 3; ++d) {
+                P[i].Vel[d] += (MyFloat)dv[d];
+                P[i].dp[d]  += (double)P[i].Mass * dv[d];
+            }
+            host_walk_shadow_update_particle(i);
+        }
+        gpu_particles_arena_invalidate();
+    }
+    g_wss.l1_symp_idx.clear();
+    g_wss.l1_symp_a_roll.clear();
+    g_wss.l1_symp_dtk_ex.clear();
 }
 bool ml_whole_state_window_open(void)       {return g_wss.macro_active || g_wss.l1_active;}
 void ml_whole_state_before_restart_write(void)
@@ -11936,6 +12025,14 @@ bool ml_whole_state_step_end(void)
                                                     g_wss.l1_shadow_t0, g_wss.l1_shadow_t1, g_wss.l1_shadow_ti_pm_close,
                                                     p_closed, c_closed)) {
                                 continue;
+                            }
+                            if(!has_cell && sm.dtk_excess != 0.0 && std::isfinite(sm.dtk_excess)) {
+                                double a_nat_sh[3];
+                                if(ws_extract_grav_sr_part(P[i], nullptr, a_nat_sh)) {
+                                    for(int d = 0; d < 3; ++d) {
+                                        p_closed.Vel[d] -= (MyFloat)(sm.dtk_excess * (a_nat_sh[d] - sm.a_roll[d]));
+                                    }
+                                }
                             }
                             matched_loc++;
                             double d0 = (double)P[i].Pos[0] - sm.pos[0];

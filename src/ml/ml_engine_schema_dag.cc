@@ -2676,12 +2676,19 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                 adj_cur[0] = 0.0;
                             }
                             const double *tgt_g = row + D_in + n_v_tgt;
+                            double g_norm2 = 0.0;
+                            for(uint64_t dr = 0; dr < d_deriv && dr < n_g_tgt; dr++) {
+                                const double gtd = std_on ? (tgt_g[dr] * inv_g_rms) : tgt_g[dr];
+                                g_norm2 += gtd * gtd;
+                            }
+                            const double inv_g_scale = 1.0 / ::sqrt(g_norm2 + 0.04);
                             for(uint64_t dr = 0; dr < d_deriv; dr++) {
                                 if(dr < n_g_tgt) {
                                     const double a_pred = -tape[(1ULL + dr) * tape_scalar_el + off_last];
                                     const double gt     = std_on ? (tgt_g[dr] * inv_g_rms) : tgt_g[dr];
-                                    const auto ldg      = ml_schema::math::huber(a_pred, gt, huber_delta, 1.0);
-                                    adj_cur[(1ULL + dr) * mw] = -w_r * ldg.derivative;
+                                    const auto ldg      = ml_schema::math::huber(
+                                        a_pred * inv_g_scale, gt * inv_g_scale, huber_delta, 1.0);
+                                    adj_cur[(1ULL + dr) * mw] = -w_r * ldg.derivative * inv_g_scale;
                                 } else {
                                     adj_cur[(1ULL + dr) * mw] = 0.0;
                                 }
@@ -5679,7 +5686,7 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                  * phases (DOMAIN / TREEBUILD with q_budget_ms >= 8 ms). */
                 const bool allow_long_burst = long_idle_host_phase && sl.train_lat_measured && (q_budget_ms >= 8.00);
                 const double kMaxSchemaSingleLaunchMs =
-                    allow_long_burst ? std::min(120.00, 0.70 * q_budget_ms) : 2.00;
+                    allow_long_burst ? std::min(180.00, 0.75 * q_budget_ms) : 2.00;
                 const double eff_budget_ms = std::min(q_budget_ms, kMaxSchemaSingleLaunchMs);
                 const double eff_hard_ms   = std::min(q_hard_ms,   kMaxSchemaSingleLaunchMs);
                 const double per_step = std::max(0.02, sl.est_stage_ms[ML_DAG_TRAIN_QUANTUM]);
@@ -5694,7 +5701,7 @@ SchemaDispatchCandidate eval_best_candidate(bool check_budget, double q_budget_m
                         sl.cost_refusals = 0;
                     }
                 } else {
-                    const int max_q = sl.train_lat_measured ? (allow_long_burst ? 1024 : 64) : 1;
+                    const int max_q = sl.train_lat_measured ? (allow_long_burst ? 2048 : 64) : 1;
                     q_steps = std::min(rem, std::min(fit, max_q));
                     est     = per_step * static_cast<double>(q_steps);
                 }
