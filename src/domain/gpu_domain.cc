@@ -95,6 +95,7 @@ struct GpuDomainHistState {
     int nsub = 0;
     int nsub_tot = 0;
     int ncool = 0;
+    int ngrav = 0;
     int ntb = 0;
     int prepay = 0;
     int grnr = -1;
@@ -111,6 +112,7 @@ struct GpuDomainHistState {
     signed char sub_map[TIMEBINS] = {};
     signed char sub_hi_map[TIMEBINS] = {};
     signed char cool_map[TIMEBINS] = {};
+    signed char grav_map[TIMEBINS] = {};
     signed char last_k[TIMEBINS] = {};
     size_t n_dbl_slots = 0;
     size_t flt_off = 0;
@@ -724,7 +726,7 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
     try {GIZMO_GPU_ENSURE_ALL_FRESH();} catch(...) {dd_recover(); return 0;}
     struct particle_data *pp = P;
     struct gas_cell_data *cp = CellP;
-#if (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)) || defined(DOMAIN_COOLING_WORK_BALANCED)
+#if (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)) || defined(DOMAIN_COOLING_WORK_BALANCED) || defined(DOMAIN_GRAV_BANDS_BALANCED)
     constexpr int bin_has_sub =
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)
         2;
@@ -737,7 +739,20 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
 #else
         0;
 #endif
-    constexpr int n_bin_vecs = bin_has_sub + bin_has_cool;
+    constexpr int bin_has_grav =
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+#if defined(GALSF) && !defined(CHIMES)
+        2;
+#else
+        1;
+#endif
+#else
+        0;
+#endif
+    constexpr int bin_off_cool  = bin_has_sub * TIMEBINS;
+    constexpr int bin_off_grav  = (bin_has_sub + bin_has_cool) * TIMEBINS;
+    constexpr int bin_off_extra = (bin_has_sub + bin_has_cool + 1) * TIMEBINS;
+    constexpr int n_bin_vecs = bin_has_sub + bin_has_cool + bin_has_grav;
     const size_t bin_tot_elems = (size_t) n_bin_vecs * (size_t) TIMEBINS;
     const size_t bin_tot_bytes = bin_tot_elems * sizeof(double);
     double *d_gas_bin = static_cast<double *>(dd_buf_reserve(g_small, bin_tot_bytes, "gpu_domain_small"));
@@ -747,11 +762,18 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
     double *d_sub_hi_bin = d_gas_bin + TIMEBINS;
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
-    double *d_cool_bin = d_gas_bin + (size_t) bin_has_sub * (size_t) TIMEBINS;
+    double *d_cool_bin = d_gas_bin + bin_off_cool;
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    double *d_grav_bin = d_gas_bin + bin_off_grav;
+#if defined(GALSF) && !defined(CHIMES)
+    double *d_extra_bin = d_gas_bin + bin_off_extra;
+#endif
+#endif
+    (void) bin_off_cool; (void) bin_off_grav; (void) bin_off_extra;
 #endif
     DomainCostTotalsAcc total;
-#if (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)) || defined(DOMAIN_COOLING_WORK_BALANCED)
+#if (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)) || defined(DOMAIN_COOLING_WORK_BALANCED) || defined(DOMAIN_GRAV_BANDS_BALANCED)
     char *pin_bin = dd_pin_small_reserve(bin_tot_bytes);
     bool pin_bin_copied = false;
 #endif
@@ -803,7 +825,7 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
 #endif
                 }
             }, total);
-#if (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)) || defined(DOMAIN_COOLING_WORK_BALANCED)
+#if (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)) || defined(DOMAIN_COOLING_WORK_BALANCED) || defined(DOMAIN_GRAV_BANDS_BALANCED)
         Kokkos::deep_copy(ex, Kokkos::View<double *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_gas_bin, bin_tot_elems), 0.0);
         using SubTeamPolicy = Kokkos::TeamPolicy<DdExec>;
         using SubScratchView = Kokkos::View<double *, typename DdExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
@@ -818,7 +840,7 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
         const int sub_n_teams = (n + sub_chunk - 1) / sub_chunk;
         SubTeamPolicy sub_policy(ex, sub_n_teams, sub_team_size);
         sub_policy.set_scratch_size(0, Kokkos::PerTeam(SubScratchView::shmem_size((int) bin_tot_elems)));
-        Kokkos::parallel_for("gpu_domain_gas_bin_totals", sub_policy,
+        Kokkos::parallel_for("gpu_domain_bin_totals", sub_policy,
             KOKKOS_LAMBDA(const SubTeamPolicy::member_type &team) {
                 SubScratchView s_bin(team.team_scratch(0), (int) bin_tot_elems);
                 for(int k = team.team_rank(); k < (int) bin_tot_elems; k += team.team_size()) {s_bin(k) = 0.0;}
@@ -831,8 +853,25 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
 #else
                     (void) grnr;
 #endif
-                    if(pp[i].Type != 0) {continue;}
                     const int tb = (int) pp[i].TimeBin;
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                    {
+                        const int gb = domain_work_bin_core((int) pp[i].MinGravWorkBin, tb);
+                        if(gb >= 0 && gb < TIMEBINS) {
+                            Kokkos::atomic_add(&s_bin(bin_off_grav + gb), 0.1 + (double) pp[i].GravWork);
+                        }
+#if defined(GALSF) && !defined(CHIMES)
+                        const double ew = (double) pp[i].ExtraWorkEstimate;
+                        if(ew > 0.0) {
+                            const int eb = domain_work_bin_core((int) pp[i].MinExtraWorkBin, tb);
+                            if(eb >= 0 && eb < TIMEBINS) {
+                                Kokkos::atomic_add(&s_bin(bin_off_extra + eb), ew);
+                            }
+                        }
+#endif
+                    }
+#endif
+                    if(pp[i].Type != 0) {continue;}
                     if(tb < 0 || tb >= TIMEBINS) {continue;}
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)
                     const double base_w = domain_subcycle_base_raw_work_core(i, pp, cp);
@@ -845,7 +884,7 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
                     const double cw = domain_cooling_raw_work_from_bucket(cp[i].CoolingEvalBucket);
-                    if(cw > 0.0) {Kokkos::atomic_add(&s_bin(bin_has_sub * TIMEBINS + tb), cw);}
+                    if(cw > 0.0) {Kokkos::atomic_add(&s_bin(bin_off_cool + tb), cw);}
 #endif
                 }
                 team.team_barrier();
@@ -858,13 +897,23 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
                 for(int k = team.team_rank(); k < TIMEBINS; k += team.team_size()) {
-                    const double cv = s_bin(bin_has_sub * TIMEBINS + k);
+                    const double cv = s_bin(bin_off_cool + k);
                     if(cv != 0.0) {Kokkos::atomic_add(&d_cool_bin[k], cv);}
+                }
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                for(int k = team.team_rank(); k < TIMEBINS; k += team.team_size()) {
+                    const double gv = s_bin(bin_off_grav + k);
+                    if(gv != 0.0) {Kokkos::atomic_add(&d_grav_bin[k], gv);}
+#if defined(GALSF) && !defined(CHIMES)
+                    const double ev = s_bin(bin_off_extra + k);
+                    if(ev != 0.0) {Kokkos::atomic_add(&d_extra_bin[k], ev);}
+#endif
                 }
 #endif
             });
 #endif
-#if (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)) || defined(DOMAIN_COOLING_WORK_BALANCED)
+#if (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)) || defined(DOMAIN_COOLING_WORK_BALANCED) || defined(DOMAIN_GRAV_BANDS_BALANCED)
         if(pin_bin) {
             using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
             Kokkos::deep_copy(ex,
@@ -879,8 +928,8 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
         return 0;
     }
     if(gizmo_gpu_check_last_error("gpu_domain_cost_totals", n) != 0) {return 0;}
-#if (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)) || defined(DOMAIN_COOLING_WORK_BALANCED)
-    double h_gas_bin[3 * TIMEBINS];
+#if (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)) || defined(DOMAIN_COOLING_WORK_BALANCED) || defined(DOMAIN_GRAV_BANDS_BALANCED)
+    double h_gas_bin[n_bin_vecs * TIMEBINS];
     if(pin_bin_copied) {
         memcpy(h_gas_bin, g_pin_small_d2h, bin_tot_bytes);
     } else if(!gizmo_gpu_copy_from_device_staged(h_gas_bin, d_gas_bin, bin_tot_bytes)) {return 0;}
@@ -889,9 +938,15 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
     memcpy(out->subcycle_hifreq_raw_by_bin, h_gas_bin + TIMEBINS, (size_t) TIMEBINS * sizeof(double));
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
-    memcpy(out->cooling_raw_by_bin, h_gas_bin + (size_t) bin_has_sub * (size_t) TIMEBINS, (size_t) TIMEBINS * sizeof(double));
+    memcpy(out->cooling_raw_by_bin, h_gas_bin + bin_off_cool, (size_t) TIMEBINS * sizeof(double));
     out->cooling_hinted_count = total.cooling_hinted_count;
     out->cooling_gas_count    = total.cooling_gas_count;
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    memcpy(out->grav_raw_by_bin, h_gas_bin + bin_off_grav, (size_t) TIMEBINS * sizeof(double));
+#if defined(GALSF) && !defined(CHIMES)
+    memcpy(out->extra_raw_by_bin, h_gas_bin + bin_off_extra, (size_t) TIMEBINS * sizeof(double));
+#endif
 #endif
 #endif
     for(int k = 0; k < 5; k++) {out->sums[k] = total.sums[k];}
@@ -998,7 +1053,8 @@ int gpu_domain_timebin_totals(int n, int prepay, int grnr, uint64_t active_timeb
 #endif
 }
 
-int gpu_domain_sumcost_fits(int n, int n_topnodes, int n_topleaves, int ntb, int n_sub_bands, int n_cool_bands)
+int gpu_domain_sumcost_fits(int n, int n_topnodes, int n_topleaves, int ntb, int n_sub_bands, int n_cool_bands,
+                            int n_grav_bands)
 {
     if(n <= 0 || n_topnodes <= 0 || n_topleaves <= 0 || !gpu_domain_takes(n)) {return 0;}
     const size_t ranks = (size_t) std::max(1, GizmoRanksPerGpu);
@@ -1009,7 +1065,8 @@ int gpu_domain_sumcost_fits(int n, int n_topnodes, int n_topleaves, int ntb, int
     const size_t pleaf_bytes = (size_t) n * sizeof(int);
     const int nsub = std::max(0, std::min(DOMAIN_MAX_SUBCYCLE_BANDS, n_sub_bands));
     const int ncool = std::max(0, std::min(DOMAIN_MAX_COOLING_BANDS, n_cool_bands));
-    const size_t n_dbl_slots = (size_t)(2 + nsub + ncool + 2 * std::max(0, ntb)) * (size_t) n_topleaves;
+    const int ngrav = std::max(0, std::min(DOMAIN_MAX_GRAV_BANDS, n_grav_bands));
+    const size_t n_dbl_slots = (size_t)(2 + nsub + ncool + ngrav + 2 * std::max(0, ntb)) * (size_t) n_topleaves;
     const size_t dbl_bytes = n_dbl_slots * sizeof(double);
     const size_t flt_bytes = n_dbl_slots * sizeof(float);
     const size_t cnt_bytes = 2 * (size_t) n_topleaves * sizeof(int);
@@ -1090,12 +1147,27 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
     DomainSubBandMap cb_map = {};
     (void) cb_map; (void) add_cool_to_work;
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    const int ngrav_req = params->n_grav_bands;
+    const int ngrav = (ngrav_req > 0) ? std::min(DOMAIN_MAX_GRAV_BANDS, ngrav_req) : 0;
+    const bool have_grav = (ngrav > 0);
+    if(have_grav && !params->grav_band_for_bin) {return 0;}
+    DomainSubBandMap gb_map = {};
+    if(have_grav) {
+        for(int b = 0; b < TIMEBINS; b++) {gb_map.map[b] = params->grav_band_for_bin[b];}
+    }
+#else
+    const int ngrav = 0;
+    const bool have_grav = false;
+    DomainSubBandMap gb_map = {};
+    (void) gb_map;
+#endif
     const size_t ranks = (size_t) std::max(1, GizmoRanksPerGpu);
     const size_t total_budget = (96ULL << 20) / ranks;
     if(!dd_ensure_topwalk_cached(params->n_topnodes, total_budget)) {return 0;}
 
     const size_t pleaf_bytes = (size_t) n * sizeof(int);
-    const size_t n_dbl_slots = (size_t)(2 + nsub + ncool + 2 * ntb) * (size_t) ntl;
+    const size_t n_dbl_slots = (size_t)(2 + nsub + ncool + ngrav + 2 * ntb) * (size_t) ntl;
     const size_t dbl_bytes = n_dbl_slots * sizeof(double);
     const size_t flt_bytes = n_dbl_slots * sizeof(float);
     const size_t cnt_bytes = 2 * (size_t) ntl * sizeof(int);
@@ -1122,8 +1194,10 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
     double *d_work_sub = have_sub ? (d_work_gas + ntl) : nullptr;
     double *d_after_sub = have_sub ? (d_work_sub + (size_t) nsub * (size_t) ntl) : (d_work_gas + ntl);
     double *d_work_cool = have_cool ? d_after_sub : nullptr;
+    double *d_after_cool = have_cool ? (d_work_cool + (size_t) ncool * (size_t) ntl) : d_after_sub;
+    double *d_work_grav = have_grav ? d_after_cool : nullptr;
 #if (DOMAIN_TIMEBINS == 1)
-    double *d_bin_grav  = have_cool ? (d_work_cool + (size_t) ncool * (size_t) ntl) : d_after_sub;
+    double *d_bin_grav  = have_grav ? (d_work_grav + (size_t) ngrav * (size_t) ntl) : d_after_cool;
     double *d_bin_hydro = d_bin_grav + (size_t) ntb * (size_t) ntl;
 #endif
     int *d_count     = d_cnt;
@@ -1158,7 +1232,8 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
         const int n_teams = (n + TEAM - 1) / TEAM;
         const int n_sub_lds = sub_multi ? nsub : 0;
         const int n_cool_lds = have_cool ? ncool : 0;
-        const int n_sdbl = 3 * TEAM + n_sub_lds + n_cool_lds + 2 * ntb;
+        const int n_grav_lds = have_grav ? ngrav : 0;
+        const int n_sdbl = 3 * TEAM + n_sub_lds + n_cool_lds + n_grav_lds + 2 * ntb;
         const int n_sint = 3 * TEAM + 1;
         SumTeamPolicy policy(ex, n_teams, TEAM);
         policy.set_scratch_size(0, Kokkos::PerTeam(SumScratchDbl::shmem_size(n_sdbl) + SumScratchInt::shmem_size(n_sint)));
@@ -1171,11 +1246,12 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
                 double *s_ws   = s_wg + TEAM;
                 double *s_sub_b = s_ws + TEAM;
                 double *s_cool_b = s_sub_b + n_sub_lds;
+                double *s_grav_b = s_cool_b + n_cool_lds;
 #if (DOMAIN_TIMEBINS == 1)
-                double *s_bg   = s_cool_b + n_cool_lds;
+                double *s_bg   = s_grav_b + n_grav_lds;
                 double *s_bh   = s_bg + ntb;
 #else
-                (void) s_cool_b;
+                (void) s_cool_b; (void) s_grav_b;
 #endif
                 int *s_leaf = sint.data();
                 int *s_cnt  = s_leaf + TEAM;
@@ -1186,8 +1262,9 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
                 const int p = team.league_rank() * TEAM + r;
                 int leaf = -1;
                 double w_tot = 0.0, hw = 0.0, sub_w = 0.0, sub_hi_w = 0.0, cool_w = 0.0;
+                double gw_band = 0.0, sw_band = 0.0;
                 int cnt = 0, cgas = 0;
-                int sb = -1, sb_hi = -1, cb = -1;
+                int sb = -1, sb_hi = -1, cb = -1, gb = -1, sb_g = -1;
 #if (DOMAIN_TIMEBINS == 1)
                 int lg = -1, ls = -1, lh = -1;
                 double gw_b = 0.0, sw_b = 0.0;
@@ -1291,6 +1368,22 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
 #else
                             (void) cool_norm; (void) cool_ref_bin; (void) cool_w; (void) cb;
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                            if(d_work_grav) {
+                                gw_band = gw;
+                                gb = gb_map.lookup(domain_work_bin_core((int) pp[p].MinGravWorkBin, tb), ngrav);
+                                if(sw > 0.0) {
+                                    sw_band = sw;
+#if defined(GALSF) && !defined(CHIMES)
+                                    sb_g = gb_map.lookup(domain_work_bin_core((int) pp[p].MinExtraWorkBin, tb), ngrav);
+#else
+                                    sb_g = gb_map.lookup(tb, ngrav);
+#endif
+                                }
+                            }
+#else
+                            (void) gw_band; (void) sw_band; (void) gb; (void) sb_g;
+#endif
                         }
                     }
                 }
@@ -1345,6 +1438,20 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
                             if(s_cool_b[k] != 0.0) {Kokkos::atomic_add(&d_work_cool[(size_t) k * (size_t) ntl + (size_t) leaf0], s_cool_b[k]);}
                         }
                     }
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                    if(d_work_grav) {
+                        for(int k = r; k < ngrav; k += TEAM) {s_grav_b[k] = 0.0;}
+                        team.team_barrier();
+                        if(leaf >= 0) {
+                            if(gb >= 0 && gw_band > 0.0) {Kokkos::atomic_add(&s_grav_b[gb], gw_band);}
+                            if(sb_g >= 0 && sw_band > 0.0) {Kokkos::atomic_add(&s_grav_b[sb_g], sw_band);}
+                        }
+                        team.team_barrier();
+                        for(int k = r; k < ngrav; k += TEAM) {
+                            if(s_grav_b[k] != 0.0) {Kokkos::atomic_add(&d_work_grav[(size_t) k * (size_t) ntl + (size_t) leaf0], s_grav_b[k]);}
+                        }
+                    }
+#endif
 #if (DOMAIN_TIMEBINS == 1)
                     for(int k = r; k < ntb; k += TEAM) {s_bg[k] = 0.0; s_bh[k] = 0.0;}
                     team.team_barrier();
@@ -1389,6 +1496,16 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
                     if(d_work_cool && leaf >= 0 && cb >= 0 && cool_w > 0.0) {
                         Kokkos::atomic_add(&d_work_cool[(size_t) cb * (size_t) ntl + (size_t) leaf], cool_w);
                     }
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                    if(d_work_grav && leaf >= 0) {
+                        if(gb >= 0 && gw_band > 0.0) {
+                            Kokkos::atomic_add(&d_work_grav[(size_t) gb * (size_t) ntl + (size_t) leaf], gw_band);
+                        }
+                        if(sb_g >= 0 && sw_band > 0.0) {
+                            Kokkos::atomic_add(&d_work_grav[(size_t) sb_g * (size_t) ntl + (size_t) leaf], sw_band);
+                        }
+                    }
+#endif
 #if (DOMAIN_TIMEBINS == 1)
                     if(leaf >= 0) {
                         if(lg >= 0 && gw_b > 0.0) {Kokkos::atomic_add(&d_bin_grav[(size_t) lg * (size_t) ntl + (size_t) leaf], gw_b);}
@@ -1500,6 +1617,20 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
 #else
                 (void) cool_norm; (void) cool_ref_bin;
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                if(d_work_grav) {
+                    const int gb = gb_map.lookup(domain_work_bin_core((int) pp[p].MinGravWorkBin, tb), ngrav);
+                    if(gb >= 0 && gw > 0.0) {Kokkos::atomic_add(&d_work_grav[(size_t) gb * (size_t) ntl + (size_t) leaf], gw);}
+                    if(sw > 0.0) {
+#if defined(GALSF) && !defined(CHIMES)
+                        const int sb_g = gb_map.lookup(domain_work_bin_core((int) pp[p].MinExtraWorkBin, tb), ngrav);
+#else
+                        const int sb_g = gb_map.lookup(tb, ngrav);
+#endif
+                        if(sb_g >= 0) {Kokkos::atomic_add(&d_work_grav[(size_t) sb_g * (size_t) ntl + (size_t) leaf], sw);}
+                    }
+                }
+#endif
 #if (DOMAIN_TIMEBINS != 1)
                 Kokkos::atomic_add(&d_work[leaf], total);
 #endif
@@ -1527,6 +1658,7 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
     g_hist_state.nsub = nsub;
     g_hist_state.nsub_tot = nsub_tot;
     g_hist_state.ncool = ncool;
+    g_hist_state.ngrav = ngrav;
     g_hist_state.ntb = ntb;
     g_hist_state.prepay = prepay;
     g_hist_state.grnr = grnr;
@@ -1543,6 +1675,7 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
     memcpy(g_hist_state.sub_map,    sb_map.map,    sizeof(g_hist_state.sub_map));
     memcpy(g_hist_state.sub_hi_map, sb_hi_map.map, sizeof(g_hist_state.sub_hi_map));
     memcpy(g_hist_state.cool_map,   cb_map.map,    sizeof(g_hist_state.cool_map));
+    memcpy(g_hist_state.grav_map,   gb_map.map,    sizeof(g_hist_state.grav_map));
 #if (DOMAIN_TIMEBINS == 1)
     memcpy(g_hist_state.last_k, lk.map, sizeof(g_hist_state.last_k));
 #else
@@ -1556,7 +1689,7 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
 
 int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
                                           const int *seg_start, const int *seg_end,
-                                          int n_sub_bands, int n_cool_bands,
+                                          int n_sub_bands, int n_cool_bands, int n_grav_bands,
                                           double *seg_out)
 {
     auto drain_pending_hist = [&]() {
@@ -1568,9 +1701,9 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
     };
     if(!g_hist_state.valid || !g_hist.p || n_topleaves <= 0 || n_segments <= 0 || !seg_start || !seg_end || !seg_out) {drain_pending_hist(); return 0;}
     if(g_hist_state.ntl != n_topleaves || g_hist_state.nsub != n_sub_bands ||
-       g_hist_state.ncool != n_cool_bands || g_hist_state.ntb != 0) {drain_pending_hist(); return 0;}
-    constexpr int MAX_SEG_Q = 4 + DOMAIN_MAX_SUBCYCLE_BANDS + DOMAIN_MAX_COOLING_BANDS;
-    const int n_q = 4 + n_sub_bands + n_cool_bands;
+       g_hist_state.ncool != n_cool_bands || g_hist_state.ngrav != n_grav_bands || g_hist_state.ntb != 0) {drain_pending_hist(); return 0;}
+    constexpr int MAX_SEG_Q = 4 + DOMAIN_MAX_SUBCYCLE_BANDS + DOMAIN_MAX_COOLING_BANDS + DOMAIN_MAX_GRAV_BANDS;
+    const int n_q = 4 + n_sub_bands + n_cool_bands + n_grav_bands;
     if(n_q > MAX_SEG_Q) {drain_pending_hist(); return 0;}
     for(int s = 0; s < n_segments; s++) {
         if(seg_start[s] < 0 || seg_end[s] < seg_start[s] || seg_end[s] >= n_topleaves) {drain_pending_hist(); return 0;}
@@ -1614,6 +1747,7 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
     const double *d_work_gas  = d_work + n_topleaves;
     const double *d_work_sub  = (n_sub_bands > 0) ? (d_work_gas + n_topleaves) : nullptr;
     const double *d_work_cool = (n_cool_bands > 0) ? (d_work_gas + n_topleaves + (size_t) n_sub_bands * (size_t) n_topleaves) : nullptr;
+    const double *d_work_grav = (n_grav_bands > 0) ? (d_work_gas + n_topleaves + (size_t)(n_sub_bands + n_cool_bands) * (size_t) n_topleaves) : nullptr;
     const int    *d_count     = d_cnt;
     const int    *d_count_gas = d_cnt + n_topleaves;
 
@@ -1646,6 +1780,9 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
                     }
                     for(int b = 0; b < n_cool_bands; b++) {
                         acc[4 + n_sub_bands + b] += d_work_cool[(size_t) b * (size_t) n_topleaves + (size_t) leaf];
+                    }
+                    for(int b = 0; b < n_grav_bands; b++) {
+                        acc[4 + n_sub_bands + n_cool_bands + b] += d_work_grav[(size_t) b * (size_t) n_topleaves + (size_t) leaf];
                     }
                 }
                 for(int q = 0; q < n_q; q++) {s_red(q * SEG_TEAM + r) = acc[q];}
@@ -1682,6 +1819,9 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
                     for(int b = 0; b < n_cool_bands; b++) {
                         dst[4 + n_sub_bands + b] += d_work_cool[(size_t) b * (size_t) n_topleaves + (size_t) leaf];
                     }
+                    for(int b = 0; b < n_grav_bands; b++) {
+                        dst[4 + n_sub_bands + n_cool_bands + b] += d_work_grav[(size_t) b * (size_t) n_topleaves + (size_t) leaf];
+                    }
                 }
             });
 #endif
@@ -1710,6 +1850,7 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
 int gpu_domain_sumcost_leaves_copy_d2h(const struct GpuDomainSumCostParams *params,
                                        float *local_work_out, float *local_work_gas_out,
                                        float *local_work_sub_out, float *local_work_cool_out,
+                                       float *local_work_grav_out,
                                        int *local_count_out, int *local_count_gas_out,
                                        float *bin_grav_out, float *bin_hydro_out)
 {
@@ -1725,6 +1866,8 @@ int gpu_domain_sumcost_leaves_copy_d2h(const struct GpuDomainSumCostParams *para
         ? std::min(DOMAIN_MAX_SUBCYCLE_BANDS, params->n_sub_bands) : 0;
     const int ncool = (local_work_cool_out != nullptr && params->n_cool_bands > 0)
         ? std::min(DOMAIN_MAX_COOLING_BANDS, params->n_cool_bands) : 0;
+    const int ngrav = (local_work_grav_out != nullptr && params->n_grav_bands > 0)
+        ? std::min(DOMAIN_MAX_GRAV_BANDS, params->n_grav_bands) : 0;
 #if (DOMAIN_TIMEBINS == 1)
     const int ntb = params->ntb;
     if(!bin_grav_out || !bin_hydro_out) {return 0;}
@@ -1747,7 +1890,7 @@ int gpu_domain_sumcost_leaves_copy_d2h(const struct GpuDomainSumCostParams *para
     const int add_cool_req = 0;
 #endif
     if(g_hist_state.n != params->n || g_hist_state.ntl != ntl || g_hist_state.nsub != nsub ||
-       g_hist_state.nsub_tot != nsub_tot || g_hist_state.ncool != ncool || g_hist_state.ntb != ntb ||
+       g_hist_state.nsub_tot != nsub_tot || g_hist_state.ncool != ncool || g_hist_state.ngrav != ngrav || g_hist_state.ntb != ntb ||
        g_hist_state.prepay != params->prepay || g_hist_state.grnr != params->grnr ||
        g_hist_state.active_timebin_mask != params->active_timebin_mask ||
        g_hist_state.inv_grav_total != params->inv_grav_total ||
@@ -1765,6 +1908,9 @@ int gpu_domain_sumcost_leaves_copy_d2h(const struct GpuDomainSumCostParams *para
     }
     if(ncool > 0) {
         if(!params->cool_band_for_bin || memcmp(g_hist_state.cool_map, params->cool_band_for_bin, TIMEBINS) != 0) {return 0;}
+    }
+    if(ngrav > 0) {
+        if(!params->grav_band_for_bin || memcmp(g_hist_state.grav_map, params->grav_band_for_bin, TIMEBINS) != 0) {return 0;}
     }
 #if (DOMAIN_TIMEBINS == 1)
     if(!params->last_k_for_bin) {return 0;}
@@ -1817,6 +1963,11 @@ int gpu_domain_sumcost_leaves_copy_d2h(const struct GpuDomainSumCostParams *para
         memcpy(local_work_cool_out, h_flt.data() + flt_cur, cool_elems * sizeof(float));
         flt_cur += cool_elems;
     }
+    if(ngrav > 0) {
+        const size_t grav_elems = (size_t) ngrav * (size_t) ntl;
+        memcpy(local_work_grav_out, h_flt.data() + flt_cur, grav_elems * sizeof(float));
+        flt_cur += grav_elems;
+    }
 #if (DOMAIN_TIMEBINS == 1)
     const size_t bin_elems = (size_t) ntb * (size_t) ntl;
     memcpy(bin_grav_out,  h_flt.data() + flt_cur,             bin_elems * sizeof(float));
@@ -1830,6 +1981,7 @@ int gpu_domain_sumcost_leaves_copy_d2h(const struct GpuDomainSumCostParams *para
 int gpu_domain_sumcost_leaves(const struct GpuDomainSumCostParams *params,
                               float *local_work_out, float *local_work_gas_out,
                               float *local_work_sub_out, float *local_work_cool_out,
+                              float *local_work_grav_out,
                               int *local_count_out, int *local_count_gas_out,
                               float *bin_grav_out, float *bin_hydro_out)
 {
@@ -1837,9 +1989,11 @@ int gpu_domain_sumcost_leaves(const struct GpuDomainSumCostParams *params,
     struct GpuDomainSumCostParams sp = *params;
     if(!local_work_sub_out)  {sp.n_sub_bands = 0; sp.n_sub_total_bands = 0; sp.sub_band_for_bin = nullptr; sp.sub_hi_band_for_bin = nullptr;}
     if(!local_work_cool_out) {sp.n_cool_bands = 0; sp.cool_band_for_bin = nullptr;}
+    if(!local_work_grav_out) {sp.n_grav_bands = 0; sp.grav_band_for_bin = nullptr;}
     if(!gpu_domain_sumcost_leaves_device(&sp)) {return 0;}
     return gpu_domain_sumcost_leaves_copy_d2h(&sp, local_work_out, local_work_gas_out,
                                               local_work_sub_out, local_work_cool_out,
+                                              local_work_grav_out,
                                               local_count_out, local_count_gas_out,
                                               bin_grav_out, bin_hydro_out);
 }

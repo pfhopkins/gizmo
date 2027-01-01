@@ -157,11 +157,11 @@ DOMAIN_COST_FUNCTION double domain_gas_ngb_weight_core(int i, struct particle_da
     return weight;
 }
 
-/* Effective timebin for attributing accumulated work: finest bin where work was recorded if valid,
- * otherwise the particle's current TimeBin (matches DOMAIN_TIMEBINS==1 bin attribution). */
+/* Effective timebin for attributing accumulated work: smallest bin where work was recorded if
+ * strictly finer than cur_bin, otherwise cur_bin (bit-identical to DOMAIN_TIMEBINS==1 domain_work_bin). */
 DOMAIN_COST_FUNCTION int domain_work_bin_core(int min_bin, int cur_bin)
 {
-    return (min_bin >= 0 && min_bin < TIMEBINS) ? min_bin : cur_bin;
+    return (min_bin >= 0 && min_bin < cur_bin) ? min_bin : cur_bin;
 }
 
 /* Smooth multiplier in [1.0, 8.0] from persistent CellP[i].KickStiffnessHint

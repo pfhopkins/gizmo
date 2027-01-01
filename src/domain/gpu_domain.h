@@ -8,6 +8,10 @@ constexpr int DOMAIN_MAX_SUBCYCLE_TOTAL_BANDS = 6;
 constexpr int DOMAIN_MAX_SUBCYCLE_HIFREQ_BANDS = 5;
 constexpr int DOMAIN_MAX_SUBCYCLE_BANDS = DOMAIN_MAX_SUBCYCLE_TOTAL_BANDS + DOMAIN_MAX_SUBCYCLE_HIFREQ_BANDS;
 constexpr int DOMAIN_MAX_COOLING_BANDS = 5;
+constexpr int DOMAIN_MAX_GRAV_BANDS = 4;
+#if !(DOMAIN_TIMEBINS == 1)
+#define DOMAIN_GRAV_BANDS_BALANCED 1
+#endif
 #if defined(COOLING) && !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(SGCHEM_ACTS_ON_GAS) && !(DOMAIN_TIMEBINS == 1)
 #define DOMAIN_COOLING_WORK_BALANCED 1
 #endif
@@ -42,6 +46,12 @@ struct GpuDomainCostTotals {
     long long cooling_hinted_count;
     long long cooling_gas_count;
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    double grav_raw_by_bin[TIMEBINS];
+#if defined(GALSF) && !defined(CHIMES)
+    double extra_raw_by_bin[TIMEBINS];
+#endif
+#endif
     int    ntype[6];
 };
 int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_mask,
@@ -71,23 +81,28 @@ struct GpuDomainSumCostParams {
     int n_cool_bands;
     const signed char *cool_band_for_bin;
     int add_cooling_to_work;
+    int n_grav_bands;
+    const signed char *grav_band_for_bin;
     int ntb;
     const int *last_k_for_bin;
 };
-int gpu_domain_sumcost_fits(int n, int n_topnodes, int n_topleaves, int ntb, int n_sub_bands, int n_cool_bands);
+int gpu_domain_sumcost_fits(int n, int n_topnodes, int n_topleaves, int ntb, int n_sub_bands, int n_cool_bands,
+                            int n_grav_bands = 0);
 int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params, bool defer_fence = false);
 int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
                                           const int *seg_start, const int *seg_end,
-                                          int n_sub_bands, int n_cool_bands,
+                                          int n_sub_bands, int n_cool_bands, int n_grav_bands,
                                           double *seg_out);
 int gpu_domain_sumcost_leaves_copy_d2h(const struct GpuDomainSumCostParams *params,
                                        float *local_work_out, float *local_work_gas_out,
                                        float *local_work_sub_out, float *local_work_cool_out,
+                                       float *local_work_grav_out,
                                        int *local_count_out, int *local_count_gas_out,
                                        float *bin_grav_out, float *bin_hydro_out);
 int gpu_domain_sumcost_leaves(const struct GpuDomainSumCostParams *params,
                               float *local_work_out, float *local_work_gas_out,
                               float *local_work_sub_out, float *local_work_cool_out,
+                              float *local_work_grav_out,
                               int *local_count_out, int *local_count_gas_out,
                               float *bin_grav_out, float *bin_hydro_out);
 

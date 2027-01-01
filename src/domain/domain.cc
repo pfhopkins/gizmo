@@ -210,14 +210,12 @@ static double totgravcost, gravcost, totgascost, gascost;
 static int domain_compute_particle_costs(void);
 static uint64_t domain_flagged_export_bytes = 0;
 static int domain_flagged_bytes_valid = 0;
-#if (DOMAIN_TIMEBINS == 1)
 /* The timebin a particle's recorded work is balanced under: the smallest bin it did that work on, or
    its current bin if that is smaller or it has not been active since the last decomposition. */
 static inline int domain_work_bin(signed char min_work_bin, int current_bin)
 {
-    return (min_work_bin >= 0 && min_work_bin < current_bin) ? (int) min_work_bin : current_bin;
+    return domain_work_bin_core((int) min_work_bin, current_bin);
 }
-#endif
 /* The three kinds of recorded work, each kept apart wherever it is attributed to a timebin by its own
    key: gravity (interactions walked, MinGravWorkBin), the stellar-feedback prior in gravity units
    (MinExtraWorkBin), and hydro (CellP[].HydroWorkEstimate, MinHydroWorkBin). Only the normalized total
@@ -262,14 +260,10 @@ static double g_domain_gpu_light_subcycle_local = 0.0;
 static inline int dp_type(int i) {return g_dprec ? (int) g_dprec[i].type : (int) P[i].Type;}
 static inline int dp_timebin(int i) {return g_dprec ? (int) g_dprec[i].timebin : (int) P[i].TimeBin;}
 static inline float dp_grav_work(int i) {return g_dprec ? g_dprec[i].grav_work : P[i].GravWork;}
-#if (DOMAIN_TIMEBINS == 1)
 static inline signed char dp_min_grav_bin(int i) {return g_dprec ? g_dprec[i].min_grav_bin : P[i].MinGravWorkBin;}
-#endif
 #if defined(GALSF) && !defined(CHIMES)
 static inline float dp_extra_work(int i) {return g_dprec ? g_dprec[i].extra_work : P[i].ExtraWorkEstimate;}
-#if (DOMAIN_TIMEBINS == 1)
 static inline signed char dp_min_extra_bin(int i) {return g_dprec ? g_dprec[i].min_extra_bin : P[i].MinExtraWorkBin;}
-#endif
 #endif
 /* gas cells only */
 static inline float dp_hydro_work(int i) {return g_dprec ? g_dprec[i].hydro_work : CellP[i].HydroWorkEstimate;}
@@ -301,6 +295,7 @@ static inline double domain_stellar_work(int i)
 }
 #if (DOMAIN_TIMEBINS == 1)
 static inline double domain_hydro_bin_work(int i) {return domain_no_work_recorded ? 1.0 : (double) particle_hydro_cost[i];}
+#endif
 static inline int domain_stellar_work_bin(int i)
 {
 #if defined(GALSF) && !defined(CHIMES)
@@ -309,7 +304,6 @@ static inline int domain_stellar_work_bin(int i)
     return dp_timebin(i);
 #endif
 }
-#endif
 static long long totpartcount;
 static int UseAllParticles;
 static peanokey *PersistentKey = NULL; /*!< host key storage reused by lightweight repartition */
@@ -766,31 +760,36 @@ void domain_init_timebin_costs(void)
 }
 #endif /* DOMAIN_TIMEBINS == 1 */
 
-#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) || defined(DOMAIN_COOLING_WORK_BALANCED)
-static int GasWorkRefBin = -1;
-static long long GasTimeBinCountGlobal[TIMEBINS];
-
-/* Select the coarsest populated gas timebin (>= 1% of global gas, fallback largest non-empty)
- * as the scale-invariant frequency reference bin shared by subcycle and cooling balancing. */
-static int domain_select_gas_ref_bin_from_global(const long long tot_count_gas[TIMEBINS])
+/* Select the coarsest populated timebin (>= 1% of total count, fallback largest non-empty)
+ * as a scale-invariant frequency reference bin, storing counts into global_counts_out. */
+static int domain_select_ref_bin_from_global(const long long tot_count[TIMEBINS], long long global_counts_out[TIMEBINS])
 {
-    long long tot_gas = 0;
+    long long tot = 0;
     for(int b = 0; b < TIMEBINS; b++) {
-        GasTimeBinCountGlobal[b] = tot_count_gas[b];
-        tot_gas += tot_count_gas[b];
+        global_counts_out[b] = tot_count[b];
+        tot += tot_count[b];
     }
-    if(tot_gas <= 0) {return -1;}
+    if(tot <= 0) {return -1;}
     int ref_bin = -1;
     int max_nonempty = -1;
     for(int b = 0; b < TIMEBINS; b++)
     {
-        if(tot_count_gas[b] > 0)
+        if(tot_count[b] > 0)
         {
             max_nonempty = b;
-            if(tot_count_gas[b] * 100LL >= tot_gas) {ref_bin = b;}
+            if(tot_count[b] * 100LL >= tot) {ref_bin = b;}
         }
     }
     return (ref_bin >= 0) ? ref_bin : max_nonempty;
+}
+
+#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) || defined(DOMAIN_COOLING_WORK_BALANCED)
+static int GasWorkRefBin = -1;
+static long long GasTimeBinCountGlobal[TIMEBINS];
+
+static int domain_select_gas_ref_bin_from_global(const long long tot_count_gas[TIMEBINS])
+{
+    return domain_select_ref_bin_from_global(tot_count_gas, GasTimeBinCountGlobal);
 }
 
 static int domain_select_gas_ref_bin(void)
@@ -799,6 +798,7 @@ static int domain_select_gas_ref_bin(void)
     sumup_large_ints(TIMEBINS, TimeBinCountGas, tot_count_gas);
     return domain_select_gas_ref_bin_from_global(tot_count_gas);
 }
+#endif
 
 #if !(DOMAIN_TIMEBINS == 1)
 static constexpr double GAS_BAND_ENTER_RAW_SHARE = 0.08;
@@ -807,10 +807,12 @@ static constexpr double GAS_BAND_STAY_RAW_SHARE  = 0.04;
 static constexpr double GAS_BAND_STAY_WTD_SHARE  = 0.03;
 static constexpr long long GAS_BAND_MIN_FINE_CELLS_PER_RANK = 64LL;
 
-/* Shared hysteresis-gated cumulative timebin band selector for gas-side work quantities.
- * When raw_single_band is true, even the 1-band fallback normalizes raw all-gas work so
- * full-sync coarse steps are always represented. */
+/* Shared hysteresis-gated cumulative timebin band selector for multi-band work quantities
+ * (subcycle, cooling, and DOMAIN_TIMEBINS!=1 gravity). Uses bin_count_global[] for the fine-bin
+ * granularity guard so small-N fine bins (e.g. a handful of BH/star particles) never create
+ * indivisible top-leaf floors or cand1 thrash. */
 static void domain_select_cumulative_bands(const double glob_raw[TIMEBINS], int ref_bin,
+                                           const long long bin_count_global[TIMEBINS],
                                            int max_bands, bool raw_single_band,
                                            uint64_t *prev_mask, double *tot_wtd_out,
                                            double *norm_wtd_out, int *num_bands_out,
@@ -849,8 +851,8 @@ static void domain_select_cumulative_bands(const double glob_raw[TIMEBINS], int 
     {
         if(glob_raw[b] <= 0.0) {continue;}
         /* Granularity guard on both enter and stay: fine bins (< ref_bin) with too few
-         * gas cells per rank create indivisible top-leaf floors and thrash cand1. */
-        if(ref_bin >= 0 && b < ref_bin && GasTimeBinCountGlobal[b] < min_fine_cells) {continue;}
+         * particles per rank create indivisible top-leaf floors and thrash cand1. */
+        if(ref_bin >= 0 && b < ref_bin && bin_count_global != NULL && bin_count_global[b] < min_fine_cells) {continue;}
         const double r_sh = glob_raw[b] / tot_raw;
         const double w_sh = wtd[b] / tot_wtd;
         const bool was_active = (b < 64) && (((*prev_mask >> b) & 1ULL) != 0ULL);
@@ -916,7 +918,6 @@ static void domain_select_cumulative_bands(const double glob_raw[TIMEBINS], int 
         }
     }
 }
-#endif
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
@@ -1059,7 +1060,7 @@ static void domain_init_subcycle_work_total(const double *pre_glob_pack = NULL)
                        : (hi_raw_sum >= 0.10 * tot_raw_sum && hi_raw_sum <= 0.90 * tot_raw_sum));
 
     uint64_t sub_mask = persist_hyst ? g_prev_sub_band_mask : 0ULL;
-    domain_select_cumulative_bands(glob_raw, SubcycleWorkRefBin, DOMAIN_MAX_SUBCYCLE_TOTAL_BANDS,
+    domain_select_cumulative_bands(glob_raw, SubcycleWorkRefBin, GasTimeBinCountGlobal, DOMAIN_MAX_SUBCYCLE_TOTAL_BANDS,
                                    /*raw_single_band=*/hi_active, &sub_mask,
                                    &SubcycleWorkTotal, &SubcycleWorkNormFactor, &NumSubcycleTotalBands,
                                    SubcycleBandMaxBin, SubcycleBandNormFactor, SubcycleBandForBin);
@@ -1069,7 +1070,7 @@ static void domain_init_subcycle_work_total(const double *pre_glob_pack = NULL)
     {
         uint64_t hi_mask = persist_hyst ? g_prev_sub_hi_band_mask : 0ULL;
         double hi_wtd_tot = 0.0, hi_wtd_norm = 0.0;
-        domain_select_cumulative_bands(glob_hi_raw, SubcycleWorkRefBin, DOMAIN_MAX_SUBCYCLE_HIFREQ_BANDS,
+        domain_select_cumulative_bands(glob_hi_raw, SubcycleWorkRefBin, GasTimeBinCountGlobal, DOMAIN_MAX_SUBCYCLE_HIFREQ_BANDS,
                                        /*raw_single_band=*/true, &hi_mask,
                                        &hi_wtd_tot, &hi_wtd_norm, &NumSubcycleHiBands,
                                        SubcycleBandMaxBin + NumSubcycleTotalBands,
@@ -1255,7 +1256,7 @@ static void domain_init_cooling_work_total(const double *pre_glob_buf = NULL)
     }
 
     uint64_t cool_mask = persist_hyst ? g_prev_cool_band_mask : 0ULL;
-    domain_select_cumulative_bands(glob_buf, GasWorkRefBin, DOMAIN_MAX_COOLING_BANDS,
+    domain_select_cumulative_bands(glob_buf, GasWorkRefBin, GasTimeBinCountGlobal, DOMAIN_MAX_COOLING_BANDS,
                                    /*raw_single_band=*/true, &cool_mask,
                                    &CoolingWorkTotal, &CoolingWorkNormFactor, &NumCoolingBands,
                                    CoolingBandMaxBin, CoolingBandNormFactor, CoolingBandForBin);
@@ -1269,6 +1270,176 @@ static void domain_init_cooling_work_total(const double *pre_glob_buf = NULL)
         CoolingWorkActive = 0;
         if(persist_hyst) {g_prev_cool_active = 0; g_prev_cool_band_mask = 0ULL;}
         NumCoolingBands = 0;
+    }
+}
+#endif
+
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+static int       GravBandsActive = 0;
+static int       GravWorkRefBin = -1;
+static long long AllTimeBinCountGlobal[TIMEBINS];
+static double    GravBandWorkTotal = 0.0;
+static double    GravBandWorkNormFactor = 0.0;
+static float    *domainWorkGravBins = NULL; /* [g_grav_bands_filled * NTopleaves] per-leaf normalized cumulative gravity work */
+static float    *g_grav_band_cost_buf = NULL;
+static size_t    g_grav_band_cost_cap = 0;
+static int       NumGravBands = 0;
+static int       g_grav_bands_filled = 0;
+static int         GravBandMaxBin[DOMAIN_MAX_GRAV_BANDS];
+static double      GravBandNormFactor[DOMAIN_MAX_GRAV_BANDS];
+static signed char GravBandForBin[TIMEBINS];
+static uint64_t    g_prev_grav_band_mask = 0ULL;
+static double      g_domain_gpu_light_grav_raw_by_bin[TIMEBINS];
+#if defined(GALSF) && !defined(CHIMES)
+static double      g_domain_gpu_light_extra_raw_by_bin[TIMEBINS];
+#endif
+
+static int domain_select_all_ref_bin_from_global(const long long tot_count[TIMEBINS])
+{
+    return domain_select_ref_bin_from_global(tot_count, AllTimeBinCountGlobal);
+}
+
+static int domain_select_all_ref_bin(void)
+{
+    long long tot_count[TIMEBINS];
+    sumup_large_ints(TIMEBINS, TimeBinCount, tot_count);
+    return domain_select_all_ref_bin_from_global(tot_count);
+}
+
+/* Cumulative gravity timebin bands for DOMAIN_TIMEBINS != 1 (uses exact domain_work_bin(MinGravWorkBin, TimeBin)
+ * and domain_gravity_work + domain_stellar_work, with all-type AllTimeBinCountGlobal granularity guard).
+ * Activates only when NumGravBands > 1 (uniform-timestep runs pay 0 extra bands). */
+static void domain_init_grav_band_work_total(const double *pre_glob_pack = NULL)
+{
+#ifdef SUBFIND
+    const bool persist_hyst = (GrNr < 0);
+#else
+    const bool persist_hyst = true;
+#endif
+    if(domain_no_work_recorded)
+    {
+        GravBandsActive = 0;
+        if(persist_hyst) {g_prev_grav_band_mask = 0ULL;}
+        GravBandWorkTotal = 0.0;
+        GravBandWorkNormFactor = 0.0;
+        NumGravBands = 0;
+        for(int b = 0; b < DOMAIN_MAX_GRAV_BANDS; b++)
+        {
+            GravBandMaxBin[b] = TIMEBINS - 1;
+            GravBandNormFactor[b] = 0.0;
+        }
+        for(int b = 0; b < TIMEBINS; b++) {GravBandForBin[b] = 0;}
+        return;
+    }
+
+#if defined(GALSF) && !defined(CHIMES)
+    constexpr int kGravPackBins = 2 * TIMEBINS;
+#else
+    constexpr int kGravPackBins = TIMEBINS;
+#endif
+    double glob_pack[kGravPackBins];
+    if(pre_glob_pack)
+    {
+        memcpy(glob_pack, pre_glob_pack, sizeof(glob_pack));
+    }
+    else
+    {
+        double local_pack[kGravPackBins];
+        for(int b = 0; b < kGravPackBins; b++) {local_pack[b] = 0.0;}
+        if(g_domain_gpu_light_cost_active)
+        {
+            for(int b = 0; b < TIMEBINS; b++) {local_pack[b] = g_domain_gpu_light_grav_raw_by_bin[b];}
+#if defined(GALSF) && !defined(CHIMES)
+            for(int b = 0; b < TIMEBINS; b++) {local_pack[TIMEBINS + b] = g_domain_gpu_light_extra_raw_by_bin[b];}
+#endif
+        }
+        else
+        {
+#ifdef _OPENMP
+            const int nth = omp_get_max_threads();
+            if(nth > 1 && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+            {
+                std::vector<double> thr_raw((size_t) nth * (size_t) kGravPackBins, 0.0);
+                #pragma omp parallel num_threads(nth)
+                {
+                    const int tid = omp_get_thread_num();
+                    double *my_raw = thr_raw.data() + (size_t) tid * (size_t) kGravPackBins;
+                    #pragma omp for schedule(static)
+                    for(int i = 0; i < NumPart; i++)
+                    {
+#ifdef SUBFIND
+                        if(dp_skip(i)) {continue;}
+#endif
+                        const int tb = (int) dp_timebin(i);
+                        const int gb = domain_work_bin(dp_min_grav_bin(i), tb);
+                        if(gb >= 0 && gb < TIMEBINS) {my_raw[gb] += domain_gravity_work(i);}
+#if defined(GALSF) && !defined(CHIMES)
+                        const double ew = (double) dp_extra_work(i);
+                        if(ew > 0.0)
+                        {
+                            const int eb = domain_stellar_work_bin(i);
+                            if(eb >= 0 && eb < TIMEBINS) {my_raw[TIMEBINS + eb] += ew;}
+                        }
+#endif
+                    }
+                }
+                for(int t = 0; t < nth; t++)
+                {
+                    const double *my_raw = thr_raw.data() + (size_t) t * (size_t) kGravPackBins;
+                    for(int b = 0; b < kGravPackBins; b++) {local_pack[b] += my_raw[b];}
+                }
+            }
+            else
+#endif
+            {
+                for(int i = 0; i < NumPart; i++)
+                {
+#ifdef SUBFIND
+                    if(dp_skip(i)) {continue;}
+#endif
+                    const int tb = (int) dp_timebin(i);
+                    const int gb = domain_work_bin(dp_min_grav_bin(i), tb);
+                    if(gb >= 0 && gb < TIMEBINS) {local_pack[gb] += domain_gravity_work(i);}
+#if defined(GALSF) && !defined(CHIMES)
+                    const double ew = (double) dp_extra_work(i);
+                    if(ew > 0.0)
+                    {
+                        const int eb = domain_stellar_work_bin(i);
+                        if(eb >= 0 && eb < TIMEBINS) {local_pack[TIMEBINS + eb] += ew;}
+                    }
+#endif
+                }
+            }
+        }
+        MPI_Allreduce(local_pack, glob_pack, kGravPackBins, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    }
+
+    double glob_grav[TIMEBINS];
+    for(int b = 0; b < TIMEBINS; b++)
+    {
+        glob_grav[b] = glob_pack[b];
+#if defined(GALSF) && !defined(CHIMES)
+        glob_grav[b] += domain_stellar_prior_scale * glob_pack[TIMEBINS + b];
+#endif
+    }
+
+    uint64_t grav_mask = persist_hyst ? g_prev_grav_band_mask : 0ULL;
+    /* GravWork already accumulates across steps, so pass ref_bin = GravWorkRefBin for the
+     * fine-bin particle-count guard while selecting bands on raw accumulated work shares. */
+    domain_select_cumulative_bands(glob_grav, GravWorkRefBin, AllTimeBinCountGlobal, DOMAIN_MAX_GRAV_BANDS,
+                                   /*raw_single_band=*/true, &grav_mask,
+                                   &GravBandWorkTotal, &GravBandWorkNormFactor, &NumGravBands,
+                                   GravBandMaxBin, GravBandNormFactor, GravBandForBin);
+    if(GravBandWorkTotal > 0.0 && GravBandWorkNormFactor > 0.0 && NumGravBands > 1)
+    {
+        GravBandsActive = 1;
+        if(persist_hyst) {g_prev_grav_band_mask = grav_mask;}
+    }
+    else
+    {
+        GravBandsActive = 0;
+        if(persist_hyst) {g_prev_grav_band_mask = grav_mask;}
+        NumGravBands = 0;
     }
 }
 #endif
@@ -1350,6 +1521,11 @@ static void domain_free_aux_cost_arrays(void)
     /* Backed by persistent g_cooling_cost_buf (trimmed below if above retention cap). */
     domainWorkCooling = NULL;
     g_cooling_bands_filled = 0;
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    /* Backed by persistent g_grav_band_cost_buf (trimmed below if above retention cap). */
+    domainWorkGravBins = NULL;
+    g_grav_bands_filled = 0;
 #endif
     domain_trim_sumcost_retained(/*allow_leaf_free=*/!g_domain_particle_leaf_valid);
     domain_records_drop();
@@ -2278,6 +2454,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
 static void domain_fill_gpu_sumcost_params(struct GpuDomainSumCostParams &sp,
                                            int nsub_alloc, int add_sub_to_wk,
                                            int ncool_alloc, int add_cool_to_wk,
+                                           int ngrav_alloc,
                                            int ntb, const int *last_k_for_bin)
 {
     sp = {};
@@ -2333,6 +2510,14 @@ static void domain_fill_gpu_sumcost_params(struct GpuDomainSumCostParams &sp,
     sp.n_cool_bands = 0;
     sp.cool_band_for_bin = NULL;
     sp.add_cooling_to_work = 0;
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    sp.n_grav_bands = ngrav_alloc;
+    sp.grav_band_for_bin = (ngrav_alloc > 0) ? GravBandForBin : NULL;
+#else
+    (void) ngrav_alloc;
+    sp.n_grav_bands = 0;
+    sp.grav_band_for_bin = NULL;
 #endif
 #if (DOMAIN_TIMEBINS == 1)
     sp.ntb = ntb;
@@ -2525,7 +2710,13 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 #else
     constexpr int kLightC3GasLen = 0;
 #endif
-    constexpr int kLightC3Len = 5 + kLightC3GasLen;
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    constexpr int kLightC3AllOff = 5 + kLightC3GasLen;
+    constexpr int kLightC3AllLen = TIMEBINS;
+#else
+    constexpr int kLightC3AllLen = 0;
+#endif
+    constexpr int kLightC3Len = 5 + kLightC3GasLen + kLightC3AllLen;
     long long c3_pack[kLightC3Len];
     c3_pack[0] = (gizmo_controlled_stop_local_reason() != NULL) ? 1LL : 0LL;
     c3_pack[1] = extent_outgrown_local ? 1LL : 0LL;
@@ -2544,6 +2735,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 #endif
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) || defined(DOMAIN_COOLING_WORK_BALANCED)
     for(int b = 0; b < TIMEBINS; b++) {c3_pack[5 + b] = (long long) TimeBinCountGas[b];}
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    for(int b = 0; b < TIMEBINS; b++) {c3_pack[kLightC3AllOff + b] = (long long) TimeBinCount[b];}
 #endif
     MPI_Allreduce(MPI_IN_PLACE, c3_pack, kLightC3Len, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     if(c3_pack[0] > 0LL) {
@@ -2633,6 +2827,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     SubcycleWorkRefBin = GasWorkRefBin;
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    GravWorkRefBin = domain_select_all_ref_bin_from_global(c3_pack + kLightC3AllOff);
+#endif
     particle_total_cost = NULL;
     particle_hydro_cost = NULL;
     {
@@ -2658,12 +2855,17 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 #else
         const int has_cool_pre = 0;
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+        const int has_grav_pre = DOMAIN_MAX_GRAV_BANDS;
+#else
+        const int has_grav_pre = 0;
+#endif
 #ifdef SUBFIND
         if(domain_keys_device_only && GrNr < 0
-           && gpu_domain_sumcost_fits(NumPart, NTopnodes, NTopleaves, ntb_pre, has_sub_pre, has_cool_pre))
+           && gpu_domain_sumcost_fits(NumPart, NTopnodes, NTopleaves, ntb_pre, has_sub_pre, has_cool_pre, has_grav_pre))
 #else
         if(domain_keys_device_only
-           && gpu_domain_sumcost_fits(NumPart, NTopnodes, NTopleaves, ntb_pre, has_sub_pre, has_cool_pre))
+           && gpu_domain_sumcost_fits(NumPart, NTopnodes, NTopleaves, ntb_pre, has_sub_pre, has_cool_pre, has_grav_pre))
 #endif
         {
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
@@ -2691,7 +2893,18 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         constexpr int kLightCoolOff = kLightSubOff + kLightSubLen;
         constexpr int kLightCoolLen = 0;
 #endif
-        constexpr int kLightPackLen = kLightCoolOff + kLightCoolLen;
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+        constexpr int kLightGravOff = kLightCoolOff + kLightCoolLen;
+#if defined(GALSF) && !defined(CHIMES)
+        constexpr int kLightGravLen = 2 * TIMEBINS;
+#else
+        constexpr int kLightGravLen = TIMEBINS;
+#endif
+#else
+        constexpr int kLightGravOff = kLightCoolOff + kLightCoolLen;
+        constexpr int kLightGravLen = 0;
+#endif
+        constexpr int kLightPackLen = kLightGravOff + kLightGravLen;
         double light_pack[kLightPackLen];
         for(int j = 0; j < kLightPackLen; j++) {light_pack[j] = 0.0;}
         if(gpu_tot_ok)
@@ -2711,6 +2924,12 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             for(int b = 0; b < TIMEBINS; b++) {light_pack[kLightCoolOff + b] = ct.cooling_raw_by_bin[b];}
             light_pack[kLightCoolOff + TIMEBINS]     = (double) ct.cooling_hinted_count;
             light_pack[kLightCoolOff + TIMEBINS + 1] = (double) ct.cooling_gas_count;
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+            for(int b = 0; b < TIMEBINS; b++) {light_pack[kLightGravOff + b] = ct.grav_raw_by_bin[b];}
+#if defined(GALSF) && !defined(CHIMES)
+            for(int b = 0; b < TIMEBINS; b++) {light_pack[kLightGravOff + TIMEBINS + b] = ct.extra_raw_by_bin[b];}
+#endif
 #endif
         }
         MPI_Allreduce(MPI_IN_PLACE, light_pack, kLightPackLen, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
@@ -2755,6 +2974,12 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 for(int b = 0; b < TIMEBINS; b++) {g_domain_gpu_light_cool_raw_by_bin[b] = ct.cooling_raw_by_bin[b];}
                 g_domain_gpu_light_cool_hinted = ct.cooling_hinted_count;
                 g_domain_gpu_light_cool_gas    = ct.cooling_gas_count;
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                for(int b = 0; b < TIMEBINS; b++) {g_domain_gpu_light_grav_raw_by_bin[b] = ct.grav_raw_by_bin[b];}
+#if defined(GALSF) && !defined(CHIMES)
+                for(int b = 0; b < TIMEBINS; b++) {g_domain_gpu_light_extra_raw_by_bin[b] = ct.extra_raw_by_bin[b];}
+#endif
 #endif
                 light_fused_glob_ready = 1;
                 g_domain_phase_diag.gpu_cost_ok++;
@@ -2810,6 +3035,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
     domain_init_cooling_work_total(light_fused_glob_ready ? (light_pack + kLightCoolOff) : NULL);
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    domain_init_grav_band_work_total(light_fused_glob_ready ? (light_pack + kLightGravOff) : NULL);
 #endif
     }
 
@@ -2920,9 +3148,14 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             const int ncool_fast = 0;
             const int add_cool_fast = 0;
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+            const int ngrav_fast = (GravBandsActive && NumGravBands > 1) ? NumGravBands : 0;
+#else
+            const int ngrav_fast = 0;
+#endif
             struct GpuDomainSumCostParams sp;
-            domain_fill_gpu_sumcost_params(sp, nsub_fast, add_sub_fast, ncool_fast, add_cool_fast, 0, NULL);
-            const int n_q_raw = 4 + nsub_fast + ncool_fast;
+            domain_fill_gpu_sumcost_params(sp, nsub_fast, add_sub_fast, ncool_fast, add_cool_fast, ngrav_fast, 0, NULL);
+            const int n_q_raw = 4 + nsub_fast + ncool_fast + ngrav_fast;
             const size_t seg_raw_len = (size_t) n_segments_light * (size_t) n_q_raw + 1u;
             std::vector<double> seg_raw;
             int seg_gpu_ok = 0;
@@ -2939,7 +3172,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                     seg_gpu_ok = gpu_domain_sumcost_reduce_to_segments(
                         NTopleaves, n_segments_light,
                         fast_prev_start.data(), fast_prev_end.data(),
-                        nsub_fast, ncool_fast, seg_raw.data());
+                        nsub_fast, ncool_fast, ngrav_fast, seg_raw.data());
                 }
             }
             catch(const std::bad_alloc &)
@@ -3004,6 +3237,17 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                         }
                     }
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                    if(ngrav_fast > 0)
+                    {
+                        double acc_g = 0.0;
+                        for(int b = 0; b < ngrav_fast; b++)
+                        {
+                            acc_g += row[4 + nsub_fast + ncool_fast + b];
+                            row[4 + nsub_fast + ncool_fast + b] = GravBandNormFactor[b] * acc_g;
+                        }
+                    }
+#endif
                 }
 
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
@@ -3016,7 +3260,12 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 #else
                 const int has_cool_fast = 0;
 #endif
-                const int n_q_fast = 4 + has_sub_fast + has_cool_fast;
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                const int has_grav_fast = (GravBandsActive && GravBandWorkTotal > 0.0) ? ngrav_fast : 0;
+#else
+                const int has_grav_fast = 0;
+#endif
+                const int n_q_fast = 4 + has_sub_fast + has_cool_fast + has_grav_fast;
                 int fast_cand1_from_incumbent = 0;
                 const int zc_incumbent_elig_all = zc_incumbent_elig_all_fused;
                 int fast_solve_ok = 1;
@@ -3034,6 +3283,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                         for(int q = 0; q < 4; q++) {dst[q] = src[q];}
                         for(int b = 0; b < has_sub_fast; b++) {dst[4 + b] = src[4 + b];}
                         for(int b = 0; b < has_cool_fast; b++) {dst[4 + has_sub_fast + b] = src[4 + nsub_fast + b];}
+                        for(int b = 0; b < has_grav_fast; b++) {dst[4 + has_sub_fast + has_cool_fast + b] = src[4 + nsub_fast + ncool_fast + b];}
                     }
                     std::vector<double> tot_q((size_t) n_q_fast, 0.0);
                     for(int s = 0; s < n_segments_light; s++)
@@ -3268,7 +3518,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                                 for(int t = 0; t < NTask; t++) {if(th[(size_t) t] > mx) {mx = th[(size_t) t];}}
                                 const double ratio = mx / (tot / (double) NTask);
                                 int slot = q;
-                                if(has_cool_fast > 0 && q >= 4 + has_sub_fast) {slot = 5;}
+                                if(has_grav_fast > 0 && q >= 4 + has_sub_fast + has_cool_fast) {slot = 0;}
+                                else if(has_cool_fast > 0 && q >= 4 + has_sub_fast) {slot = 5;}
                                 else if(has_sub_fast > 0 && q >= 4) {slot = 4;}
                                 if(ratio > qty_imbal[slot]) {qty_imbal[slot] = ratio;}
                             }
@@ -3959,7 +4210,8 @@ static bool keep_owners_rank_worse(const keep_owners_rank &a, const keep_owners_
 }
 
 /* Number of balanced quantities active in the current decomposition (matches domain_assign_load_or_work_balanced). */
-static int domain_keep_owners_num_quantities(int *has_subcycle_out, int *has_cooling_out, int *base_quantities_out)
+static int domain_keep_owners_num_quantities(int *has_subcycle_out, int *has_cooling_out, int *has_grav_out,
+                                             int *base_quantities_out)
 {
 #if (DOMAIN_TIMEBINS == 1)
     const int base_quantities = 4 + 2 * NumTimeBinsToBeBalanced;
@@ -3976,10 +4228,16 @@ static int domain_keep_owners_num_quantities(int *has_subcycle_out, int *has_coo
 #else
     const int has_cooling = 0;
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    const int has_grav = (domainWorkGravBins != NULL && GravBandsActive && GravBandWorkTotal > 0.0) ? g_grav_bands_filled : 0;
+#else
+    const int has_grav = 0;
+#endif
     if(has_subcycle_out) {*has_subcycle_out = has_subcycle;}
     if(has_cooling_out) {*has_cooling_out = has_cooling;}
+    if(has_grav_out) {*has_grav_out = has_grav;}
     if(base_quantities_out) {*base_quantities_out = base_quantities;}
-    return base_quantities + has_subcycle + has_cooling;
+    return base_quantities + has_subcycle + has_cooling + has_grav;
 }
 
 /* Minimum fair-share ceiling (2%) for locality-preserving ownership bounds: never loosens any quantity whose
@@ -3991,7 +4249,7 @@ static int domain_keep_owners_num_quantities(int *has_subcycle_out, int *has_coo
 
 /* Single-source-of-truth selector mapping balanced quantity index `q` to its per-leaf array. */
 static inline void domain_keep_owners_select_array(int q, int base_quantities, int has_subcycle, int has_cooling,
-                                                   const float **farr_out, const int **iarr_out)
+                                                   int has_grav, const float **farr_out, const int **iarr_out)
 {
     const float *farr = NULL;
     const int   *iarr = NULL;
@@ -4013,6 +4271,13 @@ static inline void domain_keep_owners_select_array(int q, int base_quantities, i
         farr = domainWorkCooling + (size_t) cb * (size_t) NTopleaves;
     }
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    else if(has_grav > 0 && q >= base_quantities + has_subcycle + has_cooling && q < base_quantities + has_subcycle + has_cooling + has_grav)
+    {
+        const int gb = q - (base_quantities + has_subcycle + has_cooling);
+        farr = domainWorkGravBins + (size_t) gb * (size_t) NTopleaves;
+    }
+#endif
 #if (DOMAIN_TIMEBINS == 1)
     else {
         const int k = (q - 4) % NumTimeBinsToBeBalanced;
@@ -4021,7 +4286,7 @@ static inline void domain_keep_owners_select_array(int q, int base_quantities, i
              : (domainBinHydroCost + (size_t) k * (size_t) NTopleaves);
     }
 #endif
-    (void) base_quantities; (void) has_subcycle; (void) has_cooling;
+    (void) base_quantities; (void) has_subcycle; (void) has_cooling; (void) has_grav;
     *farr_out = farr;
     *iarr_out = iarr;
 }
@@ -4030,7 +4295,7 @@ static inline void domain_keep_owners_select_array(int q, int base_quantities, i
  * memory caps) and roundoff allowances (`roundoff[q]`) from the currently installed baseline `DomainTask[]`.
  * Every rank reads identical globally reduced leaf arrays. */
 static void domain_keep_owners_baseline_bounds(int n_quantities, int base_quantities, int has_subcycle, int has_cooling,
-                                               double fair_share_floor, std::vector<double> &bound,
+                                               int has_grav, double fair_share_floor, std::vector<double> &bound,
                                                std::vector<double> &roundoff)
 {
     bound.assign((size_t) n_quantities, 0.0);
@@ -4061,7 +4326,7 @@ static void domain_keep_owners_baseline_bounds(int n_quantities, int base_quanti
         {
             const float *farr = NULL;
             const int   *iarr = NULL;
-            domain_keep_owners_select_array(q, base_quantities, has_subcycle, has_cooling, &farr, &iarr);
+            domain_keep_owners_select_array(q, base_quantities, has_subcycle, has_cooling, has_grav, &farr, &iarr);
             std::fill(task_hold, task_hold + NTask, 0.0);
             double tot_q = 0.0;
             if(farr)
@@ -4097,7 +4362,7 @@ static void domain_keep_owners_baseline_bounds(int n_quantities, int base_quanti
 /* Fill per-segment quantity table `seg[s * n_quantities + q]` for segments `[seg_start[s], seg_end[s]]`. */
 static void domain_keep_owners_fill_seg_table(int n_segments, const int *seg_start, const int *seg_end,
                                               int n_quantities, int base_quantities, int has_subcycle, int has_cooling,
-                                              std::vector<double> &seg)
+                                              int has_grav, std::vector<double> &seg)
 {
     seg.assign((size_t) n_segments * (size_t) n_quantities, 0.0);
 #ifdef _OPENMP
@@ -4108,7 +4373,7 @@ static void domain_keep_owners_fill_seg_table(int n_segments, const int *seg_sta
     {
         const float *farr = NULL;
         const int   *iarr = NULL;
-        domain_keep_owners_select_array(q, base_quantities, has_subcycle, has_cooling, &farr, &iarr);
+        domain_keep_owners_select_array(q, base_quantities, has_subcycle, has_cooling, has_grav, &farr, &iarr);
         if(farr)
         {
             for(int s = 0; s < n_segments; s++)
@@ -5808,7 +6073,7 @@ static void domain_build_verified_segment_map(int multipledomains, const int *st
 /* Maximum normalized excess over all active balanced quantities for a leaf-owner map.
  * Keep this selector in lockstep with the quantities used by the lightweight assignment. */
 static double domain_candidate_max_imbalance(const int *leaf_owner, int n_quantities,
-                                             int base_quantities, int has_subcycle, int has_cooling)
+                                             int base_quantities, int has_subcycle, int has_cooling, int has_grav)
 {
     double max_imbalance = 0.0;
     std::vector<double> task_hold_all((size_t) n_quantities * (size_t) NTask, 0.0);
@@ -5821,7 +6086,7 @@ static double domain_candidate_max_imbalance(const int *leaf_owner, int n_quanti
         double *task_hold = task_hold_all.data() + (size_t) q * (size_t) NTask;
         const float *farr = NULL;
         const int   *iarr = NULL;
-        domain_keep_owners_select_array(q, base_quantities, has_subcycle, has_cooling, &farr, &iarr);
+        domain_keep_owners_select_array(q, base_quantities, has_subcycle, has_cooling, has_grav, &farr, &iarr);
         double total = 0.0;
         for(int leaf = 0; leaf < NTopleaves; leaf++)
         {
@@ -6045,8 +6310,8 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
     if(GrNr >= 0) {return 0;}
 #endif
     const int n_segments = multipledomains * NTask;
-    int has_subcycle = 0, has_cooling = 0, base_quantities = 4;
-    const int n_quantities = domain_keep_owners_num_quantities(&has_subcycle, &has_cooling, &base_quantities);
+    int has_subcycle = 0, has_cooling = 0, has_grav = 0, base_quantities = 4;
+    const int n_quantities = domain_keep_owners_num_quantities(&has_subcycle, &has_cooling, &has_grav, &base_quantities);
     domain_keep_owners_diag_calls++;
     auto report_domain_keep_diag = [&](DomainKeepWinner winner, int prev_kept) {
         domain_keep_owners_diag_last_winner = winner;
@@ -6071,7 +6336,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                     {
                         const float *farr = NULL;
                         const int   *iarr = NULL;
-                        domain_keep_owners_select_array(q, base_quantities, has_subcycle, has_cooling, &farr, &iarr);
+                        domain_keep_owners_select_array(q, base_quantities, has_subcycle, has_cooling, has_grav, &farr, &iarr);
                         std::fill(th.begin(), th.end(), 0.0);
                         double tot_q = 0.0;
                         for(int lf = 0; lf < NTopleaves; lf++)
@@ -6087,7 +6352,8 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                         for(int t = 0; t < NTask; t++) {if(th[(size_t) t] > mx) {mx = th[(size_t) t];}}
                         const double ratio = mx / (tot_q / (double) NTask);
                         int slot = q;
-                        if(has_cooling > 0 && q >= base_quantities + has_subcycle) {slot = 5;}
+                        if(has_grav > 0 && q >= base_quantities + has_subcycle + has_cooling) {slot = 0;}
+                        else if(has_cooling > 0 && q >= base_quantities + has_subcycle) {slot = 5;}
                         else if(has_subcycle > 0 && q >= base_quantities) {slot = 4;}
                         else if(q >= 4) {slot = (q < 4 + (base_quantities - 4) / 2) ? 0 : 2;}
                         if(ratio > qty_imbal[slot]) {qty_imbal[slot] = ratio;}
@@ -6248,9 +6514,9 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                 }
             }
 
-            domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, has_cooling,
+            domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, has_cooling, has_grav,
                                                DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR, bound, roundoff);
-            domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, has_cooling,
+            domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, has_cooling, has_grav,
                                                DOMAIN_KEEP_OWNERS_INCUMBENT_FLOOR, incumbent_bound, incumbent_roundoff);
 
             const long long p_bytes = sizeof(struct particle_data) + sizeof(peanokey);
@@ -6260,7 +6526,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
             /* Candidate 1: previous segment boundaries, targeted swaps from prev_owner. */
             if(prev_valid)
             {
-                domain_keep_owners_fill_seg_table(n_segments, prev_start, prev_end, n_quantities, base_quantities, has_subcycle, has_cooling, seg_tbl);
+                domain_keep_owners_fill_seg_table(n_segments, prev_start, prev_end, n_quantities, base_quantities, has_subcycle, has_cooling, has_grav, seg_tbl);
                 prev_owner_vec.assign(prev_owner, prev_owner + n_segments);
                 current_memory_safe = domain_candidate_fits_memory(multipledomains, seg_tbl, n_quantities, prev_owner_vec);
                 prev_bytes.resize((size_t) n_segments);
@@ -6313,9 +6579,10 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                     if(c1_ok) {cand1_fail_qty[6]++;}
                     else if(fail_quantity >= 0)
                     {
-                        /* Fold time-bin, subcycle, and cooling costs into their diagnostic category. */
+                        /* Fold time-bin, subcycle, cooling, and gravity-band costs into their diagnostic category. */
                         int qty = fail_quantity;
-                        if(has_cooling > 0 && qty >= base_quantities + has_subcycle) {qty = 5;}
+                        if(has_grav > 0 && qty >= base_quantities + has_subcycle + has_cooling) {qty = 0;}
+                        else if(has_cooling > 0 && qty >= base_quantities + has_subcycle) {qty = 5;}
                         else if(has_subcycle > 0 && qty >= base_quantities) {qty = 4;}
                         else if(qty >= 4) {qty = qty < 4 + (base_quantities - 4) / 2 ? 0 : 2;}
                         cand1_fail_qty[qty]++;
@@ -6354,7 +6621,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
              * Their elapsed timers can overlap. */
             if(run_fresh_candidates && prev_leaf_owner)
             {
-                domain_keep_owners_fill_seg_table(n_segments, fresh_start, fresh_end, n_quantities, base_quantities, has_subcycle, has_cooling, seg_tbl);
+                domain_keep_owners_fill_seg_table(n_segments, fresh_start, fresh_end, n_quantities, base_quantities, has_subcycle, has_cooling, has_grav, seg_tbl);
                 int c2_alloc_bad = 0, c3_alloc_bad = 0;
                 const auto section_time = []() {
 #ifdef _OPENMP
@@ -6454,7 +6721,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                                     std::vector<double> snapped_table;
                                     std::vector<int> polished_owner;
                                     domain_keep_owners_fill_seg_table(n_segments, snapped_start.data(), snapped_end.data(),
-                                                                      n_quantities, base_quantities, has_subcycle, has_cooling, snapped_table);
+                                                                      n_quantities, base_quantities, has_subcycle, has_cooling, has_grav, snapped_table);
                                     if(solve_fresh(snapped_start.data(), snapped_end.data(), snapped_table,
                                                    cand2_snap_owner, polished_owner, cand2_snap_map))
                                     {
@@ -6575,8 +6842,8 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                                                       + (unsigned long long) N_gas * (unsigned long long) sizeof(struct gas_cell_data);
         unsigned long long total_particle_bytes = 0ULL;
         MPI_Allreduce(&local_particle_bytes, &total_particle_bytes, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        const double prev_imbalance = domain_candidate_max_imbalance(prev_leaf_owner, n_quantities, base_quantities, has_subcycle, has_cooling);
-        const double winner_imbalance = domain_candidate_max_imbalance(maps[winner_map_index], n_quantities, base_quantities, has_subcycle, has_cooling);
+        const double prev_imbalance = domain_candidate_max_imbalance(prev_leaf_owner, n_quantities, base_quantities, has_subcycle, has_cooling, has_grav);
+        const double winner_imbalance = domain_candidate_max_imbalance(maps[winner_map_index], n_quantities, base_quantities, has_subcycle, has_cooling, has_grav);
         const double extra_moved_frac = (total_particle_bytes > 0ULL) ? (double)(gbytes[winner_map_index] - gbytes[PrevMap]) / (double) total_particle_bytes : 0.0;
         const double required_improvement = std::max(0.02, 0.25 * extra_moved_frac);
         if((prev_imbalance - winner_imbalance) < required_improvement)
@@ -6634,8 +6901,8 @@ static int domain_full_keep_owners(int multipledomains, const int *fresh_start, 
     if(GrNr >= 0) {return 0;}
 #endif
     const int n_segments = multipledomains * NTask;
-    int has_subcycle = 0, has_cooling = 0, base_quantities = 4;
-    const int n_quantities = domain_keep_owners_num_quantities(&has_subcycle, &has_cooling, &base_quantities);
+    int has_subcycle = 0, has_cooling = 0, has_grav = 0, base_quantities = 4;
+    const int n_quantities = domain_keep_owners_num_quantities(&has_subcycle, &has_cooling, &has_grav, &base_quantities);
 
     struct DomainSegMaxLoc { double val; int rank; };
     std::vector<DomainSegMaxLoc> loc_ml, glob_ml;
@@ -6695,9 +6962,9 @@ static int domain_full_keep_owners(int multipledomains, const int *fresh_start, 
         std::vector<DomainSegMaxLoc>().swap(glob_ml);
         if(total_pref > 0.0)
         {
-            domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, has_cooling,
+            domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, has_cooling, has_grav,
                                                DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR, bound, roundoff);
-            domain_keep_owners_fill_seg_table(n_segments, fresh_start, fresh_end, n_quantities, base_quantities, has_subcycle, has_cooling, seg_fresh);
+            domain_keep_owners_fill_seg_table(n_segments, fresh_start, fresh_end, n_quantities, base_quantities, has_subcycle, has_cooling, has_grav, seg_fresh);
             int cf_ok = 0;
             if(domain_seed_owners_from_prefs(multipledomains, seg_fresh, n_quantities, bound, roundoff, pref_owner, pref_bytes, init_owner))
             {
@@ -6853,6 +7120,16 @@ static double domain_largest_refinable_leaf_share(void)
             for(int b = 0; b < g_cooling_bands_filled; b++)
             {
                 const float v = domainWorkCooling[(size_t) b * (size_t) NTopleaves + (size_t) l];
+                if(v > largest) {largest = v;}
+            }
+        }
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+        if(domainWorkGravBins != NULL && GravBandsActive && GravBandWorkTotal > 0.0)
+        {
+            for(int b = 0; b < g_grav_bands_filled; b++)
+            {
+                const float v = domainWorkGravBins[(size_t) b * (size_t) NTopleaves + (size_t) l];
                 if(v > largest) {largest = v;}
             }
         }
@@ -7453,6 +7730,22 @@ int domain_decompose(void)
             PRINT_STATUS(" ..domain_full cooling balance: active=%d K=%d ref_bin=%d",
                          CoolingWorkActive, NumCoolingBands, GasWorkRefBin);
         }
+    }
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    GravWorkRefBin = domain_select_all_ref_bin();
+    domain_init_grav_band_work_total();
+    if(ThisTask == 0 && GravBandsActive && NumGravBands > 1)
+    {
+        char grav_cuts_str[64];
+        int gpos = 0;
+        grav_cuts_str[0] = '\0';
+        for(int b = 0; b < NumGravBands && gpos < (int) sizeof(grav_cuts_str) - 1; b++)
+        {
+            gpos += snprintf(grav_cuts_str + gpos, sizeof(grav_cuts_str) - (size_t) gpos, "%s%d", b ? "," : "", GravBandMaxBin[b]);
+        }
+        PRINT_STATUS(" ..domain_full gravity bands: active=1 K=%d cuts=(%s) ref_bin=%d",
+                     NumGravBands, grav_cuts_str, GravWorkRefBin);
     }
 #endif
 #if (DOMAIN_TIMEBINS == 1) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) || defined(DOMAIN_COOLING_WORK_BALANCED)
@@ -9810,6 +10103,9 @@ static struct domain_segments_data
 #ifdef DOMAIN_COOLING_WORK_BALANCED
   double work_cooling[DOMAIN_MAX_COOLING_BANDS];   /* cooling work per cumulative band for this segment */
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+  double work_grav[DOMAIN_MAX_GRAV_BANDS];         /* gravity work per cumulative band for this segment */
+#endif
 }
  *domainAssign;
 
@@ -9912,6 +10208,9 @@ struct tasklist_data
 #ifdef DOMAIN_COOLING_WORK_BALANCED
   double work_cooling[DOMAIN_MAX_COOLING_BANDS];   /* cooling work per cumulative band accumulated on this task */
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+  double work_grav[DOMAIN_MAX_GRAV_BANDS];         /* gravity work per cumulative band accumulated on this task */
+#endif
 }
  *tasklist;
 
@@ -9964,6 +10263,9 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
 #ifdef DOMAIN_COOLING_WORK_BALANCED
   const int n_cool_bands = (domainWorkCooling != NULL && CoolingWorkActive && CoolingWorkTotal > 0.0) ? g_cooling_bands_filled : 0;
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+  const int n_grav_bands = (domainWorkGravBins != NULL && GravBandsActive && GravBandWorkTotal > 0.0) ? g_grav_bands_filled : 0;
+#endif
 
   for(ta = 0; ta < NTask; ta++)
     {
@@ -9981,6 +10283,9 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
 #ifdef DOMAIN_COOLING_WORK_BALANCED
       for(int b = 0; b < DOMAIN_MAX_COOLING_BANDS; b++) {tasklist[ta].work_cooling[b] = 0.0;}
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+      for(int b = 0; b < DOMAIN_MAX_GRAV_BANDS; b++) {tasklist[ta].work_grav[b] = 0.0;}
+#endif
     }
 
   tot_work = 0;
@@ -9994,6 +10299,10 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
 #ifdef DOMAIN_COOLING_WORK_BALANCED
   double tot_workcooling[DOMAIN_MAX_COOLING_BANDS];
   for(int b = 0; b < DOMAIN_MAX_COOLING_BANDS; b++) {tot_workcooling[b] = 0.0;}
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+  double tot_workgrav[DOMAIN_MAX_GRAV_BANDS];
+  for(int b = 0; b < DOMAIN_MAX_GRAV_BANDS; b++) {tot_workgrav[b] = 0.0;}
 #endif
 
 #if (DOMAIN_TIMEBINS == 1)
@@ -10050,6 +10359,16 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
         }
       for(int b = n_cool_bands; b < DOMAIN_MAX_COOLING_BANDS; b++) {domainAssign[ns].work_cooling[b] = 0.0;}
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+      for(int b = 0; b < n_grav_bands; b++)
+        {
+          const float *grav_row = domainWorkGravBins + (size_t) b * (size_t) NTopleaves;
+          double s_grav = 0.0;
+          for(int ii = s_start; ii <= s_end; ii++) {s_grav += grav_row[ii];}
+          domainAssign[ns].work_grav[b] = s_grav;
+        }
+      for(int b = n_grav_bands; b < DOMAIN_MAX_GRAV_BANDS; b++) {domainAssign[ns].work_grav[b] = 0.0;}
+#endif
 #if (DOMAIN_TIMEBINS == 1)
       /* Loop k outer, ii inner so domainBinGravCost/domainBinHydroCost reads are unit-stride sequential. */
       for(int k = 0; k < NumTimeBinsToBeBalanced; k++)
@@ -10086,6 +10405,9 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
       for(int b = 0; b < n_cool_bands; b++) {tot_workcooling[b] += domainAssign[n].work_cooling[b];}
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+      for(int b = 0; b < n_grav_bands; b++) {tot_workgrav[b] += domainAssign[n].work_grav[b];}
 #endif
     }
 
@@ -10176,6 +10498,14 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
                 }
             }
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+            for(int b = 0; b < n_grav_bands; b++) {
+                if(tot_workgrav[b] > 0.0) {
+                    double bgrav = (domainAssign[n].work_grav[b] + tasklist[target].work_grav[b]) / (tot_workgrav[b] + 1.0e-30);
+                    if(bgrav > target_max_balance) {target_max_balance = bgrav;}
+                }
+            }
+#endif
         } else {
             target_max_balance = target_load_balance;
         }
@@ -10209,6 +10539,11 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
 #ifdef DOMAIN_COOLING_WORK_BALANCED
       for(int b = 0; b < n_cool_bands; b++) {
           tasklist[target].work_cooling[b] += domainAssign[n].work_cooling[b];
+      }
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+      for(int b = 0; b < n_grav_bands; b++) {
+          tasklist[target].work_grav[b] += domainAssign[n].work_grav[b];
       }
 #endif
       tasklist[target].count++;
@@ -10300,7 +10635,13 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
 #else
       const int n_cool_q = 0;
 #endif
-      const int n_quantities = base_quantities + n_sub_q + n_cool_q;
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+      int n_grav_q = 0;
+      for(int b = 0; b < n_grav_bands; b++) {if(tot_workgrav[b] > 0.0) {n_grav_q = n_grav_bands; break;}}
+#else
+      const int n_grav_q = 0;
+#endif
+      const int n_quantities = base_quantities + n_sub_q + n_cool_q + n_grav_q;
       auto segment_value = [&](int s, int q) -> double {
           switch(q) {case 0: return domainAssign[s].work; case 1: return domainAssign[s].load; case 2: return domainAssign[s].load_activegas; case 3: return domainAssign[s].load_gas;}
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
@@ -10308,6 +10649,9 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
           if(n_cool_q > 0 && q >= base_quantities + n_sub_q && q < base_quantities + n_sub_q + n_cool_q) {return domainAssign[s].work_cooling[q - (base_quantities + n_sub_q)];}
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+          if(n_grav_q > 0 && q >= base_quantities + n_sub_q + n_cool_q && q < base_quantities + n_sub_q + n_cool_q + n_grav_q) {return domainAssign[s].work_grav[q - (base_quantities + n_sub_q + n_cool_q)];}
 #endif
 #if (DOMAIN_TIMEBINS == 1)
           return ((q - 4) % 2 == 0) ? domainAssign[s].bin_GravCost[(q - 4) / 2] : domainAssign[s].bin_HydroCost[(q - 4) / 2];
@@ -10322,6 +10666,9 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
           if(n_cool_q > 0 && q >= base_quantities + n_sub_q && q < base_quantities + n_sub_q + n_cool_q) {return tasklist[t].work_cooling[q - (base_quantities + n_sub_q)];}
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+          if(n_grav_q > 0 && q >= base_quantities + n_sub_q + n_cool_q && q < base_quantities + n_sub_q + n_cool_q + n_grav_q) {return tasklist[t].work_grav[q - (base_quantities + n_sub_q + n_cool_q)];}
 #endif
 #if (DOMAIN_TIMEBINS == 1)
           return ((q - 4) % 2 == 0) ? tasklist[t].bin_GravCost[(q - 4) / 2] : tasklist[t].bin_HydroCost[(q - 4) / 2];
@@ -10609,6 +10956,12 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
           for(int b = 0; b < n_cool_q; b++) {
               tasklist[t1].work_cooling[b] += domainAssign[s2].work_cooling[b] - domainAssign[s1].work_cooling[b];
               tasklist[t2].work_cooling[b] += domainAssign[s1].work_cooling[b] - domainAssign[s2].work_cooling[b];
+          }
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+          for(int b = 0; b < n_grav_q; b++) {
+              tasklist[t1].work_grav[b] += domainAssign[s2].work_grav[b] - domainAssign[s1].work_grav[b];
+              tasklist[t2].work_grav[b] += domainAssign[s1].work_grav[b] - domainAssign[s2].work_grav[b];
           }
 #endif
           if(use_flat_q)
@@ -11677,6 +12030,12 @@ static void domain_trim_sumcost_retained(int allow_leaf_free)
         free(g_cooling_cost_buf); g_cooling_cost_buf = NULL; g_cooling_cost_cap = 0;
     }
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    if(!domainWorkGravBins && g_grav_band_cost_buf)
+    {
+        free(g_grav_band_cost_buf); g_grav_band_cost_buf = NULL; g_grav_band_cost_cap = 0;
+    }
+#endif
     if(allow_leaf_free && !g_domain_particle_leaf_valid && g_domain_particle_leaf)
     {
         free(g_domain_particle_leaf); g_domain_particle_leaf = NULL;
@@ -11723,6 +12082,14 @@ void domain_sumcost_release(void)
     g_prev_cool_active = 0;
     g_prev_cool_band_mask = 0ULL;
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    free(g_grav_band_cost_buf); g_grav_band_cost_buf = NULL; g_grav_band_cost_cap = 0;
+    domainWorkGravBins = NULL;
+    GravBandsActive = 0;
+    NumGravBands = 0;
+    g_grav_bands_filled = 0;
+    g_prev_grav_band_mask = 0ULL;
+#endif
     free(g_domain_particle_leaf); g_domain_particle_leaf = NULL;
     g_domain_particle_leaf_cap = 0; g_domain_particle_leaf_n = 0; domain_particle_leaf_invalidate();
     free(g_local_leaf_counts); g_local_leaf_counts = NULL;
@@ -11762,8 +12129,13 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
   const int ncool_alloc = 0;
   const int add_cool_to_wk = 0;
 #endif
-#if !(DOMAIN_TIMEBINS == 1) && (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) || defined(DOMAIN_COOLING_WORK_BALANCED))
-  const int fuse_work_allreduce = ((nsub_alloc + ncool_alloc) > 0 && NTopleaves <= INT_MAX / (2 + nsub_alloc + ncool_alloc)) ? 1 : 0;
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+  const int ngrav_alloc = (GravBandsActive && NumGravBands > 1) ? NumGravBands : 0;
+#else
+  const int ngrav_alloc = 0;
+#endif
+#if !(DOMAIN_TIMEBINS == 1)
+  const int fuse_work_allreduce = ((nsub_alloc + ncool_alloc + ngrav_alloc) > 0 && NTopleaves <= INT_MAX / (2 + nsub_alloc + ncool_alloc + ngrav_alloc)) ? 1 : 0;
 #else
   const int fuse_work_allreduce = 0;
 #endif
@@ -11772,7 +12144,7 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
 #else
   const int add_sub_to_wk = 0;
 #endif
-  float *local_work_pair  = (float *) mymalloc("local_work_pair",  (fuse_work_allreduce ? (size_t)(2 + nsub_alloc + ncool_alloc) : (size_t) 2) * ntl * sizeof(float));
+  float *local_work_pair  = (float *) mymalloc("local_work_pair",  (fuse_work_allreduce ? (size_t)(2 + nsub_alloc + ncool_alloc + ngrav_alloc) : (size_t) 2) * ntl * sizeof(float));
   int   *local_count_pair = (int *)   mymalloc("local_count_pair", 2 * ntl * sizeof(int));
   float *local_domainWork    = local_work_pair;
   float *local_domainWorkGas = local_work_pair + ntl;
@@ -11846,6 +12218,26 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
   {
       domainWorkCooling = NULL;
       g_cooling_bands_filled = 0;
+  }
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+  if(ngrav_alloc > 0)
+  {
+      const size_t grav_elems_alloc = (size_t) ngrav_alloc * ntl;
+      if(grav_elems_alloc > g_grav_band_cost_cap)
+      {
+          free(g_grav_band_cost_buf);
+          g_grav_band_cost_buf = (float *) malloc(grav_elems_alloc * sizeof(float));
+          g_grav_band_cost_cap = g_grav_band_cost_buf ? grav_elems_alloc : 0;
+      }
+      domainWorkGravBins = g_grav_band_cost_buf;
+      g_grav_bands_filled = g_grav_band_cost_buf ? ngrav_alloc : 0;
+      if(!g_grav_band_cost_buf) {aux_alloc_ok = 0;}
+  }
+  else
+  {
+      domainWorkGravBins = NULL;
+      g_grav_bands_filled = 0;
   }
 #endif
   {
@@ -11927,6 +12319,26 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
 #else
   #define DOMAIN_SUMCOST_COOLING_PART(n, no, stride, wk, wcool, add_to_wk)
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+  #define DOMAIN_SUMCOST_GRAV_BAND_PART(n, no, stride, wgrav) \
+    if(ngrav_alloc > 0 && wgrav != NULL) { \
+        const int gb_bin_ = domain_work_bin(dp_min_grav_bin(n), (int) dp_timebin(n)); \
+        if(gb_bin_ >= 0 && gb_bin_ < TIMEBINS) { \
+            const int gb_ = (int) GravBandForBin[gb_bin_]; \
+            if(gb_ >= 0 && gb_ < ngrav_alloc) {wgrav[(size_t) gb_ * (size_t)(stride) + (size_t)(no)] += (float) domain_gravity_work(n);} \
+        } \
+        const double sw_g_ = domain_stellar_work(n); \
+        if(sw_g_ > 0.0) { \
+            const int sb_bin_ = domain_stellar_work_bin(n); \
+            if(sb_bin_ >= 0 && sb_bin_ < TIMEBINS) { \
+                const int sgb_ = (int) GravBandForBin[sb_bin_]; \
+                if(sgb_ >= 0 && sgb_ < ngrav_alloc) {wgrav[(size_t) sgb_ * (size_t)(stride) + (size_t)(no)] += (float) sw_g_;} \
+            } \
+        } \
+    }
+#else
+  #define DOMAIN_SUMCOST_GRAV_BAND_PART(n, no, stride, wgrav)
+#endif
 #if defined(DOMAIN_TIMEBINS) && (DOMAIN_TIMEBINS == 1)
   #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, stride, wk, wkg, cnt, cntg) \
     { const double grav_work_ = domain_gravity_work(n), stellar_work_ = domain_stellar_work(n); \
@@ -11947,6 +12359,7 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
     { wk[no] += particle_total_cost[n]; \
       DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, stride, wk, my_workSubcycle, add_sub_to_wk) \
       DOMAIN_SUMCOST_COOLING_PART(n, no, stride, wk, my_workCooling, add_cool_to_wk) \
+      DOMAIN_SUMCOST_GRAV_BAND_PART(n, no, stride, my_workGrav) \
       cnt[no] += 1; \
       if(dp_type(n) == 0) {wkg[no] += particle_hydro_cost[n]; cntg[no] += 1;} }
 #endif
@@ -11957,9 +12370,9 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
   {
       struct GpuDomainSumCostParams sp;
 #if (DOMAIN_TIMEBINS == 1)
-      domain_fill_gpu_sumcost_params(sp, nsub_alloc, add_sub_to_wk, ncool_alloc, add_cool_to_wk, ntb, last_k_for_bin);
+      domain_fill_gpu_sumcost_params(sp, nsub_alloc, add_sub_to_wk, ncool_alloc, add_cool_to_wk, 0, ntb, last_k_for_bin);
 #else
-      domain_fill_gpu_sumcost_params(sp, nsub_alloc, add_sub_to_wk, ncool_alloc, add_cool_to_wk, 0, NULL);
+      domain_fill_gpu_sumcost_params(sp, nsub_alloc, add_sub_to_wk, ncool_alloc, add_cool_to_wk, ngrav_alloc, 0, NULL);
 #endif
       if(reuse_device_hist)
       {
@@ -11972,6 +12385,11 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
               domainWorkCooling,
+#else
+              NULL,
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+              domainWorkGravBins,
 #else
               NULL,
 #endif
@@ -11994,6 +12412,11 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
               domainWorkCooling,
+#else
+              NULL,
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+              domainWorkGravBins,
 #else
               NULL,
 #endif
@@ -12205,6 +12628,10 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
         const size_t cool_off = flt_per_thr;
         flt_per_thr += (size_t) ncool_alloc * k_stride;
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+        const size_t grav_off = flt_per_thr;
+        flt_per_thr += (size_t) ngrav_alloc * k_stride;
+#endif
         const size_t int_per_thr = 2 * k_stride;
         const size_t want_flt = (size_t) nth * flt_per_thr;
         const size_t want_int = (size_t) nth * int_per_thr;
@@ -12280,6 +12707,17 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
               }
             }
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+            if(ngrav_alloc > 0 && domainWorkGravBins != NULL)
+            {
+              const size_t full_grav_elems = (size_t) ngrav_alloc * (size_t) NTopleaves;
+              #pragma omp for schedule(static) nowait
+              for(size_t k_ = 0; k_ < full_grav_elems; k_++)
+              {
+                domainWorkGravBins[k_] = 0.0f;
+              }
+            }
+#endif
 #if (DOMAIN_TIMEBINS == 1)
             const size_t full_bin_elems = (size_t) ntb * (size_t) NTopleaves;
             #pragma omp for schedule(static) nowait
@@ -12307,6 +12745,9 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
             float *my_workCooling = (ncool_alloc > 0) ? (my_flt + cool_off) : NULL;
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+            float *my_workGrav = (ngrav_alloc > 0) ? (my_flt + grav_off) : NULL;
 #endif
 
             #pragma omp for schedule(static)
@@ -12369,6 +12810,22 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
                 }
               }
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+              if(ngrav_alloc > 0 && domainWorkGravBins != NULL)
+              {
+                for(int gb_ = 0; gb_ < ngrav_alloc; gb_++)
+                {
+                  const size_t gd = grav_off + (size_t) gb_ * k_stride + (size_t) d;
+                  float sgrav = 0.0f;
+                  for(int t_ = 0; t_ < n_actual; t_++)
+                  {
+                    const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
+                    sgrav += tf[gd];
+                  }
+                  domainWorkGravBins[(size_t) gb_ * (size_t) NTopleaves + (size_t) leaf] = sgrav;
+                }
+              }
+#endif
 #if (DOMAIN_TIMEBINS == 1)
               const size_t b_off_g = 2 * k_stride;
               const size_t b_off_h = b_off_g + bin_elems_k;
@@ -12423,6 +12880,12 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
       for(size_t k_ = 0; k_ < (size_t) ncool_alloc * (size_t) NTopleaves; k_++) {domainWorkCooling[k_] = 0;}
     }
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    if(ngrav_alloc > 0 && domainWorkGravBins != NULL)
+    {
+      for(size_t k_ = 0; k_ < (size_t) ngrav_alloc * (size_t) NTopleaves; k_++) {domainWorkGravBins[k_] = 0;}
+    }
+#endif
     for(n = 0; n < NumPart; n++)
     {
 #ifdef SUBFIND
@@ -12442,6 +12905,9 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
       float *my_workCooling = domainWorkCooling;
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+      float *my_workGrav = domainWorkGravBins;
 #endif
       DOMAIN_SUMCOST_PARTICLE_BODY(n, leaf, NTopleaves, local_domainWork, local_domainWorkGas, local_domainCount, local_domainCountGas)
     }
@@ -12468,6 +12934,7 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
 #undef DOMAIN_SUMCOST_PARTICLE_BODY
 #undef DOMAIN_SUMCOST_SUBCYCLE_PART
 #undef DOMAIN_SUMCOST_COOLING_PART
+#undef DOMAIN_SUMCOST_GRAV_BAND_PART
 
   if(NTopleaves > 0)
   {
@@ -12508,7 +12975,7 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
       domainWork[no] = (float) wk_sum;
     }
 #else
-#if !(DOMAIN_TIMEBINS == 1) && (defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) || defined(DOMAIN_COOLING_WORK_BALANCED))
+#if !(DOMAIN_TIMEBINS == 1)
     if(fuse_work_allreduce)
     {
       size_t off_f = 2 * ntl;
@@ -12527,6 +12994,15 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
         off_f += cool_elems;
       }
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+      const size_t grav_elems = (size_t) ngrav_alloc * (size_t) NTopleaves;
+      const size_t grav_off_f = off_f;
+      if(ngrav_alloc > 0 && domainWorkGravBins != NULL)
+      {
+        memcpy(local_work_pair + grav_off_f, domainWorkGravBins, grav_elems * sizeof(float));
+        off_f += grav_elems;
+      }
+#endif
       gizmo_mpi_allreduce_sum_hier_float_inplace(local_work_pair, off_f);
       gizmo_mpi_allreduce_sum_hier_int_inplace(local_count_pair,  2 * (size_t) NTopleaves);
       memcpy(domainWork,     local_domainWork,     (size_t) NTopleaves * sizeof(float));
@@ -12538,6 +13014,12 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
       if(ncool_alloc > 0 && domainWorkCooling != NULL)
       {
         memcpy(domainWorkCooling, local_work_pair + cool_off_f, cool_elems * sizeof(float));
+      }
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+      if(ngrav_alloc > 0 && domainWorkGravBins != NULL)
+      {
+        memcpy(domainWorkGravBins, local_work_pair + grav_off_f, grav_elems * sizeof(float));
       }
 #endif
       memcpy(domainCount,    local_domainCount,    (size_t) NTopleaves * sizeof(int));
@@ -12612,6 +13094,28 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
           const size_t idx = (size_t) b * (size_t) NTopleaves + (size_t) no;
           acc += (double) domainWorkCooling[idx];
           domainWorkCooling[idx] = (float)(CoolingBandNormFactor[b] * acc);
+        }
+      }
+    }
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    if(ngrav_alloc > 0 && domainWorkGravBins != NULL)
+    {
+      if(!fuse_work_allreduce)
+      {
+        gizmo_mpi_allreduce_sum_hier_float_inplace(domainWorkGravBins, (size_t) ngrav_alloc * (size_t) NTopleaves);
+      }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopleaves))
+#endif
+      for(int no = 0; no < NTopleaves; no++)
+      {
+        double acc = 0.0;
+        for(int b = 0; b < ngrav_alloc; b++)
+        {
+          const size_t idx = (size_t) b * (size_t) NTopleaves + (size_t) no;
+          acc += (double) domainWorkGravBins[idx];
+          domainWorkGravBins[idx] = (float)(GravBandNormFactor[b] * acc);
         }
       }
     }
