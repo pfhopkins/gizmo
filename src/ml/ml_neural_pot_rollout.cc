@@ -1,3 +1,7 @@
+#ifndef GIZMO_ML_STANDALONE_TEST
+#include <Kokkos_Core.hpp>
+#include "../declarations/gpu_all_mirror.h"
+#endif
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 
