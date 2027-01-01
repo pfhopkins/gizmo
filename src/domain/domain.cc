@@ -818,7 +818,8 @@ static void domain_select_cumulative_bands(const double glob_raw[TIMEBINS], int 
                                            double *norm_wtd_out, int *num_bands_out,
                                            int *band_max_bin, double *band_norm_factor,
                                            signed char *band_for_bin,
-                                           bool use_freq_scale = true)
+                                           bool use_freq_scale = true,
+                                           double max_subthresh_cum_frac = 1.0)
 {
     double tot_raw = 0.0, tot_wtd = 0.0;
     double wtd[TIMEBINS];
@@ -850,12 +851,27 @@ static void domain_select_cumulative_bands(const double glob_raw[TIMEBINS], int 
     double cand_share[TIMEBINS];
     int m = 0;
     const long long min_fine_cells = GAS_BAND_MIN_FINE_CELLS_PER_RANK * (long long)(NTask > 0 ? NTask : 1);
+    double cum_raw_seen = 0.0;
+    double cum_subthresh_raw = 0.0;
     for(int b = 0; b < TIMEBINS; b++)
     {
         if(glob_raw[b] <= 0.0) {continue;}
+        cum_raw_seen += glob_raw[b];
         /* Granularity guard on both enter and stay: fine bins (< ref_bin) with too few
          * particles per rank create indivisible top-leaf floors and thrash cand1. */
-        if(ref_bin >= 0 && b < ref_bin && bin_count_global != NULL && bin_count_global[b] < min_fine_cells) {continue;}
+        if(ref_bin >= 0 && b < ref_bin && bin_count_global != NULL && bin_count_global[b] < min_fine_cells)
+        {
+            cum_subthresh_raw += glob_raw[b];
+            continue;
+        }
+        /* Reject cumulative fine-bin cuts whose work is still dominated by un-splittable
+         * sub-threshold ultra-fine bins (e.g. a small cluster of sinks/dense-core particles
+         * accumulating GravWork across hundreds of fine substeps inside 1-2 top leaves). */
+        if(ref_bin >= 0 && b < ref_bin && max_subthresh_cum_frac < 1.0
+           && cum_subthresh_raw > max_subthresh_cum_frac * cum_raw_seen)
+        {
+            continue;
+        }
         const double r_sh = glob_raw[b] / tot_raw;
         const double w_sh = wtd[b] / tot_wtd;
         const bool was_active = (b < 64) && (((*prev_mask >> b) & 1ULL) != 0ULL);
@@ -1428,12 +1444,15 @@ static void domain_init_grav_band_work_total(const double *pre_glob_pack = NULL)
 
     uint64_t grav_mask = persist_hyst ? g_prev_grav_band_mask : 0ULL;
     /* GravWork already accumulates across steps, so pass ref_bin = GravWorkRefBin for the
-     * fine-bin particle-count guard while selecting bands on raw accumulated work shares. */
+     * fine-bin particle-count guard while selecting bands on raw accumulated work shares,
+     * and cap sub-threshold ultra-fine contamination at 25% of cumulative band work so a
+     * handful of tiny-bin sinks/core particles cannot create a 4x indivisible band-0 floor. */
     domain_select_cumulative_bands(glob_grav, GravWorkRefBin, AllTimeBinCountGlobal, DOMAIN_MAX_GRAV_BANDS,
                                    /*raw_single_band=*/true, &grav_mask,
                                    &GravBandWorkTotal, &GravBandWorkNormFactor, &NumGravBands,
                                    GravBandMaxBin, GravBandNormFactor, GravBandForBin,
-                                   /*use_freq_scale=*/false);
+                                   /*use_freq_scale=*/false,
+                                   /*max_subthresh_cum_frac=*/0.25);
     if(GravBandWorkTotal > 0.0 && GravBandWorkNormFactor > 0.0 && NumGravBands > 1)
     {
         GravBandsActive = 1;
@@ -3629,6 +3648,28 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                             if(pos < (int) sizeof(cool_band_diag) - 1) {snprintf(cool_band_diag + pos, sizeof(cool_band_diag) - (size_t) pos, ")");}
                         }
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                        double max_grav_seg = 0.0;
+                        for(int s = 0; s < n_segments_light; s++)
+                        {
+                            for(int b = 0; b < has_grav_fast; b++)
+                            {
+                                const double v = fast_seg_tbl[(size_t) s * (size_t) n_q_fast + (size_t)(base_q_fast + has_sub_fast + has_cool_fast + b)];
+                                if(v > max_grav_seg) {max_grav_seg = v;}
+                            }
+                        }
+                        char grav_band_diag[64];
+                        grav_band_diag[0] = '\0';
+                        if(has_grav_fast > 0)
+                        {
+                            int pos = snprintf(grav_band_diag, sizeof(grav_band_diag), " grav_cuts=(");
+                            for(int b = 0; b < has_grav_fast && pos < (int) sizeof(grav_band_diag) - 1; b++)
+                            {
+                                pos += snprintf(grav_band_diag + pos, sizeof(grav_band_diag) - (size_t) pos, "%s%d", b ? "," : "", GravBandMaxBin[b]);
+                            }
+                            if(pos < (int) sizeof(grav_band_diag) - 1) {snprintf(grav_band_diag + pos, sizeof(grav_band_diag) - (size_t) pos, ")");}
+                        }
+#endif
                         printf("..domain_keep (rank0, cum): calls=%llu cand1=%llu cand2=%llu cand2_hung_win=%llu cand3=%llu fresh=%llu prev_kept=%llu"
                                " cand1_rep=%llu cand2_pol=%llu cand2_snap=%llu fast_c1=%llu"
                                " prep=%.3f cost=%.3f toptree=%.3f sumcost=%.3f split=%.3f exch=%.3f post_ph=%.3f cand2_infeas=%llu cand2_move15=%llu"
@@ -3640,6 +3681,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
                                " cool_act=%d cool_K=%d cool_max_seg=%.4f%s"
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                               " grav_act=%d grav_K=%d grav_max_seg=%.4f%s"
 #endif
                                "\n",
                                domain_keep_owners_diag_calls, domain_keep_owners_diag_cand1,
@@ -3662,6 +3706,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
                                , CoolingWorkActive, has_cool_fast, max_cool_seg, cool_band_diag
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                               , GravBandsActive, has_grav_fast, max_grav_seg, grav_band_diag
 #endif
                         );
                         printf("..domain_exch split (rank0, cum s): alloc=%.3f pack=%.3f comp=%.3f mpi=%.3f post=%.3f pin_ok=%llu pin_fb=%llu direct_ok=%llu direct_rounds=%llu win_mb=%d direct_GB=%.3f xpmem_GB=%.3f"
@@ -6255,8 +6302,13 @@ static int domain_install_verified_candidate(int multipledomains, const int *seg
     return installed;
 }
 
-/* Adaptive weights are updated after each decomposition from measured imbalance. */
-static void domain_work_split_factors(int ndomain, double &fac_work, double &fac_load, double &fac_workgas)
+/* Adaptive weights are updated after each decomposition from measured imbalance.
+ * When cumulative gravity bands are active (DOMAIN_GRAV_BANDS_BALANCED), blend 25% of
+ * normalized max_b(domainWorkGravBins[b][leaf]) into the Peano segment split weights
+ * so fine gravity bands are split across enough segments to balance cleanly alongside
+ * subcycle and cooling bands (zero change when gravity bands are inactive). */
+static void domain_work_split_factors(int ndomain, double &fac_work, double &fac_load,
+                                      double &fac_workgas, double &fac_grav_band, int &n_grav_split)
 {
     double work = 0.0, load = 0.0, workgas = 0.0;
     for(int leaf = 0; leaf < ndomain; leaf++)
@@ -6279,6 +6331,56 @@ static void domain_work_split_factors(int ndomain, double &fac_work, double &fac
         fac_load = All.DomainFacLoad / (total * load);
         fac_workgas = All.DomainFacWorkGas / (total * workgas);
     }
+    fac_grav_band = 0.0;
+    n_grav_split = 0;
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    if(domainWorkGravBins != NULL && GravBandsActive && GravBandWorkTotal > 0.0 && g_grav_bands_filled > 1)
+    {
+        const int ng = g_grav_bands_filled;
+        double grav_max_sum = 0.0;
+        for(int leaf = 0; leaf < ndomain; leaf++)
+        {
+            double mv = 0.0;
+            for(int b = 0; b < ng; b++)
+            {
+                const double v = (double) domainWorkGravBins[(size_t) b * (size_t) ndomain + (size_t) leaf];
+                if(v > mv) {mv = v;}
+            }
+            grav_max_sum += mv;
+        }
+        if(grav_max_sum > 0.0)
+        {
+            constexpr double kGravBandSplitShare = 0.25;
+            fac_work    *= (1.0 - kGravBandSplitShare);
+            fac_load    *= (1.0 - kGravBandSplitShare);
+            fac_workgas *= (1.0 - kGravBandSplitShare);
+            fac_grav_band = kGravBandSplitShare / grav_max_sum;
+            n_grav_split = ng;
+        }
+    }
+#endif
+}
+
+static inline double domain_leaf_split_weight(int leaf, int ndomain,
+                                              double fac_work, double fac_load, double fac_workgas,
+                                              double fac_grav_band, int n_grav_split)
+{
+    double w = fac_work * domainWork[leaf] + fac_load * domainCount[leaf] + fac_workgas * domainWorkGas[leaf];
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+    if(n_grav_split > 0)
+    {
+        double mv = 0.0;
+        for(int b = 0; b < n_grav_split; b++)
+        {
+            const double v = (double) domainWorkGravBins[(size_t) b * (size_t) ndomain + (size_t) leaf];
+            if(v > mv) {mv = v;}
+        }
+        w += fac_grav_band * mv;
+    }
+#else
+    (void) ndomain; (void) fac_grav_band; (void) n_grav_split;
+#endif
+    return w;
 }
 
 /* Build a fresh global split in Peano order. Cut positions and owner-run ends
@@ -6287,9 +6389,10 @@ static void domain_findSplit_work_balanced_snapped(int ncpu, int ndomain, const 
                                                  std::vector<int> &out_start, std::vector<int> &out_end)
 {
     if(ncpu <= 0 || ncpu > ndomain || !prev_owner) {return;}
-    double fac_work, fac_load, fac_workgas;
-    domain_work_split_factors(ndomain, fac_work, fac_load, fac_workgas);
-    if(!std::isfinite(fac_work) || !std::isfinite(fac_load) || !std::isfinite(fac_workgas)) {return;}
+    double fac_work, fac_load, fac_workgas, fac_grav_band;
+    int n_grav_split;
+    domain_work_split_factors(ndomain, fac_work, fac_load, fac_workgas, fac_grav_band, n_grav_split);
+    if(!std::isfinite(fac_work) || !std::isfinite(fac_load) || !std::isfinite(fac_workgas) || !std::isfinite(fac_grav_band)) {return;}
 
     const long long p_bytes = sizeof(struct particle_data) + sizeof(peanokey);
     const long long g_bytes = sizeof(struct gas_cell_data);
@@ -6298,7 +6401,7 @@ static void domain_findSplit_work_balanced_snapped(int ncpu, int ndomain, const 
     std::vector<int> run_ends;
     for(int leaf = 0; leaf < ndomain; leaf++)
     {
-        cum_w[leaf + 1] = cum_w[leaf] + (fac_work * domainWork[leaf] + fac_load * domainCount[leaf] + fac_workgas * domainWorkGas[leaf]);
+        cum_w[leaf + 1] = cum_w[leaf] + domain_leaf_split_weight(leaf, ndomain, fac_work, fac_load, fac_workgas, fac_grav_band, n_grav_split);
         cum_b[leaf + 1] = cum_b[leaf] + p_bytes * domainCount[leaf] + g_bytes * domainCountGas[leaf];
         if(leaf + 1 == ndomain || prev_owner[leaf] != prev_owner[leaf + 1]) {run_ends.push_back(leaf + 1);}
     }
@@ -6494,6 +6597,28 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                 if(pos < (int) sizeof(cool_band_diag) - 1) {snprintf(cool_band_diag + pos, sizeof(cool_band_diag) - (size_t) pos, ")");}
             }
 #endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+            double max_grav_leaf = 0.0;
+            if(domainWorkGravBins != NULL && GravBandsActive && g_grav_bands_filled > 0)
+            {
+                const size_t grav_elems_diag = (size_t) g_grav_bands_filled * (size_t) NTopleaves;
+                for(size_t idx = 0; idx < grav_elems_diag; idx++)
+                {
+                    if((double) domainWorkGravBins[idx] > max_grav_leaf) {max_grav_leaf = (double) domainWorkGravBins[idx];}
+                }
+            }
+            char grav_band_diag[64];
+            grav_band_diag[0] = '\0';
+            if(domainWorkGravBins != NULL && GravBandsActive && g_grav_bands_filled > 0)
+            {
+                int pos = snprintf(grav_band_diag, sizeof(grav_band_diag), " grav_cuts=(");
+                for(int b = 0; b < g_grav_bands_filled && pos < (int) sizeof(grav_band_diag) - 1; b++)
+                {
+                    pos += snprintf(grav_band_diag + pos, sizeof(grav_band_diag) - (size_t) pos, "%s%d", b ? "," : "", GravBandMaxBin[b]);
+                }
+                if(pos < (int) sizeof(grav_band_diag) - 1) {snprintf(grav_band_diag + pos, sizeof(grav_band_diag) - (size_t) pos, ")");}
+            }
+#endif
             printf("..domain_keep (rank0, cum): calls=%llu cand1=%llu cand2=%llu cand2_hung_win=%llu cand3=%llu fresh=%llu prev_kept=%llu"
                    " cand1_rep=%llu cand2_pol=%llu cand2_snap=%llu"
                    " prep=%.3f cost=%.3f toptree=%.3f sumcost=%.3f split=%.3f exch=%.3f post_ph=%.3f cand2_infeas=%llu cand2_move15=%llu"
@@ -6508,6 +6633,9 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
                    " cool_act=%d cool_K=%d cool_max_leaf=%.4f%s"
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                   " grav_act=%d grav_K=%d grav_max_leaf=%.4f%s"
 #endif
                    "\n",
                    domain_keep_owners_diag_calls, domain_keep_owners_diag_cand1,
@@ -6532,6 +6660,9 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
                    , CoolingWorkActive, g_cooling_bands_filled, max_cool_leaf, cool_band_diag
+#endif
+#ifdef DOMAIN_GRAV_BANDS_BALANCED
+                   , GravBandsActive, g_grav_bands_filled, max_grav_leaf, grav_band_diag
 #endif
             );
             printf("..domain_exch split (rank0, cum s): alloc=%.3f pack=%.3f comp=%.3f mpi=%.3f post=%.3f pin_ok=%llu pin_fb=%llu direct_ok=%llu direct_rounds=%llu win_mb=%d direct_GB=%.3f xpmem_GB=%.3f"
@@ -10128,8 +10259,9 @@ void domain_findSplit_work_balanced(int ncpu, int ndomain)
   const double fresh_t0 = my_second();
   int i, start, end;
   double work, workavg, work_before, workavg_before;
-  double fac_work, fac_load, fac_workgas;
-  domain_work_split_factors(ndomain, fac_work, fac_load, fac_workgas);
+  double fac_work, fac_load, fac_workgas, fac_grav_band;
+  int n_grav_split;
+  domain_work_split_factors(ndomain, fac_work, fac_load, fac_workgas, fac_grav_band, n_grav_split);
 
   workavg = 1.0 / ncpu;
 
@@ -10142,7 +10274,7 @@ void domain_findSplit_work_balanced(int ncpu, int ndomain)
       work = 0;
       end = start;
 
-      work += fac_work * domainWork[end] + fac_load * domainCount[end] + fac_workgas * domainWorkGas[end];
+      work += domain_leaf_split_weight(end, ndomain, fac_work, fac_load, fac_workgas, fac_grav_band, n_grav_split);
       while((work + work_before < workavg + workavg_before) || (i == ncpu - 1 && end < ndomain - 1))
 	{
 	  if((ndomain - end) > (ncpu - i))
@@ -10150,7 +10282,7 @@ void domain_findSplit_work_balanced(int ncpu, int ndomain)
 	  else
 	    {break;}
 
-	  work += fac_work * domainWork[end] + fac_load * domainCount[end] + fac_workgas * domainWorkGas[end];
+	  work += domain_leaf_split_weight(end, ndomain, fac_work, fac_load, fac_workgas, fac_grav_band, n_grav_split);
 	}
 
       DomainStartList[i] = start;
@@ -10937,7 +11069,16 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
       {
           const double inv_ntask = 1.0 / (double) NTask;
           floor_limit.resize(n_quantities);
-          for(int q = 0; q < n_quantities; q++) {floor_limit[q] = (quantity_total[q] * inv_ntask) * floor_stop_ratio;}
+          /* Respect the physical single-segment lower bound (quantity_floor[q]): when an
+           * indivisible segment already exceeds floor_stop_ratio / NTask, no swap can satisfy
+           * fair * floor_stop_ratio, so cap the stop limit against quantity_floor[q] * floor_stop_ratio
+           * rather than burning all max iterations in futile swaps. */
+          for(int q = 0; q < n_quantities; q++)
+          {
+              const double fair_lim = (quantity_total[q] * inv_ntask) * floor_stop_ratio;
+              const double seg_lim  = (quantity_floor[q] * quantity_total[q]) * floor_stop_ratio;
+              floor_limit[q] = DMAX(fair_lim, seg_lim);
+          }
           floor_violations.resize(NTask, 0);
           for(int t = 0; t < NTask; t++) {update_floor_violations(t);}
       }
