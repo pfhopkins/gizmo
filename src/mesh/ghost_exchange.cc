@@ -4666,6 +4666,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
            && !(borrow_active && !gizmo_gpu_memory_is_host_coherent()
                 && ((import_rec && import_rec->native_hydro) || srm_gpu_q_ready))) {
             const double j_reach_scale = spec->j_radius_scale * safety_factor;
+            if(gpu_gravity_tree_slabs_are_raw_ipc()) {mode_b_host_tree_ensure_for_host_fallback();}
             const int nf = mode_b_build_remote_top_filter(search_mode, supply_mask, j_reach_scale, top_filter,
                                                          n_active * 16ULL >= (size_t)NTopleaves ? &srm_root_half : nullptr);
             if(nf > 0) {n_top_filter = nf;}

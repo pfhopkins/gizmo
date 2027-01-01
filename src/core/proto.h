@@ -1026,6 +1026,7 @@ extern "C" int  star_direct_gravity_gpu_trim_if_idle(void);
 extern "C" int  gpu_domain_trim_if_idle(void);
 extern "C" void gradients_dev_pool_release_all(void);
 extern "C" int  gpu_let_install_ring_trim_if_idle(void);
+extern "C" int  gpu_mode_b_host_tree_trim_dev_stage_if_idle(void);
 extern "C" int  gpu_ngb_build_scratch_trim_if_idle(void);
 int let_w3_mpi_buffers_trim_if_idle(void);
 int ghost_mpi_buffers_trim_if_idle(void);

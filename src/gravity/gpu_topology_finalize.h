@@ -116,6 +116,7 @@ int gpu_mode_b_host_tree_publish_unique_kicks(struct ModeBHostNode *dst, int bas
                                             const int *full, int nfull,
                                             const struct ModeBNodeKickPatch *patches, int npatch);
 int   gpu_mode_b_host_tree_refresh_all_nodes(struct ModeBHostNode *dst_nodes, int num_nodes, bool optional);
+int   gpu_mode_b_host_tree_trim_dev_stage_if_idle(void);
 void  gpu_mode_b_host_tree_free(void);
 
 #ifdef __cplusplus

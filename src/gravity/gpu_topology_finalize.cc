@@ -826,6 +826,9 @@ static int           *s_mbht_father   = NULL;
 static size_t         s_mbht_nodes_cap = 0;
 static size_t         s_mbht_next_cap  = 0;
 static size_t         s_mbht_fath_cap  = 0;
+static unsigned char *s_mbht_dev_stage = NULL;
+static size_t         s_mbht_dev_stage_cap = 0;
+static bool           s_mbht_dev_stage_busy = false;
 static constexpr size_t GIZMO_MBHT_DEV_STAGE_MAX = 32ULL << 20;
 
 static void *mbht_alloc_pinned(size_t bytes, const char *label)
@@ -846,10 +849,20 @@ static void mbht_free_pinned(void *ptr)
     if(ptr) {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(ptr);}
 }
 
+extern "C" int gpu_mode_b_host_tree_trim_dev_stage_if_idle(void)
+{
+    if(s_mbht_dev_stage_busy || !s_mbht_dev_stage) {return 0;}
+    gizmo_gpu_free_device(s_mbht_dev_stage);
+    s_mbht_dev_stage = NULL;
+    s_mbht_dev_stage_cap = 0;
+    return 1;
+}
+
 extern "C" void gpu_mode_b_host_tree_free(void)
 {
-    if(!s_mbht_top_nodes && !s_mbht_nodes && !s_mbht_nextnode && !s_mbht_father) {return;}
+    if(!s_mbht_top_nodes && !s_mbht_nodes && !s_mbht_nextnode && !s_mbht_father && !s_mbht_dev_stage) {return;}
     Kokkos::fence();
+    if(s_mbht_dev_stage) {gizmo_gpu_free_device_unfenced(s_mbht_dev_stage); s_mbht_dev_stage = NULL; s_mbht_dev_stage_cap = 0;}
     if(s_mbht_top_nodes) {mbht_free_pinned(s_mbht_top_nodes); s_mbht_top_nodes = NULL; s_mbht_top_cap = 0;}
     if(s_mbht_nodes)    {mbht_free_pinned(s_mbht_nodes);    s_mbht_nodes    = NULL; s_mbht_nodes_cap = 0;}
     if(s_mbht_nextnode) {mbht_free_pinned(s_mbht_nextnode); s_mbht_nextnode = NULL; s_mbht_next_cap  = 0;}
@@ -915,7 +928,9 @@ extern "C" void gpu_mode_b_read_node_soa(struct ModeBHostNode *out, int slot)
         gpu_gravity_tree_note_slabs_host_touched(GIZMO_TREE_S3_PF_WALK | GIZMO_TREE_S3_PF_NEXTNODE);
         gpu_mode_b_pack_one_node_soa(*out, *gpu_gravity_tree_soa(), slot);
     } else {
-        (void) gpu_gravity_tree_read_mode_b_node_dev(out, slot);
+        if(gpu_gravity_tree_read_mode_b_node_dev(out, slot) != 0) {
+            *out = ModeBHostNode{};
+        }
     }
 }
 
@@ -1033,14 +1048,26 @@ extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int *
     const size_t link_max_bytes = std::max((size_t) n_copy, (size_t) ntopleaves) * sizeof(int);
     const size_t full_stage_bytes = std::max(full_nodes_bytes, link_max_bytes);
     const size_t want_stage_bytes = (full_stage_bytes < GIZMO_MBHT_DEV_STAGE_MAX) ? full_stage_bytes : GIZMO_MBHT_DEV_STAGE_MAX;
-    unsigned char *dev_stage = NULL;
-    size_t dev_stage_cap = 0;
-    if(want_dev_stage && want_stage_bytes >= sizeof(ModeBHostNode)
-       && gizmo_gpu_let_hbm_fits(want_stage_bytes)
-       && gizmo_device_has_room(want_stage_bytes, 0.5)) {
-        dev_stage = static_cast<unsigned char *>(gizmo_gpu_alloc_device(want_stage_bytes, "mode_b_host_tree_dev_stage"));
-        if(dev_stage) {dev_stage_cap = want_stage_bytes;}
+    struct MbhtDevStageBusyGuard {
+        MbhtDevStageBusyGuard() {s_mbht_dev_stage_busy = true;}
+        ~MbhtDevStageBusyGuard() {s_mbht_dev_stage_busy = false;}
+    } stage_busy_guard;
+    if(want_dev_stage && want_stage_bytes >= sizeof(ModeBHostNode)) {
+        if(!s_mbht_dev_stage || s_mbht_dev_stage_cap < want_stage_bytes) {
+            if(s_mbht_dev_stage) {
+                gizmo_gpu_free_device(s_mbht_dev_stage);
+                s_mbht_dev_stage = NULL;
+                s_mbht_dev_stage_cap = 0;
+            }
+            if(gizmo_gpu_let_hbm_fits(want_stage_bytes)
+               && gizmo_device_has_room(want_stage_bytes, 0.5)) {
+                s_mbht_dev_stage = static_cast<unsigned char *>(gizmo_gpu_alloc_device(want_stage_bytes, "mode_b_host_tree_dev_stage"));
+                if(s_mbht_dev_stage) {s_mbht_dev_stage_cap = want_stage_bytes;}
+            }
+        }
     }
+    unsigned char *dev_stage = want_dev_stage ? s_mbht_dev_stage : NULL;
+    const size_t dev_stage_cap = dev_stage ? s_mbht_dev_stage_cap : 0;
     const bool use_dev_stage = dev_stage != NULL && dev_stage_cap >= sizeof(ModeBHostNode);
 
     try {
@@ -1118,13 +1145,20 @@ extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int *
             });
         }
         exec_space.fence();
-        if(dev_stage) {gizmo_gpu_free_device_unfenced(dev_stage); dev_stage = NULL;}
     } catch(const std::exception &e) {
-        if(dev_stage) {gizmo_gpu_free_device(dev_stage); dev_stage = NULL;}
+        if(s_mbht_dev_stage) {
+            gizmo_gpu_free_device(s_mbht_dev_stage);
+            s_mbht_dev_stage = NULL;
+            s_mbht_dev_stage_cap = 0;
+        }
         (void) topo_finalize_handle_exception("gpu_mode_b_host_tree_pack", e.what());
         return -1;
     } catch(...) {
-        if(dev_stage) {gizmo_gpu_free_device(dev_stage); dev_stage = NULL;}
+        if(s_mbht_dev_stage) {
+            gizmo_gpu_free_device(s_mbht_dev_stage);
+            s_mbht_dev_stage = NULL;
+            s_mbht_dev_stage_cap = 0;
+        }
         (void) topo_finalize_handle_exception("gpu_mode_b_host_tree_pack", "unknown");
         return -1;
     }

@@ -911,9 +911,12 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
             }
             std::vector<std::vector<int>> per_src_cands(nsrc);
             int walk_oom = 0;
-            /* Without the Mode B host view, lease the local tree before the team reads it.
-             * If materialization fails, controlled stop 913121 is already requested; return
-             * cleanly so the threaded walker does not retry the lease inside OpenMP. */
+            /* Prefer compact Mode-B host view over full AoS materialization when walking on host.
+             * If both fail, controlled stop 913121 is already requested; return cleanly so the
+             * threaded walker does not retry the lease inside OpenMP. */
+            if(!mode_b_host_tree_view_if_ready()) {
+                mode_b_host_tree_ensure_for_host_fallback();
+            }
             if(!mode_b_host_tree_view_if_ready() && !gpu_gravity_tree_ensure_host_aos("radfb_hii_local_walk")) {
                 return;
             }
