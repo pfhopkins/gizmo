@@ -34,7 +34,7 @@ namespace ml_neural_pot {
 struct NeuralPotFrame {
     uint64_t generation   = 0ULL;
     double   x0[3]        = {0.0, 0.0, 0.0}; /* cohort empirical origin */
-    double   r0           = 1.0;             /* empirical spatial scale (e.g. r_05 quantile) */
+    double   r0           = 1.0;             /* empirical spatial scale (acceleration-weighted geometric radius) */
     double   a0           = 1.0;             /* cohort empirical RMS acceleration scale */
     int64_t  ref_dti_ceil = 0;               /* training reference cohort timestep ceiling */
     bool     valid        = false;
@@ -90,6 +90,7 @@ struct RolloutInput {
     const double *ax_ng0 = nullptr, *ay_ng0 = nullptr, *az_ng0 = nullptr; /* gas Hydro+Turb+Rad accel at t0 */
     const uint8_t *hermite_elig = nullptr;
     const uint8_t *has_gas = nullptr;
+    const int64_t *dti_i = nullptr; /* optional per-particle native integer timestep for adaptive KDK */
     const uint8_t *super_timestep_flag = nullptr;
     const double *ax_com0 = nullptr, *ay_com0 = nullptr, *az_com0 = nullptr;
     const double *com_vx0 = nullptr, *com_vy0 = nullptr, *com_vz0 = nullptr;
