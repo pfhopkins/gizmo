@@ -7686,8 +7686,7 @@ static GizmoGpuEvent g_all_ring_event[kAllPinnedRingSlots] = {};
 static bool   g_all_ring_event_ready[kAllPinnedRingSlots] = {};
 static bool   g_all_ring_pending[kAllPinnedRingSlots] = {};
 static int    g_all_ring_cursor = 0;
-static GizmoGpuEvent g_all_war_event = {};
-static bool   g_all_war_event_ready = false;
+static std::vector<GizmoGpuEvent> g_all_war_events;
 static std::vector<Kokkos::DefaultExecutionSpace> g_all_side_instances;
 static std::vector<void *> g_all_side_raw_streams;
 static std::vector<void *> g_all_side_scratch;
@@ -7800,10 +7799,10 @@ void gizmo_gpu_all_mirror_release(void)
             g_all_ring_event_ready[s] = false;
         }
     }
-    if(g_all_war_event_ready) {
-        g_all_war_event.destroy();
-        g_all_war_event_ready = false;
+    for(auto &ev : g_all_war_events) {
+        ev.destroy();
     }
+    g_all_war_events.clear();
     g_all_side_instances.clear();
     g_all_side_raw_streams.clear();
     g_all_side_scratch.clear();
@@ -7858,6 +7857,10 @@ void gizmo_gpu_all_mirror_release(void)
     g_all_has_synced = 0;
 #endif
 }
+
+/* Forward declarations for subcycle dual-stream ordering (no-ops when inactive/disabled). */
+void transport_substep_kick_join_to_default_exec(const Kokkos::DefaultExecutionSpace &def_exec);
+void transport_substep_kick_drain_dual_streams(const char *who);
 
 /* Central host->device sync. Resolves per-TU pure-HBM AllDeviceMirror symbols
    after Kokkos device selection, stages host All via one single H2D copy, and
@@ -7917,19 +7920,32 @@ void gizmo_gpu_sync_all(void) {
     for(const auto &inst : g_all_side_instances) {add_side(gizmo_gpu_all_space_stream_ptr(inst));}
     for(void *sp : g_all_side_raw_streams) {add_side(sp);}
     const size_t n_side = g_all_side_scratch.size();
-    if(async_path && n_side > 0 && !g_all_war_event_ready) {
-        g_all_war_event_ready = (g_all_war_event.create() == 0);
-        if(!g_all_war_event_ready) {
-#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
-            (void) hipGetLastError();
-#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
-            (void) cudaGetLastError();
-#endif
+    if(async_path && n_side > g_all_war_events.size()) {
+        const size_t old_n = g_all_war_events.size();
+        try {
+            g_all_war_events.resize(n_side);
+        } catch(...) {
             async_path = false;
+        }
+        if(async_path) {
+            for(size_t k = old_n; k < n_side; ++k) {
+                if(g_all_war_events[k].create() != 0) {
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+                    (void) hipGetLastError();
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+                    (void) cudaGetLastError();
+#endif
+                    for(size_t j = old_n; j < k; ++j) {g_all_war_events[j].destroy();}
+                    g_all_war_events.resize(old_n);
+                    async_path = false;
+                    break;
+                }
+            }
         }
     }
 
     if(!async_path) {
+        transport_substep_kick_drain_dual_streams("gizmo_gpu_sync_all");
         exec.fence("gizmo_gpu_sync_all");
         for(int s = 0; s < kAllPinnedRingSlots; ++s) {g_all_ring_pending[s] = false;}
         g_all_last_bcast_slot = -1;
@@ -7968,20 +7984,22 @@ void gizmo_gpu_sync_all(void) {
             if(g_all_last_bcast_slot == slot) {g_all_last_bcast_slot = -1;}
         }
         /* WAR dependency: wait (GPU-only, zero host fence) for any live side-stream readers of image N
-         * before overwriting shared g_all_device_hbm and per-TU AllDeviceMirror symbols with image N+1. */
+         * before overwriting shared g_all_device_hbm and per-TU AllDeviceMirror symbols with image N+1.
+         * Use a dedicated event per side stream so no event handle is overwritten while exec has a pending wait. */
+        transport_substep_kick_join_to_default_exec(exec);
         for(size_t k = 0; k < n_side; ++k) {
 #if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
             const hipStream_t ss = reinterpret_cast<hipStream_t>(g_all_side_scratch[k]);
-            if(hipEventRecord(g_all_war_event.event, ss) != hipSuccess
-               || hipStreamWaitEvent(exec.hip_stream(), g_all_war_event.event, 0) != hipSuccess) {
+            if(hipEventRecord(g_all_war_events[k].event, ss) != hipSuccess
+               || hipStreamWaitEvent(exec.hip_stream(), g_all_war_events[k].event, 0) != hipSuccess) {
                 (void) hipGetLastError();
                 async_path = false;
                 break;
             }
 #elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
             const cudaStream_t ss = reinterpret_cast<cudaStream_t>(g_all_side_scratch[k]);
-            if(cudaEventRecord(g_all_war_event.event, ss) != cudaSuccess
-               || cudaStreamWaitEvent(exec.cuda_stream(), g_all_war_event.event, 0) != cudaSuccess) {
+            if(cudaEventRecord(g_all_war_events[k].event, ss) != cudaSuccess
+               || cudaStreamWaitEvent(exec.cuda_stream(), g_all_war_events[k].event, 0) != cudaSuccess) {
                 (void) cudaGetLastError();
                 async_path = false;
                 break;
@@ -7989,6 +8007,7 @@ void gizmo_gpu_sync_all(void) {
 #endif
         }
         if(!async_path) {
+            transport_substep_kick_drain_dual_streams("gizmo_gpu_sync_all");
             exec.fence("gizmo_gpu_sync_all");
             for(int s = 0; s < kAllPinnedRingSlots; ++s) {g_all_ring_pending[s] = false;}
             g_all_last_bcast_slot = -1;
@@ -9921,7 +9940,11 @@ static void transport_substep_kick_dev_free_unfenced(void)
     g_kick_dev_raw_cap      = 0;
 }
 
-#if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && defined(TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+/* Dual-stream priority split (B+I_1 high-prio / I_2 low-prio) is enabled on CUDA where
+ * hardware stream priority preemption and 32 HW work queues are supported. On ROCm/HIP, KFD
+ * disables priority preemption and extra streams overflow MI250X GPU_MAX_HW_QUEUES=4 (causing
+ * AQL queue aliasing onto the legacy default stream); HIP uses the single default stream. */
+#if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && defined(TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED) && defined(KOKKOS_ENABLE_CUDA)
 #define GIZMO_TSUB_KICK_DUAL_STREAM 1
 struct TsubKickDualStreams {
 #ifdef KOKKOS_ENABLE_HIP
@@ -10015,8 +10038,9 @@ struct TsubKickDualStreams {
             failed = true;
             return false;
         }
-        gizmo_gpu_all_mirror_register_raw_stream(reinterpret_cast<void *>(s_hi));
-        gizmo_gpu_all_mirror_register_raw_stream(reinterpret_cast<void *>(s_int));
+        /* Do not register s_hi/s_int permanently in g_all_side_raw_streams: they are idle outside
+         * transport subcycling, join_default_to_hi() orders RAW after default-stream All broadcasts,
+         * and gizmo_gpu_sync_all() calls transport_substep_kick_join_to_default_exec(exec) for WAR. */
         ready = true;
         hi_needs_default_join = true;
         return true;
@@ -10056,8 +10080,8 @@ struct TsubKickDualStreams {
         if(!ok) {
             drain("tsub_kick_join_to_default_fb");
         } else if(is_canonical_default) {
-            hi_inflight = false;
-            i2_inflight = false;
+            /* Keep hi_inflight / i2_inflight true until an explicit host fence in drain()
+             * or exec_hi->fence() so a subsequent drain() before ds.fence() never returns early. */
             hi_needs_default_join = true;
         }
     }
@@ -10102,7 +10126,6 @@ struct TsubKickDualStreams {
         destroy_event(ev_hi_done);
         destroy_event(ev_default_handoff);
         if(s_hi) {
-            gizmo_gpu_all_mirror_unregister_raw_stream(reinterpret_cast<void *>(s_hi));
 #ifdef KOKKOS_ENABLE_HIP
             (void)hipStreamDestroy(s_hi);
 #else
@@ -10111,7 +10134,6 @@ struct TsubKickDualStreams {
             s_hi = nullptr;
         }
         if(s_int) {
-            gizmo_gpu_all_mirror_unregister_raw_stream(reinterpret_cast<void *>(s_int));
 #ifdef KOKKOS_ENABLE_HIP
             (void)hipStreamDestroy(s_int);
 #else
