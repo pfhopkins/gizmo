@@ -3352,13 +3352,23 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                     }
                     /* Exact conservative upper bound on domain_largest_refinable_leaf_share():
                      * every refinable leaf (count > DOMAIN_COST_REFINE_MIN_COUNT) sits inside a segment
-                     * whose count > DOMAIN_COST_REFINE_MIN_COUNT and whose share >= leaf share. */
+                     * whose count > DOMAIN_COST_REFINE_MIN_COUNT and whose share >= leaf share.
+                     * Exclude GravBand columns (q >= grav_q_start) from this coarse segment-vs-leaf proxy:
+                     * central dense gravity bins concentrate into small unrefinable BH leaves (count <= MIN_COUNT)
+                     * whose enclosing segment has share ~2-3% > seg_share_limit even when zero refinable leaves exist. */
+                    const int grav_q_start = base_q_fast + has_sub_fast + has_cool_fast;
+                    std::vector<double> seg_floor_q((size_t) n_q_fast, 0.0);
+                    for(int q = 0; q < n_q_fast; q++) {seg_floor_q[(size_t) q] = tot_q[(size_t) q] / (double) NTask;}
                     double max_seg_share = 0.0;
                     for(int s = 0; s < n_segments_light; s++)
                     {
                         const double *row = fast_seg_tbl.data() + (size_t) s * (size_t) n_q_fast;
-                        if(row[1] <= (double) DOMAIN_COST_REFINE_MIN_COUNT) {continue;}
                         for(int q = 0; q < n_q_fast; q++)
+                        {
+                            if(row[q] > seg_floor_q[(size_t) q]) {seg_floor_q[(size_t) q] = row[q];}
+                        }
+                        if(row[1] <= (double) DOMAIN_COST_REFINE_MIN_COUNT) {continue;}
+                        for(int q = 0; q < grav_q_start; q++)
                         {
                             if(tot_q[(size_t) q] > 0.0)
                             {
@@ -3376,7 +3386,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                             std::vector<double> inc_th((size_t) NTask, 0.0);
                             for(int q = 0; q < n_q_fast; q++)
                             {
-                                if(tot_q[(size_t) q] <= 0.0) {continue;}
+                                if(seg_floor_q[(size_t) q] <= 0.0) {continue;}
                                 std::fill(inc_th.begin(), inc_th.end(), 0.0);
                                 for(int s = 0; s < n_segments_light; s++)
                                 {
@@ -3385,7 +3395,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                                 }
                                 double mx = 0.0;
                                 for(int t = 0; t < NTask; t++) {if(inc_th[(size_t) t] > mx) {mx = inc_th[(size_t) t];}}
-                                const double ratio = mx / (tot_q[(size_t) q] / (double) NTask);
+                                const double ratio = mx / seg_floor_q[(size_t) q];
                                 if(ratio > inc_max_imbal) {inc_max_imbal = ratio;}
                             }
                             if(inc_max_imbal <= kZeroChurnIncumbentImbal
@@ -3404,7 +3414,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                         fast_roundoff.resize((size_t) n_q_fast, 0.0);
                         for(int q = 0; q < n_q_fast; q++)
                         {
-                            const double fair_q = tot_q[(size_t) q] / (double) NTask;
+                            const double fair_q = seg_floor_q[(size_t) q];
                             double b_tol = fair_q * DOMAIN_KEEP_OWNERS_INCUMBENT_FLOOR;
                             if(q == 1 && b_tol > (double) DomainMaxPartLocal) {b_tol = (double) DomainMaxPartLocal;}
                             if(q == 3 && b_tol > (double) DomainMaxGasLocal)  {b_tol = (double) DomainMaxGasLocal;}
@@ -3532,16 +3542,19 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                             {
                                 std::fill(th.begin(), th.end(), 0.0);
                                 double tot = 0.0;
+                                double seg_max = 0.0;
                                 for(int s = 0; s < n_segments_light; s++)
                                 {
                                     const double val = fast_seg_tbl[(size_t) s * (size_t) n_q_fast + (size_t) q];
                                     tot += val;
+                                    if(val > seg_max) {seg_max = val;}
                                     th[(size_t) fast_cand1_owner[(size_t) s]] += val;
                                 }
-                                if(tot <= 0.0) {continue;}
+                                const double floor_eval = DMAX(tot / (double) NTask, seg_max);
+                                if(floor_eval <= 0.0) {continue;}
                                 double mx = 0.0;
                                 for(int t = 0; t < NTask; t++) {if(th[(size_t) t] > mx) {mx = th[(size_t) t];}}
-                                const double ratio = mx / (tot / (double) NTask);
+                                const double ratio = mx / floor_eval;
                                 if(ratio > mx_all) {mx_all = ratio;}
                             }
                             fast_max_qty_imbal = mx_all;

@@ -44,11 +44,12 @@
 KOKKOS_INLINE_FUNCTION double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
 #endif
 
-/* Inlined on HIP (verified gfx90a ISA: transport_substep_kick_launch_slice under LaunchBounds<64,2>
- * drops 48->3 s_swappc_b64 at vgpr=198 <= 256, vsp=0, priv=8; fallback InplaceKickPolicy uses <64,1>;
- * zero new spills across cooling/RT). */
+/* Keep the HIP device math temporaries out of the fused kick's register frame. */
 template <typename T>
 static KOKKOS_INLINE_FUNCTION
+#if defined(__HIP_DEVICE_COMPILE__)
+__attribute__((noinline))
+#endif
 auto rt_dust_exp(T value) -> decltype(exp(value))
 {
     return exp(value);
@@ -56,6 +57,9 @@ auto rt_dust_exp(T value) -> decltype(exp(value))
 
 template <typename T>
 static KOKKOS_INLINE_FUNCTION
+#if defined(__HIP_DEVICE_COMPILE__)
+__attribute__((noinline))
+#endif
 auto rt_dust_pow(T value, double exponent) -> decltype(pow(value, exponent))
 {
     return pow(value, exponent);
@@ -79,6 +83,9 @@ auto rt_dust_pow(T value, double exponent) -> decltype(pow(value, exponent))
  kappa_dust: Planck-mean dust opacity in cm^2/g assuming Solar metallicity
  */
 KOKKOS_INLINE_FUNCTION
+#if defined(__HIP_DEVICE_COMPILE__)
+__attribute__((noinline))
+#endif
 MyFloat dust_planck_mean_opacity(MyFloat Trad, MyFloat Tdust) {
     static constexpr int N_TRAD_loc = 15;
     static constexpr int N_TDUST_loc = 5;
@@ -680,6 +687,9 @@ double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, doubl
 /* Pure dust-to-metals ratio vs solar for RT_INFRARED (zero P/CellP reads; identical to
  * return_dust_to_metals_ratio_vs_solar() lines 313-317). */
 static KOKKOS_INLINE_FUNCTION
+#if defined(__HIP_DEVICE_COMPILE__)
+__attribute__((noinline))
+#endif
 double rt_ir_fdust_vs_solar_pure(double T_dust)
 {
     const double Tdust_Tsub = T_dust / 1500.;
