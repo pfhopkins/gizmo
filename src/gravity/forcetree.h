@@ -120,7 +120,7 @@ unsigned long long let_host_fallbacks(void);
 void let_release_foreign_receive_buffer(void);
 int  let_can_refresh_direct(int npart, int live_nodes, long expected_gen, uint64_t active_bin_mask);
 int  let_can_refresh_direct_ex(int npart, int live_nodes, long expected_gen, uint64_t active_bin_mask,
-                               int *horizon_only_out);
+                               int *horizon_only_out, int *reason_out = NULL);
 int  let_try_refresh_direct(long long *foreign_needed_out);
 void let_invalidate_direct_refresh(void);
 

@@ -3845,7 +3845,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         int zc_pre_fail_glob = 0;
         MPI_Allreduce(&zc_pre_fail, &zc_pre_fail_glob, 1, MPI_INT, MPI_BOR, MPI_COMM_WORLD);
         static int zc_diag_calls = 0, zc_diag_accepts = 0, zc_diag_pre_bits[8] = {0}, zc_diag_post_fail = 0;
-        static int zc_diag_post_bits[5] = {0};
+        static int zc_diag_post_bits[5] = {0}, zc_diag_let_why[5] = {0};
         zc_diag_calls++;
         for(int b = 0; b < 8; ++b) {if(zc_pre_fail_glob & (1 << b)) {zc_diag_pre_bits[b]++;}}
         const int zc_pre_all = (zc_pre_fail_glob == 0) ? 1 : 0;
@@ -3880,13 +3880,18 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             if(n_out != 0)                                                                       {zc_post_fail_loc |= (1 << 2);}
             if(!let_remap_ok)                                                                    {zc_post_fail_loc |= (1 << 3);}
             if(NumPart > 0 && !((double) n_crossed < kZeroChurnMaxCrossedFrac * (double) NumPart)) {zc_post_fail_loc |= (1 << 4);}
+            if(!let_remap_ok) {zc_post_fail_loc |= ((leaf_dirty & 0x1F) << 8);}
             int zc_post_fail_glob = 0;
             MPI_Allreduce(&zc_post_fail_loc, &zc_post_fail_glob, 1, MPI_INT, MPI_BOR, MPI_COMM_WORLD);
             const int let_remap_all = ((zc_post_fail_glob & (1 << 3)) == 0) ? 1 : 0;
-            if(!let_remap_all) {zc_diag_post_bits[3]++;}
+            if(!let_remap_all) {
+                zc_diag_post_bits[3]++;
+                const int why_glob = (zc_post_fail_glob >> 8) & 0x1F;
+                for(int r = 0; r < 5; ++r) {if(why_glob & (1 << r)) {zc_diag_let_why[r]++;}}
+            }
             /* Local tree refit + fresh LET does not require direct LET selection remap;
              * only retained-attachment / crosser failures veto the zero-churn migration skip. */
-            const int zc_all_ok = ((zc_post_fail_glob & ~(1 << 3)) == 0) ? 1 : 0;
+            const int zc_all_ok = ((zc_post_fail_glob & ~((1 << 3) | (0x1F << 8))) == 0) ? 1 : 0;
             if(zc_all_ok)
             {
                 if(rearrange_changed && zc_maintain_tree_all)
@@ -3962,10 +3967,12 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                              timediff(t0, t1), t_dl_keys, t_dl_costs, t_dl_sum, t_dl_split,
                              n_crossed, NumPart, fast_max_qty_imbal, g_consecutive_zero_churn_light);
                 if(ThisTask == 0 && (zc_diag_calls % 40 == 0)) {
-                    printf("..zc_diag (cum=%d, acc=%d, post_fail=%d [chk=%d unrec=%d out=%d let=%d crossed=%d]): pre_fail[fast_c1=%d alltb=%d rearr=%d wrap=%d topo=%d peano=%d consec=%d imbal=%d]\n",
+                    printf("..zc_diag (cum=%d, acc=%d, post_fail=%d [chk=%d unrec=%d out=%d let=%d crossed=%d] let_why[inv=%d sp2=%d bkt=%d rlf=%d err=%d]): pre_fail[fast_c1=%d alltb=%d rearr=%d wrap=%d topo=%d peano=%d consec=%d imbal=%d]\n",
                            zc_diag_calls, zc_diag_accepts, zc_diag_post_fail,
                            zc_diag_post_bits[0], zc_diag_post_bits[1], zc_diag_post_bits[2],
                            zc_diag_post_bits[3], zc_diag_post_bits[4],
+                           zc_diag_let_why[0], zc_diag_let_why[1], zc_diag_let_why[2],
+                           zc_diag_let_why[3], zc_diag_let_why[4],
                            zc_diag_pre_bits[0], zc_diag_pre_bits[1], zc_diag_pre_bits[2], zc_diag_pre_bits[3],
                            zc_diag_pre_bits[4], zc_diag_pre_bits[5], zc_diag_pre_bits[6], zc_diag_pre_bits[7]);
                 }
@@ -3976,10 +3983,12 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             for(int b = 0; b < 5; ++b) {if(b != 3 && (zc_post_fail_glob & (1 << b))) {zc_diag_post_bits[b]++;}}
         }
         if(ThisTask == 0 && (zc_diag_calls % 40 == 0)) {
-            printf("..zc_diag (cum=%d, acc=%d, post_fail=%d [chk=%d unrec=%d out=%d let=%d crossed=%d]): pre_fail[fast_c1=%d alltb=%d rearr=%d wrap=%d topo=%d peano=%d consec=%d imbal=%d]\n",
+            printf("..zc_diag (cum=%d, acc=%d, post_fail=%d [chk=%d unrec=%d out=%d let=%d crossed=%d] let_why[inv=%d sp2=%d bkt=%d rlf=%d err=%d]): pre_fail[fast_c1=%d alltb=%d rearr=%d wrap=%d topo=%d peano=%d consec=%d imbal=%d]\n",
                    zc_diag_calls, zc_diag_accepts, zc_diag_post_fail,
                    zc_diag_post_bits[0], zc_diag_post_bits[1], zc_diag_post_bits[2],
                    zc_diag_post_bits[3], zc_diag_post_bits[4],
+                   zc_diag_let_why[0], zc_diag_let_why[1], zc_diag_let_why[2],
+                   zc_diag_let_why[3], zc_diag_let_why[4],
                    zc_diag_pre_bits[0], zc_diag_pre_bits[1], zc_diag_pre_bits[2], zc_diag_pre_bits[3],
                    zc_diag_pre_bits[4], zc_diag_pre_bits[5], zc_diag_pre_bits[6], zc_diag_pre_bits[7]);
         }

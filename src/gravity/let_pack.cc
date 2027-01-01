@@ -10554,22 +10554,42 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out,
 }
 
 int let_can_refresh_direct_ex(int npart, int live_nodes, long expected_gen, uint64_t active_bin_mask,
-                              int *horizon_only_out)
+                              int *horizon_only_out, int *reason_out)
 {
     if(horizon_only_out) {*horizon_only_out = 0;}
+    if(reason_out) {*reason_out = 0;}
     if(NTask <= 1) {return 0;}
-    if(!g_let_recv_refresh.valid || g_let_recv_refresh.generation != expected_gen) {return 0;}
-    if(g_let_rearrange_overflow || g_let_unverified_rearrange_epoch != 0ULL) {return 0;}
-    if(g_let_recv_refresh.has_patches) {
-        if(Numforeignnodes < (int) g_let_recv_refresh.foreign_needed) {return 0;}
-    } else {
-        if(Numforeignnodes != (int) g_let_recv_refresh.foreign_needed) {return 0;}
+    if(!g_let_recv_refresh.valid || g_let_recv_refresh.generation != expected_gen) {
+        if(reason_out) {*reason_out = 1;}
+        return 0;
     }
-    if(!gpu_let_refresh_direct_available(npart, live_nodes)) {return 0;}
+    if(g_let_rearrange_overflow || g_let_unverified_rearrange_epoch != 0ULL) {
+        if(reason_out) {*reason_out = 2;}
+        return 0;
+    }
+    if(g_let_recv_refresh.has_patches) {
+        if(Numforeignnodes < (int) g_let_recv_refresh.foreign_needed) {
+            if(reason_out) {*reason_out = 3;}
+            return 0;
+        }
+    } else {
+        if(Numforeignnodes != (int) g_let_recv_refresh.foreign_needed) {
+            if(reason_out) {*reason_out = 3;}
+            return 0;
+        }
+    }
+    if(!gpu_let_refresh_direct_available(npart, live_nodes)) {
+        if(reason_out) {*reason_out = 4;}
+        return 0;
+    }
     GizmoLetMpiWindows direct_windows = {};
-    if(!gizmo_gpu_let_mpi_windows(&direct_windows)) {return 0;}
+    if(!gizmo_gpu_let_mpi_windows(&direct_windows)) {
+        if(reason_out) {*reason_out = 5;}
+        return 0;
+    }
     if((active_bin_mask & ~g_let_recv_refresh.horizon_bin_mask) != 0ULL) {
         if(horizon_only_out) {*horizon_only_out = 1;}
+        if(reason_out) {*reason_out = 6;}
         return 0;
     }
     return 1;
@@ -10577,7 +10597,7 @@ int let_can_refresh_direct_ex(int npart, int live_nodes, long expected_gen, uint
 
 int let_can_refresh_direct(int npart, int live_nodes, long expected_gen, uint64_t active_bin_mask)
 {
-    return let_can_refresh_direct_ex(npart, live_nodes, expected_gen, active_bin_mask, NULL);
+    return let_can_refresh_direct_ex(npart, live_nodes, expected_gen, active_bin_mask, NULL, NULL);
 }
 
 #ifdef KETJU_REGULARIZATION

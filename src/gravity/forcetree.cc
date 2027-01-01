@@ -662,6 +662,7 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     constexpr double kTreeRefitMaxLeafOutlier = 64.0;
     static long long refit_diag_calls = 0, refit_diag_ok_direct = 0, refit_diag_ok_fresh = 0;
     static long long refit_diag_fail_elig = 0, refit_diag_fail_bloat = 0, refit_diag_fail_let = 0;
+    static long long refit_diag_let_r[6] = {0, 0, 0, 0, 0, 0};
     static double    refit_diag_max_mean = 1.0, refit_diag_max_top = 1.0, refit_diag_max_bloat = 1.0;
     uint64_t active_bin_mask = 0ULL;
     for(int b = 0; b < TIMEBINS && b < 64; b++) {
@@ -676,10 +677,14 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
                       && g_consecutive_tree_refits < kTreeRefitMaxConsec
                       && gpu_topology_has_nominal_lens(npart, Numnodestree, g_force_treebuild_generation)) ? 1 : 0;
     int need_fresh_let_loc = 0;
+    int let_reason_mask_loc = 0;
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
     if(elig_local && NTask > 1) {
         int horizon_only = 0;
-        if(!let_can_refresh_direct_ex(npart, Numnodestree, g_force_treebuild_generation, active_bin_mask, &horizon_only)) {
+        int let_reason = 0;
+        if(!let_can_refresh_direct_ex(npart, Numnodestree, g_force_treebuild_generation, active_bin_mask,
+                                      &horizon_only, &let_reason)) {
+            if(let_reason >= 1 && let_reason <= 6) {let_reason_mask_loc |= (1 << (let_reason - 1));}
             if(MaxForeignNodes > 0) {
                 need_fresh_let_loc = 1;
             } else {
@@ -688,16 +693,21 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
         }
     }
 #endif
-    int red_elig_in[2]  = {elig_local, need_fresh_let_loc ? 0 : 1};
-    int red_elig_out[2] = {0, 0};
-    MPI_Allreduce(red_elig_in, red_elig_out, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    const int elig_all = red_elig_out[0];
-    const int need_fresh_let = (red_elig_out[1] == 0) ? 1 : 0;
+    int red_elig_in[3]  = {elig_local ? 0 : 1, need_fresh_let_loc ? 1 : 0, let_reason_mask_loc};
+    int red_elig_out[3] = {0, 0, 0};
+    MPI_Allreduce(red_elig_in, red_elig_out, 3, MPI_INT, MPI_BOR, MPI_COMM_WORLD);
+    const int elig_all = (red_elig_out[0] == 0) ? 1 : 0;
+    const int need_fresh_let = (red_elig_out[1] != 0) ? 1 : 0;
+    if(elig_all && need_fresh_let) {
+        for(int r = 0; r < 6; ++r) {if(red_elig_out[2] & (1 << r)) {refit_diag_let_r[r]++;}}
+    }
     auto log_refit_diag = [&](bool force_print) {
         if(ThisTask == 0 && (force_print || (refit_diag_calls > 0 && (refit_diag_calls % 20 == 0)))) {
-            printf(" ..refit_diag (rank0, cum=%lld): ok[direct=%lld fresh_let=%lld] fail[elig=%lld bloat=%lld let=%lld] bloat[mean=%.3f top=%.2f max=%.2f]\n",
+            printf(" ..refit_diag (rank0, cum=%lld): ok[direct=%lld fresh_let=%lld] fail[elig=%lld bloat=%lld let=%lld] fresh_why[recv=%lld rearr=%lld fn=%lld gpu=%lld win=%lld hor=%lld] bloat[mean=%.3f top=%.2f max=%.2f]\n",
                    refit_diag_calls, refit_diag_ok_direct, refit_diag_ok_fresh,
                    refit_diag_fail_elig, refit_diag_fail_bloat, refit_diag_fail_let,
+                   refit_diag_let_r[0], refit_diag_let_r[1], refit_diag_let_r[2],
+                   refit_diag_let_r[3], refit_diag_let_r[4], refit_diag_let_r[5],
                    refit_diag_max_mean, refit_diag_max_top, refit_diag_max_bloat);
             fflush(stdout);
         }

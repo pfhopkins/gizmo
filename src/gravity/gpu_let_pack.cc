@@ -1137,12 +1137,17 @@ struct LetDirectRefreshState {
 };
 static LetDirectRefreshState let_direct_refresh;
 
+static inline bool let_direct_refresh_holds(const void *ptr)
+{
+    if(!let_direct_refresh.valid || !ptr) {return false;}
+    return ptr == let_direct_refresh.selections || ptr == let_direct_refresh.kinds ||
+           ptr == let_direct_refresh.offsets || ptr == let_direct_refresh.failed ||
+           ptr == let_direct_refresh.device_slices;
+}
+
 static inline void let_direct_refresh_note_freed(const void *ptr)
 {
-    if(!let_direct_refresh.valid || !ptr) {return;}
-    if(ptr == let_direct_refresh.selections || ptr == let_direct_refresh.kinds ||
-       ptr == let_direct_refresh.offsets || ptr == let_direct_refresh.failed ||
-       ptr == let_direct_refresh.device_slices) {
+    if(let_direct_refresh_holds(ptr)) {
         let_direct_refresh.valid = false;
     }
 }
@@ -1240,6 +1245,28 @@ struct LetNativeDeviceBuffers {
         for(auto &slot : slots) {
             if(slot.ptr && !slot.leased) {
                 release(slot);
+                trimmed = 1;
+            }
+        }
+        return trimmed;
+    }
+    int trim_to_cap_preserving_refresh(size_t cap)
+    {
+        int trimmed = 0;
+        for(int pass = 0; pass < 2 && resident > cap; ++pass) {
+            while(resident > cap) {
+                size_t best_idx = slots.size();
+                size_t best_bytes = 0;
+                for(size_t i = 0; i < slots.size(); ++i) {
+                    if(!slots[i].ptr || slots[i].leased) {continue;}
+                    if(pass == 0 && let_direct_refresh_holds(slots[i].ptr)) {continue;}
+                    if(slots[i].bytes > best_bytes) {
+                        best_bytes = slots[i].bytes;
+                        best_idx = i;
+                    }
+                }
+                if(best_idx == slots.size()) {break;}
+                release(slots[best_idx]);
                 trimmed = 1;
             }
         }
@@ -2012,18 +2039,28 @@ static int let_native_trim_above_budget_if_idle(void)
     if(!let_native_active && !let_send_lease && let_native_device.resident) {
         const size_t retain_cap = let_native_retain_cap();
         if(let_native_device.resident > retain_cap) {
-            int trimmed = 0;
-            for(size_t i = let_native_device.slots.size(); i > 0 && let_native_device.resident > retain_cap; --i) {
-                if(let_native_device.slots[i - 1].ptr) {
-                    let_native_device.release(let_native_device.slots[i - 1]);
-                    trimmed = 1;
-                }
-            }
-            return trimmed;
+            return let_native_device.trim_to_cap_preserving_refresh(retain_cap);
         }
     }
 #endif
     return 0;
+}
+
+extern "C" int gpu_let_pack_native_trim_to_fit_if_idle(size_t target_max_bytes)
+{
+    int trimmed = let_payload_dev_pool.release_all();
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    if(!let_native_active && let_native_device.resident > target_max_bytes) {
+        if(!let_send_lease) {
+            trimmed |= let_native_device.trim_to_cap_preserving_refresh(target_max_bytes);
+        } else {
+            trimmed |= let_native_device.release_unleased();
+        }
+    }
+#else
+    (void) target_max_bytes;
+#endif
+    return trimmed;
 }
 
 extern "C" int gpu_let_pack_native_trim_device_if_idle(void)
@@ -3037,7 +3074,6 @@ extern "C" int gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, con
         int dirty = 0;
         Kokkos::parallel_reduce("gpu_let_refresh_verify_rearrange", LetNativeRange(ex, 0, records),
             KOKKOS_LAMBDA(int i, int &any_dirty) {
-            if(any_dirty) {return;}
             auto bsearch_set = [](const int *arr, int n, int key) -> bool {
                 if(n <= 0 || !arr || key < arr[0] || key > arr[n - 1]) {return false;}
                 int lo = 0, hi = n - 1;
@@ -3072,7 +3108,7 @@ extern "C" int gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, con
                     /* Existing split-pair aggregate (p, q): reject only if either member splits again. */
                     const int q = -(s.aux + 2);
                     if(bsearch_set(d_sp, n_split_parents, p) || bsearch_set(d_sp, n_split_parents, q)) {
-                        any_dirty = 1; return;
+                        any_dirty |= (1 << 1); return;
                     }
                 } else {
                     /* Multi-particle bucket aggregate: suns_backup was remapped in place, so
@@ -3088,7 +3124,7 @@ extern "C" int gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, con
                         } else {
                             int nh = -2;
                             if(!bsearch_map(d_ehk, d_ehv, n_elim_heads, p, nh)) {
-                                any_dirty = 1; return;
+                                any_dirty |= (1 << 2); return;
                             }
                             cur_head = nh;
                         }
@@ -3097,12 +3133,12 @@ extern "C" int gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, con
                                          || bsearch_set(d_sp, n_split_parents, p))) {
                         const int pk = s.aux - node_base;
                         if(pk < 0 || pk >= live_nodes || !d_tree_suns || pk >= d_tree_suns_cap || !d_tree_next_aux) {
-                            any_dirty = 1; return;
+                            any_dirty |= (1 << 2); return;
                         }
                         const int *suns = d_tree_suns + (long)pk * 8;
                         int slot = 0;
                         while(slot < 8 && suns[slot] != cur_head) {++slot;}
-                        if(slot == 8) {any_dirty = 1; return;}
+                        if(slot == 8) {any_dirty |= (1 << 2); return;}
                         int boundary = d_tree_sib[pk];
                         for(int k = slot + 1; k < 8; ++k) {
                             if(suns[k] >= 0) {boundary = suns[k]; break;}
@@ -3111,7 +3147,7 @@ extern "C" int gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, con
                         for(int q = cur_head; q != boundary; q = d_tree_next_aux[q]) {
                             if(q < 0 || q >= cur_npart || q >= d_tree_next_aux_size
                                || ++n_mem > LET_BUCKET_MAX_REFIT_MEMBERS) {
-                                any_dirty = 1; return;
+                                any_dirty |= (1 << 2); return;
                             }
                         }
                     }
@@ -3122,25 +3158,29 @@ extern "C" int gpu_let_refresh_direct_verify_rearrange(const int *orig_keys, con
                  * internal node, or emptied (apply_remap promotes it to LET_LEAF_TAG_TRUNCATED_AGGREGATE);
                  * otherwise verify the single-particle link is still a live particle or emptied. */
                 const int k = s.source - node_base;
-                if(k < 0 || k >= live_nodes) {any_dirty = 1; return;}
+                if(k < 0 || k >= live_nodes) {any_dirty |= (1 << 3); return;}
                 const int nn = d_tree_next[k];
                 const int sb = d_tree_sib[k];
                 if(bsearch_set(d_spn, n_split_parent_nodes, s.source)) {
                     if(nn != sb && (nn < 0 || (nn >= cur_npart && (nn < node_base || nn >= node_base + live_nodes)))) {
-                        any_dirty = 1; return;
+                        any_dirty |= (1 << 3); return;
                     }
                 } else {
-                    if(nn != sb && (nn < 0 || nn >= cur_npart)) {any_dirty = 1; return;}
+                    if(nn != sb && (nn < 0 || nn >= cur_npart)) {any_dirty |= (1 << 3); return;}
                 }
             }
-        }, Kokkos::Max<int>(dirty));
+        }, Kokkos::BOr<int>(dirty));
         let_device_wait(ex);
-        if(let_native_check_error("gpu_let_refresh_verify_rearrange")) {return 0;}
-        if(leaf_dirty_out) {*leaf_dirty_out = dirty ? 1 : 0;}
+        if(let_native_check_error("gpu_let_refresh_verify_rearrange")) {
+            if(leaf_dirty_out) {*leaf_dirty_out = (1 << 4);}
+            return 0;
+        }
+        if(leaf_dirty_out) {*leaf_dirty_out = dirty;}
         return 1;
     } catch(...) {
         let_dev_fence_recover(ex, g_lbl_let_cover_recover);
         (void) let_native_check_error("gpu_let_refresh_verify_rearrange_recover");
+        if(leaf_dirty_out) {*leaf_dirty_out = (1 << 4);}
         return 0;
     }
 #else

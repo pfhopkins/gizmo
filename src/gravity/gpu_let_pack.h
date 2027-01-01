@@ -295,6 +295,7 @@ unsigned char *gpu_let_compact_cover_acquire(size_t bytes, size_t ncover);
 void gpu_let_compact_cover_release(void);
 void gpu_let_pack_cover_release(void);
 size_t gpu_let_pack_native_device_bytes(void);
+int gpu_let_pack_native_trim_to_fit_if_idle(size_t target_max_bytes);
 int gpu_let_pack_native_trim_device_if_idle(void);
 int gpu_let_pack_native_trim_if_idle(void);
 void gpu_let_pack_native_shutdown(void);

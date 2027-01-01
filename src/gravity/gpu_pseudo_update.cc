@@ -3486,7 +3486,10 @@ static bool let_soa_async_prepare_arena(LetSoaAsyncArena &arena, size_t wire, si
                 p = gizmo_gpu_alloc_pinned_host(bytes, "let_soa_arena_pin");
             }
         } else {
-            if(gpu_let_pack_native_device_bytes() > cap - bytes) {gpu_let_pack_native_trim_if_idle();}
+            const size_t native_target = (cap > bytes) ? (cap - bytes) : 0;
+            if(gpu_let_pack_native_device_bytes() > native_target) {
+                gpu_let_pack_native_trim_to_fit_if_idle(native_target);
+            }
             if(speculative ? gizmo_tree_speculative_grow_fits(0, bytes) : gizmo_device_has_room(bytes, 0.5)) {
                 p = let_soa_async_alloc_device(bytes, "let_soa_arena_dev", !speculative);
             }
@@ -3523,8 +3526,12 @@ static bool let_soa_ensure_remote_ids(int n, size_t arena_needed)
         let_soa_async_grow((size_t) state.foreign_remote_id_cap, (size_t)n, remaining / sizeof(int),
                            LET_SOA_ASYNC_BLOCK_GRANULARITY)));
     int *ids = nullptr;
-    if(gpu_let_pack_native_device_bytes() > remaining - arena_bytes - want * sizeof(int)) {
-        gpu_let_pack_native_trim_if_idle();
+    const size_t want_bytes = want * sizeof(int);
+    const size_t used_other = (arena_bytes <= remaining && want_bytes <= remaining - arena_bytes)
+        ? (arena_bytes + want_bytes) : remaining;
+    const size_t native_target = remaining - used_other;
+    if(gpu_let_pack_native_device_bytes() > native_target) {
+        gpu_let_pack_native_trim_to_fit_if_idle(native_target);
     }
     if(want > (size_t)n && gizmo_tree_speculative_grow_fits(0, want * sizeof(int))) {
         ids = static_cast<int *>(let_soa_async_alloc_device(want * sizeof(int), "let_soa_foreign_remote_id", false));
