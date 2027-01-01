@@ -6368,17 +6368,30 @@ static void ws_l1_open_capture_slots(double dt_disp)
         }
 #endif
         /* Avoid redundant slot_reg=0 (macro-base) re-capture and retraining when exp_reg==2
-         * fell back due to neural-potential rollout rejection while slot_reg=0 is already published. */
+         * fell back due to neural-potential rollout rejection while slot_reg=0 already certifies
+         * every promoted stratum present in this window. */
         if(exp_reg == 2 && !use_grav_base) {
+            uint64_t req_loc[WS_N_CLASSES]{}, req_glob[WS_N_CLASSES]{};
+            for(int a : uniq_a) {
+                const int i = g_wss.l1_ro_idx[(size_t)a];
+                if(i < 0 || i >= NumPart || P[i].Mass <= 0.0) {continue;}
+                const integertime dti_i = (g_wss.l1_ro_ti[(size_t)a] > 0) ? g_wss.l1_ro_ti[(size_t)a] : dti_dom_s;
+                if(dti_i >= dti_l1) {continue;}
+                const int cls = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? 1 : 0;
+                const int jb  = ws_l1_local_stratum(dti_l1, dti_i);
+                if(jb >= 0 && jb < WS_N_STRATA_L1) {req_loc[cls] |= (1ULL << jb);}
+            }
+            MPI_Allreduce(req_loc, req_glob, WS_N_CLASSES, MPI_UNSIGNED_LONG_LONG, MPI_BOR, MPI_COMM_WORLD);
             bool reg0_all_pub = true;
             for(int cls = 0; cls < WS_N_CLASSES; ++cls) {
-                if(!cls_present_glob[cls]) {continue;}
+                if(req_glob[cls] == 0ULL) {continue;}
                 const int l1o0 = ws_l1_op_sub(0, cls);
                 const int op0  = WS_N_OPS_L0 + l1o0;
                 uint64_t pgen0 = 0, pcm0 = 0, ptok0 = 0;
                 if(g_wss.op_id[op0] < 0 ||
                    !ml_schema_dag::get_slot_published_info(g_wss.op_id[op0], s, pgen0, pcm0, ptok0) ||
-                   pgen0 == 0ULL || pcm0 == 0ULL || ws_l1_slot_is_retired_sub(l1o0, s, pgen0)) {
+                   pgen0 == 0ULL || ((pcm0 & req_glob[cls]) != req_glob[cls]) ||
+                   ws_l1_slot_is_retired_sub(l1o0, s, pgen0)) {
                     reg0_all_pub = false;
                     break;
                 }
@@ -10982,9 +10995,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                 double cap_t_p_glob[3]{};
                 MPI_Allreduce(cap_t_p_loc, cap_t_p_glob, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
                 const bool bud_ok_full = ws_l1_cap_budget_allows(cap_t_p_glob[0], cap_t_p_glob[2], cap_t_p_glob[1],
-                                                                 0.005, 0, 1, (g_wss.l1_pot_last_pub_gen == 0ULL)) ||
-                                         (g_wss.l1_pot_retrain_needed &&
-                                          (cap_t_p_glob[0] + 0.005) <= 0.0025 * cap_t_p_glob[1]);
+                                                                 0.005, 0, 1, (g_wss.l1_pot_last_pub_gen == 0ULL));
                 if(bud_ok_full) {
                     int pend_loc = ml_schema_dag::slot_has_pending_work(g_wss.op_id[WS_OP_L1_POT], 0) ? 1 : 0;
                     int pend_glob = 0;
