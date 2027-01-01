@@ -2772,6 +2772,12 @@ static bool evaluate_pairs_mode_b_device_leased(const typename Spec::DeviceConte
 /* S9B-2: Cooperative GPU Mode-B tree walk + 1-fence fused drift/re-check/eval/cache-copyback,
  * with per-Spec decaying capacity estimate and 1x GPU grow-and-retry on clean pre-drift
  * capacity decline (kModeBHdrDeclinedPreDrift) before falling back to CPU walk. */
+static constexpr size_t kModeBCoopMaxRaw = (256ULL * 1024ULL * 1024ULL / 16ULL);
+static inline size_t mode_b_coop_min_per_q()
+{
+    return (size_t)std::max(64.0, std::ceil(2.0 * std::max(16.0, (double)All.DesNumNgb)));
+}
+
 template <typename Spec>
 static bool evaluate_pairs_mode_b_device_fused_coop_walk(
     const typename Spec::DeviceContext& ctx,
@@ -2811,7 +2817,7 @@ static bool evaluate_pairs_mode_b_device_fused_coop_walk(
         constexpr bool use_row_serial =
             (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial) ||
             (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly);
-        constexpr size_t kMaxRaw = (256ULL * 1024ULL * 1024ULL / 16ULL);
+        constexpr size_t kMaxRaw = kModeBCoopMaxRaw;
         constexpr size_t kMaxCacheCopyRaw = 4194304u;
         if(gizmo_gpu_memory_is_host_coherent() || gizmo_gpu_default_space_is_host() ||
            !gizmo_particle_storage_is_device_resident() || ctx.P != P ||
@@ -2866,7 +2872,7 @@ static bool evaluate_pairs_mode_b_device_fused_coop_walk(
         }
 
         static size_t s_coop_est_per_q = 64u;
-        const size_t min_per_q = (size_t)std::max(64.0, std::ceil(2.0 * std::max(16.0, (double)All.DesNumNgb)));
+        const size_t min_per_q = mode_b_coop_min_per_q();
         const size_t est_per_q = std::max(min_per_q, s_coop_est_per_q);
         size_t call_raw_cap = std::min(kMaxRaw, std::max<size_t>(256u, (size_t)N * est_per_q));
         const double env_s = (env_radius_scale > 1.0) ? env_radius_scale : 1.0;
@@ -7514,10 +7520,12 @@ static void mode_b_remote_evaluate_into_buffer_impl(
 #if !defined(GHOST_WRITE_DETECTOR) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
             if constexpr (Spec::search_mode == MODE_B_SEARCH_ONEWAY &&
                           nlr_spec_modeb_fused_filter_eval_eligible_v<Spec>) {
-                constexpr size_t kMaxRawSelf = (256ULL * 1024ULL * 1024ULL / 16ULL);
-                const size_t min_per_q_self = (size_t)std::max(64.0, std::ceil(2.0 * std::max(16.0, (double)All.DesNumNgb)));
+                const size_t min_per_q_self = mode_b_coop_min_per_q();
                 const size_t est_self_b = (size_t)n_miss * min_per_q_self * 10u + (size_t)n_miss * 512u;
-                if(try_fused_self && (size_t)n_miss * min_per_q_self <= kMaxRawSelf &&
+                if(try_fused_self && ctx.P == P &&
+                   nlr_spec_mode_b_device_eval_allowed<Spec>(ctx) &&
+                   mode_b_gpu_coop_walk_preconditions_ok() &&
+                   (size_t)n_miss * min_per_q_self <= kModeBCoopMaxRaw &&
                    gizmo_device_has_room(est_self_b, 0.5)) {
                     std::vector<ModeBDeviceQuery> &q_exp = ws.q_dev;
                     q_exp.resize((size_t)n_miss);
@@ -7827,6 +7835,160 @@ static void mode_b_remote_evaluate_into_buffer_impl(
         if(n_miss > 0) {
             if(use_flat_self_cands) {
                 const mode_b_radius_policy_t rpol = nlr_spec_modeb_sym_step_cache_policy_v<Spec>;
+                /* Shared miss-eval IO prep & commit helpers used by both S9C coop self-walk and
+                 * legacy raw-fused self-eval (eliminates ~160 lines of duplicated setup/unpack, P2-2). */
+                using IterScratch = typename nlr_spec_iter_scratch_or_dummy<Spec>::type;
+                struct FusedMissIO {
+                    std::vector<ActiveData>    actives_miss;
+                    std::vector<AccumData>     accums_miss;
+                    const ActiveData          *actives_ptr = nullptr;
+                    AccumData                 *accums_ptr  = nullptr;
+                    std::vector<int>           le_pidx;
+                    std::vector<int>           le_cslot;
+                    std::vector<unsigned char> le_interior;
+                    std::vector<double>        le_cached_r;
+                    std::vector<double>        le_cached_pos;
+                    std::vector<double>        le_radii;
+                    std::vector<IterScratch>   le_scratch;
+                    std::vector<int>           le_next_iter;
+                    ModeBFusedLocalEpochKernelIO<Spec>  le_io;
+                    ModeBFusedLocalEpochKernelIO<Spec> *le_io_ptr = nullptr;
+                };
+                auto prep_fused_miss_io = [&](FusedMissIO &io) -> bool {
+                    io.actives_ptr = actives;
+                    io.accums_ptr  = accums_out;
+                    io.le_io_ptr   = nullptr;
+                    if(n_miss < N) {
+                        try {
+                            io.actives_miss.resize((size_t)n_miss);
+                            io.accums_miss.resize((size_t)n_miss);
+                            for(int mi = 0; mi < n_miss; mi++) {
+                                io.actives_miss[(size_t)mi] = actives[miss_to_aa[mi]];
+                            }
+                            if(use_cache) {
+                                const size_t n_hit = (size_t)(N - n_miss);
+                                fused_hit_aa.clear();
+                                fused_hit_actives.clear();
+                                fused_hit_aa.reserve(n_hit);
+                                fused_hit_actives.reserve(n_hit);
+                                for(int aa = 0; aa < N; aa++) {
+                                    if(aa_miss_idx[aa] < 0) {
+                                        fused_hit_aa.push_back(aa);
+                                        fused_hit_actives.push_back(actives[aa]);
+                                    }
+                                }
+                                fused_hit_accums.resize(fused_hit_aa.size());
+                            }
+                            io.actives_ptr = io.actives_miss.data();
+                            io.accums_ptr  = io.accums_miss.data();
+                        } catch(...) {
+                            fused_hit_aa.clear();
+                            fused_hit_actives.clear();
+                            fused_hit_accums.clear();
+                            return false;
+                        }
+                    }
+                    if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
+                        if(!suppress_local_epoch_replay && local_epoch_state != nullptr && use_cache &&
+                           subgroup_slots != nullptr && args.active_list != nullptr &&
+                           args.active_call_slot != nullptr &&
+                           local_epoch_state->slot_radii != nullptr &&
+                           local_epoch_state->slot_scratch != nullptr) {
+                            const bool le_check_pos = iter_cache->check_pos;
+                            try {
+                                io.le_pidx.resize((size_t)n_miss);
+                                io.le_cslot.resize((size_t)n_miss);
+                                io.le_interior.resize((size_t)n_miss);
+                                io.le_cached_r.resize((size_t)n_miss);
+                                if(le_check_pos) {io.le_cached_pos.resize((size_t)n_miss * 3u);}
+                                io.le_radii.resize((size_t)n_miss);
+                                io.le_scratch.resize((size_t)n_miss);
+                                io.le_next_iter.assign((size_t)n_miss, -1);
+                                le_done_miss.assign((size_t)n_miss, (unsigned char)0u);
+                                if((int)local_epoch_state->done.size() < local_epoch_state->num_slots) {
+                                    local_epoch_state->done.assign((size_t)local_epoch_state->num_slots, (unsigned char)0u);
+                                    local_epoch_state->next_iter.assign((size_t)local_epoch_state->num_slots, -1);
+                                }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_miss))
+#endif
+                                for(int mi = 0; mi < n_miss; mi++) {
+                                    const int aa = use_cache ? miss_to_aa[mi] : mi;
+                                    const int slot = subgroup_slots[aa];
+                                    io.le_pidx[(size_t)mi]     = args.active_list[aa];
+                                    io.le_cslot[(size_t)mi]    = args.active_call_slot[aa];
+                                    io.le_interior[(size_t)mi] = (csr_rec_off[mi + 1] == csr_rec_off[mi]) ? (unsigned char)1u : (unsigned char)0u;
+                                    io.le_cached_r[(size_t)mi] = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
+                                    if(le_check_pos) {
+                                        io.le_cached_pos[(size_t)mi * 3u + 0u] = (double)actives[aa].pos[0];
+                                        io.le_cached_pos[(size_t)mi * 3u + 1u] = (double)actives[aa].pos[1];
+                                        io.le_cached_pos[(size_t)mi * 3u + 2u] = (double)actives[aa].pos[2];
+                                    }
+                                    io.le_radii[(size_t)mi]   = local_epoch_state->slot_radii[slot];
+                                    io.le_scratch[(size_t)mi] = local_epoch_state->slot_scratch[slot];
+                                }
+                                io.le_io.particle_idx  = io.le_pidx.data();
+                                io.le_io.call_slot     = io.le_cslot.data();
+                                io.le_io.is_interior   = io.le_interior.data();
+                                io.le_io.cached_radius = io.le_cached_r.data();
+                                io.le_io.cached_pos    = le_check_pos ? io.le_cached_pos.data() : nullptr;
+                                io.le_io.radii         = io.le_radii.data();
+                                io.le_io.scratch       = io.le_scratch.data();
+                                io.le_io.next_iter     = io.le_next_iter.data();
+                                io.le_io.done          = le_done_miss.data();
+                                io.le_io.iter_index    = local_epoch_state->iter_index;
+                                io.le_io.this_task     = local_epoch_state->this_task;
+                                io.le_io.ti_current    = local_epoch_state->ti_current;
+                                io.le_io.envelope_mode = use_envelope;
+                                io.le_io.check_pos     = le_check_pos;
+                                io.le_io_ptr           = &io.le_io;
+                            } catch(...) {
+                                le_done_miss.clear();
+                                io.le_io_ptr = nullptr;
+                            }
+                        }
+                    }
+                    return true;
+                };
+                auto commit_fused_miss_success = [&](const FusedMissIO &io, bool want_self_cache_out) {
+                    if(n_miss < N) {
+                        for(int mi = 0; mi < n_miss; mi++) {
+                            accums_out[miss_to_aa[mi]] = io.accums_miss[(size_t)mi];
+                        }
+                    }
+                    if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
+                        if(io.le_io_ptr != nullptr) {
+                            bool any_le = false;
+                            for(int mi = 0; mi < n_miss; mi++) {
+                                if(!le_done_miss[(size_t)mi]) {continue;}
+                                const int aa = use_cache ? miss_to_aa[mi] : mi;
+                                const int slot = subgroup_slots[aa];
+                                local_epoch_state->done[(size_t)slot]      = (unsigned char)1u;
+                                local_epoch_state->next_iter[(size_t)slot] = io.le_next_iter[(size_t)mi];
+                                local_epoch_state->slot_radii[slot]        = io.le_radii[(size_t)mi];
+                                local_epoch_state->slot_scratch[slot]      = io.le_scratch[(size_t)mi];
+                                any_le = true;
+                            }
+                            if(any_le) {local_epoch_state->any_done = true;}
+                            if(io.le_io.stop_code > local_epoch_state->stop_code) {
+                                local_epoch_state->stop_code     = io.le_io.stop_code;
+                                local_epoch_state->stop_particle = io.le_io.stop_particle;
+                            }
+                        }
+                    }
+                    if(want_self_cache_out && ws.filtered_off.size() == (size_t)n_miss + 1u) {
+                        if(flat_self_cands.empty()) {flat_self_cands.resize(1);}
+                        for(size_t t = 1; t < flat_self_cands.size(); t++) {flat_self_cands[t].clear();}
+                        flat_self_cands[0].swap(ws.filtered);
+                        for(int mi = 0; mi < n_miss; mi++) {
+                            const int off0 = ws.filtered_off[(size_t)mi];
+                            const int len0 = ws.filtered_off[(size_t)mi + 1] - off0;
+                            flat_self_refs[mi] = SelfCandRef{0, (size_t)off0, len0};
+                        }
+                        gpu_fused_have_filtered_for_cache = true;
+                    }
+                };
+
                 /* P0-1: Resolve S9C deferred cooperative GPU self-walk FIRST (before total_cands check).
                  * On ANY decline, fall back immediately to run_cpu_self_walk_multi(false) so
                  * flat_self_cands/flat_self_refs are populated before the existing path runs. */
@@ -7835,171 +7997,36 @@ static void mode_b_remote_evaluate_into_buffer_impl(
 #if !defined(GHOST_WRITE_DETECTOR) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
                     if constexpr (Spec::search_mode == MODE_B_SEARCH_ONEWAY &&
                                   nlr_spec_modeb_fused_filter_eval_eligible_v<Spec>) {
+                        /* Phase 1 already built ws.q_dev with identical pos/h_search (P2-3);
+                         * only rebuild if size differs (defensive). */
                         std::vector<ModeBDeviceQuery> &q = ws.q_dev;
-                        q.resize((size_t)n_miss);
+                        if(q.size() != (size_t)n_miss) {
+                            q.resize((size_t)n_miss);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_miss))
 #endif
-                        for(int mi = 0; mi < n_miss; mi++) {
-                            const int aa = use_cache ? miss_to_aa[mi] : mi;
-                            q[(size_t)mi].pos[0] = (double)actives[aa].pos[0];
-                            q[(size_t)mi].pos[1] = (double)actives[aa].pos[1];
-                            q[(size_t)mi].pos[2] = (double)actives[aa].pos[2];
-                            q[(size_t)mi].h_search = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
+                            for(int mi = 0; mi < n_miss; mi++) {
+                                const int aa = use_cache ? miss_to_aa[mi] : mi;
+                                q[(size_t)mi].pos[0] = (double)actives[aa].pos[0];
+                                q[(size_t)mi].pos[1] = (double)actives[aa].pos[1];
+                                q[(size_t)mi].pos[2] = (double)actives[aa].pos[2];
+                                q[(size_t)mi].h_search = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
+                            }
                         }
                         const bool want_self_cache_out = (use_cache && populate_cache);
-                        std::vector<ActiveData> actives_miss;
-                        std::vector<AccumData>  accums_miss;
-                        const ActiveData *fused_actives_ptr = actives;
-                        AccumData        *fused_accums_ptr  = accums_out;
-                        bool prep_ok = true;
-                        if(n_miss < N) {
-                            try {
-                                actives_miss.resize((size_t)n_miss);
-                                accums_miss.resize((size_t)n_miss);
-                                for(int mi = 0; mi < n_miss; mi++) {
-                                    actives_miss[(size_t)mi] = actives[miss_to_aa[mi]];
-                                }
-                                if(use_cache) {
-                                    const size_t n_hit = (size_t)(N - n_miss);
-                                    fused_hit_aa.clear();
-                                    fused_hit_actives.clear();
-                                    fused_hit_aa.reserve(n_hit);
-                                    fused_hit_actives.reserve(n_hit);
-                                    for(int aa = 0; aa < N; aa++) {
-                                        if(aa_miss_idx[aa] < 0) {
-                                            fused_hit_aa.push_back(aa);
-                                            fused_hit_actives.push_back(actives[aa]);
-                                        }
-                                    }
-                                    fused_hit_accums.resize(fused_hit_aa.size());
-                                }
-                                fused_actives_ptr = actives_miss.data();
-                                fused_accums_ptr  = accums_miss.data();
-                            } catch(...) {
-                                fused_hit_aa.clear();
-                                fused_hit_actives.clear();
-                                fused_hit_accums.clear();
-                                prep_ok = false;
-                            }
-                        }
-                        using IterScratch = typename nlr_spec_iter_scratch_or_dummy<Spec>::type;
-                        std::vector<int>           le_pidx;
-                        std::vector<int>           le_cslot;
-                        std::vector<unsigned char> le_interior;
-                        std::vector<double>        le_cached_r;
-                        std::vector<double>        le_cached_pos;
-                        std::vector<double>        le_radii;
-                        std::vector<IterScratch>   le_scratch;
-                        std::vector<int>           le_next_iter;
-                        ModeBFusedLocalEpochKernelIO<Spec> le_io;
-                        ModeBFusedLocalEpochKernelIO<Spec> *le_io_ptr = nullptr;
-                        if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
-                            if(prep_ok && !suppress_local_epoch_replay && local_epoch_state != nullptr && use_cache &&
-                               subgroup_slots != nullptr && args.active_list != nullptr &&
-                               args.active_call_slot != nullptr &&
-                               local_epoch_state->slot_radii != nullptr &&
-                               local_epoch_state->slot_scratch != nullptr) {
-                                const bool le_check_pos = iter_cache->check_pos;
-                                try {
-                                    le_pidx.resize((size_t)n_miss);
-                                    le_cslot.resize((size_t)n_miss);
-                                    le_interior.resize((size_t)n_miss);
-                                    le_cached_r.resize((size_t)n_miss);
-                                    if(le_check_pos) {le_cached_pos.resize((size_t)n_miss * 3u);}
-                                    le_radii.resize((size_t)n_miss);
-                                    le_scratch.resize((size_t)n_miss);
-                                    le_next_iter.assign((size_t)n_miss, -1);
-                                    le_done_miss.assign((size_t)n_miss, (unsigned char)0u);
-                                    if((int)local_epoch_state->done.size() < local_epoch_state->num_slots) {
-                                        local_epoch_state->done.assign((size_t)local_epoch_state->num_slots, (unsigned char)0u);
-                                        local_epoch_state->next_iter.assign((size_t)local_epoch_state->num_slots, -1);
-                                    }
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_miss))
-#endif
-                                    for(int mi = 0; mi < n_miss; mi++) {
-                                        const int aa = use_cache ? miss_to_aa[mi] : mi;
-                                        const int slot = subgroup_slots[aa];
-                                        le_pidx[(size_t)mi]     = args.active_list[aa];
-                                        le_cslot[(size_t)mi]    = args.active_call_slot[aa];
-                                        le_interior[(size_t)mi] = (csr_rec_off[mi + 1] == csr_rec_off[mi]) ? (unsigned char)1u : (unsigned char)0u;
-                                        le_cached_r[(size_t)mi] = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
-                                        if(le_check_pos) {
-                                            le_cached_pos[(size_t)mi * 3u + 0u] = (double)actives[aa].pos[0];
-                                            le_cached_pos[(size_t)mi * 3u + 1u] = (double)actives[aa].pos[1];
-                                            le_cached_pos[(size_t)mi * 3u + 2u] = (double)actives[aa].pos[2];
-                                        }
-                                        le_radii[(size_t)mi]   = local_epoch_state->slot_radii[slot];
-                                        le_scratch[(size_t)mi] = local_epoch_state->slot_scratch[slot];
-                                    }
-                                    le_io.particle_idx  = le_pidx.data();
-                                    le_io.call_slot     = le_cslot.data();
-                                    le_io.is_interior   = le_interior.data();
-                                    le_io.cached_radius = le_cached_r.data();
-                                    le_io.cached_pos    = le_check_pos ? le_cached_pos.data() : nullptr;
-                                    le_io.radii         = le_radii.data();
-                                    le_io.scratch       = le_scratch.data();
-                                    le_io.next_iter     = le_next_iter.data();
-                                    le_io.done          = le_done_miss.data();
-                                    le_io.iter_index    = local_epoch_state->iter_index;
-                                    le_io.this_task     = local_epoch_state->this_task;
-                                    le_io.ti_current    = local_epoch_state->ti_current;
-                                    le_io.envelope_mode = use_envelope;
-                                    le_io.check_pos     = le_check_pos;
-                                    le_io_ptr           = &le_io;
-                                } catch(...) {
-                                    le_done_miss.clear();
-                                    le_io_ptr = nullptr;
-                                }
-                            }
-                        }
+                        FusedMissIO io;
+                        const bool prep_ok = prep_fused_miss_io(io);
                         const double env_scale_self = (use_envelope && iter_index > 0) ? 1.35 : 1.0;
                         if(prep_ok &&
                            evaluate_pairs_mode_b_device_fused_coop_walk<Spec>(
-                               ctx, fused_actives_ptr, n_miss, q.data(), nullptr, nullptr,
-                               neighbor_type_mask, rpol, jscale, fused_accums_ptr, cs, env_scale_self,
+                               ctx, io.actives_ptr, n_miss, q.data(), nullptr, nullptr,
+                               neighbor_type_mask, rpol, jscale, io.accums_ptr, cs, env_scale_self,
                                want_self_cache_out ? &ws.filtered_off : nullptr,
                                want_self_cache_out ? &ws.filtered : nullptr,
-                               le_io_ptr)) {
+                               io.le_io_ptr)) {
                             coop_self_ok = true;
                             gpu_fused_self_eval_done = true;
-                            if(n_miss < N) {
-                                for(int mi = 0; mi < n_miss; mi++) {
-                                    accums_out[miss_to_aa[mi]] = accums_miss[(size_t)mi];
-                                }
-                            }
-                            if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
-                                if(le_io_ptr != nullptr) {
-                                    bool any_le = false;
-                                    for(int mi = 0; mi < n_miss; mi++) {
-                                        if(!le_done_miss[(size_t)mi]) {continue;}
-                                        const int aa = use_cache ? miss_to_aa[mi] : mi;
-                                        const int slot = subgroup_slots[aa];
-                                        local_epoch_state->done[(size_t)slot]      = (unsigned char)1u;
-                                        local_epoch_state->next_iter[(size_t)slot] = le_next_iter[(size_t)mi];
-                                        local_epoch_state->slot_radii[slot]        = le_radii[(size_t)mi];
-                                        local_epoch_state->slot_scratch[slot]      = le_scratch[(size_t)mi];
-                                        any_le = true;
-                                    }
-                                    if(any_le) {local_epoch_state->any_done = true;}
-                                    if(le_io.stop_code > local_epoch_state->stop_code) {
-                                        local_epoch_state->stop_code     = le_io.stop_code;
-                                        local_epoch_state->stop_particle = le_io.stop_particle;
-                                    }
-                                }
-                            }
-                            if(want_self_cache_out && ws.filtered_off.size() == (size_t)n_miss + 1u) {
-                                if(flat_self_cands.empty()) {flat_self_cands.resize(1);}
-                                for(size_t t = 1; t < flat_self_cands.size(); t++) {flat_self_cands[t].clear();}
-                                flat_self_cands[0].swap(ws.filtered);
-                                for(int mi = 0; mi < n_miss; mi++) {
-                                    const int off0 = ws.filtered_off[(size_t)mi];
-                                    const int len0 = ws.filtered_off[(size_t)mi + 1] - off0;
-                                    flat_self_refs[mi] = SelfCandRef{0, (size_t)off0, len0};
-                                }
-                                gpu_fused_have_filtered_for_cache = true;
-                            }
+                            commit_fused_miss_success(io, want_self_cache_out);
                         } else {
                             le_done_miss.clear();
                         }
@@ -8078,158 +8105,19 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                             const bool want_self_cache_out = (use_cache && populate_cache);
                             bool fused_ran = false;
                             if(can_try_fused_here) {
-                                std::vector<ActiveData> actives_miss;
-                                std::vector<AccumData>  accums_miss;
-                                const ActiveData *fused_actives_ptr = actives;
-                                AccumData        *fused_accums_ptr  = accums_out;
-                                bool prep_ok = true;
-                                if(n_miss < N) {
-                                    try {
-                                        actives_miss.resize((size_t)n_miss);
-                                        accums_miss.resize((size_t)n_miss);
-                                        for(int mi = 0; mi < n_miss; mi++) {
-                                            actives_miss[(size_t)mi] = actives[miss_to_aa[mi]];
-                                        }
-                                        if(use_cache) {
-                                            const size_t n_hit = (size_t)(N - n_miss);
-                                            fused_hit_aa.clear();
-                                            fused_hit_actives.clear();
-                                            fused_hit_aa.reserve(n_hit);
-                                            fused_hit_actives.reserve(n_hit);
-                                            for(int aa = 0; aa < N; aa++) {
-                                                if(aa_miss_idx[aa] < 0) {
-                                                    fused_hit_aa.push_back(aa);
-                                                    fused_hit_actives.push_back(actives[aa]);
-                                                }
-                                            }
-                                            fused_hit_accums.resize(fused_hit_aa.size());
-                                        }
-                                        fused_actives_ptr = actives_miss.data();
-                                        fused_accums_ptr  = accums_miss.data();
-                                    } catch(...) {
-                                        fused_hit_aa.clear();
-                                        fused_hit_actives.clear();
-                                        fused_hit_accums.clear();
-                                        prep_ok = false;
-                                    }
-                                }
-                                using IterScratch = typename nlr_spec_iter_scratch_or_dummy<Spec>::type;
-                                std::vector<int>           le_pidx;
-                                std::vector<int>           le_cslot;
-                                std::vector<unsigned char> le_interior;
-                                std::vector<double>        le_cached_r;
-                                std::vector<double>        le_cached_pos;
-                                std::vector<double>        le_radii;
-                                std::vector<IterScratch>   le_scratch;
-                                std::vector<int>           le_next_iter;
-                                ModeBFusedLocalEpochKernelIO<Spec> le_io;
-                                ModeBFusedLocalEpochKernelIO<Spec> *le_io_ptr = nullptr;
-                                if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
-                                    if(prep_ok && !suppress_local_epoch_replay && local_epoch_state != nullptr && use_cache &&
-                                       subgroup_slots != nullptr && args.active_list != nullptr &&
-                                       args.active_call_slot != nullptr &&
-                                       local_epoch_state->slot_radii != nullptr &&
-                                       local_epoch_state->slot_scratch != nullptr) {
-                                        const bool le_check_pos = iter_cache->check_pos;
-                                        try {
-                                            le_pidx.resize((size_t)n_miss);
-                                            le_cslot.resize((size_t)n_miss);
-                                            le_interior.resize((size_t)n_miss);
-                                            le_cached_r.resize((size_t)n_miss);
-                                            if(le_check_pos) {le_cached_pos.resize((size_t)n_miss * 3u);}
-                                            le_radii.resize((size_t)n_miss);
-                                            le_scratch.resize((size_t)n_miss);
-                                            le_next_iter.assign((size_t)n_miss, -1);
-                                            le_done_miss.assign((size_t)n_miss, (unsigned char)0u);
-                                            if((int)local_epoch_state->done.size() < local_epoch_state->num_slots) {
-                                                local_epoch_state->done.assign((size_t)local_epoch_state->num_slots, (unsigned char)0u);
-                                                local_epoch_state->next_iter.assign((size_t)local_epoch_state->num_slots, -1);
-                                            }
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_miss))
-#endif
-                                            for(int mi = 0; mi < n_miss; mi++) {
-                                                const int aa = use_cache ? miss_to_aa[mi] : mi;
-                                                const int slot = subgroup_slots[aa];
-                                                le_pidx[(size_t)mi]     = args.active_list[aa];
-                                                le_cslot[(size_t)mi]    = args.active_call_slot[aa];
-                                                le_interior[(size_t)mi] = (csr_rec_off[mi + 1] == csr_rec_off[mi]) ? (unsigned char)1u : (unsigned char)0u;
-                                                le_cached_r[(size_t)mi] = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
-                                                if(le_check_pos) {
-                                                    le_cached_pos[(size_t)mi * 3u + 0u] = (double)actives[aa].pos[0];
-                                                    le_cached_pos[(size_t)mi * 3u + 1u] = (double)actives[aa].pos[1];
-                                                    le_cached_pos[(size_t)mi * 3u + 2u] = (double)actives[aa].pos[2];
-                                                }
-                                                le_radii[(size_t)mi]   = local_epoch_state->slot_radii[slot];
-                                                le_scratch[(size_t)mi] = local_epoch_state->slot_scratch[slot];
-                                            }
-                                            le_io.particle_idx  = le_pidx.data();
-                                            le_io.call_slot     = le_cslot.data();
-                                            le_io.is_interior   = le_interior.data();
-                                            le_io.cached_radius = le_cached_r.data();
-                                            le_io.cached_pos    = le_check_pos ? le_cached_pos.data() : nullptr;
-                                            le_io.radii         = le_radii.data();
-                                            le_io.scratch       = le_scratch.data();
-                                            le_io.next_iter     = le_next_iter.data();
-                                            le_io.done          = le_done_miss.data();
-                                            le_io.iter_index    = local_epoch_state->iter_index;
-                                            le_io.this_task     = local_epoch_state->this_task;
-                                            le_io.ti_current    = local_epoch_state->ti_current;
-                                            le_io.envelope_mode = use_envelope;
-                                            le_io.check_pos     = le_check_pos;
-                                            le_io_ptr           = &le_io;
-                                        } catch(...) {
-                                            le_done_miss.clear();
-                                            le_io_ptr = nullptr;
-                                        }
-                                    }
-                                }
+                                FusedMissIO io;
+                                const bool prep_ok = prep_fused_miss_io(io);
                                 if(prep_ok &&
                                    evaluate_pairs_mode_b_device_fused<Spec>(
-                                       ctx, fused_actives_ptr, n_miss, q.data(), raw_off.data(), raw.data(), raw.size(),
-                                       neighbor_type_mask, rpol, jscale, fused_accums_ptr, cs, min_raw_fused,
+                                       ctx, io.actives_ptr, n_miss, q.data(), raw_off.data(), raw.data(), raw.size(),
+                                       neighbor_type_mask, rpol, jscale, io.accums_ptr, cs, min_raw_fused,
                                        want_self_cache_out ? &ws.filtered_off : nullptr,
                                        want_self_cache_out ? &ws.filtered : nullptr,
-                                       le_io_ptr)) {
+                                       io.le_io_ptr)) {
                                     fused_ran = true;
                                     gpu_filtered_self = true;
                                     gpu_fused_self_eval_done = true;
-                                    if(n_miss < N) {
-                                        for(int mi = 0; mi < n_miss; mi++) {
-                                            accums_out[miss_to_aa[mi]] = accums_miss[(size_t)mi];
-                                        }
-                                    }
-                                    if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
-                                        if(le_io_ptr != nullptr) {
-                                            bool any_le = false;
-                                            for(int mi = 0; mi < n_miss; mi++) {
-                                                if(!le_done_miss[(size_t)mi]) {continue;}
-                                                const int aa = use_cache ? miss_to_aa[mi] : mi;
-                                                const int slot = subgroup_slots[aa];
-                                                local_epoch_state->done[(size_t)slot]      = (unsigned char)1u;
-                                                local_epoch_state->next_iter[(size_t)slot] = le_next_iter[(size_t)mi];
-                                                local_epoch_state->slot_radii[slot]        = le_radii[(size_t)mi];
-                                                local_epoch_state->slot_scratch[slot]      = le_scratch[(size_t)mi];
-                                                any_le = true;
-                                            }
-                                            if(any_le) {local_epoch_state->any_done = true;}
-                                            if(le_io.stop_code > local_epoch_state->stop_code) {
-                                                local_epoch_state->stop_code     = le_io.stop_code;
-                                                local_epoch_state->stop_particle = le_io.stop_particle;
-                                            }
-                                        }
-                                    }
-                                    if(want_self_cache_out && ws.filtered_off.size() == (size_t)n_miss + 1u) {
-                                        if(flat_self_cands.empty()) {flat_self_cands.resize(1);}
-                                        for(size_t t = 1; t < flat_self_cands.size(); t++) {flat_self_cands[t].clear();}
-                                        flat_self_cands[0].swap(ws.filtered);
-                                        for(int mi = 0; mi < n_miss; mi++) {
-                                            const int off0 = ws.filtered_off[(size_t)mi];
-                                            const int len0 = ws.filtered_off[(size_t)mi + 1] - off0;
-                                            flat_self_refs[mi] = SelfCandRef{0, (size_t)off0, len0};
-                                        }
-                                        gpu_fused_have_filtered_for_cache = true;
-                                    }
+                                    commit_fused_miss_success(io, want_self_cache_out);
                                 } else {
                                     le_done_miss.clear();
                                 }

@@ -551,6 +551,10 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
                                              double j_reach_scale,
                                              ModeBDeviceFilteredLease &lease_out);
 
+/* Cheap shared precondition gate for S9B-2/S9C GPU cooperative walk (returns 1 iff device
+ * residency, arena, drift tables, pool, and tree-count preconditions hold; 0 on CPU/detector). */
+int mode_b_gpu_coop_walk_preconditions_ok(void);
+
 /* S9C: GPU ONEWAY top-tree-only export discovery walk (2-pass count->scan->fill over NTopnodes;
  * never descends into local subtrees or reads P[]/CellP[]). Populates out_off[n_queries+1] and
  * out_leaves[total_exp] with remote top-leaf indices (0..NTopleaves-1) in exact DFS order.

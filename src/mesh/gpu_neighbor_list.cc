@@ -1077,6 +1077,35 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
 }
 #endif
 
+/* Cheap shared precondition gate for S9B-2/S9C GPU cooperative walk (P1-1): ensures Phase 1
+ * S9C export walk is never launched when Phase 2 cooperative walk is guaranteed to decline. */
+int mode_b_gpu_coop_walk_preconditions_ok(void)
+{
+#if defined(GHOST_WRITE_DETECTOR) || !(defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    return 0;
+#else
+    if(gizmo_gpu_memory_is_host_coherent() || gizmo_gpu_default_space_is_host() ||
+       !gizmo_particle_storage_is_device_resident() || !gizmo_particle_storage_device_reads_in_place() ||
+       All.GPUDriftOffloadMinCount == INT_MAX) {
+        return 0;
+    }
+#ifdef _OPENMP
+    if(omp_in_parallel() || omp_get_level() != 0) { return 0; }
+#endif
+    const auto &pool = g_modeb_filter_pool;
+    if(pool.closed || pool.in_use) { return 0; }
+    const int num_local = ghost_get_num_local();
+    if(num_local <= 0 || Numnodestree <= 0) { return 0; }
+    if(!gpu_particles_arena_valid()) { gpu_particles_arena_acquire(NumPart, P, CellP); }
+    struct particle_data *pp = gpu_particles_arena_P();
+    struct gas_cell_data *cell = gpu_particles_arena_CellP();
+    if(!pp || pp != P || (All.TotN_gas > 0 && !cell)) { return 0; }
+    gx_walk_drift_tables_refresh();
+    if(!g_walk_drift_tables_ok) { return 0; }
+    return 1;
+#endif
+}
+
 int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_host,
                                              int n_queries,
                                              const int *peer_nodelist_flat,
@@ -1110,18 +1139,11 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
     if(!queries_host || n_queries <= 0 || call_raw_cap == 0u || call_raw_cap > kMaxRaw ||
        search_mode != MODE_B_SEARCH_ONEWAY ||
        ((peer_nodelist_flat != nullptr) != (peer_nnodes != nullptr)) ||
-       gizmo_gpu_memory_is_host_coherent() || gizmo_gpu_default_space_is_host() ||
-       !gizmo_particle_storage_is_device_resident() || !gizmo_particle_storage_device_reads_in_place() ||
-       All.GPUDriftOffloadMinCount == INT_MAX) {
+       !mode_b_gpu_coop_walk_preconditions_ok()) {
         return 0;
     }
-#ifdef _OPENMP
-    if(omp_in_parallel() || omp_get_level() != 0) { return 0; }
-#endif
     auto &pool = g_modeb_filter_pool;
-    if(pool.closed || pool.in_use) { return 0; }
     const int num_local = ghost_get_num_local();
-    if(num_local <= 0 || Numnodestree <= 0) { return 0; }
 
     GIZMO_GPU_ENSURE_ALL_FRESH();
     struct GxDeviceTreeView tree{};
@@ -1135,12 +1157,9 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
     if(!strict_ok && !(widen_armed && gpu_gravity_tree_oneway_safe_at(ti_now) != 0)) {
         return 0;
     }
-    if(!gpu_particles_arena_valid()) { gpu_particles_arena_acquire(NumPart, P, CellP); }
     struct particle_data *pp = gpu_particles_arena_P();
     struct gas_cell_data *cell = gpu_particles_arena_CellP();
     if(!pp || pp != P || (All.TotN_gas > 0 && !cell)) { return 0; }
-    gx_walk_drift_tables_refresh();
-    if(!g_walk_drift_tables_ok) { return 0; }
 
     /* Derive per-query inline capture cap from DesNumNgb and envelope factor (OTH-09),
      * bounded so inline HBM stays <= 64 MiB even at very large N. */
@@ -19082,8 +19101,7 @@ int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
 
         out_off.resize(nq + 1u);
         const size_t off_bytes = (nq + 1u) * sizeof(int);
-        /* Note: pin_q H2D was already enqueued ahead of Pass 1 on the same stream, and we wait
-         * on exec.fence() right below; use a disjoint slice or pageable fallback if off_bytes > 8 MiB. */
+        /* Reuse pool.h_pin for d_off D2H only if pin_q did not claim it for the in-flight H2D. */
         void *pin_off = (pin_q == nullptr) ? mode_b_filter_pool_acquire_pinned_pooled(pool, off_bytes) : nullptr;
         if(pin_off) {
             Kokkos::deep_copy(exec, HPi(reinterpret_cast<int *>(pin_off), nq + 1u), DI(d_off, nq + 1u));
@@ -19112,15 +19130,24 @@ int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
                                            __FILE__, __LINE__, __FUNCTION__);
         }
 
-        /* Fast path: 0 remote exports (100% interior step) exits after 1 fence with zero Pass 3 / leaf D2H! */
-        if(total_exp == 0) {
 #ifdef OTH_P0_SCOREBOARD
-            static unsigned long long s_exp_calls = 0, s_exp_zero = 0, s_exp_q = 0, s_exp_hits = 0;
-            ++s_exp_calls; ++s_exp_zero; s_exp_q += (unsigned long long)n_queries;
+        static unsigned long long s_exp_calls = 0, s_exp_zero = 0, s_exp_q = 0, s_exp_hits = 0;
+        auto note_exp_scoreboard = [&](bool is_zero, int nq_call, int hits_call) {
+            ++s_exp_calls;
+            if(is_zero) { ++s_exp_zero; }
+            s_exp_q += (unsigned long long)nq_call;
+            s_exp_hits += (unsigned long long)hits_call;
             if((s_exp_calls == 1 && ThisTask == 0) || (ThisTask == 0 && (s_exp_calls % 512 == 0))) {
                 printf("[MODEB_GPU_EXP] rank=0 calls=%llu zero_exp=%llu total_q=%llu total_exp=%llu\n",
                        s_exp_calls, s_exp_zero, s_exp_q, s_exp_hits);
             }
+        };
+#endif
+
+        /* Fast path: 0 remote exports (100% interior step) exits after 1 fence with zero Pass 3 / leaf D2H! */
+        if(total_exp == 0) {
+#ifdef OTH_P0_SCOREBOARD
+            note_exp_scoreboard(true, n_queries, 0);
 #endif
             return 1;
         }
@@ -19168,14 +19195,7 @@ int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
         }
         if(pin_l) { memcpy(out_leaves.data(), pin_l, leaves_bytes); }
 #ifdef OTH_P0_SCOREBOARD
-        {
-            static unsigned long long s_exp_calls = 0, s_exp_zero = 0, s_exp_q = 0, s_exp_hits = 0;
-            ++s_exp_calls; s_exp_q += (unsigned long long)n_queries; s_exp_hits += (unsigned long long)total_exp;
-            if((s_exp_calls == 1 && ThisTask == 0) || (ThisTask == 0 && (s_exp_calls % 512 == 0))) {
-                printf("[MODEB_GPU_EXP] rank=0 calls=%llu zero_exp=%llu total_q=%llu total_exp=%llu\n",
-                       s_exp_calls, s_exp_zero, s_exp_q, s_exp_hits);
-            }
-        }
+        note_exp_scoreboard(false, n_queries, total_exp);
 #endif
         return 1;
     } catch(...) {
