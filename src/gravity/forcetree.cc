@@ -511,7 +511,7 @@ static integertime g_tree_lifetime_dti = 0;
 static int g_tree_lifetime_valid = 0;     /* computed for the current tree */
 static double g_tree_lifetime_drift = 0;   /* undilated drift factor over that horizon, from now */
 static uint64_t g_tree_horizon_bin_mask = ~0ULL; /* bitmask of timebins covered by this tree's LET receiver cover (~0ULL = all bins) */
-static long g_refit_full_horizon_ovf_gen = -1;   /* treebuild gen where a full-horizon refit LET overflowed (latch to avoid repeat overflow) */
+static long long g_refit_full_horizon_ovf_floor = -1LL; /* rank-uniform RuntimeMinLETForeignNodes when a full-horizon refit LET overflowed */
 
 static void tree_lifetime_compute_ex(bool force_full_horizon)
 {
@@ -780,7 +780,7 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     const bool want_refit_full_horizon =
         (need_fresh_let != 0)
         && ((red_elig_out[2] & (1 << 5)) != 0)
-        && (g_refit_full_horizon_ovf_gen != g_force_treebuild_generation);
+        && (g_refit_full_horizon_ovf_floor < 0LL || RuntimeMinLETForeignNodes > g_refit_full_horizon_ovf_floor);
     if(need_fresh_let) {
         tree_lifetime_compute_ex(want_refit_full_horizon);
         force_exchange_pseudodata_issue();
@@ -812,8 +812,8 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     }
     if(fail_any[1]) {
         /* LET direct refresh or fresh LET overflow declined cleanly; fall back to full force_treebuild.
-         * Latch overflow on full-horizon refit so subsequent steps on this generation do not repeat it. */
-        if(want_refit_full_horizon) {g_refit_full_horizon_ovf_gen = g_force_treebuild_generation;}
+         * Latch overflow on full-horizon refit until RuntimeMinLETForeignNodes grows (rank-uniform). */
+        if(want_refit_full_horizon) {g_refit_full_horizon_ovf_floor = RuntimeMinLETForeignNodes;}
         refit_diag_fail_let++;
         log_refit_diag(false);
         return 0;

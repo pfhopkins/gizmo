@@ -7,6 +7,7 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../core/wakeup_sidecar.h"
+#include "../gravity/let_data.h"
 #include "grain_promotion.h"
 
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
@@ -65,6 +66,7 @@ void grain_promotion_parent_routine(void)
 #endif
         force_tree_note_type_presence(i);  /* the element's type is final here, so tell the standing
                                             * tree before anything walks it looking for that type */
+        let_note_particle_slot_dirty_from_father(i); /* in-place type conversion: block direct LET refresh until next full LET */
         TimeBinCountGas[P[i].TimeBin]++;
         P[i].wakeup = -1; wakeup_sidecar_mark(i);
         NeedToWakeupParticles_local = 1;

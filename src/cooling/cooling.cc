@@ -2710,7 +2710,7 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
         int *packed_cnt = g_cool_sc.d_cnt;
         auto *d_p = g_cool_sc.d_p;
         auto *d_c = g_cool_sc.d_c;
-        constexpr int kFusedMaxActive = COOL_SCOPED_MAX_CAP;
+        constexpr int kFusedMaxActive = 1024;
         try {
             if(!gizmo_gpu_default_space_is_host() && active.count <= kFusedMaxActive) {
                 const int team_sz = (active.count <= 64) ? 64 : 256;

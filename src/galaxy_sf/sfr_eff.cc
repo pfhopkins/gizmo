@@ -696,7 +696,6 @@ void star_formation_parent_routine(void)
                             { P[i_star].Type = 5; }
                             P[i_star].ForceSoftening = compute_force_softening_kernel_radius(i_star); /* the cached softening still holds the gas cell's; the sink radius below must see the new type's */
                             force_tree_note_type_presence(i_star);  /* the element's type is final here, so tell the standing tree before anything walks it looking for that type */
-                            let_note_particle_slot_dirty_from_father(i_star); /* type conversion: block direct LET refresh until next full LET */
                             if(P[i_star].Type == 5) {TimeBinCountSink[P[i_star].TimeBin]++;}
                             num_sink_formed++;
                             P[i_star].Sink_Mass = DMAX(All.SeedSinkMass, DMIN(0.5*P[i_star].Mass , 0.01/UNIT_MASS_IN_SOLAR)); // if desired to make this appreciable fraction of particle mass, please do so in params file
@@ -789,7 +788,7 @@ void star_formation_parent_routine(void)
                            moments, its luminosity among them, only at the next build or refresh, deliberately: its luminosity keys off its
                            age, zero at formation (see the moment-refresh note in gravtree.cc) */
                         force_tree_note_type_presence(i_star);  /* the element's type is final here, so tell the standing tree before anything walks it looking for that type */
-                        let_note_particle_slot_dirty_from_father(i_star); /* type conversion: block direct LET refresh until next full LET */
+                        if(i_star == i) {let_note_particle_slot_dirty_from_father(i_star);} /* in-place type conversion: block direct LET refresh until next full LET (spawned i_star != i already noted by force_add_element_to_tree) */
                         if(i_star != i) {gravity_note_inserted_motion_bound(i_star);}  /* a spawned element's speed is readable only now */
 
 #ifdef SINK_SEED_FROM_LOCALGAS
