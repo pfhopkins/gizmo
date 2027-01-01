@@ -1170,6 +1170,12 @@ struct WsStepState {
 
 static WsStepState g_wss;
 
+/* Single source of truth for the Law 2 capture budget: all steady-state capture (L0 + L1 +
+ * potential seed) shares <= 0.30% of ex-IO, leaving headroom for the other ML rows under the
+ * 0.5% floor; only the one-off first-occurrence open/harvest/seed cost, bounded at 1.5 s, is exempt. */
+static constexpr double WS_CAP_COMBINED_FRAC = 0.0030;
+static constexpr double WS_CAP_BOOT_MAX_S    = 1.50;
+
 /* ---- Helpers ---- */
 
 static inline int ws_l1_op_sub(int reg, int cls)
@@ -3992,11 +3998,11 @@ static void ws_open_capture_slots(double dt_disp)
                               g_wss.wall_item1_s + g_wss.wall_restore_s + g_wss.wall_capture_s +
                               g_wss.wall_pm_track_s;
     const double exio_non_ml_loc = DMAX(0.0, (MPI_Wtime() - g_wss.t_register_wtime) - snap_delta - ml_tot_loc);
-    double cap_t_loc[2] = {g_wss.wall_capture_s, exio_non_ml_loc};
+    double cap_t_loc[2] = {DMAX(0.0, g_wss.wall_capture_s - std::min(g_wss.wall_cap_boot_s, WS_CAP_BOOT_MAX_S)), exio_non_ml_loc};
     double cap_t_glob[2]{};
     MPI_Allreduce(cap_t_loc, cap_t_glob, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    /* Unified Law 2 steady-state capture budget: L0 capped at 0.25% and L0+L1 combined <= 0.40%. */
-    const double l0_cap_lim = 0.0025 * cap_t_glob[1];
+    /* Shared Law 2 steady-state capture budget (L0 + L1 + potential seed combined). */
+    const double l0_cap_lim = WS_CAP_COMBINED_FRAC * cap_t_glob[1];
     const double est_slot_cap_s = (g_wss.n_cap_harvests_done > 0)
                                 ? (cap_t_glob[0] / (double)g_wss.n_cap_harvests_done) : 0.10;
     int n_active_slots = 0;
@@ -6205,7 +6211,7 @@ static bool ws_run_neural_pot_rollout_collective(
 /* Single authoritative sub-budget + combined capture-cost check shared by L1 substep capture
  * and full-step potential seeding: each sub-pathway tracks its own <= 0.15% of ex-IO (with
  * cold-boot allowance <= 0.15 s so one-off Step-1 full-box capture never starves initial L1
- * capture), while combined tot_cap_s stays strictly <= 0.45% of ex-IO after cold-boot. */
+ * capture), while combined tot_cap_s stays strictly <= WS_CAP_COMBINED_FRAC of ex-IO after cold-boot. */
 static inline bool ws_l1_cap_budget_allows(double sub_cap_s, double tot_cap_s, double exio_s,
                                            double est_slot_s, int n_active_l1_slots, int n_new,
                                            bool allow_cold_boot)
@@ -6213,7 +6219,7 @@ static inline bool ws_l1_cap_budget_allows(double sub_cap_s, double tot_cap_s, d
     const double res      = (double)(n_active_l1_slots + n_new) * est_slot_s;
     const double next_sub = sub_cap_s + res;
     if(allow_cold_boot && next_sub <= 0.15) {return true;}
-    return (next_sub <= 0.0015 * exio_s) && ((tot_cap_s + res) <= 0.0045 * exio_s);
+    return (next_sub <= 0.0015 * exio_s) && ((tot_cap_s + res) <= WS_CAP_COMBINED_FRAC * exio_s);
 }
 
 static inline int ws_log10_n_bucket(long long n_act)
@@ -6317,7 +6323,7 @@ static void ws_l1_open_capture_slots(double dt_disp)
                               g_wss.wall_item1_s + g_wss.wall_restore_s + g_wss.wall_capture_s +
                               g_wss.wall_pm_track_s;
     const double exio_non_ml_loc = DMAX(0.0, (MPI_Wtime() - g_wss.t_register_wtime) - snap_delta - ml_tot_loc);
-    const double steady_cap_loc = DMAX(0.0, g_wss.wall_capture_s - std::min(g_wss.wall_cap_boot_s, 1.50));
+    const double steady_cap_loc = DMAX(0.0, g_wss.wall_capture_s - std::min(g_wss.wall_cap_boot_s, WS_CAP_BOOT_MAX_S));
     double cap_t_loc[3] = {g_wss.wall_l1_capture_s, exio_non_ml_loc, steady_cap_loc};
     double cap_t_glob[3]{};
     MPI_Allreduce(cap_t_loc, cap_t_glob, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
@@ -8179,7 +8185,7 @@ static void ws_l1_before_find_timesteps(double dt_disp)
                               g_wss.wall_item1_s + g_wss.wall_restore_s + g_wss.wall_capture_s +
                               g_wss.wall_pm_track_s;
     const double exio_non_ml_loc = DMAX(0.0, (MPI_Wtime() - g_wss.t_register_wtime) - snap_delta - ml_tot_loc);
-    const double steady_cap_loc = DMAX(0.0, g_wss.wall_capture_s - std::min(g_wss.wall_cap_boot_s, 1.50));
+    const double steady_cap_loc = DMAX(0.0, g_wss.wall_capture_s - std::min(g_wss.wall_cap_boot_s, WS_CAP_BOOT_MAX_S));
     double cap_t_loc[3] = {g_wss.wall_l1_capture_s, exio_non_ml_loc, steady_cap_loc};
     double cap_t_glob[3]{};
     MPI_Allreduce(cap_t_loc, cap_t_glob, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
@@ -11671,7 +11677,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                                         g_wss.wall_item1_s + g_wss.wall_restore_s + g_wss.wall_capture_s +
                                         g_wss.wall_pm_track_s;
                 const double exio_non_ml_p = DMAX(0.0, (MPI_Wtime() - g_wss.t_register_wtime) - snap_delta_p - ml_tot_p);
-                const double steady_cap_p = DMAX(0.0, g_wss.wall_capture_s - std::min(g_wss.wall_cap_boot_s, 1.50));
+                const double steady_cap_p = DMAX(0.0, g_wss.wall_capture_s - std::min(g_wss.wall_cap_boot_s, WS_CAP_BOOT_MAX_S));
                 double cap_t_p_loc[3] = {g_wss.wall_pot_seed_s, exio_non_ml_p, steady_cap_p};
                 double cap_t_p_glob[3]{};
                 MPI_Allreduce(cap_t_p_loc, cap_t_p_glob, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
