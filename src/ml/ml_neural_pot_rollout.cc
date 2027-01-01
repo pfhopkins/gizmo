@@ -100,11 +100,11 @@ static inline void wrap_particle_pos_and_vel(double pos[3], double vel[3], bool 
     pos[1] = (double)pw[1];
     pos[2] = (double)pw[2];
 #ifdef BOX_SHEARING
-    if(folds.up_from_below > 0) {
-        vel[BOX_SHEARING_PHI_COORDINATE] -= (double)folds.up_from_below * (double)Shearing_Box_Vel_Offset;
+    for(int f = 0; f < folds.up_from_below; ++f) {
+        vel[BOX_SHEARING_PHI_COORDINATE] -= (double)Shearing_Box_Vel_Offset;
     }
-    if(folds.down_from_above > 0) {
-        vel[BOX_SHEARING_PHI_COORDINATE] += (double)folds.down_from_above * (double)Shearing_Box_Vel_Offset;
+    for(int f = 0; f < folds.down_from_above; ++f) {
+        vel[BOX_SHEARING_PHI_COORDINATE] += (double)Shearing_Box_Vel_Offset;
     }
 #else
     (void)folds;
@@ -584,7 +584,7 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
     const double ema_ms = (n_loc > 0 && g_eval_lat_bkt[bkt_t0].valid &&
                            g_eval_lat_bkt[bkt_t0].gen == cfg.frame.generation)
                         ? g_eval_lat_bkt[bkt_t0].ms : t0_ev_ms;
-    const double rank_launch_ms = (n_loc > 0 && t0_ev_ms > 0.0) ? std::min(ema_ms, t0_ev_ms) : ema_ms;
+    const double rank_launch_ms = ema_ms;
     const double est_rollout_ms_loc = (n_loc > 0)
         ? (t0_ev_ms + (double)planned_rem_loc * rank_launch_ms) : 0.0;
 

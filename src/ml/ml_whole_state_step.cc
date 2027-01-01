@@ -6864,8 +6864,14 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
             All.Ti_Current, All.Ti_Current + dti_l1, dti_l1, S_base, pm_kick_open_np, dtk_pm_open_np,
             g_wss.l1_pot_binding_set[s_idx], g_wss.l1_pot_gen_bound[s_idx], deploy_rollout_cap_ms, grav_res);
         if(!ok_npot) {
-            if(grav_res.diag.budget_precheck && out_no_backoff) {
-                *out_no_backoff = true;
+            if(grav_res.diag.budget_precheck) {
+                /* Bounded non-growing cooldown avoids repeating host cohort staging on every
+                 * consecutive over-budget substep without escalating exponential backoff. */
+                if(s_idx >= 0 && s_idx < WS_NL1) {
+                    g_wss.l1_backoff_until_substep[s_idx] =
+                        std::max(g_wss.l1_backoff_until_substep[s_idx], g_wss.l1_substeps_seen + 4LL);
+                }
+                if(out_no_backoff) {*out_no_backoff = true;}
             }
             if(grav_res.pot_gen_superseded) {
                 ws_l1_bind_pot_context(s_idx, 0ULL, true);
