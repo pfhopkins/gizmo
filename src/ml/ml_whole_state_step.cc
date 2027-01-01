@@ -522,6 +522,7 @@ struct WsCapturedT0 {
 #endif
     double        a_roll[3]  = {0.0, 0.0, 0.0};
     double        dtk_excess = 0.0;
+    integertime   dti_sub    = 0;
 };
 
 struct WsWindowSlot {
@@ -590,6 +591,18 @@ static inline WsSympKey ws_make_symp_key(const particle_data &p)
         k.vbits[0] = k.vbits[1] = k.vbits[2] = 0ULL;
     }
 #endif
+#if defined(DM_SIDM)
+    /* Omit velocity bits for SIDM types that may scatter in AGSForce_calc() before closing kick. */
+    if(((1 << p.Type) & (DM_SIDM)) != 0) {
+        k.vbits[0] = k.vbits[1] = k.vbits[2] = 0ULL;
+    }
+#endif
+#if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) && defined(GRAIN_PTYPES)
+    /* Omit velocity bits for drag-coupled grain types modified in apply_grain_dragforce(). */
+    if(((1 << p.Type) & (GRAIN_PTYPES)) != 0) {
+        k.vbits[0] = k.vbits[1] = k.vbits[2] = 0ULL;
+    }
+#endif
     return k;
 }
 
@@ -624,6 +637,7 @@ struct WsAuditSample {
     double     v_scale = 1.0;
     double     a_roll[3]  = {0.0, 0.0, 0.0};
     double     dtk_excess = 0.0;
+    integertime dti_sub   = 0;
 };
 
 struct WsL1AuditGroupSnap {
@@ -817,6 +831,7 @@ struct WsStepState {
     bool           l1_grav_used     = false;
     std::vector<Vec3<double>> l1_grav_a_roll;
     std::vector<double>       l1_grav_dtk_excess;
+    std::vector<integertime>  l1_grav_dti_sub;
     std::vector<Vec3<double>> l1_grav_jerk_roll;
     std::vector<Vec3<double>> l1_grav_com_roll;
     std::vector<Vec3<double>> l1_grav_comp_dx_roll;
@@ -850,10 +865,13 @@ struct WsStepState {
     bool                      l1_symp_close_pending   = false;
     long long                 l1_symp_ident_epoch     = 0;
     long long                 l1_symp_gas_elig_epoch  = 0;
+    integertime               l1_symp_t0              = 0;
+    integertime               l1_symp_t1              = 0;
     std::vector<int>          l1_symp_idx;
     std::vector<WsSympKey>    l1_symp_keys;
     std::vector<Vec3<double>> l1_symp_a_roll;
     std::vector<double>       l1_symp_dtk_ex;
+    std::vector<integertime>  l1_symp_dti_sub;
     uint64_t l0_hermite_epoch     = 0ULL;
     uint64_t l1_hermite_epoch     = 0ULL;
     bool     macro_abort_pending   = false; /* strictly rank-uniform (only set after MPI_Allreduce) */
@@ -2720,7 +2738,8 @@ static bool ws_eval_macro_close(const particle_data &p_pre, const gas_cell_data 
 }
 
 static inline bool ws_eval_symp_close_dv(const particle_data &p, const double ar[3],
-                                         double dtk_ex, integertime t0_win, integertime t1_win,
+                                         double dtk_ex, integertime dti_sub,
+                                         integertime t0_win, integertime t1_win,
                                          double dv_out[3]);
 
 /* Exact componentwise forward-replay preimage solver (returns false -> counted as stratum discard). */
@@ -2735,7 +2754,7 @@ static bool ws_solve_forward_preimage(const WsCapturedT0 &t0_row, const WsEndpoi
     bool has_pre_dv = false;
     double dv_pre[3] = {0.0, 0.0, 0.0};
     if(!has_cell && t0_row.dtk_excess != 0.0 && std::isfinite(t0_row.dtk_excess)) {
-        if(!ws_eval_symp_close_dv(end_row.p_end, t0_row.a_roll, t0_row.dtk_excess, t0, t1, dv_pre)) {
+        if(!ws_eval_symp_close_dv(end_row.p_end, t0_row.a_roll, t0_row.dtk_excess, t0_row.dti_sub, t0, t1, dv_pre)) {
             return false;
         }
         has_pre_dv = true;
@@ -5159,6 +5178,7 @@ struct WsNeuralPotResult {
     std::vector<double> v_roll_x, v_roll_y, v_roll_z;
     std::vector<double> a_grav_x, a_grav_y, a_grav_z;
     std::vector<double> dtk_excess;
+    std::vector<int64_t> dti_sub;
     std::vector<double> jerk_x, jerk_y, jerk_z;
     std::vector<double> com_grav_x, com_grav_y, com_grav_z;
     std::vector<double> comp_dx1, comp_dy1, comp_dz1;
@@ -5305,7 +5325,8 @@ static inline bool ws_extract_grav_sr_part(const particle_data &p, const gas_cel
 }
 
 static inline bool ws_eval_symp_close_dv(const particle_data &p, const double ar[3],
-                                         double dtk_ex, integertime t0_win, integertime t1_win,
+                                         double dtk_ex, integertime dti_sub,
+                                         integertime t0_win, integertime t1_win,
                                          double dv_out[3])
 {
     if(!ws_symp_close_eligible(p) || !std::isfinite(dtk_ex)) {return false;}
@@ -5318,11 +5339,12 @@ static inline bool ws_eval_symp_close_dv(const particle_data &p, const double ar
         const integertime t_mid = t1_win - dti_m / 2;
         const double dil   = timestep_dilation_factor(0, &p);
         const double dtk_m = get_gravkick_factor(t_mid, t1_win, -1, 0) * dil;
-        const double dt_m  = (double)dti_m * unit_integertime_in_physical(0, const_cast<particle_data *>(&p));
+        const double dt_unit = unit_integertime_in_physical(0, const_cast<particle_data *>(&p));
+        const double dt_m  = (double)dti_m * dt_unit;
         const double omega = BOX_SHEARING_OMEGA_BOX_CENTER;
         if(dtk_m > 0.0 && dt_m > 0.0 && omega != 0.0) {
             const double dtk_s = dtk_m - dtk_ex;
-            const double dt_s  = dt_m * (dtk_s / dtk_m);
+            const double dt_s  = (dti_sub > 0) ? ((double)dti_sub * dt_unit) : (dt_m * (dtk_s / dtk_m));
             const int ph = BOX_SHEARING_PHI_COORDINATE;
             const int zc = 3 - ph;
             /* Canonical shearing-box Boris response to da = a_nat - a_roll at zero velocity. */
@@ -5336,6 +5358,7 @@ static inline bool ws_eval_symp_close_dv(const particle_data &p, const double ar
         }
     }
 #else
+    (void)dti_sub;
     (void)t0_win;
     (void)t1_win;
 #endif
@@ -5816,6 +5839,7 @@ static bool ws_run_neural_pot_rollout_collective(
         res.v_roll_x.assign((size_t)n_loc, 0.0); res.v_roll_y.assign((size_t)n_loc, 0.0); res.v_roll_z.assign((size_t)n_loc, 0.0);
         res.a_grav_x.assign((size_t)n_loc, 0.0); res.a_grav_y.assign((size_t)n_loc, 0.0); res.a_grav_z.assign((size_t)n_loc, 0.0);
         res.dtk_excess.assign((size_t)n_loc, 0.0);
+        res.dti_sub.assign((size_t)n_loc, 0);
 #ifdef HERMITE_INTEGRATION
         res.jerk_x.assign((size_t)n_loc, 0.0);   res.jerk_y.assign((size_t)n_loc, 0.0);   res.jerk_z.assign((size_t)n_loc, 0.0);
 #endif
@@ -6103,6 +6127,7 @@ static bool ws_run_neural_pot_rollout_collective(
     out.a_grav_y   = res.a_grav_y.empty()   ? nullptr : res.a_grav_y.data();
     out.a_grav_z   = res.a_grav_z.empty()   ? nullptr : res.a_grav_z.data();
     out.dtk_excess = res.dtk_excess.empty() ? nullptr : res.dtk_excess.data();
+    out.dti_sub    = res.dti_sub.empty()    ? nullptr : res.dti_sub.data();
 #ifdef HERMITE_INTEGRATION
     out.jerk_x   = res.jerk_x.empty() ? nullptr : res.jerk_x.data();
     out.jerk_y   = res.jerk_y.empty() ? nullptr : res.jerk_y.data();
@@ -6652,6 +6677,7 @@ static void ws_l1_open_capture_slots(double dt_disp)
                     rec.a_roll[1]  = grav_res.a_grav_y[(size_t)gp];
                     rec.a_roll[2]  = grav_res.a_grav_z[(size_t)gp];
                     rec.dtk_excess = grav_res.dtk_excess[(size_t)gp];
+                    rec.dti_sub    = ((size_t)gp < grav_res.dti_sub.size()) ? (integertime)grav_res.dti_sub[(size_t)gp] : 0;
                 }
             } else {
                 for(int d = 0; d < 3; ++d) {
@@ -6959,6 +6985,7 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
     g_wss.l1_grav_used = false;
     g_wss.l1_grav_a_roll.clear();
     g_wss.l1_grav_dtk_excess.clear();
+    g_wss.l1_grav_dti_sub.clear();
     g_wss.l1_grav_jerk_roll.clear();
     g_wss.l1_grav_com_roll.clear();
     g_wss.l1_grav_comp_dx_roll.clear();
@@ -7155,9 +7182,11 @@ static bool ws_l1_eval_residuals_pre_move(int s_idx, int &io_regime, int l1_bin,
             try {
                 g_wss.l1_grav_a_roll.resize(nc);
                 g_wss.l1_grav_dtk_excess.resize(nc);
+                g_wss.l1_grav_dti_sub.resize(nc);
                 for(size_t a = 0; a < nc; ++a) {
                     g_wss.l1_grav_a_roll[a]     = Vec3<double>{grav_res.a_grav_x[a], grav_res.a_grav_y[a], grav_res.a_grav_z[a]};
                     g_wss.l1_grav_dtk_excess[a] = (a < grav_res.dtk_excess.size()) ? grav_res.dtk_excess[a] : 0.0;
+                    g_wss.l1_grav_dti_sub[a]    = (a < grav_res.dti_sub.size()) ? (integertime)grav_res.dti_sub[a] : 0;
                 }
 #ifdef HERMITE_INTEGRATION
                 g_wss.l1_grav_jerk_roll.resize(nc);
@@ -8091,6 +8120,7 @@ static void ws_l1_capture_shadow_samples_and_ledger(int chosen_s, int chosen_reg
                     sm.a_roll[1]  = g_wss.l1_grav_a_roll[a][1];
                     sm.a_roll[2]  = g_wss.l1_grav_a_roll[a][2];
                     sm.dtk_excess = g_wss.l1_grav_dtk_excess[a];
+                    sm.dti_sub    = (a < g_wss.l1_grav_dti_sub.size()) ? g_wss.l1_grav_dti_sub[a] : 0;
                 }
                 g_wss.l1_shadow_samples.push_back(sm);
             }
@@ -8897,6 +8927,8 @@ static void ws_l1_after_opening_kick(void)
                 g_wss.l1_symp_keys.reserve(n_l1);
                 g_wss.l1_symp_a_roll.reserve(n_l1);
                 g_wss.l1_symp_dtk_ex.reserve(n_l1);
+                g_wss.l1_symp_dti_sub.clear();
+                g_wss.l1_symp_dti_sub.reserve(n_l1);
             } catch(...) {
                 cond_loc = 0;
             }
@@ -9344,11 +9376,14 @@ static bool ws_l1_after_drift_apply_item1(void)
         g_wss.l1_symp_keys.clear();
         g_wss.l1_symp_a_roll.clear();
         g_wss.l1_symp_dtk_ex.clear();
+        g_wss.l1_symp_dti_sub.clear();
         /* Strictly rank-uniform across all ranks (including empty-cohort ranks) so collective
          * participation in ml_whole_state_before_closing_kick() never diverges. */
         const bool stage_symp_close = (g_wss.l1_grav_used && g_wss.l1_active_regime == 2);
         if(stage_symp_close) {
             ghost_exchange_topology_stamp(&g_wss.l1_symp_ident_epoch, &g_wss.l1_symp_gas_elig_epoch);
+            g_wss.l1_symp_t0 = g_wss.l1_t0;
+            g_wss.l1_symp_t1 = g_wss.l1_t1;
         }
         for(size_t a = 0; a < n_l1; ++a) {
             if(g_wss.l1_own_state[a] != WS_OWN_ACTIVE) {continue;}
@@ -9458,6 +9493,7 @@ static bool ws_l1_after_drift_apply_item1(void)
                     g_wss.l1_symp_keys.push_back(ws_make_symp_key(P[i]));
                     g_wss.l1_symp_a_roll.push_back(g_wss.l1_grav_a_roll[a]);
                     g_wss.l1_symp_dtk_ex.push_back(dtk_ex_i);
+                    g_wss.l1_symp_dti_sub.push_back((a < g_wss.l1_grav_dti_sub.size()) ? g_wss.l1_grav_dti_sub[a] : 0);
                 }
             }
             const size_t mon_cap_loc = (size_t)std::max(1, 64 / std::max(1, NTask));
@@ -10361,6 +10397,7 @@ void ml_whole_state_on_controlled_stop(void)
     g_wss.l1_symp_keys.clear();
     g_wss.l1_symp_a_roll.clear();
     g_wss.l1_symp_dtk_ex.clear();
+    g_wss.l1_symp_dti_sub.clear();
     if(g_wss.modeb.staged) {
         g_wss.modeb.clear();
         ws_l1_release_context_only();
@@ -10372,15 +10409,17 @@ void ml_whole_state_before_closing_kick(void)
     if(!g_wss.l1_symp_close_pending) {return;}
     const double t_symp0 = MPI_Wtime();
     g_wss.l1_symp_close_pending = false;
-    auto eval_dv = [](int i, const double ar[3], double dtk_ex, double dv_out[3]) -> bool {
+    const integertime symp_t0 = g_wss.l1_symp_t0;
+    const integertime symp_t1 = g_wss.l1_symp_t1;
+    auto eval_dv = [symp_t0, symp_t1](int i, const double ar[3], double dtk_ex, integertime dti_s, double dv_out[3]) -> bool {
         if(i < 0 || i >= NumPart) {return false;}
-        const integertime t1_w = All.Ti_Current;
-        const integertime t0_w = t1_w - P[i].dt_step;
-        return ws_eval_symp_close_dv(P[i], ar, dtk_ex, t0_w, t1_w, dv_out);
+        const integertime t1_w = (symp_t1 > symp_t0) ? symp_t1 : All.Ti_Current;
+        const integertime t0_w = (symp_t1 > symp_t0) ? symp_t0 : (t1_w - P[i].dt_step);
+        return ws_eval_symp_close_dv(P[i], ar, dtk_ex, dti_s, t0_w, t1_w, dv_out);
     };
-    auto apply_one = [&](int i, const double ar[3], double dtk_ex) -> bool {
+    auto apply_one = [&](int i, const double ar[3], double dtk_ex, integertime dti_s) -> bool {
         double dv[3];
-        if(!eval_dv(i, ar, dtk_ex, dv)) {return false;}
+        if(!eval_dv(i, ar, dtk_ex, dti_s, dv)) {return false;}
         for(int d = 0; d < 3; ++d) {
             P[i].Vel[d] += (MyFloat)dv[d];
             P[i].dp[d]  += (double)P[i].Mass * dv[d];
@@ -10399,7 +10438,7 @@ void ml_whole_state_before_closing_kick(void)
             for(size_t k = 0; k < ns; ++k) {
                 const double ar[3] = {g_wss.l1_symp_a_roll[k][0], g_wss.l1_symp_a_roll[k][1], g_wss.l1_symp_a_roll[k][2]};
                 double dv_chk[3];
-                if(!eval_dv(g_wss.l1_symp_idx[k], ar, g_wss.l1_symp_dtk_ex[k], dv_chk)) {
+                if(!eval_dv(g_wss.l1_symp_idx[k], ar, g_wss.l1_symp_dtk_ex[k], g_wss.l1_symp_dti_sub[k], dv_chk)) {
                     fast_ok_loc = 0;
                     break;
                 }
@@ -10414,7 +10453,7 @@ void ml_whole_state_before_closing_kick(void)
         } else if(ns > 0) {
             for(size_t k = 0; k < ns; ++k) {
                 const double ar[3] = {g_wss.l1_symp_a_roll[k][0], g_wss.l1_symp_a_roll[k][1], g_wss.l1_symp_a_roll[k][2]};
-                (void)apply_one(g_wss.l1_symp_idx[k], ar, g_wss.l1_symp_dtk_ex[k]);
+                (void)apply_one(g_wss.l1_symp_idx[k], ar, g_wss.l1_symp_dtk_ex[k], g_wss.l1_symp_dti_sub[k]);
             }
             gpu_particles_arena_invalidate();
         }
@@ -10429,9 +10468,10 @@ void ml_whole_state_before_closing_kick(void)
         MPI_Allreduce(&n_loc_e, &n_glob_e, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         if(n_glob_e > 0) {
             struct WsSympEntry {
-                WsSympKey key;
-                double    a_roll[3];
-                double    dtk_ex;
+                WsSympKey   key;
+                double      a_roll[3];
+                double      dtk_ex;
+                integertime dti_sub;
             };
             struct WsSympQuery {
                 WsSympKey key;
@@ -10439,10 +10479,11 @@ void ml_whole_state_before_closing_kick(void)
                 int32_t   src_rank;
             };
             struct WsSympReply {
-                int32_t local_idx;
-                int32_t pad;
-                double  a_roll[3];
-                double  dtk_ex;
+                int32_t     local_idx;
+                int32_t     pad;
+                double      a_roll[3];
+                double      dtk_ex;
+                integertime dti_sub;
             };
             auto key_hash64 = [](const WsSympKey &k) -> uint64_t {
                 uint64_t h = k.ident.id ^ (k.ident.child * 0x9E3779B97F4A7C15ULL)
@@ -10494,6 +10535,7 @@ void ml_whole_state_before_closing_kick(void)
                     e.a_roll[1] = g_wss.l1_symp_a_roll[k][1];
                     e.a_roll[2] = g_wss.l1_symp_a_roll[k][2];
                     e.dtk_ex    = g_wss.l1_symp_dtk_ex[k];
+                    e.dti_sub   = g_wss.l1_symp_dti_sub[k];
                 }
             } catch(...) {
                 alloc_loc = 0;
@@ -10625,6 +10667,7 @@ void ml_whole_state_before_closing_kick(void)
                                         rep.a_roll[1] = ee.a_roll[1];
                                         rep.a_roll[2] = ee.a_roll[2];
                                         rep.dtk_ex    = ee.dtk_ex;
+                                        rep.dti_sub   = ee.dti_sub;
                                     }
                                 }
                             } catch(...) {
@@ -10649,7 +10692,7 @@ void ml_whole_state_before_closing_kick(void)
                                         gizmo_gpu_sync_all();
                                         for(const auto &rep : recv_r) {
                                             double dv_chk[3];
-                                            if(!eval_dv((int)rep.local_idx, rep.a_roll, rep.dtk_ex, dv_chk)) {
+                                            if(!eval_dv((int)rep.local_idx, rep.a_roll, rep.dtk_ex, rep.dti_sub, dv_chk)) {
                                                 val_loc = 0;
                                                 break;
                                             }
@@ -10660,7 +10703,7 @@ void ml_whole_state_before_closing_kick(void)
                                     if(val_all) {
                                         long long applied_loc = 0;
                                         for(const auto &rep : recv_r) {
-                                            if(apply_one((int)rep.local_idx, rep.a_roll, rep.dtk_ex)) {applied_loc++;}
+                                            if(apply_one((int)rep.local_idx, rep.a_roll, rep.dtk_ex, rep.dti_sub)) {applied_loc++;}
                                         }
                                         if(applied_loc > 0) {gpu_particles_arena_invalidate();}
                                         long long applied_glob = 0;
@@ -10687,6 +10730,7 @@ void ml_whole_state_before_closing_kick(void)
     g_wss.l1_symp_keys.clear();
     g_wss.l1_symp_a_roll.clear();
     g_wss.l1_symp_dtk_ex.clear();
+    g_wss.l1_symp_dti_sub.clear();
     g_wss.wall_item1_s += (MPI_Wtime() - t_symp0);
 }
 bool ml_whole_state_window_open(void)       {return g_wss.macro_active || g_wss.l1_active;}
@@ -11298,7 +11342,7 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
             const int K_hi = WS_K_LIST[k_hi];
             const long long prev_c = g_wss.n_macro_commits[k_hi - 1];
             const bool retry_ok = (g_wss.hi_yield_cnt[k_hi] == 0LL) ||
-                                  (g_wss.hi_yield_cnt[k_hi] < 4LL && (prev_c % 16LL) == 4LL);
+                                  (g_wss.hi_yield_cnt[k_hi] < 4LL && prev_c >= g_wss.last_hi_yield_prev_c[k_hi] + 16LL);
             if(prev_c >= 4LL && prev_c != g_wss.last_hi_yield_prev_c[k_hi] && retry_ok &&
                dti_top <= TIMEBASE / (integertime)K_hi) {
                 bool k_hi_ready = true;
@@ -12516,7 +12560,7 @@ bool ml_whole_state_step_end(void)
                                  * using the shared ws_eval_symp_close_dv() helper (shadow convention:
                                  * native GravAccel at native position). */
                                 double dv_sh[3];
-                                if(ws_eval_symp_close_dv(P[i], sm.a_roll, sm.dtk_excess,
+                                if(ws_eval_symp_close_dv(P[i], sm.a_roll, sm.dtk_excess, sm.dti_sub,
                                                          g_wss.l1_shadow_t0, g_wss.l1_shadow_t1, dv_sh)) {
                                     for(int d = 0; d < 3; ++d) {p_pred.Vel[d] += (MyFloat)dv_sh[d];}
                                 }

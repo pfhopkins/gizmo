@@ -1073,6 +1073,7 @@ bool execute_neural_pot_rollout_collective(const RolloutConfig &cfg,
         if(out.a_grav_y)   {out.a_grav_y[i]   = ay_cur[i];}
         if(out.a_grav_z)   {out.a_grav_z[i]   = az_cur[i];}
         if(out.dtk_excess) {out.dtk_excess[i] = dtk_ex[i];}
+        if(out.dti_sub)    {out.dti_sub[i]    = dti_sub_arr[i];}
         if(any_hermite_loc) {
             if(out.jerk_x) {out.jerk_x[i] = jx_cur[i];}
             if(out.jerk_y) {out.jerk_y[i] = jy_cur[i];}

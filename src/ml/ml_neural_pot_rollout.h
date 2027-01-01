@@ -111,7 +111,8 @@ struct RolloutOutput {
     double *v_pre_x = nullptr, *v_pre_y = nullptr, *v_pre_z = nullptr;
     double *v_roll_x = nullptr, *v_roll_y = nullptr, *v_roll_z = nullptr;
     double *a_grav_x = nullptr, *a_grav_y = nullptr, *a_grav_z = nullptr;
-    double *dtk_excess = nullptr; /* dtk_macro - dtk_sub_i for non-shearing KDK closing-kick correction */
+    double  *dtk_excess = nullptr; /* dtk_macro - dtk_sub_i for KDK closing-kick correction */
+    int64_t *dti_sub    = nullptr; /* exact fine integer substep length for closing-kick correction */
     double *jerk_x = nullptr, *jerk_y = nullptr, *jerk_z = nullptr;
     double *com_grav_x = nullptr, *com_grav_y = nullptr, *com_grav_z = nullptr;
     double *comp_dx1 = nullptr, *comp_dy1 = nullptr, *comp_dz1 = nullptr;

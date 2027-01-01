@@ -2681,9 +2681,9 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                 const double gtd = std_on ? (tgt_g[dr] * inv_g_rms) : tgt_g[dr];
                                 g_norm2 += gtd * gtd;
                             }
-                            /* Scale-free relative-magnitude Huber loss: under std_on each component
-                             * is divided by its RMS; with std_on=false callers pre-normalize |g| to
-                             * O(1), keeping the 0.04 = 0.20^2 floor dimensionless across code units. */
+                            /* Scale-free relative-magnitude Huber loss: under std_on gradients are
+                             * divided by scalar g_rms; with std_on=false callers pre-normalize |g|
+                             * to O(1), keeping the 0.04 = 0.20^2 floor dimensionless across units. */
                             const double inv_g_scale = 1.0 / ::sqrt(g_norm2 + 0.04);
                             for(uint64_t dr = 0; dr < d_deriv; dr++) {
                                 if(dr < n_g_tgt) {
