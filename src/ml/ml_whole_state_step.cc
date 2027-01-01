@@ -992,6 +992,7 @@ struct WsStepState {
     bool         l1_pot_frame_pending_is_full = false;
     bool         l1_pot_frame_active_is_full  = false;
     integertime  l1_pot_full_dti_ceil         = 0;
+    int          l1_pot_full_top_bin          = 0;
     ml_neural_pot::NeuralPotFrame l1_pot_frame_pending{};
     ml_neural_pot::NeuralPotFrame l1_pot_frame_active{};
     uint64_t     l1_npot_ood_rejects    = 0ULL;
@@ -6182,14 +6183,15 @@ static void ws_l1_open_capture_slots(double dt_disp)
      * shrinking the full S=2..32 bounding envelope before the next full-step refresh). */
 #if ML_ANY_GRAVITY_ACTIVE
     {
-        const integertime full_dti_ref = (g_wss.l1_pot_full_dti_ceil > 0)
+        const integertime full_dti_ref = (g_wss.l1_pot_full_dti_ceil > 0 &&
+                                          g_wss.l1_pot_full_top_bin == g_wss.ro_top_bin)
                                        ? g_wss.l1_pot_full_dti_ceil : g_wss.ro_dti_top;
         const bool defer_to_full_seed = (g_wss.l1_pot_frame_active.valid &&
                                          g_wss.l1_pot_frame_active_is_full &&
                                          full_dti_ref > 0 &&
                                          g_wss.l1_pot_frame_active.ref_dti_ceil >= (int64_t)full_dti_ref);
         const int b_pot_dom = (b_dom > 0) ? b_dom : b_hi;
-        integertime pot_dti_ceil = (g_wss.ro_dti_top > 0) ? g_wss.ro_dti_top : 0;
+        integertime pot_dti_ceil = (full_dti_ref > 0) ? full_dti_ref : 0;
         if(pot_dti_ceil <= 0 && b_pot_dom > 0) {
             const integertime dti_p = GET_INTEGERTIME_FROM_TIMEBIN(b_pot_dom);
             const integertime smax  = (integertime)WS_L1_S_LIST[WS_NL1 - 1];
@@ -6398,7 +6400,11 @@ static void ws_l1_open_capture_slots(double dt_disp)
             }
             int reg0_pub_loc = reg0_all_pub ? 1 : 0, reg0_pub_all = 0;
             MPI_Allreduce(&reg0_pub_loc, &reg0_pub_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-            if(reg0_pub_all) {continue;}
+            if(reg0_pub_all) {
+                g_wss.l1_cap_backoff_gap[s]  = std::min(32, std::max(1, g_wss.l1_cap_backoff_gap[s] * 2));
+                g_wss.l1_next_cap_substep[s] = g_wss.l1_substeps_seen + (long long)g_wss.l1_cap_backoff_gap[s];
+                continue;
+            }
         }
         slot.rows.clear();
         slot.rows.reserve(uniq_a.size());
@@ -7997,7 +8003,8 @@ static void ws_l1_before_find_timesteps(double dt_disp)
                     }
                 }
             }
-            const integertime full_dti_ref = (g_wss.l1_pot_full_dti_ceil > 0)
+            const integertime full_dti_ref = (g_wss.l1_pot_full_dti_ceil > 0 &&
+                                              g_wss.l1_pot_full_top_bin == g_wss.ro_top_bin)
                                            ? g_wss.l1_pot_full_dti_ceil : g_wss.ro_dti_top;
             const bool defer_sub_pot = (g_wss.l1_pot_frame_active.valid &&
                                         g_wss.l1_pot_frame_active_is_full &&
@@ -10985,6 +10992,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
             const bool need_full_pot = (g_wss.l1_pot_last_pub_gen == 0ULL) ||
                                        !g_wss.l1_pot_frame_active.valid ||
                                        !g_wss.l1_pot_frame_active_is_full ||
+                                       (g_wss.l1_pot_full_top_bin > 0 && g_wss.l1_pot_full_top_bin != g_wss.ro_top_bin) ||
                                        g_wss.l1_pot_retrain_needed;
             if(need_full_pot) {
                 double snap_delta_p = (ThisTask == 0) ? DMAX(0.0, All.CPU_Sum[CPU_SNAPSHOT] - g_wss.cpu_snap_at_register) : 0.0;
@@ -11047,6 +11055,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                         const int first_elig_loc    = use_inner_ceil ? first_in_loc  : first_all_loc;
                         if(n_elig_glob >= 2 && pot_dti_ceil > 0) {
                             g_wss.l1_pot_full_dti_ceil = pot_dti_ceil;
+                            g_wss.l1_pot_full_top_bin  = g_wss.ro_top_bin;
                             auto is_l1_pot_elig = [&](int i) -> bool {
                                 if(P[i].Mass <= 0.0) {return false;}
 #ifdef KETJU_REGULARIZATION
