@@ -11565,12 +11565,13 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 hydro_substep_dev_cache_get_csr_views(&d_csr_off, &d_csr_ps, &d_csr_ngb, &csr_rows_now);
                 bool run_ring_part = (d_csr_off != nullptr && d_csr_ngb != nullptr && csr_rows_now >= n_rows_all && stamp_span > 0);
                 if(run_ring_part) {
+                    const size_t ring_row_b = (size_t)n_rows_all * sizeof(int);
                     const bool need_rb = (!g_kick_dev_ring1_bmp || g_kick_dev_ring1_bmp_cap < stamp_span);
                     const bool need_i1 = (!g_kick_dev_i1_rows || g_kick_dev_i1_rows_cap < n_rows_all);
                     const bool need_i2 = (!g_kick_dev_i2_rows || g_kick_dev_i2_rows_cap < n_rows_all);
                     const size_t ring_add_b = (need_rb ? (size_t)stamp_span : 0)
-                                            + (need_i1 ? row_arr_b : 0)
-                                            + (need_i2 ? row_arr_b : 0);
+                                            + (need_i1 ? ring_row_b : 0)
+                                            + (need_i2 ? ring_row_b : 0);
                     if(ring_add_b > 0 && !gizmo_device_has_room(ring_add_b, 0.5)) {
                         run_ring_part = false;
                     } else {
@@ -11581,12 +11582,12 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                         }
                         if(need_i1) {
                             if(g_kick_dev_i1_rows) {fence_before_part_free(); gizmo_gpu_free_device_unfenced(g_kick_dev_i1_rows); g_kick_dev_i1_rows = nullptr; g_kick_dev_i1_rows_cap = 0;}
-                            g_kick_dev_i1_rows = (int *)gizmo_gpu_alloc_device(row_arr_b, "tsub_kick_dev_i1_rows");
+                            g_kick_dev_i1_rows = (int *)gizmo_gpu_alloc_device(ring_row_b, "tsub_kick_dev_i1_rows");
                             if(g_kick_dev_i1_rows) {g_kick_dev_i1_rows_cap = n_rows_all;}
                         }
                         if(need_i2) {
                             if(g_kick_dev_i2_rows) {fence_before_part_free(); gizmo_gpu_free_device_unfenced(g_kick_dev_i2_rows); g_kick_dev_i2_rows = nullptr; g_kick_dev_i2_rows_cap = 0;}
-                            g_kick_dev_i2_rows = (int *)gizmo_gpu_alloc_device(row_arr_b, "tsub_kick_dev_i2_rows");
+                            g_kick_dev_i2_rows = (int *)gizmo_gpu_alloc_device(ring_row_b, "tsub_kick_dev_i2_rows");
                             if(g_kick_dev_i2_rows) {g_kick_dev_i2_rows_cap = n_rows_all;}
                         }
                         run_ring_part = (g_kick_dev_ring1_bmp != nullptr && g_kick_dev_ring1_bmp_cap >= stamp_span
