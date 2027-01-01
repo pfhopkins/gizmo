@@ -10807,8 +10807,9 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                     if(pend_glob == 0) {
                         gizmo_gpu_sync_all();
                         long long n_elig_loc = 0;
+                        int first_elig_loc = NumPart;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:n_elig_loc)
+#pragma omp parallel for schedule(static) reduction(+:n_elig_loc) reduction(min:first_elig_loc)
 #endif
                         for(int i = 0; i < NumPart; ++i) {
                             if(P[i].Mass <= 0.0) {continue;}
@@ -10816,46 +10817,116 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                             if(P[i].KetjuIntegrated != 0) {continue;}
 #endif
                             const int tb = (int)P[i].TimeBin;
-                            if(tb > 0 && tb < g_wss.ro_top_bin) {n_elig_loc++;}
-                        }
-                        const long long stride = std::max(1LL, n_elig_loc / 65536LL);
-                        std::vector<int> pot_idx;
-                        pot_idx.reserve((size_t)std::min(n_elig_loc, 65536LL) + 8u);
-                        int ext_i[6] = {-1, -1, -1, -1, -1, -1};
-                        double ext_p[6] = {1.0e300, -1.0e300, 1.0e300, -1.0e300, 1.0e300, -1.0e300};
-                        long long seen_elig = 0;
-                        for(int i = 0; i < NumPart; ++i) {
-                            if(P[i].Mass <= 0.0) {continue;}
-#ifdef KETJU_REGULARIZATION
-                            if(P[i].KetjuIntegrated != 0) {continue;}
-#endif
-                            const int tb = (int)P[i].TimeBin;
-                            if(tb <= 0 || tb >= g_wss.ro_top_bin) {continue;}
-                            if((seen_elig % stride) == 0) {pot_idx.push_back(i);}
-                            seen_elig++;
-                            const double px_i = (double)P[i].Pos[0];
-                            const double py_i = (double)P[i].Pos[1];
-                            const double pz_i = (double)P[i].Pos[2];
-                            if(px_i < ext_p[0]) {ext_p[0] = px_i; ext_i[0] = i;}
-                            if(px_i > ext_p[1]) {ext_p[1] = px_i; ext_i[1] = i;}
-                            if(py_i < ext_p[2]) {ext_p[2] = py_i; ext_i[2] = i;}
-                            if(py_i > ext_p[3]) {ext_p[3] = py_i; ext_i[3] = i;}
-                            if(pz_i < ext_p[4]) {ext_p[4] = pz_i; ext_i[4] = i;}
-                            if(pz_i > ext_p[5]) {ext_p[5] = pz_i; ext_i[5] = i;}
-                        }
-                        for(int e = 0; e < 6; ++e) {
-                            if(ext_i[e] >= 0 && std::find(pot_idx.begin(), pot_idx.end(), ext_i[e]) == pot_idx.end()) {
-                                pot_idx.push_back(ext_i[e]);
+                            if(tb > 0 && tb < g_wss.ro_top_bin) {
+                                n_elig_loc++;
+                                if(i < first_elig_loc) {first_elig_loc = i;}
                             }
                         }
-                        long long np_seed_loc = (long long)pot_idx.size(), np_seed_glob = 0;
-                        MPI_Allreduce(&np_seed_loc, &np_seed_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-                        if(np_seed_glob >= 64) {
-                            g_wss.l1_pot_accum_rows = 0;
-                            g_wss.l1_pot_accum_ti0  = -1;
-                        }
-                        if(np_seed_glob >= 2) {
-                            ws_submit_live_neural_pot_samples(pot_idx, g_wss.ro_dti_top);
+                        long long n_elig_glob = 0;
+                        MPI_Allreduce(&n_elig_loc, &n_elig_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+                        if(n_elig_glob >= 2) {
+                            /* Compute full-cohort periodic origin x0 before thinning so retained extrema
+                             * bound NEAREST_XYZ(Pos - x0) displacements across periodic boundaries. */
+                            double anc_s[3] = {0.0, 0.0, 0.0};
+                            int src_r_loc = (first_elig_loc < NumPart) ? ThisTask : NTask;
+                            int src_r_glob = NTask;
+                            MPI_Allreduce(&src_r_loc, &src_r_glob, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                            if(src_r_glob < NTask) {
+                                if(ThisTask == src_r_glob && first_elig_loc < NumPart) {
+                                    anc_s[0] = (double)P[first_elig_loc].Pos[0];
+                                    anc_s[1] = (double)P[first_elig_loc].Pos[1];
+                                    anc_s[2] = (double)P[first_elig_loc].Pos[2];
+                                }
+                                MPI_Bcast(anc_s, 3, MPI_DOUBLE, src_r_glob, MPI_COMM_WORLD);
+                            }
+                            double c0 = 0.0, c1 = 0.0, c2 = 0.0, c3 = 0.0;
+                            double c5 = 0.0, c6 = 0.0, c7 = 0.0, c8 = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:c0,c1,c2,c3,c5,c6,c7,c8)
+#endif
+                            for(int i = 0; i < NumPart; ++i) {
+                                if(P[i].Mass <= 0.0) {continue;}
+#ifdef KETJU_REGULARIZATION
+                                if(P[i].KetjuIntegrated != 0) {continue;}
+#endif
+                                const int tb = (int)P[i].TimeBin;
+                                if(tb <= 0 || tb >= g_wss.ro_top_bin) {continue;}
+                                double dx = (double)P[i].Pos[0] - anc_s[0];
+                                double dy = (double)P[i].Pos[1] - anc_s[1];
+                                double dz = (double)P[i].Pos[2] - anc_s[2];
+                                NEAREST_XYZ(dx, dy, dz, -1);
+                                const double m = (double)P[i].Mass;
+                                c0 += m * dx; c1 += m * dy; c2 += m * dz; c3 += m;
+                                double ag[3];
+                                const gas_cell_data *ci = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? &CellP[i] : nullptr;
+                                if(ws_extract_grav_sr_part(P[i], ci, ag)) {
+                                    const double wa2 = m * (ag[0]*ag[0] + ag[1]*ag[1] + ag[2]*ag[2]);
+                                    if(std::isfinite(wa2) && wa2 > 0.0) {
+                                        c5 += wa2 * dx; c6 += wa2 * dy; c7 += wa2 * dz; c8 += wa2;
+                                    }
+                                }
+                            }
+                            double cloc_s[8] = {c0, c1, c2, c3, c5, c6, c7, c8};
+                            double cglob_s[8]{};
+                            MPI_Allreduce(cloc_s, cglob_s, 8, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+                            double x0_s[3] = {anc_s[0], anc_s[1], anc_s[2]};
+                            if(cglob_s[7] > 0.0 && std::isfinite(cglob_s[7])) {
+                                x0_s[0] = anc_s[0] + cglob_s[4] / cglob_s[7];
+                                x0_s[1] = anc_s[1] + cglob_s[5] / cglob_s[7];
+                                x0_s[2] = anc_s[2] + cglob_s[6] / cglob_s[7];
+                            } else if(cglob_s[3] > 0.0 && std::isfinite(cglob_s[3])) {
+                                x0_s[0] = anc_s[0] + cglob_s[0] / cglob_s[3];
+                                x0_s[1] = anc_s[1] + cglob_s[1] / cglob_s[3];
+                                x0_s[2] = anc_s[2] + cglob_s[2] / cglob_s[3];
+                            }
+                            {
+                                Vec3<MyDouble> x0_w{(MyDouble)x0_s[0], (MyDouble)x0_s[1], (MyDouble)x0_s[2]};
+                                (void)box_wrap_position_to_primary_image(x0_w);
+                                x0_s[0] = (double)x0_w[0]; x0_s[1] = (double)x0_w[1]; x0_s[2] = (double)x0_w[2];
+                            }
+                            /* Ceiling division guarantees <= 65536 strided samples plus 7 periodic extrema. */
+                            const long long stride = std::max(1LL, (n_elig_loc + 65535LL) / 65536LL);
+                            std::vector<int> pot_idx;
+                            pot_idx.reserve((size_t)std::min(n_elig_loc, 65536LL) + 8u);
+                            int ext_i[7] = {-1, -1, -1, -1, -1, -1, -1};
+                            double ext_v[7] = {1.0e300, -1.0e300, 1.0e300, -1.0e300, 1.0e300, -1.0e300, -1.0};
+                            long long seen_elig = 0;
+                            for(int i = 0; i < NumPart; ++i) {
+                                if(P[i].Mass <= 0.0) {continue;}
+#ifdef KETJU_REGULARIZATION
+                                if(P[i].KetjuIntegrated != 0) {continue;}
+#endif
+                                const int tb = (int)P[i].TimeBin;
+                                if(tb <= 0 || tb >= g_wss.ro_top_bin) {continue;}
+                                if((seen_elig % stride) == 0) {pot_idx.push_back(i);}
+                                seen_elig++;
+                                double dx = (double)P[i].Pos[0] - x0_s[0];
+                                double dy = (double)P[i].Pos[1] - x0_s[1];
+                                double dz = (double)P[i].Pos[2] - x0_s[2];
+                                NEAREST_XYZ(dx, dy, dz, -1);
+                                const double r = sqrt(dx * dx + dy * dy + dz * dz);
+                                if(dx < ext_v[0]) {ext_v[0] = dx; ext_i[0] = i;}
+                                if(dx > ext_v[1]) {ext_v[1] = dx; ext_i[1] = i;}
+                                if(dy < ext_v[2]) {ext_v[2] = dy; ext_i[2] = i;}
+                                if(dy > ext_v[3]) {ext_v[3] = dy; ext_i[3] = i;}
+                                if(dz < ext_v[4]) {ext_v[4] = dz; ext_i[4] = i;}
+                                if(dz > ext_v[5]) {ext_v[5] = dz; ext_i[5] = i;}
+                                if(std::isfinite(r) && r > ext_v[6]) {ext_v[6] = r; ext_i[6] = i;}
+                            }
+                            for(int e = 0; e < 7; ++e) {
+                                if(ext_i[e] >= 0 && std::find(pot_idx.begin(), pot_idx.end(), ext_i[e]) == pot_idx.end()) {
+                                    pot_idx.push_back(ext_i[e]);
+                                }
+                            }
+                            long long np_seed_loc = (long long)pot_idx.size(), np_seed_glob = 0;
+                            MPI_Allreduce(&np_seed_loc, &np_seed_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+                            if(np_seed_glob >= 64) {
+                                g_wss.l1_pot_accum_rows = 0;
+                                g_wss.l1_pot_accum_ti0  = -1;
+                            }
+                            if(np_seed_glob >= 2) {
+                                ws_submit_live_neural_pot_samples(pot_idx, g_wss.ro_dti_top);
+                            }
                         }
                     }
                 }
