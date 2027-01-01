@@ -92,7 +92,7 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
 int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
                                           const int *seg_start, const int *seg_end,
                                           int n_sub_bands, int n_cool_bands, int n_grav_bands,
-                                          double *seg_out);
+                                          double *seg_out, int n_timebins = 0);
 int gpu_domain_sumcost_leaves_copy_d2h(const struct GpuDomainSumCostParams *params,
                                        float *local_work_out, float *local_work_gas_out,
                                        float *local_work_sub_out, float *local_work_cool_out,

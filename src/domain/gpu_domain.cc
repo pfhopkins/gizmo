@@ -1690,7 +1690,7 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
 int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
                                           const int *seg_start, const int *seg_end,
                                           int n_sub_bands, int n_cool_bands, int n_grav_bands,
-                                          double *seg_out)
+                                          double *seg_out, int n_timebins)
 {
     auto drain_pending_hist = [&]() {
         if(g_hist_fence_pending) {
@@ -1700,11 +1700,11 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
         }
     };
     if(!g_hist_state.valid || !g_hist.p || n_topleaves <= 0 || n_segments <= 0 || !seg_start || !seg_end || !seg_out) {drain_pending_hist(); return 0;}
+    if(n_timebins < 0 || n_timebins > TIMEBINS) {drain_pending_hist(); return 0;}
     if(g_hist_state.ntl != n_topleaves || g_hist_state.nsub != n_sub_bands ||
-       g_hist_state.ncool != n_cool_bands || g_hist_state.ngrav != n_grav_bands || g_hist_state.ntb != 0) {drain_pending_hist(); return 0;}
-    constexpr int MAX_SEG_Q = 4 + DOMAIN_MAX_SUBCYCLE_BANDS + DOMAIN_MAX_COOLING_BANDS + DOMAIN_MAX_GRAV_BANDS;
-    const int n_q = 4 + n_sub_bands + n_cool_bands + n_grav_bands;
-    if(n_q > MAX_SEG_Q) {drain_pending_hist(); return 0;}
+       g_hist_state.ncool != n_cool_bands || g_hist_state.ngrav != n_grav_bands || g_hist_state.ntb != n_timebins) {drain_pending_hist(); return 0;}
+    const int n_q = 4 + n_sub_bands + n_cool_bands + n_grav_bands + 2 * n_timebins;
+    if(n_q <= 0 || (size_t)(n_q - 2) * (size_t) n_topleaves > g_hist_state.n_dbl_slots) {drain_pending_hist(); return 0;}
     for(int s = 0; s < n_segments; s++) {
         if(seg_start[s] < 0 || seg_end[s] < seg_start[s] || seg_end[s] >= n_topleaves) {drain_pending_hist(); return 0;}
     }
@@ -1745,9 +1745,6 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
     const int    *d_cnt = reinterpret_cast<const int *>(d_hist_raw + g_hist_state.cnt_off);
     const double *d_work      = d_dbl;
     const double *d_work_gas  = d_work + n_topleaves;
-    const double *d_work_sub  = (n_sub_bands > 0) ? (d_work_gas + n_topleaves) : nullptr;
-    const double *d_work_cool = (n_cool_bands > 0) ? (d_work_gas + n_topleaves + (size_t) n_sub_bands * (size_t) n_topleaves) : nullptr;
-    const double *d_work_grav = (n_grav_bands > 0) ? (d_work_gas + n_topleaves + (size_t)(n_sub_bands + n_cool_bands) * (size_t) n_topleaves) : nullptr;
     const int    *d_count     = d_cnt;
     const int    *d_count_gas = d_cnt + n_topleaves;
 
@@ -1756,48 +1753,59 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
     try {
         Kokkos::DefaultExecutionSpace ex;
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+        /* Chunked team-per-(segment, 16-quantity chunk) reduction: fixed acc[16] + 8 KiB LDS
+         * avoids register/scratch spills for any n_timebins <= TIMEBINS while reading all extra
+         * double slots (sub/cool/grav/bin_grav/bin_hydro) contiguously from d_dbl[(q-2)*ntl]. */
         using SegTeamPolicy = Kokkos::TeamPolicy<DdExec>;
         using SegScratchDbl = Kokkos::View<double *, typename DdExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
         constexpr int SEG_TEAM = 64;
-        SegTeamPolicy policy(ex, n_segments, SEG_TEAM);
-        policy.set_scratch_size(0, Kokkos::PerTeam(SegScratchDbl::shmem_size(n_q * SEG_TEAM)));
+        constexpr int Q_CHUNK  = 16;
+        const int n_chunks = (n_q + Q_CHUNK - 1) / Q_CHUNK;
+        SegTeamPolicy policy(ex, n_segments * n_chunks, SEG_TEAM);
+        policy.set_scratch_size(0, Kokkos::PerTeam(SegScratchDbl::shmem_size(Q_CHUNK * SEG_TEAM)));
         Kokkos::parallel_for("gpu_domain_reduce_leaves_to_segments", policy,
             KOKKOS_LAMBDA(const SegTeamPolicy::member_type &team) {
-                SegScratchDbl s_red(team.team_scratch(0), n_q * SEG_TEAM);
-                const int s = team.league_rank();
-                const int r = team.team_rank();
+                SegScratchDbl s_red(team.team_scratch(0), Q_CHUNK * SEG_TEAM);
+                const int league = team.league_rank();
+                const int s  = league / n_chunks;
+                const int ch = league % n_chunks;
+                const int q0 = ch * Q_CHUNK;
+                const int qn = (q0 + Q_CHUNK <= n_q) ? Q_CHUNK : (n_q - q0);
+                const int r  = team.team_rank();
                 const int lo = d_bounds[s];
                 const int hi = d_bounds[n_segments + s];
-                double acc[MAX_SEG_Q];
-                for(int q = 0; q < n_q; q++) {acc[q] = 0.0;}
-                for(int leaf = lo + r; leaf <= hi; leaf += SEG_TEAM) {
-                    acc[0] += d_work[leaf];
-                    acc[1] += (double) d_count[leaf];
-                    acc[2] += d_work_gas[leaf];
-                    acc[3] += (double) d_count_gas[leaf];
-                    for(int b = 0; b < n_sub_bands; b++) {
-                        acc[4 + b] += d_work_sub[(size_t) b * (size_t) n_topleaves + (size_t) leaf];
+                double acc[Q_CHUNK];
+                for(int j = 0; j < Q_CHUNK; j++) {acc[j] = 0.0;}
+                if(ch == 0) {
+                    for(int leaf = lo + r; leaf <= hi; leaf += SEG_TEAM) {
+                        acc[0] += d_work[leaf];
+                        acc[1] += (double) d_count[leaf];
+                        acc[2] += d_work_gas[leaf];
+                        acc[3] += (double) d_count_gas[leaf];
+                        for(int j = 4; j < qn; j++) {
+                            acc[j] += d_dbl[(size_t)(j - 2) * (size_t) n_topleaves + (size_t) leaf];
+                        }
                     }
-                    for(int b = 0; b < n_cool_bands; b++) {
-                        acc[4 + n_sub_bands + b] += d_work_cool[(size_t) b * (size_t) n_topleaves + (size_t) leaf];
-                    }
-                    for(int b = 0; b < n_grav_bands; b++) {
-                        acc[4 + n_sub_bands + n_cool_bands + b] += d_work_grav[(size_t) b * (size_t) n_topleaves + (size_t) leaf];
+                } else {
+                    for(int leaf = lo + r; leaf <= hi; leaf += SEG_TEAM) {
+                        for(int j = 0; j < qn; j++) {
+                            acc[j] += d_dbl[(size_t)(q0 + j - 2) * (size_t) n_topleaves + (size_t) leaf];
+                        }
                     }
                 }
-                for(int q = 0; q < n_q; q++) {s_red(q * SEG_TEAM + r) = acc[q];}
+                for(int j = 0; j < qn; j++) {s_red(j * SEG_TEAM + r) = acc[j];}
                 team.team_barrier();
                 for(int stride = SEG_TEAM / 2; stride > 0; stride >>= 1) {
                     if(r < stride) {
-                        for(int q = 0; q < n_q; q++) {
-                            s_red(q * SEG_TEAM + r) += s_red(q * SEG_TEAM + r + stride);
+                        for(int j = 0; j < qn; j++) {
+                            s_red(j * SEG_TEAM + r) += s_red(j * SEG_TEAM + r + stride);
                         }
                     }
                     team.team_barrier();
                 }
                 if(r == 0) {
-                    double *dst = d_seg_out + (size_t) s * (size_t) n_q;
-                    for(int q = 0; q < n_q; q++) {dst[q] = s_red(q * SEG_TEAM);}
+                    double *dst = d_seg_out + (size_t) s * (size_t) n_q + (size_t) q0;
+                    for(int j = 0; j < qn; j++) {dst[j] = s_red(j * SEG_TEAM);}
                 }
             });
 #else
@@ -1813,14 +1821,8 @@ int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
                     dst[1] += (double) d_count[leaf];
                     dst[2] += d_work_gas[leaf];
                     dst[3] += (double) d_count_gas[leaf];
-                    for(int b = 0; b < n_sub_bands; b++) {
-                        dst[4 + b] += d_work_sub[(size_t) b * (size_t) n_topleaves + (size_t) leaf];
-                    }
-                    for(int b = 0; b < n_cool_bands; b++) {
-                        dst[4 + n_sub_bands + b] += d_work_cool[(size_t) b * (size_t) n_topleaves + (size_t) leaf];
-                    }
-                    for(int b = 0; b < n_grav_bands; b++) {
-                        dst[4 + n_sub_bands + n_cool_bands + b] += d_work_grav[(size_t) b * (size_t) n_topleaves + (size_t) leaf];
+                    for(int q = 4; q < n_q; q++) {
+                        dst[q] += d_dbl[(size_t)(q - 2) * (size_t) n_topleaves + (size_t) leaf];
                     }
                 }
             });
