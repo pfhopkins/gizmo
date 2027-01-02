@@ -2860,23 +2860,9 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                 } else {
                                     const double tgt_raw = d_train[r_b[bi] * stride + D_in + o];
                                     const double tgt_eff = std_on ? ((tgt_raw - mu_o) * inv_s) : tgt_raw;
+                                    const auto ld = ml_schema::math::huber(yp, tgt_eff, huber_delta, 1.0);
                                     const double ow = (use_out_w && d_out_w) ? d_out_w[o].loss_weight : 1.0;
-                                    const int32_t lsc = (use_out_w && d_out_w) ? d_out_w[o].err_log_scale_col : -1;
-                                    if(lsc >= 0 && static_cast<uint64_t>(lsc) < D_in) {
-                                        const double ls = d_train[r_b[bi] * stride + static_cast<uint64_t>(lsc)];
-                                        double r_sc = 1.0;
-                                        if((ls == ls) && ::fabs(ls) <= 700.0) {
-                                            const double e = ::exp(ls);
-                                            if(e == e && e > 0.0) {
-                                                r_sc = (e < 0.0625) ? 0.0625 : ((e > 16.0) ? 16.0 : e);
-                                            }
-                                        }
-                                        const auto ld = ml_schema::math::huber(yp * r_sc, tgt_eff * r_sc, huber_delta, 1.0);
-                                        adj_cur[bi][o] = w_b[bi] * ow * r_sc * ld.derivative;
-                                    } else {
-                                        const auto ld = ml_schema::math::huber(yp, tgt_eff, huber_delta, 1.0);
-                                        adj_cur[bi][o] = w_b[bi] * ow * ld.derivative;
-                                    }
+                                    adj_cur[bi][o] = w_b[bi] * ow * ld.derivative;
                                 }
                             }
                         });
@@ -8131,6 +8117,35 @@ bool save_v3_and_sidecar(FILE *fd)
     return true;
 }
 
+/* Legacy v3 sidecar slot record (pre-463886bd0 layout, no validation_policy_hash). */
+struct SidecarSlotStateV3 {
+    char     op_name[32]{};
+    int32_t  slot_id               = 0;
+    int32_t  owner_rank            = 0;
+    uint32_t holdout_mode          = 0;
+    uint32_t collecting_train      = 0;
+    uint32_t has_split_tick        = 0;
+    uint32_t reserved_pad          = 0;
+    uint64_t split_tick            = 0;
+    uint64_t gap_steps             = ML_SCHEMA_DEFAULT_GAP_STEPS;
+    uint64_t durable_attempt_watermark = 0;
+    uint64_t sim_incarnation       = 1;
+    uint64_t sampling_epoch        = 1;
+    uint64_t rule_generation       = 1;
+    uint64_t logical_shape_epoch   = 1;
+    uint64_t shape_hash            = 0;
+    uint64_t model_generation      = 0;
+    uint64_t last_committed_token  = 0;
+    uint64_t published_cert_mask   = 0;
+    double   split_time            = 0.0;
+    double   time_begin            = 0.0;
+    double   timebase_interval     = 0.0;
+    double   cum_mixed_excl        = 0.0;
+    double   cum_offered_pop       = 0.0;
+};
+static_assert(sizeof(SidecarSlotStateV3) == sizeof(SidecarSlotState) - sizeof(uint64_t),
+              "SidecarSlotStateV3 layout mismatch");
+
 bool load_v3_and_sidecar_staged(FILE *fd, bool saw_eof)
 {
     g_staged_sidecar.clear();
@@ -8146,18 +8161,60 @@ bool load_v3_and_sidecar_staged(FILE *fd, bool saw_eof)
         if(pos0 >= 0) {std::fseek(fd, pos0, SEEK_SET);}
         return true;
     }
-    if(sh.version != 4u || sh.n_slots > static_cast<uint32_t>(ML_SCHEMA_MAX_SLOTS_TOTAL)) {
+    if((sh.version != 3u && sh.version != 4u) ||
+       sh.n_slots > static_cast<uint32_t>(ML_SCHEMA_MAX_SLOTS_TOTAL)) {
         return false;
     }
     std::vector<SidecarSlotState> sc_list(sh.n_slots);
-    if(sh.n_slots > 0 && std::fread(sc_list.data(), sizeof(SidecarSlotState), sh.n_slots, fd) != sh.n_slots) {
-        return false;
-    }
     std::vector<unsigned char> v3_blob(static_cast<size_t>(sh.v3_bytes));
-    if(sh.v3_bytes > 0 && std::fread(v3_blob.data(), 1, static_cast<size_t>(sh.v3_bytes), fd) != static_cast<size_t>(sh.v3_bytes)) {
-        return false;
+    uint64_t h = 0ULL;
+    if(sh.version == 4u) {
+        if(sh.n_slots > 0 && std::fread(sc_list.data(), sizeof(SidecarSlotState), sh.n_slots, fd) != sh.n_slots) {
+            return false;
+        }
+        if(sh.v3_bytes > 0 && std::fread(v3_blob.data(), 1, static_cast<size_t>(sh.v3_bytes), fd) != static_cast<size_t>(sh.v3_bytes)) {
+            return false;
+        }
+        h = ml_fnv1a64_bytes(sc_list.data(), sc_list.size() * sizeof(SidecarSlotState));
+    } else {
+        std::vector<SidecarSlotStateV3> v3_list(sh.n_slots);
+        if(sh.n_slots > 0 && std::fread(v3_list.data(), sizeof(SidecarSlotStateV3), sh.n_slots, fd) != sh.n_slots) {
+            return false;
+        }
+        if(sh.v3_bytes > 0 && std::fread(v3_blob.data(), 1, static_cast<size_t>(sh.v3_bytes), fd) != static_cast<size_t>(sh.v3_bytes)) {
+            return false;
+        }
+        h = ml_fnv1a64_bytes(v3_list.data(), v3_list.size() * sizeof(SidecarSlotStateV3));
+        for(uint32_t i = 0; i < sh.n_slots; ++i) {
+            const SidecarSlotStateV3 &old = v3_list[i];
+            SidecarSlotState &cur = sc_list[i];
+            std::memcpy(cur.op_name, old.op_name, sizeof(cur.op_name));
+            cur.slot_id                   = old.slot_id;
+            cur.owner_rank                = old.owner_rank;
+            cur.holdout_mode              = old.holdout_mode;
+            cur.collecting_train          = old.collecting_train;
+            cur.has_split_tick            = old.has_split_tick;
+            cur.reserved_pad              = old.reserved_pad;
+            cur.split_tick                = old.split_tick;
+            cur.gap_steps                 = old.gap_steps;
+            cur.durable_attempt_watermark = old.durable_attempt_watermark;
+            cur.sim_incarnation           = old.sim_incarnation;
+            cur.sampling_epoch            = old.sampling_epoch;
+            cur.rule_generation           = old.rule_generation;
+            cur.logical_shape_epoch       = old.logical_shape_epoch;
+            cur.shape_hash                = old.shape_hash;
+            cur.model_generation          = old.model_generation;
+            cur.last_committed_token      = old.last_committed_token;
+            /* Legacy v3 has no validation_policy_hash: invalidate certificates and force cold retraining. */
+            cur.published_cert_mask       = 0ULL;
+            cur.split_time                = old.split_time;
+            cur.time_begin                = old.time_begin;
+            cur.timebase_interval         = old.timebase_interval;
+            cur.cum_mixed_excl            = old.cum_mixed_excl;
+            cur.cum_offered_pop           = old.cum_offered_pop;
+            cur.validation_policy_hash    = 0ULL;
+        }
     }
-    uint64_t h = ml_fnv1a64_bytes(sc_list.data(), sc_list.size() * sizeof(SidecarSlotState));
     if(!v3_blob.empty()) {h = ml_fnv1a64_bytes(v3_blob.data(), v3_blob.size(), h);}
     if(h != sh.checksum) {return false;}
 
@@ -8359,7 +8416,8 @@ static bool restore_staged_v3_to_backings(MPI_Comm comm)
                 sl.published_cert_mask    = sl.pending_restart_cert_mask;
                 sl.published_policy_hash  = sl.pending_restart_policy_hash;
             } else {
-                /* Reject stale deployment authority while preserving safe model ownership & warm-start weights. */
+                /* Reject stale deployment authority and force cold-start retraining (keep_adam=false)
+                 * while preserving last_committed_req_tok and safe model ownership. */
                 sl.published[0].occupied  = false;
                 sl.active_pub_idx         = -1;
                 sl.published_gen          = 0;
