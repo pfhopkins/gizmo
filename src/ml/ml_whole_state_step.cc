@@ -1173,7 +1173,7 @@ static WsStepState g_wss;
  * potential seed) shares <= 0.30% of ex-IO, leaving headroom for the other ML rows under the
  * 0.5% floor; only the one-off first-occurrence open/harvest/seed cost, bounded at 1.5 s, is exempt. */
 static constexpr double WS_CAP_COMBINED_FRAC = 0.0030;
-static constexpr double WS_CAP_BOOT_MAX_S    = 1.50;
+static constexpr double WS_CAP_BOOT_MAX_S    = 0.40;
 
 /* ---- Helpers ---- */
 

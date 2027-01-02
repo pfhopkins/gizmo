@@ -5443,7 +5443,9 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget, double max_rem_ms)
               phase_id, check_budget, force_interfere, is_explicit, cold_phase_or_est,
               half_avail_ms, q_budget_ms, q_hard_ms, bg_teams, adms, any_ready_unfiltered)
         : false;
-    const bool long_idle_host_phase = (phase_id == ML_IDLE_PHASE_DOMAIN || phase_id == ML_IDLE_PHASE_TREEBUILD);
+    const bool long_idle_host_phase = (phase_id == ML_IDLE_PHASE_DOMAIN ||
+                                       phase_id == ML_IDLE_PHASE_TREEBUILD ||
+                                       phase_id == ML_IDLE_PHASE_GHOST);
     const ml_schema_dag::SchemaDispatchCandidate sch_cand = has_schema_work
         ? ml_schema_dag::eval_best_candidate(check_budget, q_budget_ms, q_hard_ms, long_idle_host_phase)
         : ml_schema_dag::SchemaDispatchCandidate{};
