@@ -275,13 +275,11 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
     double Mass_j = (double)Kokkos::atomic_load(&neighbor_particle.Mass);
     double Mass_j_0 = Mass_j;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    volatile int mfv_pending_applied = 0;
-    if(neighbor_particle.Type == 0 && neighbor_cell && neighbor_particle.SwallowID == local.claim_token && Mass_j > 0 && r2 > 0) {
-        /* A claimed gas cell gives the sink its conserved mass, including exchange already booked by its neighbours. */
-        const MyDouble pending_mass = Kokkos::atomic_exchange(&neighbor_cell->dMass, (MyDouble)0);
-        Kokkos::atomic_add(&neighbor_cell->MassTrue, pending_mass);
-        Mass_j = Mass_j_0 = (double)Kokkos::atomic_load(&neighbor_cell->MassTrue);
-        mfv_pending_applied = (pending_mass != 0);
+    if(neighbor_particle.Type == 0 && neighbor_cell && neighbor_particle.SwallowID == local.claim_token) {
+        /* An overdrawn exchange is settled by the MFV kick, not by swallowing or flooring it here. */
+        const double mass_with_pending = (double)Kokkos::atomic_load(&neighbor_cell->MassTrue)
+                                      + (double)Kokkos::atomic_load(&neighbor_cell->dMass);
+        if(!(mass_with_pending > 0)) {return false;}
     }
 #endif
     double InternalEnergy_j = 0, InternalEnergy_j_0 = 0;
@@ -358,6 +356,14 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
         }
 #endif
 
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+        if(neighbor_particle.Type == 0 && neighbor_cell && f_accreted > 0) {
+            /* Only the claimant writes this cell's mass. Consume its booked exchange only when accreting. */
+            const MyDouble pending_mass = Kokkos::atomic_exchange(&neighbor_cell->dMass, (MyDouble)0);
+            Mass_j = Mass_j_0 = (double)Kokkos::atomic_load(&neighbor_cell->MassTrue) + (double)pending_mass;
+            Kokkos::atomic_store(&neighbor_cell->MassTrue, (MyDouble)Mass_j);
+        }
+#endif
         double mcount_for_conserve = f_accreted * Mass_j;
 #if (SINK_FOLLOW_ACCRETED_ANGMOM == 1)
         if(neighbor_particle.Type != 5) { mcount_for_conserve = 0; }
@@ -622,6 +628,12 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
         if(Mass_j > 0) {
             double dmass = Mass_j - Mass_j_0;
             double current_mass = (double)Kokkos::atomic_load(&neighbor_particle.Mass);
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+            if(neighbor_particle.Type == 0 && neighbor_cell && neighbor_particle.SwallowID == local.claim_token && f_accreted > 0) {
+                /* Resync to the true remainder: subtracting f*MassTrue from a smaller predicted mass can mark live gas dead. */
+                Kokkos::atomic_store(&neighbor_particle.Mass, (MyDouble)Mass_j);
+            } else
+#endif
             if(current_mass > 0) {
                 Kokkos::atomic_add(&neighbor_particle.Mass, (MyDouble)dmass);
             }
@@ -650,9 +662,6 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
             Kokkos::atomic_add(&neighbor_cell->InternalEnergyPred, (MyDouble)dIE);
         }
     }
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    if(mfv_pending_applied) {return true;}
-#endif
     return vel_changed || Mass_j != Mass_j_0;
 }
 
