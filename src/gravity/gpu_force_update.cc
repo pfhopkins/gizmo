@@ -3395,7 +3395,7 @@ MotionBoundBatch motion_bound_batch{};
 
 void finish_motion_bound_flush(bool mirror, bool dev_mode, int top_cap, int launch_count, bool *drained,
                                bool status_in_pin_direct = false, bool modeb_synced_inline = false,
-                               bool inline_packed_ready = false)
+                               bool inline_packed_ready = false, int changed_cap = 0)
 {
     const Kokkos::DefaultExecutionSpace exec;
     using DevSp = GIZMO_KOKKOS_DEVICE_SPACE;
@@ -3442,7 +3442,7 @@ void finish_motion_bound_flush(bool mirror, bool dev_mode, int top_cap, int laun
                 ? gpu_force_modeb_inline_nodes_if_ready(*soa, All.TreeNodeIndexBase, mb_num)
                 : nullptr;
             int *ch_dev = mb_pin_dev_ok ? (motion_bound_dev + 4) : (motion_bound_dev + 4 + top_cap);
-            const int ch_cap = (motion_bound_batch.changed_cap > 0) ? motion_bound_batch.changed_cap : 0;
+            const int ch_cap = (changed_cap > 0) ? changed_cap : 0;
             if(mb_nodes && ch_cap > 0
                && gpu_mode_b_host_tree_sync_nodes_device_async(mb_nodes, ch_dev, motion_bound_dev,
                                                                ch_cap, motion_bound_dev + 1,
@@ -3509,13 +3509,14 @@ void flush_motion_bound_batch(bool *drained = nullptr)
     const bool mirror = motion_bound_batch.mirror;
     const bool dev_mode = motion_bound_batch.dev_mode;
     const int top_cap = motion_bound_batch.top_cap;
+    const int changed_cap = motion_bound_batch.changed_cap;
     const int total_launch = motion_bound_batch.total_launch_count;
     motion_bound_batch = {};
     if(!was_launched || (dev_mode ? (!motion_bound_dev || !motion_bound_pin) : !motion_bound_scratch)) {
         gpu_sidx_drain_async_motion(/*already_fenced=*/false);
         return;
     }
-    finish_motion_bound_flush(mirror, dev_mode, top_cap, total_launch, drained);
+    finish_motion_bound_flush(mirror, dev_mode, top_cap, total_launch, drained, false, false, false, changed_cap);
 }
 
 } // namespace
@@ -3832,7 +3833,7 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
         motion_bound_batch.total_launch_count += launch_count;
         return true;
     }
-    finish_motion_bound_flush(mirror, dev_mode, eff_top_cap, launch_count, drained);
+    finish_motion_bound_flush(mirror, dev_mode, eff_top_cap, launch_count, drained, false, false, false, eff_changed_cap);
     return true;
 }
 
@@ -4415,6 +4416,7 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
             : nullptr;
         const int modeb_sync_stamp = modeb_inline_nodes ? ++GlobFlag : 0;
         bool raise_ok = false;
+        bool modeb_raised_synced_async = false;
         try {
             if(tiny_fused) {
                 /* Wave 79W Pillar 3 + Stage 107A: single-workgroup 1-launch fused tiny hmax
@@ -4630,7 +4632,6 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
                 }
             }
             } /* !tiny_fused */
-            bool modeb_raised_synced_async = false;
             if(!tiny_fused && dev_scratch_mode && mirror && !grav_host_tree_is_active()) {
                 int mb_num = 0;
                 ModeBHostNode *mb_nodes = gpu_force_modeb_inline_nodes_if_ready(tree, base, mb_num);
@@ -4696,11 +4697,6 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
             return 0;
         }
         if(raise_ok && modeb_raised_synced_async && !raised_ovf_h && raised_count_h > 0 && tiny_drifted == 0) {
-            if(!mirror && gpu_device_node_list_publish(raised_list_dev, (raised_count_h < (int)raised_cap) ? raised_count_h : (int)raised_cap,
-                                                       All.TreeNodeIndexBase, gpu_gravity_tree_capacity()) != 0) {
-                const int n_r = (raised_count_h < (int)raised_cap) ? raised_count_h : (int)raised_cap;
-                for(int k = 0; k < n_r; k++) {gpu_node_dirty_claim(raised_list_dev[k]);}
-            }
             mode_b_host_tree_note_bound_change();
             modeb_synced_inline = true;
         }
@@ -5591,6 +5587,12 @@ bool gpu_hmax_apply_top_bounds(const DomainHmaxPacked *host, int count)
                 return arm_ok;
             }
             exec.fence("hmax_raise_top_async_mb_fb");
+            if(!gizmo_gpu_check_last_error("hmax_raise_top_async_mb", count)) {
+                mode_b_host_tree_invalidate();
+                top_bounds_trim_oversize_unfenced();
+                return true;
+            }
+            top_bounds_trim_oversize_unfenced();
             return false;
         } catch(...) {
             try {exec.fence("hmax_raise_top_async_recover"); top_bounds_trim_oversize_unfenced();} catch(...) {}
@@ -5755,6 +5757,12 @@ bool gpu_motion_apply_top_bounds(const NodeMotionBound *host, int count)
                 return arm_ok;
             }
             exec.fence("motion_raise_top_async_mb_fb");
+            if(!gizmo_gpu_check_last_error("motion_raise_top_async_mb", count)) {
+                mode_b_host_tree_invalidate();
+                top_bounds_trim_oversize_unfenced();
+                return true;
+            }
+            top_bounds_trim_oversize_unfenced();
             return false;
         } catch(...) {
             try {exec.fence("motion_apply_top_async_recover"); top_bounds_trim_oversize_unfenced();} catch(...) {}

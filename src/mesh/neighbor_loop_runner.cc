@@ -5316,7 +5316,7 @@ static bool mode_b_native_prepare_peer(
                     const bool use_omp_raw = (n_missing >= 2) &&
                         gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
                                                 (long long)n_missing * nlr_spec_modeb_omp_work_per_active_v<Spec>);
-                    if(use_omp_raw) {gpu_top_bounds_drain_async();}
+                    gpu_top_bounds_drain_async();
 #ifdef _OPENMP
                     const int omp_chunk = nlr_modeb_omp_chunk(n_missing, MODEB_OMP_CHUNK_RECV);
 #else
