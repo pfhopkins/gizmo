@@ -6865,7 +6865,7 @@ void ghost_refresh_stride_plan_report_balance_window(void)
     ghost_refresh_stride_plan_report_balance_window_impl();
 }
 
-static bool ghost_plan_device_recv_any_in_use(void)
+bool ghost_plan_device_recv_any_in_use(void)
 {
     for(const auto *wire : {&g_stride_bufs, &g_corridor_bufs}) {
         for(const auto &slot : wire->recv) {if(slot.in_use) {return true;}}

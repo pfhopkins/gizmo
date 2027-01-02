@@ -14087,6 +14087,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             double total_wait_s = 0.;
             double enq_s = 0.;
             bool events_ok = false;
+            extern bool ghost_plan_device_recv_any_in_use(void);
             const bool need_halo_fence = (tot_send > 0)
                 || ghost_plan_device_recv_any_in_use()
                 || (g_kick_host_dyn_h2d_inflight != 0)
