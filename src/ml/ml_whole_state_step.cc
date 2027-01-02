@@ -111,7 +111,7 @@ static constexpr uint64_t WS_GLOB_CAP = 16384ULL;
 static constexpr int WS_TILE_N = 65536;
 static constexpr double WS_EPS_R = 1.0e-6;
 static constexpr double WS_TIKHONOV_LAM = 1.0e-5;
-static constexpr double WS_ASINH_S = 0.10; /* smooth target compression scale matching OutputGateSpec::asinh_s */
+static constexpr double WS_ASINH_S = 1.0; /* smooth target compression scale matching OutputGateSpec::asinh_s */
 
 static inline bool ws_can_run_gpu_inplace(int n)
 {
@@ -1773,11 +1773,15 @@ GIZMO_GPU_FUNCTION static inline bool ws_extract_features_impl(int i, int ngas,
     x_in[c++] = bnd(log(mag3 + 1.0e-6));
     x_in[c++] = bnd(log(mag_ag + 1.0e-6));
     x_in[c++] = bnd(log(mag_gp + 1.0e-6));
-    for(int p = 0; p < WS_NVEC; ++p) {
-        for(int q = p + 1; q < WS_NVEC; ++q) {
-            x_in[c++] = basis.w[p][0]*basis.w[q][0] + basis.w[p][1]*basis.w[q][1] + basis.w[p][2]*basis.w[q][2];
-        }
-    }
+    /* Replace the 6 identically-zero orthonormal pairwise dot products (slots 10..15)
+     * with w3_tmp (jerk under COMPUTE_JERK_IN_GRAVTREE, or pressure-grad/a_grav) projections
+     * onto the orthonormal frame (e0, e1, e2) so raw jerk direction is never discarded. */
+    x_in[c++] = basis.w[0][0]*w3_tmp[0] + basis.w[0][1]*w3_tmp[1] + basis.w[0][2]*w3_tmp[2];
+    x_in[c++] = basis.w[1][0]*w3_tmp[0] + basis.w[1][1]*w3_tmp[1] + basis.w[1][2]*w3_tmp[2];
+    x_in[c++] = basis.w[2][0]*w3_tmp[0] + basis.w[2][1]*w3_tmp[1] + basis.w[2][2]*w3_tmp[2];
+    x_in[c++] = 0.0;
+    x_in[c++] = 0.0;
+    x_in[c++] = 0.0;
     for(int p = 0; p < WS_NVEC; ++p) {
         x_in[c++] = basis.w[p][0]*w_ag[0] + basis.w[p][1]*w_ag[1] + basis.w[p][2]*w_ag[2];
     }
@@ -9921,10 +9925,10 @@ void ml_whole_state_step_register(void)
     if(g_ml_whole_state_mode_param != 2) {return;}
 
     const char *op_names[WS_N_OPS] = {
-        "ml_ws_top_cl_d3", "ml_ws_top_gas_d3", "ml_ws_sub_cl_d3", "ml_ws_sub_gas_d3",
-        "ml_ws_l1_cl_d3", "ml_ws_l1_gas_d3",
-        "ml_ws_l1_gdir_cl_d3", "ml_ws_l1_gdir_gas_d3",
-        "ml_ws_l1_gmult_cl_d3", "ml_ws_l1_gmult_gas_d3",
+        "ml_ws_top_cl_d4", "ml_ws_top_gas_d4", "ml_ws_sub_cl_d4", "ml_ws_sub_gas_d4",
+        "ml_ws_l1_cl_d4", "ml_ws_l1_gas_d4",
+        "ml_ws_l1_gdir_cl_d4", "ml_ws_l1_gdir_gas_d4",
+        "ml_ws_l1_gmult_cl_d4", "ml_ws_l1_gmult_gas_d4",
         "ml_ws_l1_pot"
     };
     for(int op = 0; op < WS_N_OPS; ++op) {
@@ -9989,7 +9993,7 @@ void ml_whole_state_step_register(void)
         spec.shape_spec.input         = (uint64_t)WS_IN_DIM;
         spec.shape_spec.output        = (uint64_t)d_out;
         spec.shape_spec.value_targets = (uint64_t)d_out;
-        spec.shape_spec.schema        = (380ULL + (uint64_t)op) +
+        spec.shape_spec.schema        = (400ULL + (uint64_t)op) +
                                         ((uint64_t)WS_IN_DIM << 8) + ((uint64_t)d_out << 16);
         spec.shape_spec.units         = 1ULL;
         spec.shape_spec.context       = 1ULL;

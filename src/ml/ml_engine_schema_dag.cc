@@ -491,6 +491,7 @@ struct SchemaSlotState {
     uint64_t            work_adam_step = 0;
     uint64_t            pending_work_adam_step = 0;
     bool                train_cancel_pending   = false;
+    bool                work_bank_uncertain    = false;
     bool                keep_adam      = false;
     bool                dev_work_ready = false;
 
@@ -5074,7 +5075,7 @@ void release_device_pools(void)
         if(sl.pub_ev_created)        {sl.pub_ev.destroy();        sl.pub_ev_created        = false;}
         if(sl.pub_h2d_ev_created)    {sl.pub_h2d_ev.destroy();    sl.pub_h2d_ev_created    = false;}
         if(sl.dev_submit_ev_created) {sl.dev_submit_ev.destroy(); sl.dev_submit_ev_created = false;}
-        if(sl.train_ev_pending || sl.train_cancel_pending) {
+        if(sl.train_ev_pending || sl.train_cancel_pending || sl.work_bank_uncertain) {
             /* Stream was drained by quarantine recovery, so a faulted/cancelled train commit
              * may have partially updated slay.work: invalidate work bank cleanly so the next
              * attempt cold-starts rather than reusing mismatched Adam state. */
@@ -5082,6 +5083,7 @@ void release_device_pools(void)
             sl.dev_work_ready         = false;
             sl.work_adam_step         = 0;
         }
+        sl.work_bank_uncertain    = false;
         sl.train_cancel_pending   = false;
         sl.pending_train_steps    = 0;
         sl.pending_work_adam_step = 0;
@@ -5956,7 +5958,7 @@ void quarantine_recover_complete(void)
         sl.dag_stage                 = -1;
         sl.freeze_wait_remote_polls  = 0;
         sl.freeze_sub                = FreezeSubstate::Idle;
-        if(sl.train_ev_pending || sl.train_cancel_pending) {
+        if(sl.train_ev_pending || sl.train_cancel_pending || sl.work_bank_uncertain) {
             /* Stream was drained by quarantine recovery, so a faulted/cancelled train commit
              * may have partially updated slay.work: invalidate work bank cleanly so the next
              * attempt cold-starts rather than reusing mismatched Adam state. */
@@ -5964,6 +5966,7 @@ void quarantine_recover_complete(void)
             sl.dev_work_ready         = false;
             sl.work_adam_step         = 0;
         }
+        sl.work_bank_uncertain    = false;
         sl.train_cancel_pending   = false;
         sl.pending_train_steps    = 0;
         sl.pending_work_adam_step = 0;
@@ -6146,6 +6149,7 @@ bool poll_inflight(bool bg_stream_idle)
                     sl.train_cancel_pending   = false;
                     sl.pending_train_steps    = 0;
                     sl.pending_work_adam_step = sl.work_adam_step;
+                    sl.work_bank_uncertain    = true;
                     sl.quarantined            = true;
                     harvested = true;
                 }
@@ -6183,8 +6187,9 @@ bool poll_inflight(bool bg_stream_idle)
                 finalize_train_chunk_host(sl);
                 harvested = true;
             } else if(st == GIZMO_GPU_EVENT_ERROR) {
-                sl.train_ev_pending = false;
-                sl.quarantined = true;
+                sl.train_ev_pending    = false;
+                sl.work_bank_uncertain = true;
+                sl.quarantined         = true;
                 harvested = true;
             }
         } else if(sl.dag_stage == ML_DAG_VALIDATE && sl.val_ev_pending) {
