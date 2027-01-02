@@ -9951,7 +9951,7 @@ void ml_whole_state_step_register(void)
             pspec.shape_spec.derivative_inputs = 3ULL;
             pspec.shape_spec.value_targets     = 0ULL;
             pspec.shape_spec.gradient_targets  = 3ULL;
-            pspec.shape_spec.schema            = 289ULL;
+            pspec.shape_spec.schema            = 290ULL;
             pspec.shape_spec.units             = 1ULL;
             pspec.shape_spec.context           = 1ULL;
             pspec.shape_spec.extra_auxiliary   = 4ULL;
@@ -9959,14 +9959,14 @@ void ml_whole_state_step_register(void)
              * ws_submit_live_neural_pot_samples with uniform row weights; relative-magnitude scaling
              * lives directly in the Head::Potential Huber loss without output re-standardization. */
             pspec.standardize_outputs          = false;
-            /* Data-driven C-infinity MultiAsinhRadial(3->64, M=16: origin-pinned anchor 0 +
-             * global centroid anchor 1 + 14 |g|^2-weighted cluster/cusp anchors) + H=44 SiLU
-             * ResNet (4885 <= 5120 params, 68 <= 256 aux, stays inside fast-reverse<64,8>). */
+            /* Data-driven C-infinity MultiAsinhRadial(3->48, M=12: origin-pinned anchor 0 +
+             * global centroid anchor 1 + 10 |g|^2-weighted cluster/cusp anchors) + H=48 SiLU
+             * ResNet (4753 <= 5120 params, 52 <= 256 aux, 38.4 KB shmem in fast-reverse<64,8>). */
             pspec.layers = {
-                {ml_schema::LayerKind::MultiAsinhRadial, ml_schema::Activation::Linear, 3ULL,  64ULL, 16ULL},
-                {ml_schema::LayerKind::Dense,            ml_schema::Activation::Silu,   64ULL, 44ULL, 0ULL},
-                {ml_schema::LayerKind::Residual,         ml_schema::Activation::Silu,   44ULL, 44ULL, 0ULL},
-                {ml_schema::LayerKind::Dense,            ml_schema::Activation::Linear, 44ULL, 1ULL,  0ULL}
+                {ml_schema::LayerKind::MultiAsinhRadial, ml_schema::Activation::Linear, 3ULL,  48ULL, 12ULL},
+                {ml_schema::LayerKind::Dense,            ml_schema::Activation::Silu,   48ULL, 48ULL, 0ULL},
+                {ml_schema::LayerKind::Residual,         ml_schema::Activation::Silu,   48ULL, 48ULL, 0ULL},
+                {ml_schema::LayerKind::Dense,            ml_schema::Activation::Linear, 48ULL, 1ULL,  0ULL}
             };
             pspec.n_global_target    = (uint64_t)WS_L1_POT_N_TARGET;
             pspec.n_slots            = 1;
