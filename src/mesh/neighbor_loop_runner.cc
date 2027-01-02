@@ -1269,6 +1269,123 @@ struct ModeBFusedLocalEpochKernelIO {
  * eliminating per-call cudaMalloc/cudaFree across thousands of tiny/medium Mode-B steps.
  * Trimmed in nlr_mode_a_hbm_mirror_trim_if_idle() and released in
  * nlr_mode_b_neighbor_cache_release(). */
+/* Progress only the current exchange's already-posted requests on the MPI thread.
+ * No collective, decode, numerical callback or heap allocation is permitted here. */
+struct NlrModeBProgress {
+    void *context = nullptr;
+    bool (*pending)(void *) = nullptr;
+    bool (*reply_pending)(void *) = nullptr;
+    void (*advance)(void *) = nullptr;
+
+    NlrModeBProgress() = default;
+    template<class Exchange>
+    explicit NlrModeBProgress(Exchange *x) : context(x),
+        pending([](void *p) {return static_cast<Exchange *>(p)->has_outstanding();}),
+        reply_pending([](void *p) {return static_cast<Exchange *>(p)->has_outstanding_reply_sends();}),
+        advance([](void *p) {static_cast<Exchange *>(p)->progress();}) {}
+    bool has_outstanding() const {return context && pending(context);}
+    bool has_reply_sends() const {return context && reply_pending(context);}
+    void operator()() const {if(context) {advance(context);}}
+};
+
+/* One event per logical owner. Moving an idle owner transfers the handle; a
+ * live frame remains protected by its existing in_use/queued borrow. */
+struct NlrModeBCompletionEvent {
+    GizmoGpuEvent event{};
+    bool created = false;
+    NlrModeBCompletionEvent() = default;
+    NlrModeBCompletionEvent(const NlrModeBCompletionEvent&) = delete;
+    NlrModeBCompletionEvent& operator=(const NlrModeBCompletionEvent&) = delete;
+    NlrModeBCompletionEvent(NlrModeBCompletionEvent&& other) noexcept
+        : event(other.event), created(other.created) {
+        other.event = {}; other.created = false;
+    }
+    NlrModeBCompletionEvent& operator=(NlrModeBCompletionEvent&& other) noexcept {
+        if(this != &other) {
+            reset(); event = other.event; created = other.created;
+            other.event = {}; other.created = false;
+        }
+        return *this;
+    }
+    void reset() {if(created) {event.destroy(); created = false;}}
+    ~NlrModeBCompletionEvent() {reset();}
+};
+
+#ifdef OTH_P0_SCOREBOARD
+struct NlrModeBProgressStats {
+    unsigned long long pinned_poll_calls = 0, pageable_skip = 0, empty_skip = 0;
+    unsigned long long poll_iterations = 0, reply_send_windows = 0, reply_send_completed = 0;
+    double completion_s = 0, reply_send_pending_s = 0;
+};
+static NlrModeBProgressStats g_nlr_mode_b_progress;
+#endif
+
+/* This changes host MPI progress, not kernel ordering or completion authority.
+ * Pageable D2H may already block at deep_copy: never credit/poll that shape. */
+static inline void nlr_mode_b_complete(const Kokkos::DefaultExecutionSpace &exec,
+                               const char *label, const char *unwind_label,
+                               NlrModeBCompletionEvent &completion,
+                               const NlrModeBProgress &progress, bool all_pinned)
+{
+    if(!all_pinned) {
+#ifdef OTH_P0_SCOREBOARD
+        ++g_nlr_mode_b_progress.pageable_skip;
+#endif
+        exec.fence(label);
+        return;
+    }
+    if(!progress.has_outstanding()) {
+#ifdef OTH_P0_SCOREBOARD
+        ++g_nlr_mode_b_progress.empty_skip;
+#endif
+        exec.fence(label); // zero event/query/MPI/timer work when nothing is pending
+        return;
+    }
+    auto fail = [&]() {
+        try {exec.fence(unwind_label);} catch(...) {}
+        gizmo_fatal_hard_exit_reviewed(7791, "Mode B polled completion failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    };
+#ifdef OTH_P0_SCOREBOARD
+    ++g_nlr_mode_b_progress.pinned_poll_calls;
+    const double started = MPI_Wtime();
+    bool reply_pending = progress.has_reply_sends();
+    const double reply_started = reply_pending ? started : 0;
+    g_nlr_mode_b_progress.reply_send_windows += reply_pending;
+#endif
+    if(!completion.created) {
+        if(completion.event.create() != 0) {fail();}
+        completion.created = true;
+    }
+    if(completion.event.record(exec) != 0) {fail();}
+    bool fenced = false;
+    while(true) {
+        const int st = completion.event.query();
+        if(st == GIZMO_GPU_EVENT_COMPLETE) {break;}
+        if(st == GIZMO_GPU_EVENT_ERROR) {fail();}
+        if(!progress.has_outstanding()) {
+            exec.fence(label); // MPI drained first; stop spinning, retain one dependency
+            fenced = true;
+            break;
+        }
+        progress();
+#ifdef OTH_P0_SCOREBOARD
+        ++g_nlr_mode_b_progress.poll_iterations;
+        if(reply_pending && !progress.has_reply_sends()) {
+            g_nlr_mode_b_progress.reply_send_pending_s += MPI_Wtime() - reply_started;
+            ++g_nlr_mode_b_progress.reply_send_completed;
+            reply_pending = false;
+        }
+#endif
+    }
+    if(!fenced) {OTH_GPU_DEP();}
+#ifdef OTH_P0_SCOREBOARD
+    const double finished = MPI_Wtime();
+    g_nlr_mode_b_progress.completion_s += finished - started;
+    if(reply_pending) {g_nlr_mode_b_progress.reply_send_pending_s += finished - reply_started;}
+#endif
+}
+
 struct ModeBDeviceEvalPool {
     static constexpr size_t kRetainCapBytes    = 32ULL * 1024ULL * 1024ULL;
     static constexpr size_t kRetainPinCapBytes = 16ULL * 1024ULL * 1024ULL;
@@ -1278,6 +1395,7 @@ struct ModeBDeviceEvalPool {
     void  *h_pin = nullptr;
     size_t h_pin_cap = 0;
     bool   h_pin_in_use = false;
+    NlrModeBCompletionEvent completion;
 
     static size_t align256(size_t n) { return (n + 255u) & ~((size_t)255u); }
 
@@ -1368,6 +1486,7 @@ struct ModeBDeviceEvalPool {
             h_pin_cap = 0;
             trimmed = 1;
         }
+        if(trimmed && !in_use && !h_pin_in_use) {completion.reset();}
         return trimmed;
     }
 
@@ -1388,6 +1507,7 @@ struct ModeBDeviceEvalPool {
         }
         in_use = false;
         h_pin_in_use = false;
+        completion.reset();
     }
 };
 
@@ -2537,7 +2657,8 @@ static bool evaluate_pairs_mode_b_device_leased(const typename Spec::DeviceConte
                                                 std::vector<int> *cache_cands_out,
                                                 ModeBFusedLocalEpochKernelIO<Spec> *local_epoch_io,
                                                 int *hdr_status_out = nullptr,
-                                                size_t *needed_raw_out = nullptr)
+                                                size_t *needed_raw_out = nullptr,
+                                                NlrModeBProgress progress = {})
 {
 #if defined(GHOST_WRITE_DETECTOR) || !(defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
     (void)ctx; (void)actives; (void)N; (void)lease; (void)raw_buf;
@@ -2546,7 +2667,7 @@ static bool evaluate_pairs_mode_b_device_leased(const typename Spec::DeviceConte
     (void)off_le_cached_r; (void)off_le_cached_pos; (void)off_le_radii; (void)off_le_scratch;
     (void)off_le_next_iter; (void)off_le_done; (void)off_le_stop; (void)le_total_b; (void)le_out_b;
     (void)accums; (void)cs; (void)copy_cache_back; (void)cache_off_out; (void)cache_cands_out;
-    (void)local_epoch_io; (void)hdr_status_out; (void)needed_raw_out;
+    (void)local_epoch_io; (void)hdr_status_out; (void)needed_raw_out; (void)progress;
     return false;
 #else
     using DeviceCtx   = typename Spec::DeviceContext;
@@ -2755,7 +2876,10 @@ static bool evaluate_pairs_mode_b_device_leased(const typename Spec::DeviceConte
             Kokkos::deep_copy(exec, Kokkos::View<int*, Kokkos::HostSpace, Mem>(cache_cands_out->data(), cands_cap_v),
                               Kokkos::View<const int*, Dev, Mem>(d_cands_ptr, cands_cap_v));
         }
-        exec.fence("modeb_fused_filter_eval_done");
+        const bool all_pinned = pin_act_acc && (!run_local_epoch || pin_le) &&
+            (!copy_cache_back || (pin_cache_off && (cands_cap_v == 0u || pin_cache_cands)));
+        nlr_mode_b_complete(exec, "modeb_fused_filter_eval_done", "modeb_fused_filter_eval_unwind",
+                            g_mode_b_eval_pool.completion, progress, all_pinned);
         eval_ok = (gizmo_gpu_check_last_error("modeb_fused_filter_eval", N, 0) == 0);
     } catch(...) {
         try { exec.fence("modeb_fused_filter_eval_unwind"); }
@@ -2846,8 +2970,10 @@ static bool evaluate_pairs_mode_b_device_fused_coop_walk(
     double env_radius_scale = 1.0,
     std::vector<int> *cache_off_out = nullptr,
     std::vector<int> *cache_cands_out = nullptr,
-    ModeBFusedLocalEpochKernelIO<Spec> *local_epoch_io = nullptr)
+    ModeBFusedLocalEpochKernelIO<Spec> *local_epoch_io = nullptr,
+    NlrModeBProgress progress = {})
 {
+    (void)progress;
     if(cache_off_out) { cache_off_out->clear(); }
     if(cache_cands_out) { cache_cands_out->clear(); }
     if constexpr (!nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> ||
@@ -2986,7 +3112,7 @@ static bool evaluate_pairs_mode_b_device_fused_coop_walk(
                 off_le_pidx, off_le_cslot, off_le_interior, off_le_cached_r, off_le_cached_pos,
                 off_le_radii, off_le_scratch, off_le_next_iter, off_le_done, off_le_stop,
                 le_total_b, le_out_b, accums, cs, copy_cache_back, cache_off_out, cache_cands_out,
-                local_epoch_io, &hdr_status, &needed_raw);
+                local_epoch_io, &hdr_status, &needed_raw, progress);
             if(ok) {
                 /* P1-8: Only update shared per-query estimator for N >= 64 so a single dense tiny-N
                  * outlier cannot inflate subsequent large-N call_raw_cap allocations. */
@@ -3035,8 +3161,10 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
                                                size_t min_raw,
                                                std::vector<int> *cache_off_out = nullptr,
                                                std::vector<int> *cache_cands_out = nullptr,
-                                               ModeBFusedLocalEpochKernelIO<Spec> *local_epoch_io = nullptr)
+                                               ModeBFusedLocalEpochKernelIO<Spec> *local_epoch_io = nullptr,
+                                               NlrModeBProgress progress = {})
 {
+    (void)progress;
     if(cache_off_out) { cache_off_out->clear(); }
     if(cache_cands_out) { cache_cands_out->clear(); }
     if constexpr (!nlr_spec_modeb_fused_filter_eval_eligible_v<Spec>) {
@@ -3167,7 +3295,7 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
         off_le_pidx, off_le_cslot, off_le_interior, off_le_cached_r, off_le_cached_pos,
         off_le_radii, off_le_scratch, off_le_next_iter, off_le_done, off_le_stop,
         le_total_b, le_out_b, accums, cs, copy_cache_back, cache_off_out, cache_cands_out,
-        local_epoch_io);
+        local_epoch_io, nullptr, nullptr, progress);
 #endif
     }
 }
@@ -3200,6 +3328,7 @@ struct ModeBNativeRows {
     particle_arena::LayoutStamp layout{};
     bool in_use = false;
     bool queued = false;
+    NlrModeBCompletionEvent completion;
 
     bool prepare_regions() {
         if(!in_use || queued || regions == 0) {return false;}
@@ -3331,6 +3460,9 @@ struct ModeBNativeBatchArena {
         using DeviceBytes = Kokkos::View<unsigned char*, GIZMO_KOKKOS_DEVICE_SPACE, Traits>;
         using PinnedBytes = Kokkos::View<const unsigned char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Traits>;
         try {
+            /* sync_all publishes on the default instance and orders registered
+             * side streams before that publication; the terminal default event,
+             * like the previous default fence, covers this H2D and its inputs. */
             GIZMO_GPU_ENSURE_ALL_FRESH();
             Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(),
                               DeviceBytes(static_cast<unsigned char*>(device), bytes),
@@ -3359,9 +3491,12 @@ struct ModeBNativeBatchArena {
         }
     }
 
-    void complete(int queries) {
+    void complete(int queries, const NlrModeBProgress &progress) {
         if(!queued) {return;}
-        try {Kokkos::DefaultExecutionSpace().fence("modeb_native_batch_done");}
+        try {
+            nlr_mode_b_complete(Kokkos::DefaultExecutionSpace(), "modeb_native_batch_done",
+                                "modeb_native_rows_drain", owner.completion, progress, true);
+        }
         catch(...) {
             gizmo_fatal_hard_exit_reviewed(7791, "native Mode B batch completion failed",
                                            __FILE__, __LINE__, __FUNCTION__);
@@ -3890,14 +4025,14 @@ struct ModeBNativeBatchRole {
 /* All refusals precede the first submission. Both roles borrow only this
  * arena's pinned snapshots while GPU work is live, and retire together before
  * the original final peer reply is sent. */
-template<typename Spec, typename Progress>
+template<typename Spec>
 static bool mode_b_native_evaluate_roles(
     ModeBNativeRows &owner, ModeBNativeBatchRole<Spec> &peer,
     ModeBNativeBatchRole<Spec> &self,
     const typename Spec::DeviceContext &ctx, const typename Spec::CallScalars &cs,
     unsigned int type_mask, mode_b_radius_policy_t policy, double jscale,
     typename Spec::AccumData *peer_out, typename Spec::AccumData *self_out,
-    Progress &&progress)
+    NlrModeBProgress progress)
 {
     if(!owner.in_use || owner.queued || owner.ti_current != All.Ti_Current ||
        owner.layout.generation != particle_arena::layout_stamp().generation ||
@@ -3938,7 +4073,7 @@ static bool mode_b_native_evaluate_roles(
     self.enqueue(ctx, cs, type_mask, policy, jscale, arena);
     arena.enqueue_outputs(output_offset, pinned_bytes - output_offset);
     progress();
-    arena.complete(peer.count() + self.count());
+    arena.complete(peer.count() + self.count(), progress);
     peer.results(arena, peer_out);
     self.results(arena, self_out);
     return true;
@@ -4187,6 +4322,7 @@ int nlr_trim_mode_b_cache_for()
             entries.indices = {};
             entries.dev_entries = {};
             std::vector<ModeBNativeRowBuffer>().swap(entries.native.buffers);
+            entries.native.completion.reset();
             return 1;
         }
     }
@@ -5320,8 +5456,10 @@ struct NlrPeerAnswerHostWalk {
                        bool peer_cache_populate = true,
                        bool peer_cache_exact_match = false,
                        ModeBNeighborCacheSnapshot *retain = nullptr,
-                       const ModeBBorrowedRawReceipt<Spec> *raw_receipt = nullptr)
+                       const ModeBBorrowedRawReceipt<Spec> *raw_receipt = nullptr,
+                       NlrModeBProgress progress = {})
     {
+        (void)progress;
         const int K = (int)peer_actives.size();
         if(K <= 0) return;
         bool have_raw_valid = false;
@@ -5415,7 +5553,7 @@ struct NlrPeerAnswerHostWalk {
                            peer_nodelist_flat.data(), peer_nnodes.data(),
                            neighbor_type_mask, rpol, jscale, peer_replies_out.data(), cs, 1.0,
                            want_peer_cache_out ? &p_filt_off : nullptr,
-                           want_peer_cache_out ? &p_filt_cands : nullptr)) {
+                           want_peer_cache_out ? &p_filt_cands : nullptr, nullptr, progress)) {
                         if constexpr (kPeerCacheSpec) {
                             if(want_peer_cache_out && p_filt_off.size() == (size_t)K + 1u) {
                                 for(int k = 0; k < K; k++) {
@@ -5548,7 +5686,7 @@ struct NlrPeerAnswerHostWalk {
                            ctx, peer_actives.data(), K, q.data(), raw_off.data(), raw.data(), total_raw,
                            neighbor_type_mask, rpol, jscale, peer_replies_out.data(), cs, min_raw,
                            want_peer_cache_out ? &p_filt_off : nullptr,
-                           want_peer_cache_out ? &p_filt_cands : nullptr)) {
+                           want_peer_cache_out ? &p_filt_cands : nullptr, nullptr, progress)) {
                         if constexpr (kPeerCacheSpec) {
                             if(want_peer_cache_out && p_filt_off.size() == (size_t)K + 1u) {
                                 for(int k = 0; k < K; k++) {
@@ -7067,14 +7205,14 @@ static bool mode_b_answer_entry_group(
                 native_done = mode_b_native_evaluate_roles<Spec>(*peer_cache->native_owner,
                     role, *join_self, ctx, cs, type_mask, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
                     nlr_spec_symmetric_j_radius_scale<Spec>(), s.replies.data(), join_self_out,
-                    [&]() {xch.progress();});
+                    NlrModeBProgress{&xch});
                 if(native_done) {*self_joined = true;}
             }
             if(!native_done) {
                 native_done = mode_b_native_evaluate_roles<Spec>(*peer_cache->native_owner,
                     role, no_self, ctx, cs, type_mask, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
                     nlr_spec_symmetric_j_radius_scale<Spec>(), s.replies.data(), nullptr,
-                    [&]() {xch.progress();});
+                    NlrModeBProgress{&xch});
             }
             /* false is pre-enqueue refusal by evaluator contract. A refused
              * joined call may retry peer-only once; never retry after native_done
@@ -7085,7 +7223,7 @@ static bool mode_b_answer_entry_group(
             const ModeBBorrowedRawReceipt<Spec> raw{&transaction.rows, &transaction.staged_ids,
                 &s.fallback_nnodes, s.true_actives.data(), &s.coverage, raw_ti, raw_layout};
             NlrPeerAnswerHostWalk<Spec>::answer(ctx, cs, s.true_actives, s.nodes, s.fallback_slots,
-                type_mask, s.replies, nullptr, nullptr, false, false, nullptr, &raw);
+                type_mask, s.replies, nullptr, nullptr, false, false, nullptr, &raw, NlrModeBProgress{&xch});
         } else if(!native_done) {
             s.fallback_actives.clear(); s.fallback_nodes.clear(); s.fallback_nnodes.clear(); s.fallback_slots.clear();
             for(size_t k = 0; k < count; ++k) {
@@ -7097,7 +7235,8 @@ static bool mode_b_answer_entry_group(
             }
             s.fallback_replies.resize(s.fallback_actives.size());
             NlrPeerAnswerHostWalk<Spec>::answer(ctx, cs, s.fallback_actives, s.fallback_nodes,
-                s.fallback_nnodes, type_mask, s.fallback_replies);
+                s.fallback_nnodes, type_mask, s.fallback_replies,
+                nullptr, nullptr, true, false, nullptr, nullptr, NlrModeBProgress{&xch});
             for(size_t k = 0; k < s.fallback_slots.size(); ++k) {s.replies[(size_t)s.fallback_slots[k]] = s.fallback_replies[k];}
         }
         /* No allocation from here through send. If frame admission declined,
@@ -8000,7 +8139,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                 ModeBNativeBatchRole<Spec> no_peer;
                 if(mode_b_native_evaluate_roles<Spec>(*iter_cache->native_owner, no_peer, self_native_role,
                        ctx, cs, neighbor_type_mask, nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale,
-                       nullptr, accums_out, [&]() {if(progress_xch) {progress_xch->progress();}})) {
+                       nullptr, accums_out, NlrModeBProgress{progress_xch})) {
                     self_native_transaction.commit();
                     if constexpr (ForeignWire) {entry_call.native_sums = self_native_role.foreign.rows != nullptr;}
                     publish_native_local_epoch();
@@ -8212,7 +8351,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                                neighbor_type_mask, rpol, jscale, io.accums_ptr, cs, env_scale_self,
                                want_self_cache_out ? &ws.filtered_off : nullptr,
                                want_self_cache_out ? &ws.filtered : nullptr,
-                               io.le_io_ptr)) {
+                               io.le_io_ptr, NlrModeBProgress{progress_xch})) {
                             coop_self_ok = true;
                             gpu_fused_self_eval_done = true;
                             commit_fused_miss_success(io, want_self_cache_out);
@@ -8302,7 +8441,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                                        neighbor_type_mask, rpol, jscale, io.accums_ptr, cs, min_raw_fused,
                                        want_self_cache_out ? &ws.filtered_off : nullptr,
                                        want_self_cache_out ? &ws.filtered : nullptr,
-                                       io.le_io_ptr)) {
+                                       io.le_io_ptr, NlrModeBProgress{progress_xch})) {
                                     fused_ran = true;
                                     gpu_filtered_self = true;
                                     gpu_fused_self_eval_done = true;
@@ -9165,7 +9304,7 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                             native_peer_done = mode_b_native_evaluate_roles<Spec>(*peer_cache->native_owner,
                                 peer_role, self_role, ctx, cs, neighbor_type_mask,
                                 nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale,
-                                peer_replies.data(), join_self ? accums_out : nullptr, [&]() {xch.progress();});
+                                peer_replies.data(), join_self ? accums_out : nullptr, NlrModeBProgress{&xch});
                             if(native_peer_done) {
                                 transaction.commit();
                                 if(join_self) {
@@ -9190,7 +9329,8 @@ static void mode_b_remote_evaluate_into_buffer_impl(
                                                 use_peer_cache ? peer_cache : nullptr,
                                                 use_peer_cache ? &peer_cache_keys : nullptr,
                                                 peer_cache_populate,
-                                                kSymPeerCache || kFixedIterPeerCache, retain);}
+                                                kSymPeerCache || kFixedIterPeerCache, retain,
+                                                nullptr, NlrModeBProgress{&xch});}
             {
                 for(int k = 0; k < K; k++) {
                     const Provenance& pv = peer_provenance[k];
@@ -12900,6 +13040,14 @@ static void nlr_split_record_dispatch(bool mode_b, double started)
                s.after_iter_s, s.writeback_s, s.dev_wb_s, s.handoff_s, s.host_wb_s, s.release_s, s.b_calls, s.b_total_s,
                nlr_mode_d_rank_bound(), nlr_mode_d_cont_rank_bound(),
                dirty_calls, dirty_nodes, dirty_fence_s, dirty_drift_s, dirty_pub_s, dirty_modeb_s, dirty_scatter_calls);
+#ifdef OTH_P0_SCOREBOARD
+        const auto &bp = g_nlr_mode_b_progress;
+        printf("..modeb_progress (rank0, cumulative): pinned_poll_calls=%llu pageable_skip=%llu empty_skip=%llu "
+               "poll_iterations=%llu reply_send_windows=%llu reply_send_completed=%llu "
+               "completion_s=%.6f reply_send_pending_s=%.6f\n",
+               bp.pinned_poll_calls, bp.pageable_skip, bp.empty_skip, bp.poll_iterations,
+               bp.reply_send_windows, bp.reply_send_completed, bp.completion_s, bp.reply_send_pending_s);
+#endif
         fflush(stdout);
     }
 }

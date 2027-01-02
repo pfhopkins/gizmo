@@ -149,6 +149,13 @@ public:
 
     /* Non-blocking MPI progress nudge on in-flight sends/receives (call only from the MPI thread). */
     void progress();
+    /* Constant-time, no MPI calls or allocations; completion flags follow every
+     * posting, Testall and blocking drain. Query receives are synchronous groups. */
+    bool has_outstanding() const {
+        return !query_sends_done || !reply_sends_done ||
+               (!reply_recvs_done && !reqs_reply_recv.empty());
+    }
+    bool has_outstanding_reply_sends() const {return !reply_sends_done;}
 
     /* Close the round. Every reply_from_peer buffer then holds its sent_counts[p]
      * replies. */
@@ -181,6 +188,7 @@ private:
     std::vector<int>         reply_send_group_start;   /* ticket -> first request in reqs_reply_send */
     bool has_payload_ = false;
     bool reply_recvs_done = false;
+    bool query_sends_done = true, reply_sends_done = true;
     int next_peer = 0;
 };
 
@@ -460,6 +468,8 @@ public:
 
     /* Non-blocking MPI progress nudge on in-flight sends/receives. */
     void progress() {core.progress();}
+    bool has_outstanding() const {return core.has_outstanding();}
+    bool has_outstanding_reply_sends() const {return core.has_outstanding_reply_sends();}
 
     /* Wait out the round; returns recv_replies[p] with exactly sent_counts[p] entries. */
     std::vector<std::vector<TReply>> finish(double *dt_reply_finish_wait = nullptr)
@@ -776,6 +786,8 @@ public:
         core_.wait_group_replies(ticket);
     }
     void progress() {if(active_) {core_.progress();}}
+    bool has_outstanding() const {return active_ && core_.has_outstanding();}
+    bool has_outstanding_reply_sends() const {return active_ && core_.has_outstanding_reply_sends();}
 
     /* Caller has answered ALL owner groups before waiting for its own replies.
      * Received bytes stay owned and unchanged until the next begin/destruction. */
