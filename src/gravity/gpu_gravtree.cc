@@ -7193,21 +7193,21 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
         }
     }
     /* Keep uncalibrated/exploratory direct-IPC offers on the conservative cold floors until
-     * copy_work_per_byte > 0 prices the ~5 MiB nextnode async SDMA staging inside est_prep_work. */
+     * copy_work_per_byte > 0 prices the ~5 MiB nextnode async SDMA staging inside est_prep_work.
+     * Only drop to cold floors for an exploratory probe when the rank would still qualify as a
+     * donor there, so consec_cost_declines >= 64 cannot latch medium-N ranks off permanently. */
     const bool explore_candidate = (g_s3.consec_cost_declines >= 64);
-    const bool warm_predicted = cm_pred.foreign_warm
-        || (direct_ipc_pred && (cm_pred.nextnode_warm
-                                || (g_s3.copy_work_per_byte > 0.0 && !explore_candidate)));
+    const bool cache_warm        = cm_pred.foreign_warm || (direct_ipc_pred && cm_pred.nextnode_warm);
+    const bool calibrated_warm   = direct_ipc_pred && (g_s3.copy_work_per_byte > 0.0);
+    const bool base_donor_ok     = (elig && !will_host && NumPart > 0 && act >= GRAV_S3_MIN_DONOR_ACT);
+    const bool can_cold          = base_donor_ok && (my_work >= GRAV_S3_MIN_DONOR_WORK);
+    const bool can_warm          = base_donor_ok && (my_work >= GRAV_S3_MIN_DONOR_WORK_WARM);
+    const bool explore_probe     = explore_candidate && (cache_warm ? can_warm : can_cold);
+    const bool warm_predicted    = cache_warm || (calibrated_warm && !explore_probe);
     const long long my_min_donor_work = warm_predicted ? GRAV_S3_MIN_DONOR_WORK_WARM : GRAV_S3_MIN_DONOR_WORK;
     const long long my_min_excess_work = warm_predicted ? GRAV_S3_MIN_EXCESS_WORK_WARM : GRAV_S3_MIN_EXCESS_WORK;
     const long long my_min_slice_work = warm_predicted ? GRAV_S3_MIN_SLICE_WORK_WARM : GRAV_S3_MIN_SLICE_WORK;
-    const int can_donor = (elig && !will_host && NumPart > 0
-                           && act >= GRAV_S3_MIN_DONOR_ACT
-                           && my_work >= my_min_donor_work) ? 1 : 0;
-    /* Bounded exploratory retry: after 64 consecutive cost declines, probe one offer with
-     * uncalibrated copy surcharge (without corrupting measured EWMA state) so recovery from
-     * transient contention/faults naturally re-calibrates copy_work_per_byte. */
-    const bool explore_probe = (can_donor != 0 && explore_candidate);
+    const int can_donor = (base_donor_ok && my_work >= my_min_donor_work) ? 1 : 0;
     double est_prep_work = explore_probe ? 0.0 : (direct_ipc_pred ? g_s3.prep_fixed_work : g_s3.prep_work);
     if(!explore_probe && g_s3.copy_work_per_byte > 0.0) {
         /* Separate once-per-treebuild SharedSpace XNACK prefetch cost from pure HBM D2D copy rate. */
