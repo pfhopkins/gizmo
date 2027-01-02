@@ -90,7 +90,7 @@ static constexpr int WS_N_L1_REGIMES = 3; /* 0=fallback linear, 1=direct gravity
 static constexpr int WS_N_OPS_L1 = WS_N_L1_REGIMES * WS_N_CLASSES; /* 4..9: base, gdir, gmult x (cl, gas) */
 static constexpr int WS_OP_L1_POT = WS_N_OPS_L0 + WS_N_OPS_L1;     /* 10: Head::Potential residual */
 static constexpr int WS_N_OPS = WS_OP_L1_POT + 1; /* 11 ops; 14 + 30 + 1 = 45 slots (+2 cool = 47 <= 48) */
-static constexpr long long WS_L1_POT_N_TARGET = 16384LL;
+static constexpr long long WS_L1_POT_N_TARGET = 4096LL;
 static constexpr int WS_OUT_DIM_CL = 8; /* 4 (dx) + 4 (dv) */
 #ifdef MAGNETIC
 static constexpr int WS_OUT_DIM_GAS = 13; /* 4 (dx) + 4 (dv) + 1 (dxi) + 4 (dB) */
@@ -5406,7 +5406,7 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
             long long dc_exp = 0, rr_exp = 0;
             ghost_exchange_topology_stamp(&dc_exp, &rr_exp);
             const uint64_t topo_exp = ml_engine_pack_topology_epoch(dc_exp, rr_exp);
-            int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 2048, topo_exp, false, 0ULL) ? 1 : 0;
+            int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 1536, topo_exp, false, 0ULL) ? 1 : 0;
             int trig_glob = 0;
             MPI_Allreduce(&trig_loc, &trig_glob, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
             g_wss.l1_pot_accum_rows = 0;
@@ -5742,7 +5742,7 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
     if(g_wss.l1_pot_accum_rows >= min_freeze_rows) {
         /* Use Engine 1's clean monotonic request token (custom_req_tok = 0ULL); frame identity is bound
          * via pool_context_hash = fhash, and trigger status is MPI_LOR-synced across all ranks. */
-        int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 2048, topo, false, 0ULL) ? 1 : 0;
+        int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 1536, topo, false, 0ULL) ? 1 : 0;
         int trig_glob = 0;
         MPI_Allreduce(&trig_loc, &trig_glob, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
         if(trig_glob) {

@@ -2944,14 +2944,23 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
             ogates[2].tol_bias = 0.020;
             ogates[2].tol_max  = 0.35;
         }
-        /* Balanced 50/50 primary-vs-aux training loss weights (mean weight === 1.0) so large
-         * multi-species/radiation auxiliary vectors cannot dilute dxi/dNe/dlogHI gradients. */
+        /* Balanced 50/50 primary-vs-active-aux training loss weights (mean active weight === 1.0)
+         * so inactive zero-scale aux slots cannot skew primary-vs-aux weighting while active
+         * multi-species/radiation vectors still cannot dilute dxi/dNe/dlogHI gradients. */
         if(n_out > 3u) {
-            const double n_d = static_cast<double>(n_out);
-            const double w_pri = (0.5 * n_d) / 3.0;
-            const double w_aux = (0.5 * n_d) / static_cast<double>(n_out - 3u);
-            for(size_t o = 0; o < 3u; o++)     {ogates[o].loss_weight = w_pri;}
-            for(size_t o = 3u; o < n_out; o++) {ogates[o].loss_weight = w_aux;}
+            size_t n_aux_act = 0u;
+            for(size_t o = 3u; o < n_out; o++) {
+                if(box.y_scale[o] > 1.0e-12) {n_aux_act++;}
+            }
+            if(n_aux_act > 0u) {
+                const double n_eff = 3.0 + static_cast<double>(n_aux_act);
+                const double w_pri = (0.5 * n_eff) / 3.0;
+                const double w_aux = (0.5 * n_eff) / static_cast<double>(n_aux_act);
+                for(size_t o = 0; o < 3u; o++)     {ogates[o].loss_weight = w_pri;}
+                for(size_t o = 3u; o < n_out; o++) {
+                    ogates[o].loss_weight = (box.y_scale[o] > 1.0e-12) ? w_aux : 1.0;
+                }
+            }
         }
         ml_schema_dag::set_slot_output_gates(g_cool_ctx.schema_op_id, target_schema_slot,
                                              ogates.data(), n_out);

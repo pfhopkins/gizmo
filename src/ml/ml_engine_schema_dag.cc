@@ -937,7 +937,7 @@ enum SlotPlanId { sp_nb_pin_arena,
     sp_sl_work_frame,
     sp_backing_object, sp_layout_slots, sp_count };
 #ifdef GIZMO_ML_STANDALONE_TEST
-static const char *const slot_plan_names[sp_count] = { "nb->pin_arena",
+[[maybe_unused]] static const char *const slot_plan_names[sp_count] = { "nb->pin_arena",
     "nb->pin_aux",
     "nb->pin_authority_back",
     "nb->pin_pool_ctrl_back",
@@ -1157,7 +1157,7 @@ struct SlotStorageReport {
     bool future_peak_complete=false;
 };
 // Inspection only, called after owner assignments and initial construction. Never an admission input.
-static ml_schema::Status report_slot_storage(SlotStorageReport &out) {
+[[maybe_unused]] static ml_schema::Status report_slot_storage(SlotStorageReport &out) {
     SlotStorageReport next{};
     for(const auto &sl:g_slots) {
         const auto &op=g_ops[static_cast<size_t>(sl.op_id)];
