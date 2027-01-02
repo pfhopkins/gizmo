@@ -179,6 +179,9 @@ struct SinkSwkSnap {
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     MyDouble MassTrue;
     MyDouble HydroMassPending;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    MyDouble HydroMassSyncPending;
+#endif
 #endif
     MyDouble VelPred[3];
     MyDouble InternalEnergy;
@@ -213,6 +216,9 @@ struct SinkSwkDelta {
     MyDouble GasMassAfter;
     MyDouble MassTrueAfter;
     MyDouble dHydroMassPending;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    MyDouble dHydroMassSyncPending;
+#endif
 #endif
     MyDouble dVelPred[3];
     MyDouble dInternalEnergy;
@@ -258,6 +264,9 @@ static void snapshot_fn(void *vctx, int num_ghosts, int num_local)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         s.MassTrue = CellP[j].MassTrue;
         s.HydroMassPending = CellP[j].dMass;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        s.HydroMassSyncPending = CellP[j].dMassSync;
+#endif
 #endif
         for(int k = 0; k < 3; k++) s.VelPred[k] = CellP[j].VelPred[k];
         s.InternalEnergy     = CellP[j].InternalEnergy;
@@ -320,6 +329,9 @@ static int delta_for_ghost_fn(void *vctx, int g, int num_local)
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     if(CellP[j].MassTrue != s.MassTrue || CellP[j].dMass != s.HydroMassPending) {modified = 1;}
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    if(CellP[j].dMassSync != s.HydroMassSyncPending) {modified = 1;}
+#endif
 #endif
     return modified ? 1 : 0;
 }
@@ -348,10 +360,16 @@ static void pack_fn(void *vctx, int g, int num_local, void *out_delta)
     d->sets_gas_mass = P[j].Type == 0 &&
         (P[j].Mass != s.Mass || CellP[j].MassTrue != s.MassTrue ||
          CellP[j].dMass != s.HydroMassPending
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+         || CellP[j].dMassSync != s.HydroMassSyncPending
+#endif
         );
     d->GasMassAfter = P[j].Mass;
     d->MassTrueAfter = CellP[j].MassTrue;
     d->dHydroMassPending = CellP[j].dMass - s.HydroMassPending;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    d->dHydroMassSyncPending = CellP[j].dMassSync - s.HydroMassSyncPending;
+#endif
 #endif
     for(int k = 0; k < 3; k++) d->dVelPred[k] = CellP[j].VelPred[k] - s.VelPred[k];
     d->dInternalEnergy     = CellP[j].InternalEnergy     - s.InternalEnergy;
@@ -404,6 +422,9 @@ static void apply_fn(void *vctx, const void *in_delta)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     if(d->sets_gas_mass) CellP[idx].MassTrue = d->MassTrueAfter;
     CellP[idx].dMass += d->dHydroMassPending;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    CellP[idx].dMassSync += d->dHydroMassSyncPending;
+#endif
     if(CellP[idx].MassTrue < 0 || CellP[idx].MassTrue != CellP[idx].MassTrue) CellP[idx].MassTrue = 0;
 #endif
     for(int k = 0; k < 3; k++) CellP[idx].VelPred[k] += d->dVelPred[k];

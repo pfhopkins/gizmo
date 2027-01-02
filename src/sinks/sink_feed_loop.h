@@ -390,7 +390,7 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
         sink_gas_is_available_for_accretion(neighbor_particle, scalars.spawned_wind_cell_id)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         /* Feed and swallow see the same booked exchange. Do not claim an overdrawn gas ledger. */
-        && (neighbor_particle.Type != 0 || (neighbor_cell && neighbor_cell->MassTrue + neighbor_cell->dMass > 0))
+        && (neighbor_particle.Type != 0 || (neighbor_cell && sink_mfv_mass_with_exchange(*neighbor_cell) > 0))
 #endif
         ;
 

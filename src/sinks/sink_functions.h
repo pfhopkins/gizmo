@@ -22,6 +22,18 @@
 /* Note: caller must have already included kernel.h, particle_data.h, and allvars.h
  * before including this header (no include guards on those files). */
 
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+KOKKOS_INLINE_FUNCTION
+static double sink_mfv_mass_with_exchange(const gas_cell_data& cell)
+{
+    double mass = (double)cell.MassTrue + (double)cell.dMass;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    mass += (double)cell.dMassSync;
+#endif
+    return mass;
+}
+#endif
+
 template<typename Particle>
 KOKKOS_INLINE_FUNCTION
 static bool sink_gas_is_available_for_accretion(const Particle& neighbor, MyIDType spawned_wind_id)

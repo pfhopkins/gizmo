@@ -277,8 +277,7 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     if(neighbor_particle.Type == 0 && neighbor_cell && neighbor_particle.SwallowID == local.claim_token) {
         /* An overdrawn exchange is settled by the MFV kick, not by swallowing or flooring it here. */
-        const double mass_with_pending = (double)Kokkos::atomic_load(&neighbor_cell->MassTrue)
-                                      + (double)Kokkos::atomic_load(&neighbor_cell->dMass);
+        const double mass_with_pending = sink_mfv_mass_with_exchange(*neighbor_cell);
         if(!(mass_with_pending > 0)) {return false;}
     }
 #endif
@@ -307,8 +306,12 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         if(neighbor_particle.Type == 0 && neighbor_cell && f_accreted > 0) {
             /* Only the claimant writes this cell's mass. Consume its booked exchange only when accreting. */
-            const MyDouble pending_mass = Kokkos::atomic_exchange(&neighbor_cell->dMass, (MyDouble)0);
-            Mass_j = Mass_j_0 = (double)Kokkos::atomic_load(&neighbor_cell->MassTrue) + (double)pending_mass;
+            const double mass_with_pending = sink_mfv_mass_with_exchange(*neighbor_cell);
+            Kokkos::atomic_exchange(&neighbor_cell->dMass, (MyDouble)0);
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+            Kokkos::atomic_exchange(&neighbor_cell->dMassSync, (MyDouble)0);
+#endif
+            Mass_j = Mass_j_0 = mass_with_pending;
             Kokkos::atomic_store(&neighbor_cell->MassTrue, (MyDouble)Mass_j);
         }
 #endif
