@@ -3587,7 +3587,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                     }
                     Kokkos::DefaultExecutionSpace().fence("ws_gpu_decode_base_done");
                     n_demoted_loc += tile_dem_base;
-                    g_wss.wall_prop_base_s += (MPI_Wtime() - t_base0);
+                    g_wss.wall_prop_gpu_s += (MPI_Wtime() - t_base0);
                 }
             }
         } else {
