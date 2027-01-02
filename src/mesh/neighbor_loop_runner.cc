@@ -1270,7 +1270,7 @@ struct ModeBFusedLocalEpochKernelIO {
  * Trimmed in nlr_mode_a_hbm_mirror_trim_if_idle() and released in
  * nlr_mode_b_neighbor_cache_release(). */
 /* Progress only the current exchange's already-posted requests on the MPI thread.
- * No collective, decode, numerical callback or heap allocation is permitted here. */
+ * No collective, decode or numerical callback is permitted here. */
 struct NlrModeBProgress {
     void *context = nullptr;
     bool (*pending)(void *) = nullptr;
@@ -1307,7 +1307,7 @@ struct NlrModeBCompletionEvent {
         }
         return *this;
     }
-    void reset() {if(created) {event.destroy(); created = false;}}
+    void reset() {if(created) {if(!Kokkos::is_finalized()) {event.destroy();} created = false;}}
     ~NlrModeBCompletionEvent() {reset();}
 };
 
