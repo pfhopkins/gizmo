@@ -2860,9 +2860,23 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                                 } else {
                                     const double tgt_raw = d_train[r_b[bi] * stride + D_in + o];
                                     const double tgt_eff = std_on ? ((tgt_raw - mu_o) * inv_s) : tgt_raw;
-                                    const auto ld = ml_schema::math::huber(yp, tgt_eff, huber_delta, 1.0);
                                     const double ow = (use_out_w && d_out_w) ? d_out_w[o].loss_weight : 1.0;
-                                    adj_cur[bi][o] = w_b[bi] * ow * ld.derivative;
+                                    const int32_t lsc = (use_out_w && d_out_w) ? d_out_w[o].err_log_scale_col : -1;
+                                    if(lsc >= 0 && static_cast<uint64_t>(lsc) < D_in) {
+                                        const double ls = d_train[r_b[bi] * stride + static_cast<uint64_t>(lsc)];
+                                        double r_sc = 1.0;
+                                        if((ls == ls) && ::fabs(ls) <= 700.0) {
+                                            const double e = ::exp(ls);
+                                            if(e == e && e > 0.0) {
+                                                r_sc = (e < 0.0625) ? 0.0625 : ((e > 16.0) ? 16.0 : e);
+                                            }
+                                        }
+                                        const auto ld = ml_schema::math::huber(yp * r_sc, tgt_eff * r_sc, huber_delta, 1.0);
+                                        adj_cur[bi][o] = w_b[bi] * ow * r_sc * ld.derivative;
+                                    } else {
+                                        const auto ld = ml_schema::math::huber(yp, tgt_eff, huber_delta, 1.0);
+                                        adj_cur[bi][o] = w_b[bi] * ow * ld.derivative;
+                                    }
                                 }
                             }
                         });
