@@ -42,7 +42,7 @@ def _periodic_lloyd_glass_2d(nx, n_iter=20, seed=2026):
     pts = np.column_stack([X.ravel(), Y.ravel()])
     pts = (pts + rng.uniform(-0.45 * dx, 0.45 * dx, size=pts.shape)) % 1.0
 
-    # Periodic tiling pad width (3 cell widths is plenty for 2D Voronoi)
+    # Periodic tiling pad width (at least 4 cell widths for 2D Voronoi)
     pad = max(4.0 * dx, 0.08)
     shifts = [(sx, sy) for sx in (-1, 0, 1) for sy in (-1, 0, 1) if (sx, sy) != (0, 0)]
 
