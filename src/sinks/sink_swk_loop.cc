@@ -209,7 +209,9 @@ struct SinkSwkDelta {
     MyFloat  dSink_Mass_Reservoir;
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    MyDouble dMassTrue;
+    int      sets_gas_mass;
+    MyDouble GasMassAfter;
+    MyDouble MassTrueAfter;
     MyDouble dHydroMassPending;
 #endif
     MyDouble dVelPred[3];
@@ -341,7 +343,14 @@ static void pack_fn(void *vctx, int g, int num_local, void *out_delta)
     d->dSink_Mass_Reservoir = P[j].Sink_Mass_Reservoir - s.Sink_Mass_Reservoir;
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    d->dMassTrue = CellP[j].MassTrue - s.MassTrue;
+    // A gas cell has one swallowing claimant. Send its final mass state rather
+    // than new-old: adding that delta to the owner can erase a tiny survivor.
+    d->sets_gas_mass = P[j].Type == 0 &&
+        (P[j].Mass != s.Mass || CellP[j].MassTrue != s.MassTrue ||
+         CellP[j].dMass != s.HydroMassPending
+        );
+    d->GasMassAfter = P[j].Mass;
+    d->MassTrueAfter = CellP[j].MassTrue;
     d->dHydroMassPending = CellP[j].dMass - s.HydroMassPending;
 #endif
     for(int k = 0; k < 3; k++) d->dVelPred[k] = CellP[j].VelPred[k] - s.VelPred[k];
@@ -373,6 +382,10 @@ static void apply_fn(void *vctx, const void *in_delta)
     (void)vctx;
     const SinkSwkDelta *d = static_cast<const SinkSwkDelta*>(in_delta);
     int idx = d->home_index;
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    if(d->sets_gas_mass) P[idx].Mass = d->GasMassAfter;
+    else
+#endif
     P[idx].Mass += d->dMass;
     if(P[idx].Mass < 0 || P[idx].Mass != P[idx].Mass) P[idx].Mass = 0;
     for(int k = 0; k < 3; k++) {
@@ -389,7 +402,7 @@ static void apply_fn(void *vctx, const void *in_delta)
         P[idx].Sink_Mass_Reservoir = 0;
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    CellP[idx].MassTrue += d->dMassTrue;
+    if(d->sets_gas_mass) CellP[idx].MassTrue = d->MassTrueAfter;
     CellP[idx].dMass += d->dHydroMassPending;
     if(CellP[idx].MassTrue < 0 || CellP[idx].MassTrue != CellP[idx].MassTrue) CellP[idx].MassTrue = 0;
 #endif
