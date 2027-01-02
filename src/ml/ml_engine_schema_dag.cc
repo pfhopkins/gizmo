@@ -6569,7 +6569,7 @@ static void finalize_publish_host(SchemaSlotState &sl, const SchemaOpState &op)
 
 bool poll_inflight(bool bg_stream_idle)
 {
-    progress_transport_and_staging();
+    progress_transport_and_staging(false);
     if(!bg_stream_idle) {return false;}
     bool harvested = false;
     for(size_t gs = 0; gs < g_slots.size(); gs++) {

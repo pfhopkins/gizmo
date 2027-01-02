@@ -11772,6 +11772,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                         int first_all_loc = NumPart, first_in_loc = NumPart;
                         int min_bin_loc = TIMEBINS;
                         if(use_gpu_pot_seed) {
+#if !defined(BOX_SHEARING)
                             const particle_data *kp = P;
                             WsPotCntVal cnt_res{};
                             Kokkos::parallel_reduce("ws_pot_seed_cnt_gpu", Kokkos::RangePolicy<int>(0, NumPart),
@@ -11796,6 +11797,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                             first_all_loc  = (cnt_res.first_all < NumPart) ? cnt_res.first_all : NumPart;
                             first_in_loc   = (cnt_res.first_in  < NumPart) ? cnt_res.first_in  : NumPart;
                             min_bin_loc    = cnt_res.min_bin;
+#endif
                         } else {
                             gizmo_gpu_sync_all();
 #ifdef _OPENMP
@@ -11876,6 +11878,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                             }
                             double cloc_s[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
                             if(use_gpu_pot_seed) {
+#if !defined(BOX_SHEARING)
                                 WsPotBoxWrap bw{};
 #if defined(BOX_PERIODIC) && !(defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X))
                                 bw.px = true; bw.hx = boxHalf_X; bw.sx = boxSize_X;
@@ -11915,6 +11918,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                                     }, com_res);
                                 cloc_s[0] = com_res.c0; cloc_s[1] = com_res.c1; cloc_s[2] = com_res.c2; cloc_s[3] = com_res.c3;
                                 cloc_s[4] = com_res.c5; cloc_s[5] = com_res.c6; cloc_s[6] = com_res.c7; cloc_s[7] = com_res.c8;
+#endif
                             } else {
                                 double c0 = 0.0, c1 = 0.0, c2 = 0.0, c3 = 0.0;
                                 double c5 = 0.0, c6 = 0.0, c7 = 0.0, c8 = 0.0;
@@ -11961,8 +11965,9 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                             std::vector<int> pot_idx;
                             int ext_i[7] = {-1, -1, -1, -1, -1, -1, -1};
                             if(use_gpu_pot_seed) {
-                                /* GPU-side strided selection (<= 16384 samples) + 7 periodic extrema */
-                                const int kPotCap = 16384;
+#if !defined(BOX_SHEARING)
+                                /* GPU-side strided selection (<= 65536 samples) + 7 periodic extrema */
+                                const int kPotCap = 65536;
                                 const long long stride = std::max(1LL, (n_elig_loc + (long long)(kPotCap - 1)) / (long long)kPotCap);
                                 WsPotBoxWrap bw{};
 #if defined(BOX_PERIODIC) && !(defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X))
@@ -12016,6 +12021,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                                     for(int q = 0; q < n_out; ++q) {pot_idx[(size_t)q] = h_out(q);}
                                 }
                                 for(int e = 0; e < 7; ++e) {ext_i[e] = ext_res.idx[e];}
+#endif
                             } else {
                                 /* Ceiling division guarantees <= 65536 strided samples plus 7 periodic extrema. */
                                 const long long stride = std::max(1LL, (n_elig_loc + 65535LL) / 65536LL);
