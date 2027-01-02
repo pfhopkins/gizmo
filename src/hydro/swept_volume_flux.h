@@ -57,6 +57,21 @@ double hydro_timebin_face_sync_halfstep(TI ti_current, TI beg_i, TI step_i, TI p
     return 0.5 * ((double)d_new - (double)d_old);
 }
 
+/* The existing per-face donor budget, shared by ordinary and timestep-completion exchange. */
+KOKKOS_INLINE_FUNCTION
+double hydro_pair_mass_limit(double donor_mass) {return 0.1 * donor_mass;}
+
+KOKKOS_INLINE_FUNCTION
+double hydro_timebin_sync_mass(double mass_flux, double dt_sync, double ordinary_mass, double mass_i, double mass_j)
+{
+    double dm = mass_flux * dt_sync;
+    if(dm == 0.0) {return 0.0;}
+    double limit = hydro_pair_mass_limit((dm > 0.0) ? mass_j : mass_i);
+    if(dm * ordinary_mass > 0.0) {limit = (limit > fabs(ordinary_mass)) ? limit - fabs(ordinary_mass) : 0.0;}
+    if(fabs(dm) > limit) {dm *= limit / fabs(dm);}
+    return dm;
+}
+
 /* Pairwise-antisymmetric Discrete Geometric Conservation Law (DGCL) swept-volume
  * flux across meshless face (i, j).
  *

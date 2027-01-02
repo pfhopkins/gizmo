@@ -677,7 +677,7 @@ void hydro_accumulate_neighbor(
     {
         double dmass_holder = Fluxes.rho * dt_hydrostep_i, dmass_limiter;
         if(dmass_holder > 0) {dmass_limiter = P[j].Mass;} else {dmass_limiter = local.Mass;}
-        dmass_limiter *= 0.1;
+        dmass_limiter = hydro_pair_mass_limit(dmass_limiter);
         double mass_flux_accepted = Fluxes.rho; /* the part of this pair's mass flux this side actually transfers (to both cells) */
         if(fabs(dmass_holder) > dmass_limiter) {mass_flux_accepted *= dmass_limiter / fabs(dmass_holder); dmass_holder *= dmass_limiter / fabs(dmass_holder);}
         /* Timestep-conditional mass flux for machine-accurate conservation */
@@ -689,21 +689,29 @@ void hydro_accumulate_neighbor(
         } else {mass_flux_accepted = 0;}
         out.DtMass += Fluxes.rho;
 #ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        double dmass_sync = 0.0;
         {
             /* a face whose step has changed: the mass that completes its opening half-kick, booked with the same sharing as dMass (see hydro_timebin_face_sync_halfstep) */
             const double unit_ti_i = (local.dt_step_i > 0) ? (local.dt_hydrostep_i / (double)local.dt_step_i) : unit_integertime_in_physical(j, P);
             const double dt_sync_mass = unit_ti_i * hydro_timebin_face_sync_halfstep(All.Ti_Current, local.Ti_begstep_i, local.dt_step_i, local.dt_step_prev_i, P[j].Ti_begstep, P[j].dt_step, P[j].dt_step_prev);
-            if(dt_sync_mass != 0.0) {
-                if(local.dt_hydrostep_i < dt_hydrostep_j_loc) {out.dMassSync += Fluxes.rho * dt_sync_mass;}
-                else if(local.dt_hydrostep_i == dt_hydrostep_j_loc) {out.dMassSync += 0.5 * Fluxes.rho * dt_sync_mass;}
-            }
+            dmass_sync = hydro_timebin_sync_mass(Fluxes.rho, dt_sync_mass, dmass_holder, local.Mass, P[j].Mass);
+            if(local.dt_hydrostep_i < dt_hydrostep_j_loc) {out.dMassSync += dmass_sync;}
+            else if(local.dt_hydrostep_i == dt_hydrostep_j_loc) {out.dMassSync += 0.5 * dmass_sync;}
         }
 #endif
         /* mass dm moved from x_j to x_i changes the potential energy by -dm g.(x_i-x_j); the thermal energy of the cell
            that transfers it repays that, so the pair's total energy is conserved (normalised per unit mass in hydro_toplevel) */
         out.GravWorkTerm += kernel.dp * mass_flux_accepted;
 #ifdef METALS
-        if(Fluxes.rho > 0) { for(k=0;k<NUM_METAL_SPECIES;k++) {out.Dyield[k] += (P[j].Metallicity[k] - local.Metallicity[k]) * dmass_holder;} }
+        if(Fluxes.rho > 0) {
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+            /* Match the existing incoming-only mix: a shortened face step reduces, but never reverses, that mixing. */
+            const double dm_metal = DMAX(0.0, dmass_holder + dmass_sync);
+#else
+            const double dm_metal = dmass_holder;
+#endif
+            for(k=0;k<NUM_METAL_SPECIES;k++) {out.Dyield[k] += (P[j].Metallicity[k] - local.Metallicity[k]) * dm_metal;}
+        }
 #endif
     }
 #endif
@@ -864,7 +872,7 @@ void hydro_accumulate_neighbor(
 #else
         double dmass_holder = Fluxes.rho * dt_hydrostep_i, dmass_limiter;
         if(dmass_holder > 0) {dmass_limiter = P[j].Mass;} else {dmass_limiter = local.Mass;}
-        dmass_limiter *= 0.1;
+        dmass_limiter = hydro_pair_mass_limit(dmass_limiter);
         if(fabs(dmass_holder) > dmass_limiter) {dmass_holder *= dmass_limiter / fabs(dmass_holder);}
         double dt_hydrostep_j_loc = get_particle_timestep_in_physical(j, P);
         if(local.dt_hydrostep_i < dt_hydrostep_j_loc) {
@@ -879,10 +887,9 @@ void hydro_accumulate_neighbor(
         {
             const double unit_ti_i = (local.dt_step_i > 0) ? (local.dt_hydrostep_i / (double)local.dt_step_i) : unit_integertime_in_physical(j, P);
             const double dt_sync_mass = unit_ti_i * hydro_timebin_face_sync_halfstep(All.Ti_Current, local.Ti_begstep_i, local.dt_step_i, local.dt_step_prev_i, P[j].Ti_begstep, P[j].dt_step, P[j].dt_step_prev);
-            if(dt_sync_mass != 0.0) {
-                if(local.dt_hydrostep_i < dt_hydrostep_j_loc) {HYDRO_ATOMIC_ADD(&CellP[j].dMassSync, (MyDouble)(-Fluxes.rho * dt_sync_mass));}
-                else if(local.dt_hydrostep_i == dt_hydrostep_j_loc) {HYDRO_ATOMIC_ADD(&CellP[j].dMassSync, (MyDouble)(-0.5 * Fluxes.rho * dt_sync_mass));}
-            }
+            const double dmass_sync = hydro_timebin_sync_mass(Fluxes.rho, dt_sync_mass, dmass_holder, local.Mass, P[j].Mass);
+            if(local.dt_hydrostep_i < dt_hydrostep_j_loc) {HYDRO_ATOMIC_ADD(&CellP[j].dMassSync, (MyDouble)(-dmass_sync));}
+            else if(local.dt_hydrostep_i == dt_hydrostep_j_loc) {HYDRO_ATOMIC_ADD(&CellP[j].dMassSync, (MyDouble)(-0.5 * dmass_sync));}
         }
 #endif
 #endif
