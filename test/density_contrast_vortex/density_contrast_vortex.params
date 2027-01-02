@@ -9,7 +9,7 @@ TimeBegin                          0
 TimeMax                            0.5
 TimeOfFirstSnapshot                0
 TimeBetSnapshot                    0.5
-MinSizeTimestep                    0
+MinSizeTimestep                    1e-8
 MaxSizeTimestep                    0.05
 TimeBetStatistics                  0.25
 BoxSize                            1.0
@@ -22,7 +22,6 @@ ErrTolTheta                        0.7
 CourantFac                         0.2
 ResubmitOn                         0
 ResubmitCommand                    none
-MaxMemSize                         1500
 CpuTimeBetRestartFile              1e10
 UnitLength_in_cm                   1
 UnitMass_in_g                      1
@@ -40,4 +39,4 @@ Softening_Type2                    0
 Softening_Type3                    0
 Softening_Type4                    0
 Softening_Type5                    0
-TimeLimitCPU                       3600
+TimeLimitCPU                       240

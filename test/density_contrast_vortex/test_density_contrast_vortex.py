@@ -10,7 +10,7 @@ accuracy and cross-timebin consistency.
 Compares default MFV (Config.sh) and dual-moment closed MFV with
 HYDRO_FIX_MESH_MOTION=8 and HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
 (Config_mfv_closed.sh) against a self-contained 2D compressible Euler
-pseudospectral RK4 reference solution (accurate to < 1e-7).
+pseudospectral RK4 reference solution, checked against a finer spectral/time resolution.
 """
 
 from glob import glob

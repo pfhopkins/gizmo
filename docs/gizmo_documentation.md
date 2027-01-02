@@ -5530,7 +5530,7 @@ Initial conditions: generated automatically by `make_density_contrast_vortex_ics
 
 Parameterfile: "density_contrast_vortex.params" (pytest: `test/density_contrast_vortex`, run with `pytest test/density_contrast_vortex`)
 
-​    
+
 <a name="tests-eqm-keplerian"></a>
 ### Keplerian Disks 
 
