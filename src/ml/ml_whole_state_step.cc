@@ -396,9 +396,9 @@ struct WsKinScales {
     double u_geom_gas;
 };
 
-static inline double ws_asinh_encode(double y_phys)
+GIZMO_GPU_FUNCTION static inline double ws_asinh_encode(double y_phys)
 {
-    return std::asinh(y_phys / WS_ASINH_S);
+    return asinh(y_phys / WS_ASINH_S);
 }
 
 GIZMO_GPU_FUNCTION static inline double ws_asinh_decode(double z)
@@ -1643,13 +1643,15 @@ GIZMO_GPU_FUNCTION static inline bool ws_extract_features_impl(int i, int ngas,
 #ifdef MAGNETIC
     if(is_gas) {vA = cell[i].Alfven_speed();}
 #endif
-    const double v_rel[3] = {
-        (double)pp[i].Vel[0] / a - ks.v_com[0],
-        (double)pp[i].Vel[1] / a - ks.v_com[1],
-        (double)pp[i].Vel[2] / a - ks.v_com[2]
+    /* Use particle's own physical velocity (not CoM-subtracted v_rel) so pure-ML direct-interval
+     * outputs can represent v * dt in basis.w[1] with zero classical base added inside src/ml/. */
+    const double v_own[3] = {
+        (double)pp[i].Vel[0] / a,
+        (double)pp[i].Vel[1] / a,
+        (double)pp[i].Vel[2] / a
     };
-    const double vrel_mag = sqrt(v_rel[0]*v_rel[0] + v_rel[1]*v_rel[1] + v_rel[2]*v_rel[2]);
-    const double v_sig = DMAX(DMAX(cs, vA), DMAX(sqrt(h_i * a0), DMAX(vrel_mag, 1.0e-3 * ks.v_rms_type[tp])));
+    const double vown_mag = sqrt(v_own[0]*v_own[0] + v_own[1]*v_own[1] + v_own[2]*v_own[2]);
+    const double v_sig = DMAX(DMAX(cs, vA), DMAX(sqrt(h_i * a0), DMAX(vown_mag, 1.0e-3 * ks.v_rms_type[tp])));
     if(!(v_sig > 0.0) || !isfinite(v_sig)) {return false;}
 
     const double dt_phys = (double)dti_macro * (tb_int / hubble_a);
@@ -1658,7 +1660,7 @@ GIZMO_GPU_FUNCTION static inline bool ws_extract_features_impl(int i, int ngas,
 
     const double inv_v2 = 1.0 / (v_sig * v_sig);
     double raw0[3] = {a_tot[0] * h_i * inv_v2, a_tot[1] * h_i * inv_v2, a_tot[2] * h_i * inv_v2};
-    double raw1[3] = {v_rel[0] / v_sig, v_rel[1] / v_sig, v_rel[2] / v_sig};
+    double raw1[3] = {v_own[0] / v_sig, v_own[1] / v_sig, v_own[2] / v_sig};
     double mag0 = 0.0, mag1 = 0.0, mag2 = 0.0, mag3 = 0.0, mag_ag = 0.0, mag_gp = 0.0;
     ws_reg_vec(raw0, basis.w[0], mag0);
     ws_reg_vec(raw1, basis.w[1], mag1);
@@ -1800,12 +1802,15 @@ GIZMO_GPU_FUNCTION static inline bool ws_extract_features_impl(int i, int ngas,
         x_in[c++] = 0.0;
 #endif
     } else {
-        x_in[c++] = 0.0;
-        x_in[c++] = 0.0;
-        x_in[c++] = 0.0;
-        x_in[c++] = 0.0;
-        x_in[c++] = 0.0;
-        x_in[c++] = 0.0;
+        /* Pure-ML dimensionless SO(3)-invariant kinematic input features for collisionless rows
+         * (zero classical base added to outputs): asinh-encoded |v|dt/h, 0.5|a|dt^2/h, |a|dt/v_sig,
+         * |a_grav|dt/v_sig, plus normalized speed and scale factor. */
+        x_in[c++] = ws_asinh_encode(tau_step * mag1);
+        x_in[c++] = ws_asinh_encode(0.5 * tau_step * tau_step * mag0);
+        x_in[c++] = ws_asinh_encode(tau_step * mag0);
+        x_in[c++] = ws_asinh_encode(tau_step * mag_ag);
+        x_in[c++] = bnd(log(vown_mag / DMAX(ks.v_rms_type[tp], 1.0e-30) + 1.0e-6));
+        x_in[c++] = bnd(log(a + 1.0e-6));
     }
     for(int d = 0; d < WS_IN_DIM; ++d) {if(!isfinite(x_in[d])) {return false;}}
     return true;
@@ -9864,10 +9869,10 @@ void ml_whole_state_step_register(void)
     if(g_ml_whole_state_mode_param != 2) {return;}
 
     const char *op_names[WS_N_OPS] = {
-        "ml_ws_top_cl_d1", "ml_ws_top_gas_d1", "ml_ws_sub_cl_d1", "ml_ws_sub_gas_d1",
-        "ml_ws_l1_cl_d1", "ml_ws_l1_gas_d1",
-        "ml_ws_l1_gdir_cl_d1", "ml_ws_l1_gdir_gas_d1",
-        "ml_ws_l1_gmult_cl_d1", "ml_ws_l1_gmult_gas_d1",
+        "ml_ws_top_cl_d2", "ml_ws_top_gas_d2", "ml_ws_sub_cl_d2", "ml_ws_sub_gas_d2",
+        "ml_ws_l1_cl_d2", "ml_ws_l1_gas_d2",
+        "ml_ws_l1_gdir_cl_d2", "ml_ws_l1_gdir_gas_d2",
+        "ml_ws_l1_gmult_cl_d2", "ml_ws_l1_gmult_gas_d2",
         "ml_ws_l1_pot"
     };
     for(int op = 0; op < WS_N_OPS; ++op) {
@@ -9932,7 +9937,7 @@ void ml_whole_state_step_register(void)
         spec.shape_spec.input         = (uint64_t)WS_IN_DIM;
         spec.shape_spec.output        = (uint64_t)d_out;
         spec.shape_spec.value_targets = (uint64_t)d_out;
-        spec.shape_spec.schema        = (340ULL + (uint64_t)op) +
+        spec.shape_spec.schema        = (360ULL + (uint64_t)op) +
                                         ((uint64_t)WS_IN_DIM << 8) + ((uint64_t)d_out << 16);
         spec.shape_spec.units         = 1ULL;
         spec.shape_spec.context       = 1ULL;
