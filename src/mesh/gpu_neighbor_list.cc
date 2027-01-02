@@ -19606,6 +19606,7 @@ static bool gx_top_leaf_partition_acquire(const struct GxDeviceTreeView *tree,
         const uint64_t owner_epoch = gpu_peano_walk_domain_task_epoch();
         try {
             if(DomainStartList && DomainEndList && All.DomainSegmentsPerRank > 0) {
+                if(n_leaves != NTopleaves) {return false;}
                 /* Existing producer-owned API used by LET/SRM: sorted complete
                  * owned leaf ordinals from current rank segments, not a new owner map. */
                 const int count = domain_collect_owned_topleaves(nullptr, 0);
@@ -19652,8 +19653,12 @@ static bool gx_top_leaf_partition_acquire(const struct GxDeviceTreeView *tree,
         const Exec exec;
         if(nl > 0) {
             if(!gx_top_local_pin || gx_top_local_pin_cap < nl) {
+                constexpr size_t kMaxTopLocalPinBytes = 8u * 1024u * 1024u;
                 const int ncap = std::max(nl, 64);
-                auto *fresh = static_cast<int *>(gizmo_gpu_alloc_pinned_host((size_t)ncap * sizeof(int), "gx_top_local_pin"));
+                const size_t pin_bytes = static_cast<size_t>(ncap) * sizeof(int);
+                int *fresh = (pin_bytes <= kMaxTopLocalPinBytes)
+                    ? static_cast<int *>(gizmo_gpu_alloc_pinned_host(pin_bytes, "gx_top_local_pin"))
+                    : nullptr;
                 if(fresh) {
                     if(gx_top_local_pin) {
                         exec.fence("gx_top_local_pin_grow");
