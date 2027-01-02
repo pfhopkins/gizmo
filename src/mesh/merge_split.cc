@@ -178,10 +178,15 @@ static void set_max_resolution_region(void)
     a tolerance of 1 by their own density if also above 2 at the median density in the kernel (MedianDensity, from the gradient pass), or above 8 by their own. They merge only below
     1 by their own density and below 0.5 at the median: a cell's own volume follows the positions of its neighbours, so a light cell among heavier ones stays too large however often it
     splits, and its mass must agree at the density of its surroundings. The gap between the two keeps cells from splitting and merging in turn. */
-static int mass_exceeds_spatial_resolution_limit(int i, double mass, double tolerance, double density = 0)
+/* sanity limits on size-limit splits (change the values here if a problem needs it): (1) a cell is not split if its nearest neighbour is closer than
+   MAX_RESOLUTION_NEAREST_NEIGHBOR_FRACTION times the size limit: the local sampling already resolves the limit and only the kernel volume lags
+   (hydro relaxes it, over the cooldown); (2) in comoving runs, no split makes cells lighter than MAX_RESOLUTION_MIN_DENSITY_IN_COSMIC_MEAN times the
+   cosmic mean baryon density times the limit's volume: gas that thin is not meaningful gas to refine. */
+#define MAX_RESOLUTION_NEAREST_NEIGHBOR_FRACTION (0.5)
+#define MAX_RESOLUTION_MIN_DENSITY_IN_COSMIC_MEAN (1.e-3)
+/*! The size limit at cell i, a co-moving length (ramped up steeply outside the region); 0 if no limit applies. */
+static double max_spatial_resolution_length(int i)
 {
-    if((P[i].Type != 0) || !(CellP[i].Density > 0)) {return 0;}
-    if(!(density > 0)) {density = CellP[i].Density;}
     double dx_max = (MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION) / All.cf_atime; // density is co-moving, so convert the physical size to co-moving
 #if (MAX_RESOLUTION_REGION_MODE >= 0)
     if(MaxResolutionRegion_Centers.empty()) {return 0;}
@@ -194,7 +199,23 @@ static int mass_exceeds_spatial_resolution_limit(int i, double mass, double tole
     double r = sqrt(r2_min) * All.cf_atime * UNIT_LENGTH_IN_KPC / MAX_RESOLUTION_REGION_RADIUS_IN_KPC;
     if(r > 1) {dx_max *= pow(r, 4);} // steep ramp, so the limit quickly becomes irrelevant outside of the region
 #endif
+    return dx_max;
+}
+static int mass_exceeds_spatial_resolution_limit(int i, double mass, double tolerance, double density = 0)
+{
+    if((P[i].Type != 0) || !(CellP[i].Density > 0)) {return 0;}
+    if(!(density > 0)) {density = CellP[i].Density;}
+    const double dx_max = max_spatial_resolution_length(i);
+    if(!(dx_max > 0)) {return 0;}
     return (mass >= tolerance * density * pow(dx_max, NUMDIMS)) ? 1 : 0;
+}
+static int mass_below_max_resolution_density_floor(int i)
+{
+    if(!All.ComovingIntegrationOn) {return 0;}
+    const double dx_max = max_spatial_resolution_length(i);
+    if(!(dx_max > 0)) {return 0;}
+    const double rho_floor = MAX_RESOLUTION_MIN_DENSITY_IN_COSMIC_MEAN * COSMIC_BARYON_DENSITY_CGS / (All.cf_a3inv * UNIT_DENSITY_IN_CGS);
+    return (0.5 * P[i].Mass < rho_floor * pow(dx_max, NUMDIMS)) ? 1 : 0;
 }
 #endif
 
@@ -281,6 +302,7 @@ int does_particle_need_to_be_split(int i)
     }
 #endif
 #ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+    if(mass_below_max_resolution_density_floor(i)) {return 0;} /* daughters would fall below the comoving density sanity limit */
     if(mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 8.) || ((CellP[i].MedianDensity > 0) && mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 1.)
         && mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 2., CellP[i].MedianDensity))) {return 2;} // 2: split only because the cell is larger than the limit (the coarse-first rule below applies to these alone)
 #endif
@@ -666,7 +688,7 @@ void merge_and_split_particles(void)
     set_max_resolution_region();
 #endif
     struct flags_merg_split {
-        int flag; // 0 for nothing, -1 for clipping, 1 for merging, 2 for splitting, 3 marked as merged, and 4 waiting for a heavier neighbour (max-res coarse first)
+        int flag; // 0 for nothing, -1 for clipping, 1 for merging, 2 for splitting, 3 marked as merged, 4 waiting for a heavier neighbour (max-res coarse first), 5 splitting for the max-res size limit
         int target_index;
         double target_share; // GR merge: the fraction of the volume of the merged cell inherited by its target (-1 if not computed)
     } *Ptmp;
@@ -1161,16 +1183,33 @@ void merge_and_split_particles(void)
                 if ((P[i].Type == 0) && !((CellP[i].Density > 0) && isfinite(CellP[i].Density))) {continue;}
                 /* a cell with no neighbour of its own type in its list has no local geometry to split along: it is not split on this step */
                 int has_neighbor = 0;
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+                double r2_nearest = MAX_REAL_NUMBER;
+                for (int64_t nn = nl_start; nn < nl_end; nn++) {
+                    j = gnl_neighbors[nn];
+                    if ((j < 0) || (j >= local_count) || (j == i) || (P[j].Type != P[i].Type) || !(P[j].Mass > 0)) continue;
+#ifdef HYDRO_MULTIFLUID
+                    if ((P[i].Type == 0) && !same_lagrangian_fluid_id(P[i].FluidType, P[j].FluidType)) continue;
+#endif
+                    has_neighbor = 1;
+                    if (ms_src_kind[aa] == 3) {Vec3<double> dp_n = P[i].Pos - P[j].Pos; nearest_xyz(dp_n); r2_nearest = DMIN(r2_nearest, dp_n.norm_sq());}
+                }
+#else
                 for (int64_t nn = nl_start; nn < nl_end && !has_neighbor; nn++) {
                     j = gnl_neighbors[nn];
                     if ((j < 0) || (j >= local_count) || (j == i) || (P[j].Type != P[i].Type) || !(P[j].Mass > 0)) continue;
                     has_neighbor = 1;
                 }
+#endif
 #ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
-                /* coarse first: a cell split only for its size waits while a heavier kernel neighbour is itself larger than the limit. A lone
+                /* coarse first: a cell split only for its size waits while any kernel neighbour is heavier (keeping neighbour masses within 2:1 of its daughters). A lone
                    light cell cannot reduce its own volume by splitting while heavier neighbours set its kernel, so without this its daughters keep
                    exceeding the limit and split without end. The heavier blocker is split in this same pass instead (the neighbourhood is
                    refined from its coarse side, as a group), if it is active, the waiting cell lies in its kernel (so it has a neighbour to split along), and its own cooldown has passed, or it has never split. */
+                if (has_neighbor && ms_src_kind[aa] == 3) { /* the local sampling already resolves the limit: not split (MAX_RESOLUTION_NEAREST_NEIGHBOR_FRACTION) */
+                    const double d_near_max = MAX_RESOLUTION_NEAREST_NEIGHBOR_FRACTION * max_spatial_resolution_length(i);
+                    if (r2_nearest < d_near_max * d_near_max) {has_neighbor = 0; Ptmp[i].flag = 4;}
+                }
                 if (has_neighbor && ms_src_kind[aa] == 3) {
                     const double h2_i = P[i].KernelRadius * P[i].KernelRadius;
                     for (int64_t nn = nl_start; nn < nl_end; nn++) {
@@ -1180,8 +1219,13 @@ void merge_and_split_particles(void)
                         if (!same_lagrangian_fluid_id(P[i].FluidType, P[j].FluidType)) continue;
 #endif
                         Vec3<double> dp_j = P[i].Pos - P[j].Pos; nearest_xyz(dp_j);
-                        if ((dp_j.norm_sq() >= h2_i) || !mass_exceeds_spatial_resolution_limit(j, P[j].Mass, 1.)) continue;
-                        has_neighbor = 0;
+                        if (dp_j.norm_sq() >= h2_i) continue;
+                        has_neighbor = 0; /* any heavier neighbour: its mass would exceed twice that of the daughters */
+                        if (!mass_exceeds_spatial_resolution_limit(j, P[j].Mass, 1.)) continue; /* only one that is itself larger than the limit is split for it */
+                        const double d_near_j = MAX_RESOLUTION_NEAREST_NEIGHBOR_FRACTION * max_spatial_resolution_length(j);
+                        if (dp_j.norm_sq() < d_near_j * d_near_j) continue;
+                        if (mass_below_max_resolution_density_floor(j)) continue;
+                        if ((CellP[j].MedianDensity > 0) && !mass_exceeds_spatial_resolution_limit(j, P[j].Mass, 0.5, CellP[j].MedianDensity)) continue;
                         if ((Ptmp[j].flag == 0) && TimeBinActive[P[j].TimeBin] && (dp_j.norm_sq() < P[j].KernelRadius * P[j].KernelRadius) && (CellP[j].recent_refinement_flag == 0)
                             && ((P[j].Time_Of_Last_MergeSplit <= All.TimeBegin) || check_if_sufficient_mergesplit_time_has_passed(j))) {ms_pull.push_back(j);}
                     }
@@ -1189,13 +1233,13 @@ void merge_and_split_particles(void)
                 }
 #endif
                 if (has_neighbor) {
-                    Ptmp[i].flag = 2;
+                    Ptmp[i].flag = (ms_src_kind[aa] == 3) ? 5 : 2;
                     ms_flagged.push_back(i);
                 }
             }
         }
 #ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
-        for (int j_pull : ms_pull) {if (Ptmp[j_pull].flag == 0) {Ptmp[j_pull].flag = 2; ms_flagged.push_back(j_pull);}}
+        for (int j_pull : ms_pull) {if (Ptmp[j_pull].flag == 0) {Ptmp[j_pull].flag = 5; ms_flagged.push_back(j_pull);}}
 #endif
 
         if (num_src > 0) {
@@ -1232,8 +1276,8 @@ void merge_and_split_particles(void)
             note_shadow_change(j_merge);
             if(did_merge == 1) {n_particles_merged++;}
         }
-        if (Ptmp[i].flag == 2) {
-            int did_split = split_particle_i(i, n_particles_split);
+        if ((Ptmp[i].flag == 2) || (Ptmp[i].flag == 5)) {
+            int did_split = split_particle_i(i, n_particles_split, (Ptmp[i].flag == 5));
             if(did_split == 1) {note_shadow_change(i); n_particles_split++; if(P[i].Type==0) {n_particles_gas_split++;}} else {failed_splits++;}
         }
     }
@@ -1290,7 +1334,7 @@ static int UnmetSplitDemand = 0;
 int gizmo_get_unmet_split_demand(void) {return UnmetSplitDemand;}
 void gizmo_reset_unmet_split_demand(void) {UnmetSplitDemand = 0;}
 
-int split_particle_i(int i, int n_particles_split)
+int split_particle_i(int i, int n_particles_split, int size_limit_split)
 {
     if(ghost_require_no_live_pool_for_layout_change("split_particle_i")) {return 0;}
     double mass_of_new_particle;
@@ -1319,12 +1363,13 @@ int split_particle_i(int i, int n_particles_split)
     static constexpr uint64_t SPLIT_DIRECTION_RNG_SALT = gizmo_loop_rng_salt("split_direction");
     phi = 2.0*M_PI*particle_random_number(i, SPLIT_DIRECTION_RNG_SALT, (uint64_t)All.Ti_Current, 0); // random from 0 to 2pi //
     cos_theta = 2.0*(particle_random_number(i, SPLIT_DIRECTION_RNG_SALT, (uint64_t)All.Ti_Current, 1)-0.5); // random between 1 to -1 //
-    /* set d_r to the Voronoi-optimal daughter offset: d = (V_daughter)^{1/NDIMS}/2 = 2^{-(NDIMS+1)/NDIMS} * dx_eff,
-       placing each daughter at its sub-cell centroid. minimizes O(d^2) perturbations to neighbor density estimates
-       while maintaining a glass-like configuration. dimension-general: 0.397*dx_eff in 3D, 0.354 in 2D, 0.25 in 1D */
+    /* dx_eff = (m/rho)^{1/NDIMS}, the cell's own size once its kernel has converged; the daughter offset is set below */
     double dx_eff = P[i].Get_Particle_Size(), dx_h = KERNEL_CORE_SIZE * P[i].KernelRadius;
     dx_eff = DMAX(DMIN(dx_eff, 3.*dx_h), 0.1*dx_h); // clamp to reasonable range relative to kernel radius
-    double d_r = pow(0.5, (NUMDIMS + 1.) / (double)NUMDIMS) * dx_eff; // 2^{-(NDIMS+1)/NDIMS} * dx_eff
+    /* the daughters sit at 0.30 dx_eff in 3D (0.25 for a split for the maximum-size limit), the Voronoi-optimal 2^{-(NDIMS+1)/NDIMS} = 0.397 scaled
+       down: dx_eff lags behind the split (its kernel still holds the parent's neighbours), and the full offset spreads a repeatedly split cell's
+       daughters over more than its volume; for size-limited refinement a slightly over-dense result ends the chain, an under-dense one feeds it */
+    double d_r = ((size_limit_split ? 0.25 : 0.30) / pow(0.5, 4./3.)) * pow(0.5, (NUMDIMS + 1.) / (double)NUMDIMS) * dx_eff;
     /*
     double r_near = sqrt(r2_nearest);
     double rkern = P[i].Get_Particle_Size();

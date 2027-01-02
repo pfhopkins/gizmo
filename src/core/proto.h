@@ -79,7 +79,7 @@ int is_particle_a_special_zoom_target(int i);
 void update_tag_anchor_refinement_center(void);
 #endif
 int merge_particles_ij(int i, int j, double target_share = -1);
-int split_particle_i(int i, int n_particles_split);
+int split_particle_i(int i, int n_particles_split, int size_limit_split = 0);
 #ifdef GALSF /* star-forming builds: child numbers unique within an ID however many children, checked at start-up */
 void assign_child_identity(int i, int j);
 void report_child_identity_top_bit(void);
