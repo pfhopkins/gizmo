@@ -490,6 +490,7 @@ struct SchemaSlotState {
     std::vector<double> work_frame;
     uint64_t            work_adam_step = 0;
     uint64_t            pending_work_adam_step = 0;
+    bool                train_cancel_pending   = false;
     bool                keep_adam      = false;
     bool                dev_work_ready = false;
 
@@ -5757,6 +5758,7 @@ bool trigger_freeze_attempt(int op_id, int slot_id, int total_train_steps,
     if(op.deferred || slot_id < 0 || slot_id >= op.n_slots) {return false;}
     SchemaSlotState &sl = g_slots[static_cast<size_t>(op.slot_base + slot_id)];
     if(sl.owner_rank != g_my_rank || sl.quarantined || sl.dag_active) {return false;}
+    if(sl.train_cancel_pending || sl.train_ev_pending) {return false;} /* Retain submitted bank/event until retired */
     if(sl.collecting_train) {return false;} /* Wait until COLLECTING_TRAIN mints split_tick */
 
     uint64_t tok = (custom_req_tok != 0ULL) ? custom_req_tok : ml_engine_alloc_request_token();
@@ -5790,7 +5792,8 @@ bool slot_has_pending_work(int op_id, int slot_id)
     const auto &op = g_ops[static_cast<size_t>(op_id)];
     if(op.deferred || slot_id < 0 || slot_id >= op.n_slots) {return false;}
     const SchemaSlotState &sl = g_slots[static_cast<size_t>(op.slot_base + slot_id)];
-    return sl.dag_active || sl.has_staged_cand || sl.pub_h2d_semantic_pending;
+    return sl.dag_active || sl.has_staged_cand || sl.pub_h2d_semantic_pending ||
+           sl.train_cancel_pending || sl.train_ev_pending;
 }
 
 void cancel_slot_attempt(int op_id, int slot_id)
@@ -5805,9 +5808,17 @@ void cancel_slot_attempt(int op_id, int slot_id)
     sl.has_staged_cand          = false;
     sl.sealing                  = false;
     sl.freeze_wait_remote_polls = 0;
-    sl.freeze_ev_pending = sl.split_ev_pending = sl.train_ev_pending = sl.val_ev_pending = sl.pub_ev_pending = false;
-    sl.pending_train_steps    = 0;
-    sl.pending_work_adam_step = 0;
+    sl.freeze_ev_pending = sl.split_ev_pending = sl.val_ev_pending = sl.pub_ev_pending = false;
+    if(sl.train_ev_pending) {
+        /* Semantic cancel while a GPU train chunk is already submitted: retain the event and
+         * pending optimizer receipt so poll_inflight() reconciles slay.work atomically on completion
+         * without a foreground synchronize. */
+        sl.train_cancel_pending = true;
+    } else {
+        sl.pending_train_steps    = 0;
+        sl.pending_work_adam_step = 0;
+        sl.train_cancel_pending   = false;
+    }
     sl.last_freeze_was_split  = false;
 }
 
@@ -6091,7 +6102,34 @@ bool poll_inflight(bool bg_stream_idle)
     bool harvested = false;
     for(size_t gs = 0; gs < g_slots.size(); gs++) {
         SchemaSlotState &sl = g_slots[gs];
-        if(!sl.dag_active || sl.quarantined || !sl.active_backing) {continue;}
+        if(sl.quarantined || !sl.active_backing) {continue;}
+        if(!sl.dag_active) {
+            /* Drain and atomically reconcile a cancelled in-flight train chunk before allowing reuse. */
+            if(sl.train_cancel_pending && sl.train_ev_pending) {
+                const int st = sl.dag_ev.query();
+                if(st == GIZMO_GPU_EVENT_COMPLETE) {
+                    sl.train_ev_pending     = false;
+                    sl.train_cancel_pending = false;
+                    if(sl.active_backing->pin_train_fault(0) == 0u) {
+                        sl.work_adam_step         = sl.pending_work_adam_step;
+                        sl.keep_adam              = true;
+                        sl.dev_work_ready         = true;
+                        g_stats.train_steps_done += sl.pending_train_steps;
+                    }
+                    sl.pending_train_steps    = 0;
+                    sl.pending_work_adam_step = sl.work_adam_step;
+                    harvested = true;
+                } else if(st == GIZMO_GPU_EVENT_ERROR) {
+                    sl.train_ev_pending       = false;
+                    sl.train_cancel_pending   = false;
+                    sl.pending_train_steps    = 0;
+                    sl.pending_work_adam_step = sl.work_adam_step;
+                    sl.quarantined            = true;
+                    harvested = true;
+                }
+            }
+            continue;
+        }
         const SchemaOpState &op = g_ops[static_cast<size_t>(sl.op_id)];
         if(op.deferred) {continue;}
         if(sl.dag_stage == ML_DAG_FREEZE && sl.freeze_sub == FreezeSubstate::Adopt && sl.freeze_ev_pending) {
