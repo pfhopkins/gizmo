@@ -509,15 +509,9 @@ void face_closure_projection_calc(void)
     constexpr int use_1red = 0;
 #endif
 
-    /* When an exact closure solve does not reach its tolerance. The iteration cap that follows from the problem size is what a
-     * well-conditioned mesh needs; behind a strong shock (paired cells, large mass and volume contrasts, cells just merged or
-     * split) the systems are stiffer and the same tolerance takes longer. So that cap is a soft one: the solve may run up to
-     * FC_CG_HARD_CAP_FAC times as long, and costs nothing extra on the steps that do not need it. If it still has not converged
-     * there, a finite iterate whose squared residual is within FC_CG_ACCEPT_FAC of the tolerance is used, with a warning (the
-     * closure is then slightly less exact on that step, as on every step of the bounded-cap mode HYDRO_FACE_CLOSURE_FAST_CAP).
-     * Only a non-finite iterate, a breakdown, or a residual beyond that stops the run. */
-    constexpr int    FC_CG_HARD_CAP_FAC = 4;
-    constexpr double FC_CG_ACCEPT_FAC   = 100.0;
+    /* A stiff mesh may need more iterations than the problem-size estimate. Extend the budget without
+     * changing the requested exact-mode tolerance; bounded approximate solves remain explicitly selected. */
+    constexpr int FC_CG_HARD_CAP_FAC = 4;
 
     /* Pin corridor CSR and ghost-pool epoch across the entire solve: if any mid-solve ghost
      * refresh falls closed to a full rebuild + republish, abort the attempt immediately without
@@ -1233,14 +1227,12 @@ void face_closure_projection_calc(void)
 
             if(!need_retry) {
                 const bool phi_finite = fc_check_finite_flat(phi_x, n_rows, FC_D);
-                const bool cg0_accept = phi_finite && !cg0_breakdown && !cg0_converged && isfinite(rz_glob) && (rz_glob <= FC_CG_ACCEPT_FAC * cg0_tol);
-                if(cg0_exact_required && phi_finite && !cg0_breakdown && (cg0_accept || (cg0_converged && cg0_iters > max_cg0_soft)) && ThisTask == 0) {
-                    printf("FACE_CLOSURE %s: 0th-moment CG at step=%d took %d iterations (soft cap %d, hard cap %d), rz/tol=%.3e%s\n",
-                           cg0_accept ? "WARNING" : "NOTE", (int)All.NumCurrentTiStep, cg0_iters, max_cg0_soft, max_cg0,
-                           (cg0_tol > 0.0) ? rz_glob / cg0_tol : 0.0, cg0_accept ? ": not converged, iterate accepted" : "");
+                if(cg0_exact_required && phi_finite && !cg0_breakdown && cg0_converged && cg0_iters > max_cg0_soft && ThisTask == 0) {
+                    printf("FACE_CLOSURE NOTE: 0th-moment CG at step=%d took %d iterations (soft cap %d, hard cap %d), rz/tol=%.3e\n", (int)All.NumCurrentTiStep, cg0_iters, max_cg0_soft, max_cg0,
+                           (cg0_tol > 0.0) ? rz_glob / cg0_tol : 0.0);
                     fflush(stdout);
                 }
-                if(!phi_finite || (cg0_exact_required && (cg0_breakdown || (!cg0_converged && !cg0_accept)))) {
+                if(!phi_finite || (cg0_exact_required && (cg0_breakdown || !cg0_converged))) {
                     if(ThisTask == 0) {
                         printf("FACE_CLOSURE ERROR: 0th-moment CG failed at step=%d (iters=%d/%d finite=%d breakdown=%d converged=%d rz=%.3e tol=%.3e r0=%.3e)\n",
                                (int)All.NumCurrentTiStep, cg0_iters, max_cg0, (int)phi_finite, (int)cg0_breakdown,
@@ -2246,21 +2238,16 @@ void face_closure_projection_calc(void)
                 const bool all_conv = col_converged[0] && col_converged[1] && col_converged[2];
                 const bool any_brk  = col_breakdown[0] || col_breakdown[1] || col_breakdown[2];
                 double cg1_worst = 0.0; /* largest squared residual over tolerance across active/unconverged columns */
-                bool cg1_within_accept = true;
                 for(int kb = 0; kb < FC_D; kb++) {
                     const double ratio = (cg1_tol[kb] > 0.0) ? rz_glob[kb] / cg1_tol[kb] : (col_converged[kb] ? 0.0 : HUGE_VAL);
-                    if(!col_converged[kb] && (!isfinite(ratio) || ratio > FC_CG_ACCEPT_FAC)) cg1_within_accept = false;
                     if(isfinite(ratio) && ratio > cg1_worst) cg1_worst = ratio;
                 }
-                const bool cg1_accept = lam_finite && !any_brk && !all_conv && cg1_within_accept;
-                if(cg1_exact_required && lam_finite && !any_brk && (cg1_accept || (all_conv && cg1_iters > max_cg1_soft)) && ThisTask == 0) {
-                    printf("FACE_CLOSURE %s: 1st-moment CG at step=%d took %d iterations (soft cap %d, hard cap %d), conv=%d,%d,%d worst rz/tol=%.3e%s\n",
-                           cg1_accept ? "WARNING" : "NOTE", (int)All.NumCurrentTiStep, cg1_iters, max_cg1_soft, max_cg1,
-                           (int)col_converged[0], (int)col_converged[1], (int)col_converged[2], cg1_worst,
-                           cg1_accept ? ": not converged, iterate accepted" : "");
+                if(cg1_exact_required && lam_finite && !any_brk && all_conv && cg1_iters > max_cg1_soft && ThisTask == 0) {
+                    printf("FACE_CLOSURE NOTE: 1st-moment CG at step=%d took %d iterations (soft cap %d, hard cap %d), conv=%d,%d,%d worst rz/tol=%.3e\n", (int)All.NumCurrentTiStep, cg1_iters, max_cg1_soft, max_cg1,
+                           (int)col_converged[0], (int)col_converged[1], (int)col_converged[2], cg1_worst);
                     fflush(stdout);
                 }
-                if(!lam_finite || (cg1_exact_required && (any_brk || (!all_conv && !cg1_accept)))) {
+                if(!lam_finite || (cg1_exact_required && (any_brk || !all_conv))) {
                     if(ThisTask == 0) {
                         printf("FACE_CLOSURE ERROR: 1st-moment CG failed at step=%d (iters=%d/%d finite=%d brk=%d,%d,%d conv=%d,%d,%d rz=%.3e,%.3e,%.3e tol=%.3e,%.3e,%.3e)\n",
                                (int)All.NumCurrentTiStep, cg1_iters, max_cg1, (int)lam_finite,
