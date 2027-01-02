@@ -93,6 +93,9 @@ extern int transport_level_gpu_copy_steps(double *, double *);
 extern int transport_level_gpu_copy_needs(int *);
 extern int transport_level_gpu_init_strides(int, int, int, int, int = 0, uint64_t = 0ULL);
 static int g_tsub_tdt_precomputed_in_restore = 0;
+static int g_tsub_prune_vote_deferred = 0;
+static int g_tsub_prune_any_active_local = 0;
+static int g_tsub_prune_failed_local = 0;
 static double transport_level_own_step(int i, double dt_i);
 extern int transport_level_gpu_export_strides(const int *, int *, bool, bool, int *exported_rows = nullptr);
 struct TransportLevelScheduleSummary {
@@ -1298,7 +1301,23 @@ static int transport_subcycle_reuse_kept_topology(void)
                 ++g_transport_rows.order;
             }
         }
-        const int prune_flags[2] = {new_n_act > 0, !prune_ok || gizmo_controlled_stop_local_reason() != nullptr};
+        const int prune_any_local = (new_n_act > 0) ? 1 : 0;
+        const int prune_fail_local = (!prune_ok || gizmo_controlled_stop_local_reason() != nullptr) ? 1 : 0;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+        /* Defer the prune vote into transport_level_assign()'s need_in Allreduce only when
+         * tdt_precomputed_local is true (rank-uniform via flags vote), which guarantees
+         * tdt_exch is skipped and no collective runs between here and need_in. */
+        if(NTask > 1 && g_kept_topology.parked && tdt_precomputed_local) {
+            g_tsub_prune_vote_deferred = 1;
+            g_tsub_prune_any_active_local = prune_any_local;
+            g_tsub_prune_failed_local = prune_fail_local;
+            g_tsub_reuse_diag.prune += timediff(prune_t0, my_second());
+            g_tsub_reuse_diag.ok++;
+            g_tsub_tdt_precomputed_in_restore = 1;
+            return 1;
+        }
+#endif
+        const int prune_flags[2] = {prune_any_local, prune_fail_local};
         int all_prune_flags[2] = {};
         const double allred_active_t0 = my_second();
         if(NTask > 1) {
@@ -1350,6 +1369,9 @@ void transport_subcycle_prepare_topology(void)
     g_tsub_setup_stop_polled = 0;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     g_tsub_tdt_precomputed_in_restore = 0;
+    g_tsub_prune_vote_deferred = 0;
+    g_tsub_prune_any_active_local = 0;
+    g_tsub_prune_failed_local = 0;
 #endif
     g_transport_pair_starts.clear();
     if(!transport_subcycle_reuse_kept_topology())
@@ -1403,7 +1425,9 @@ void transport_subcycle_prepare_topology(void)
     }
     g_tsub_topo_diag.symlist += timediff(topo_start, my_second());
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    if(gizmo_controlled_stop_local_reason() == NULL) {transport_level_assign();}
+    /* P0-1: when prune_vote is deferred, enter transport_level_assign() unconditionally so a
+     * rank holding a pending local stop or prune failure still participates in need_in. */
+    if(gizmo_controlled_stop_local_reason() == NULL || g_tsub_prune_vote_deferred) {transport_level_assign();}
 #else
     (void)transport_require_host_rows(TransportHostRows::LevelHost);
 #endif
@@ -2351,6 +2375,9 @@ static void transport_substep_rebuild_topology(void)
     g_substep_cache_acquired_for_step = 0;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     g_tsub_tdt_precomputed_in_restore = 0;
+    g_tsub_prune_vote_deferred = 0;
+    g_tsub_prune_any_active_local = 0;
+    g_tsub_prune_failed_local = 0;
 #endif
     g_transport_pair_starts.clear();
     g_transport_rows.gpu_sorted = false;
@@ -2773,30 +2800,38 @@ static void transport_level_assign(void)
 {
     const int tdt_precomputed = g_tsub_tdt_precomputed_in_restore;
     g_tsub_tdt_precomputed_in_restore = 0;
+    const int prune_vote_deferred = g_tsub_prune_vote_deferred;
+    const int prune_any_local = g_tsub_prune_any_active_local;
+    const int prune_fail_local = g_tsub_prune_failed_local;
+    g_tsub_prune_vote_deferred = 0;
+    g_tsub_prune_any_active_local = 0;
+    g_tsub_prune_failed_local = 0;
     transport_level_clear_strides();
     g_transport_rows.gpu_sorted = false;
     g_transport_rows.any_reordered = false;
     g_level_rows.n_classes = 0; g_level_round_step = 1;
     if(!gizmo_sym_any_active_global) {return;}   /* no active gas anywhere (the same on every rank) */
-    const int n_rows = gizmo_sym_num_active;
-    const int64_t n_pairs = gizmo_sym_neighbor_list.total_pairs;
+    const bool prune_local_abort = (prune_vote_deferred != 0)
+        && (prune_fail_local != 0 || gizmo_controlled_stop_local_reason() != nullptr);
+    const int n_rows = prune_local_abort ? 0 : gizmo_sym_num_active;
+    const int64_t n_pairs = prune_local_abort ? 0 : gizmo_sym_neighbor_list.total_pairs;
     const double level_begin_start = my_second();
-    bool keep_gpu_csr = !hydro_substep_use_host_omp(n_rows, n_pairs, All.Transport_Subcycle_N);
+    bool keep_gpu_csr = !prune_local_abort && !hydro_substep_use_host_omp(n_rows, n_pairs, All.Transport_Subcycle_N);
     int gpu_levels = 0;
 #ifdef COSMIC_RAY_FLUID
     // Small CR rounds consume host rows and host pair weights throughout. Avoid
     // building device levels and immediately exporting them to the host solver.
     if(keep_gpu_csr)
 #endif
-    {
+    if(!prune_local_abort) {
         gpu_levels = transport_level_gpu_begin(gizmo_sym_active_indices,
             gizmo_sym_csr_offsets(), gizmo_sym_neighbor_list.neighbors, n_rows, n_pairs,
             IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts()),
             &gizmo_sym_neighbor_list_device, tdt_precomputed);
     }
     std::vector<double> own_step, hydro_dt;
-    const bool host_rows_ready = gpu_levels || transport_require_host_rows(TransportHostRows::LevelHost);
-    if(!gpu_levels && host_rows_ready) {
+    const bool host_rows_ready = !prune_local_abort && (gpu_levels || transport_require_host_rows(TransportHostRows::LevelHost));
+    if(!prune_local_abort && !gpu_levels && host_rows_ready) {
         /* Drain any pending async restore unpack or deferred second kick before host level
          * work or receive-only host tdt unpack can read P[]/CellP[] on the CPU. */
         gpu_finish_second_halfstep_kick();
@@ -2902,15 +2937,36 @@ static void transport_level_assign(void)
         && (n_rows == 0
             || (g_transport_rows.reserved
                 && transport_row_lease_matches(gizmo_sym_neighbor_list_device, g_transport_rows.order))));
-    int need_in[5] = {
+    int need_in[7] = {
         need_max_local,
         (need_failed || gizmo_controlled_stop_local_reason() != nullptr) ? 1 : 0,
         touched_oom,
         (n_rows > 0 && need_min_local > 0 && need_min_local < INT_MAX) ? -need_min_local : INT_MIN,
-        can_defer_one_round_host_rows ? 0 : 1
+        can_defer_one_round_host_rows ? 0 : 1,
+        prune_vote_deferred ? prune_any_local : 0,
+        prune_vote_deferred ? (prune_fail_local || gizmo_controlled_stop_local_reason() != nullptr ? 1 : 0) : 0
     };
-    int need_out[5] = {1, 0, 0, INT_MIN, 0};
-    MPI_Allreduce(need_in, need_out, 5, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    int need_out[7] = {1, 0, 0, INT_MIN, 0, 0, 0};
+    MPI_Allreduce(need_in, need_out, 7, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(prune_vote_deferred) {
+        /* P1-3: publish global active flag and execute prune-failed cleanup BEFORE any early return. */
+        gizmo_sym_any_active_global = need_out[5];
+        if(need_out[6]) {
+            g_tsub_reuse_diag.prune_failed++;
+            g_substep_ghosts_compact_only = 0;
+            g_level_touched_rows.clear();
+            transport_level_gpu_end(nullptr, 0);
+            ghost_exchange_cleanup();
+            transport_release_symmetric_list();
+            gizmo_request_controlled_stop(7724, "Transport CSR eligibility pruning failed", __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        if(!gizmo_sym_any_active_global) {
+            g_level_touched_rows.clear();
+            transport_level_gpu_end(nullptr, 0);
+            return;
+        }
+    }
     if(need_out[1]) {
         g_level_touched_rows.clear();
         transport_level_gpu_end(nullptr, 0);
@@ -3504,8 +3560,17 @@ static void transport_level_assign(void)
                 }
                 const int *h_strides = g_level_host_strides_populated ? g_level_slot_stride.data() : nullptr;
                 const int h_strides_len = g_level_host_strides_populated ? (int)g_level_slot_stride.size() : 0;
-                const int dev_plan_rc = ghost_refresh_stride_plan_build_device(
-                    d_tagged, stamp_gen, stride_span, n_classes, max_rb, h_strides, h_strides_len);
+                int dev_plan_rc = 0;
+                if(globally_uniform_stride && !gizmo_hydro_corridor_mg_needs_all_gas()
+                   && ghost_corridor_plan_is_valid() && g_tsub_inactive_grads_certified) {
+                    int uniform_cls = 0;
+                    for(int s = uniform_stride_val; s > 1 && uniform_cls + 1 < n_classes; s >>= 1) {++uniform_cls;}
+                    dev_plan_rc = ghost_refresh_stride_plan_alias_corridor(uniform_cls, n_classes, max_rb);
+                }
+                if(dev_plan_rc <= 0) {
+                    dev_plan_rc = ghost_refresh_stride_plan_build_device(
+                        d_tagged, stamp_gen, stride_span, n_classes, max_rb, h_strides, h_strides_len);
+                }
                 if(dev_plan_rc <= 0) {
                     int host_mat_ok = 1;
                     if(gpu_levels && !g_level_host_strides_populated) {
