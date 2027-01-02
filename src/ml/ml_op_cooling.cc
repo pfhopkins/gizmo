@@ -84,7 +84,7 @@ void ml_op_cooling_set_native_only_override(bool force_native)
 
 namespace {
 
-constexpr int    ML_COOL_IN_DIM     = 11; /* [log_rho, xi, log_Z, log_dt, ne0, asinh_duh, log_umag, log_uv, log_euv, f_mol, is_HII] */
+constexpr int    ML_COOL_IN_DIM     = 12; /* [log_rho, xi, log_Z, log_dt, ne0, asinh_duh, log_umag, log_uv, log_euv, f_mol, is_HII, log_hi0] */
 constexpr int    ML_COOL_NN_AUX_MAX = 8;  /* Up to 8 dynamically discovered coupled aux fields predicted jointly by unified MLP */
 constexpr int    ML_COOL_OUT_DIM    = 3;  /* [dxi, ne1, hi1] */
 
@@ -148,10 +148,11 @@ constexpr int    ML_COOL_CTX_DIM     = 3 + ML_COOL_CTX_NMETALS + ML_COOL_CTX_NRT
                                        ML_COOL_CTX_NFMOLN + ML_COOL_CTX_NAGN + ML_COOL_CTX_NCR +
                                        ML_COOL_CTX_NDUST + ML_COOL_CTX_NOPSPLIT + ML_COOL_CTX_NGAMMA;
 constexpr int    ML_COOL_SCHEMA_BASE_IN = ML_COOL_IN_DIM + ML_COOL_CTX_DIM;
-constexpr int    ML_COOL_TOT_IN     = ML_COOL_IN_DIM + ML_COOL_NN_AUX_MAX;   /* 19 */
+constexpr int    ML_COOL_TOT_IN     = ML_COOL_IN_DIM + ML_COOL_NN_AUX_MAX;   /* 20 */
 constexpr int    ML_COOL_TOT_OUT    = ML_COOL_OUT_DIM + ML_COOL_NN_AUX_MAX;  /* 11 */
-constexpr int    ML_COOL_H_DIM      = 44; /* 19->44->44->11 = 3,355 params -> L2-backed 8-lane coop-warp (256 GPU workers, 0 split steps!) */
-constexpr int    ML_COOL_REC_STRIDE = ML_COOL_TOT_IN + ML_COOL_TOT_OUT + 1;  /* 31 <= ML_MAX_ONLINE_SAMPLE_STRIDE (32) */
+constexpr int    ML_COOL_H_DIM      = 44; /* 20->44->44->11 -> L2-backed 8-lane coop-warp (256 GPU workers, 0 split steps!) */
+constexpr int    ML_COOL_REC_STRIDE = ML_COOL_TOT_IN + ML_COOL_TOT_OUT + 1;  /* 32 <= ML_MAX_ONLINE_SAMPLE_STRIDE (32) */
+static_assert(ML_COOL_REC_STRIDE <= ML_MAX_ONLINE_SAMPLE_STRIDE, "cooling rec stride exceeds ML_MAX_ONLINE_SAMPLE_STRIDE");
 constexpr int    ML_COOL_STRATA_N   = 16; /* 4 (log rho) x 4 (xi) joint support & per-stratum certification grid */
 
 #ifdef COOLING
@@ -298,6 +299,13 @@ double cool_feat_is_hii(int i, const struct gas_cell_data *kc)
     (void)i; (void)kc;
     return 0.0;
 #endif
+}
+
+KOKKOS_INLINE_FUNCTION
+double cool_feat_log_hi0(double hi0)
+{
+    const double h = DMAX(0.0, DMIN(1.0, hi0));
+    return log(h + 1.0e-10);
 }
 
 /* Single-source-of-truth read-only cooling context extractor (GPU + CPU identical) */
@@ -1025,6 +1033,7 @@ static bool cool_build_samples_collective(MPI_Comm comm,
             r.x[8]  = cool_feat_log_radflux_euv(i_cell, CellP);
             r.x[9]  = cool_feat_fmol(i_cell, CellP);
             r.x[10] = cool_feat_is_hii(i_cell, CellP);
+            r.x[11] = cool_feat_log_hi0(s_hi0[(size_t)k]);
             r.y0    = xi1 - xi_post;
             r.ne1   = std::max(0.0, std::min(1.5, s_ne1[(size_t)k])) - s_ne0[(size_t)k];
             r.hi1   = std::max(0.0, std::min(1.0, s_hi1[(size_t)k])) - s_hi0[(size_t)k];
@@ -1878,7 +1887,8 @@ static bool cool_spotcheck_standalone_ok(MPI_Comm comm, double rmse_tol)
                 cool_feat_log_radflux_uv(i, CellP),
                 cool_feat_log_radflux_euv(i, CellP),
                 cool_feat_fmol(i, CellP),
-                cool_feat_is_hii(i, CellP)
+                cool_feat_is_hii(i, CellP),
+                cool_feat_log_hi0((double)CellP[i].HI)
             };
             double xin[ML_COOL_TOT_IN] = {0.0};
             bool in_box = true;
@@ -2125,9 +2135,9 @@ void ml_op_cooling_finalize(void)
                    (unsigned long long)g_cool_ctx.prep_tick, glob_s[4], (unsigned long long)g_cool_ctx.stat_sub_attempts,
                    glob_s[6], glob_s[7], glob_s[8], glob_s[9], glob_s[10], glob_s[11], glob_s[12], glob_s[13]);
             if(glob_s[8] > 0ULL) {
-                printf(" xbox_d(rho=%llu u=%llu z=%llu dt=%llu ne=%llu duh=%llu b=%llu uv=%llu euv=%llu mol=%llu hii=%llu)",
+                printf(" xbox_d(rho=%llu u=%llu z=%llu dt=%llu ne=%llu duh=%llu b=%llu uv=%llu euv=%llu mol=%llu hii=%llu hi0=%llu)",
                        glob_xd[0], glob_xd[1], glob_xd[2], glob_xd[3], glob_xd[4], glob_xd[5],
-                       glob_xd[6], glob_xd[7], glob_xd[8], glob_xd[9], glob_xd[10]);
+                       glob_xd[6], glob_xd[7], glob_xd[8], glob_xd[9], glob_xd[10], glob_xd[11]);
             }
             printf("\n");
             fflush(stdout);
@@ -2513,7 +2523,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
             cool_log_dt_ratio(r.dt, box.ref_dt),
             r.ne0,
             asinh(r.duh / std::max(box.u_min, r.u0)),
-            r.f_umag, r.f_uv, r.f_euv, r.f_mol, r.f_hii
+            r.f_umag, r.f_uv, r.f_euv, r.f_mol, r.f_hii, cool_feat_log_hi0(r.hi0)
         };
         bool ok = true;
         for(int d = 0; d < ML_COOL_IN_DIM; d++) {if(!std::isfinite(xraw[d])) {ok = false; break;}}
@@ -2728,7 +2738,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                 cool_log_dt_ratio(r.dt, box.ref_dt),
                 r.ne0,
                 asinh(r.duh / std::max(box.u_min, r.u0)),
-                r.f_umag, r.f_uv, r.f_euv, r.f_mol, r.f_hii
+                r.f_umag, r.f_uv, r.f_euv, r.f_mol, r.f_hii, cool_feat_log_hi0(r.hi0)
             };
             bool ok = true;
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {
@@ -3272,7 +3282,7 @@ void ml_op_cooling_live_capture_end(void)
                         cool_log_dt_ratio(r.dt, norm.ref_dt),
                         r.ne0,
                         asinh(r.duh / std::max(norm.u_min, r.u0)),
-                        r.f_umag, r.f_uv, r.f_euv, r.f_mol, r.f_hii
+                        r.f_umag, r.f_uv, r.f_euv, r.f_mol, r.f_hii, cool_feat_log_hi0(r.hi0)
                     };
                     double x0_11[ML_COOL_IN_DIM] = {0.0};
                     double x0_ctx[ML_COOL_CTX_DIM] = {0.0};
@@ -3940,7 +3950,8 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                 cool_feat_log_radflux_uv(i, kc),
                 cool_feat_log_radflux_euv(i, kc),
                 cool_feat_fmol(i, kc),
-                cool_feat_is_hii(i, kc)
+                cool_feat_is_hii(i, kc),
+                cool_feat_log_hi0((double)kc[i].HI)
             };
             double xn[ML_COOL_IN_DIM];
             xn[0] = x0; xn[1] = x1;
@@ -4025,7 +4036,8 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                     cool_feat_log_radflux_uv(i, kc),
                     cool_feat_log_radflux_euv(i, kc),
                     cool_feat_fmol(i, kc),
-                    cool_feat_is_hii(i, kc)
+                    cool_feat_is_hii(i, kc),
+                    cool_feat_log_hi0((double)kc[i].HI)
                 };
                 for(int d = 0; d < ML_COOL_IN_DIM; d++) {
                     xin[d] = (xraw[d] - norm.mid[d]) / norm.half[d];
@@ -4367,7 +4379,8 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
             cool_feat_log_radflux_uv(i, CellP),
             cool_feat_log_radflux_euv(i, CellP),
             cool_feat_fmol(i, CellP),
-            cool_feat_is_hii(i, CellP)
+            cool_feat_is_hii(i, CellP),
+            cool_feat_log_hi0((double)CellP[i].HI)
         };
         double *xin = &h_in[(size_t)k * static_cast<size_t>(d_in)];
         uint8_t box_code = 0u;
@@ -4831,7 +4844,8 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
                     cool_feat_log_radflux_uv(i, CellP),
                     cool_feat_log_radflux_euv(i, CellP),
                     cool_feat_fmol(i, CellP),
-                    cool_feat_is_hii(i, CellP)
+                    cool_feat_is_hii(i, CellP),
+                    cool_feat_log_hi0((double)CellP[i].HI)
                 };
                 double xin[ML_COOL_TOT_IN] = {0.0};
                 bool in_box = true;
