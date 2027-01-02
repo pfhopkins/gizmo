@@ -221,7 +221,7 @@ void compute_initial_hydro_forces_only(void)
         gizmo_hydro_corridor_decide_mode();
         gizmo_hydro_corridor_begin();
         double t_bench_hydro_start = my_second(); double child0_hydro = CPU_ChildCharged;
-        hydro_force();
+        hydro_force(true); /* book the opening exchange without another explicit scalar update */
         cpu_charge(CPU_HYDCOMPUTE, cpu_minus_children(timediff(t_bench_hydro_start, my_second()), child0_hydro));
         gizmo_hydro_corridor_end();
 #endif

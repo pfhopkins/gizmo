@@ -937,7 +937,7 @@ void nlr_mode_b_neighbor_cache_release(void);
 void nlr_mode_a_hbm_mirror_release(void);
 void hydro_force_device_ctx_pool_release(void);
 int  hydro_force_preloop_gpu(void);
-int  hydro_force_final_gpu(void);
+int  hydro_force_final_gpu(bool initial_exchange_only);
 void put_symbol(double t0, double t1, char c);
 void write_cpu_log(void);
 int get_timestep_bin(integertime ti_step);
@@ -1766,7 +1766,7 @@ void gravity_note_unshippable_import(long long n);
 long long gravity_unshippable_import_count(void);
 int gravity_incomplete_import_example(char *buf, int buflen);
 void gravity_clear_incomplete_import(void);
-void hydro_force(void);
+void hydro_force(bool initial_exchange_only = false);
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
 void metal_exchange_record_touched(int i);              /* a local cell whose pair count left zero (gradients_loop.cc) */
 int metal_exchange_take_touched(const int **list);

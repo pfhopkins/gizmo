@@ -168,9 +168,9 @@ void swept_volume_limiter_free(void)
 }
 #endif
 
-void hydro_final_operations_and_cleanup(void)
+void hydro_final_operations_and_cleanup(bool initial_exchange_only)
 {
-    if(!hydro_force_final_gpu()) {
+    if(!hydro_force_final_gpu(initial_exchange_only)) {
 #ifdef _OPENMP
     const int final_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
 #pragma omp parallel for schedule(dynamic, final_chunk)
@@ -320,6 +320,10 @@ void hydro_final_operations_and_cleanup(void)
 #endif
 
 
+#if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
+            /* The startup repeat supplies opening mass/volume bookings, not an extra explicit scalar step. */
+            if(initial_exchange_only) {for(k=0; k<NUM_METAL_SPECIES; k++) {CellP[i].Dyield[k] = 0;}}
+#endif
 #if (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* update the metal masses from exchange */
             for(k=0;k<NUM_METAL_SPECIES;k++) {P[i].Metallicity[k] = DMAX(P[i].Metallicity[k] + CellP[i].Dyield[k] / P[i].Mass , 0.01*P[i].Metallicity[k]);}
 #if defined(GALSF_ISMDUSTCHEM_MODEL) /* update the dust masses from exchange: offsets within Dyield match Metallicity layout */

@@ -61,7 +61,7 @@
 extern int NeedToWakeupParticles_local;
 
 extern void hydro_force_initial_operations_preloop(void);
-extern void hydro_final_operations_and_cleanup(void);
+extern void hydro_final_operations_and_cleanup(bool initial_exchange_only);
 
 /* ============================================================================
  * Ghost-writeback manifest.
@@ -377,7 +377,7 @@ void HydroForceSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
  * accumulates the runner's per-active reduced contribution.
  * ========================================================================== */
 
-void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
+void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& args,
                                              int /*active_slot*/, int i,
                                              const AccumData& accum_in)
 {
@@ -530,10 +530,11 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
     for(k = 0; k < NUM_METAL_SPECIES; k++) { CellP[i].Dyield[k] += out->Dyield[k]; }
 #endif
 #ifdef CHIMES_TURB_DIFF_IONS
-    for(k = 0; k < All.ChimesNumSpecies; k++) {
+    const bool initial_exchange_only = args.aux && *static_cast<const bool *>(args.aux);
+    if(!initial_exchange_only) {for(k = 0; k < All.ChimesNumSpecies; k++) {
         CellP[i].ChimesNIons[k] = DMAX(CellP[i].ChimesNIons[k] + out->ChimesIonsYield[k],
                                        0.5 * CellP[i].ChimesNIons[k]);
-    }
+    }}
 #endif
 #if defined(RT_SOLVER_EXPLICIT)
 #if defined(RT_EVOLVE_ENERGY)
@@ -949,7 +950,7 @@ int hydro_force_preloop_gpu(void)
 #endif
 }
 
-int hydro_force_final_gpu(void)
+int hydro_force_final_gpu(bool initial_exchange_only)
 {
 #if HYDRO_FORCE_GPU_ACTIVE_SUPPORTED
     const int n_act = (int)ActiveParticleList.size();
@@ -1159,6 +1160,10 @@ int hydro_force_final_gpu(void)
         }
 #endif
 
+#if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
+        volatile int book_opening_exchange = initial_exchange_only;
+        if(book_opening_exchange) {for(int k=0; k<NUM_METAL_SPECIES; k++) {kc[i].Dyield[k] = 0;}}
+#endif
 #if (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* exact exchange: applied once per touched cell after the loop, as on the host */
         for(int k = 0; k < NUM_METAL_SPECIES; k++) { kp[i].Metallicity[k] = DMAX(kp[i].Metallicity[k] + kc[i].Dyield[k] / kp[i].Mass, 0.01 * kp[i].Metallicity[k]); }
 #endif
@@ -1886,7 +1891,7 @@ size_t hydro_corridor_pre_hydro_force_payload_bytes(void)
 #endif
 }
 
-void hydro_force(void)
+void hydro_force(bool initial_exchange_only)
 {
     cpu_charge(CPU_MISC, measure_time());
     double t00_truestart = my_second();
@@ -1928,6 +1933,7 @@ void hydro_force(void)
 
     if(!nothing_to_do) {
         neighbor_loop_args args = nlr_default_args();
+        args.aux = &initial_exchange_only; /* per-call scalar evolution mode; owner writeback only */
         if(corridor_csr != nullptr) {
             args.active_list       = corridor_csr->active_indices;
             args.num_active        = corridor_csr->num_active;
@@ -1962,7 +1968,7 @@ void hydro_force(void)
     gizmo_diff_before_hydro_final_hook();
 #endif
     LEDGER_STEP("pre_hydro_final");
-    hydro_final_operations_and_cleanup();
+    hydro_final_operations_and_cleanup(initial_exchange_only);
     LEDGER_STEP("post_hydro_final");
 #ifdef HYDRO_DIFFERENTIABLE
     gizmo_diff_corridor_adjoint_hook();

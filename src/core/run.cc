@@ -361,10 +361,6 @@ void run(void)
 #endif
 
         find_timesteps();		/* find-timesteps */
-#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
-        /* the first evaluation booked no pairwise exchange (no cell had a timestep yet): repeat hydro_force now that each face knows its step, so the first opening half-kick has its half without re-running feedback/RT injections */
-        if(All.NumCurrentTiStep == 0 && RestartFlag != 1) {compute_initial_hydro_forces_only();}
-#endif
 
         /* Controlled-stop check (Wave-CBE 2026-05-28). find_timesteps()
          * just ran gizmo_collect_controlled_stop() on every rank; if any
@@ -394,6 +390,11 @@ void run(void)
 #endif
             break;
         }
+
+#if defined(HYDRO_TIMEBIN_CONSISTENT_EXCHANGE) && !HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+        /* the first evaluation booked no pairwise exchange (no cell had a timestep yet): repeat hydro_force now that each face knows its step, so the first opening half-kick has its half without re-running feedback/RT injections */
+        if(All.NumCurrentTiStep == 0 && RestartFlag != 1) {compute_initial_hydro_forces_only();}
+#endif
 
         {   /* the wake-ups in find_timesteps drifted the particles they woke to now: their positions and radii moved,
                which the neighbour indexes and the device leaf mirror must hear before anything walks (the Hermite pass below) */
