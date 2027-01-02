@@ -34,7 +34,7 @@ static inline GIZMO_GPU_FUNCTION void reconstruct_face_states(
      * Skip the pairwise midpoint clamp ONLY on genuinely smooth / low-contrast faces so tangential
      * shear faces (Q_i ~ Q_j) stay 2nd order, while falling through to the TVD pairwise midpoint
      * limiter across steep jumps or shocks (contrast > 1.25 for scalars or large jump for velocity)! */
-    {
+    if(mode != 2) {
         volatile int smooth_face = 0; /* volatile: a runtime gate in device code */
         if(mode > 0 && Q_i > 0.0 && Q_j > 0.0) {
             const double q_lo = DMIN(Q_i, Q_j), q_hi = DMAX(Q_i, Q_j);
@@ -45,9 +45,8 @@ static inline GIZMO_GPU_FUNCTION void reconstruct_face_states(
             if(DMAX(dq_rec_i, dq_rec_j) <= 0.75 * dq_pair + 1e-12) smooth_face = 1;
         }
 #ifdef HYDRO_STENCIL_LIMITER_SIGNED_GATE
-        else {
-            /* a signed quantity reconstructed with mode > 0 (a face-frame velocity component whose two cell values are not
-               both positive) reaches neither test above, so it always took the pairwise clamp. Treat the face as smooth
+        else if(mode == 3) {
+            /* A face-frame velocity whose two cell values are not both positive reaches neither test above. Treat it as smooth
                when the two reconstructions do not open the jump beyond the cell-to-cell difference. */
             if(fabs(*Q_R - *Q_L) <= fabs(Q_i - Q_j)) smooth_face = 1;
         }

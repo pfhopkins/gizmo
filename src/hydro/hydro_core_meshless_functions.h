@@ -799,15 +799,19 @@ void hydro_core_meshless_compute_pair(
     reconstruct_face_states(kernel.sound_i, local.Gradients.SoundSpeed, kernel.sound_j, CellP[j].Gradients.SoundSpeed,
                             distance_from_i, distance_from_j, &Riemann_vec.L.cs, &Riemann_vec.R.cs, scalar_recon_mode);
 #endif
+    volatile int vel_recon_mode = recon_mode;
+#ifdef HYDRO_STENCIL_LIMITER_SIGNED_GATE
+    if(vel_recon_mode != 0) {vel_recon_mode = 3;} /* signed velocity, distinct from positive scalars and strict MHD */
+#endif
     for(k=0; k<3; k++) {
 #ifdef GENERAL_RELATIVITY
         /* GR: reconstruct the spatial four-velocity W*v and solve the Riemann problem in the lab frame, passing the face velocity separately */
         reconstruct_face_states(local.FourVelocity[k], local.Gradients.Velocity[k], grj.FourVelocity_j[k], CellP[j].Gradients.Velocity[k],
-                                distance_from_i, distance_from_j, &Riemann_vec.L.v[k], &Riemann_vec.R.v[k], recon_mode);
+                                distance_from_i, distance_from_j, &Riemann_vec.L.v[k], &Riemann_vec.R.v[k], vel_recon_mode);
 #else
         /* reconstruct the velocity relative to the face: the limiter keeps a value's sign, and a velocity's sign depends on the frame */
         reconstruct_face_states(local.Vel[k] - v_frame[k], local.Gradients.Velocity[k], VelPred_j[k] - v_frame[k], CellP[j].Gradients.Velocity[k],
-                                distance_from_i, distance_from_j, &Riemann_vec.L.v[k], &Riemann_vec.R.v[k], recon_mode);
+                                distance_from_i, distance_from_j, &Riemann_vec.L.v[k], &Riemann_vec.R.v[k], vel_recon_mode);
 #endif
     }
 #if defined(HYDRO_SHIFTED_FACE_CENTROID) && (NUMDIMS > 1)
