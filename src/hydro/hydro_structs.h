@@ -95,6 +95,9 @@ struct hydro_data_in
     MyFloat InternalEnergyPred;
     MyFloat SoundSpeed;
     MyFloat dt_hydrostep_i;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    integertime Ti_begstep_i, dt_step_i, dt_step_prev_i;
+#endif
     MyFloat DrkernNgbFactor;
 #ifdef EOS_ANEOS
     MyFloat Temperature;    /* orders the two sides of a face in the entropic energy switch */
@@ -318,6 +321,9 @@ struct hydro_data_out
 #endif
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
     MyDouble dVolume;               /*!< pairwise-exchanged swept volume increment across timestep bins */
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    MyDouble dVolumeSync;
+#endif
 #endif
 #if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
     signed char ElasticImpedanceNeighbour; /*!< 1 if any of the cell's pairs is within the scope of the elastic face impedance dissipation */
@@ -328,6 +334,9 @@ struct hydro_data_out
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     MyDouble DtMass;
     MyDouble dMass;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    MyDouble dMassSync;
+#endif
     Vec3<MyDouble> GravWorkTerm;
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
     Vec3<MyDouble> dHydroMomentum;

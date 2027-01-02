@@ -289,6 +289,9 @@ void init(void)
         ketju_init_particle(i);
 #endif
         P[i].Ti_begstep = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        P[i].dt_step_prev = 0;
+#endif
         P[i].Ti_current = (integertime)0;
         P[i].TimeBin = 0;
 #if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
@@ -730,6 +733,9 @@ void init(void)
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
         CellP[i].DtVolume = 0;
         CellP[i].dVolume = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        CellP[i].dVolumeSync = 0;
+#endif
         if((RestartFlag == 2 || RestartFlag == 0) && CellP[i].Density > 0) {
             CellP[i].Volume_ExplicitInt = P[i].Mass / CellP[i].Density;
             CellP[i].Volume_Pred = CellP[i].Volume_ExplicitInt;
@@ -748,6 +754,9 @@ void init(void)
         CellP[i].Mass = P[i].Mass;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         CellP[i].dMass = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        CellP[i].dMassSync = 0;
+#endif
         CellP[i].DtMass = 0;
         CellP[i].MassTrue = P[i].Mass;
         CellP[i].GravWorkTerm = {};
@@ -1350,6 +1359,9 @@ void init(void)
         CellP[i].Mass = P[i].Mass;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         CellP[i].dMass = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        CellP[i].dMassSync = 0;
+#endif
         CellP[i].DtMass = 0;
         CellP[i].MassTrue = P[i].Mass;
         CellP[i].GravWorkTerm = {};

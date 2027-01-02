@@ -1655,6 +1655,9 @@ void fof_make_sink_particles(void)
         if(seed_was_gas) {
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
             P[import_indices[n]].Mass = CellP[import_indices[n]].MassTrue + CellP[import_indices[n]].dMass;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+            P[import_indices[n]].Mass += CellP[import_indices[n]].dMassSync;
+#endif
 #endif
             P[import_indices[n]].DensityAroundParticle = CellP[import_indices[n]].Density;
         }

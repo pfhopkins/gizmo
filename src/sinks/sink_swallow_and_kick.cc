@@ -1040,6 +1040,9 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         /* the new cell joins the active list, so like every particle in it the step it carries must end now: find_timesteps
            starts its next step at that end (at the start of the run the carried step has zero length) */
         P[j].dt_step = IMIN(GET_INTEGERTIME_FROM_TIMEBIN(bin), All.Ti_Current);
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        P[j].dt_step_prev = 0;
+#endif
         P[j].Ti_begstep = All.Ti_Current - P[j].dt_step; P[j].Ti_current = All.Ti_Current;
         P[j].wakeup = -1; wakeup_sidecar_mark(j);
         NeedToWakeupParticles_local = 1;
@@ -1062,6 +1065,12 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         CellP[j].dMass = 0; CellP[j].DtMass = 0; CellP[j].MassTrue = P[j].Mass; CellP[j].GravWorkTerm = {};
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        CellP[j].dMassSync = 0;
+#endif
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && defined(HYDRO_TIMEBIN_CONSISTENT_EXCHANGE)
+        CellP[j].dVolumeSync = 0;
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
         P[j].AGS_zeta = 0;

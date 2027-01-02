@@ -364,19 +364,37 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
 #elif defined(HYDRO_MESHLESS_FINITE_VOLUME)
     if(pp[i].Type == 0)
     {
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        double dMass_sync = 0; /* what completes an opening half-kick already made: all of it, at this cell's next closing or opening kick */
+        if(cell[i].dMassSync != 0 && (mode == 0 || (regular_closing_kick && timebin_active[pp[i].TimeBin]))) {dMass_sync = cell[i].dMassSync; cell[i].dMassSync = 0;}
+        if(cell[i].dMass != 0 || dMass_sync != 0)
+#else
         if(cell[i].dMass != 0)
+#endif
         {
             double dMass = 0;
             if(mode != 0)
             {
                 if(regular_closing_kick)
                 {
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+                    /* every face booked flux * (the shorter of its two cells' steps) at this evaluation: half of it closes that face's step and half opens its next,
+                       whichever cell is the shorter one. DtMass * (this cell's half-step) is that half only on faces to cells of the same or a longer step. */
+                    if(timebin_active[pp[i].TimeBin]) {dMass = 0.5 * cell[i].dMass;}
+#else
                     dMass = ((tend - tstart) * unit_integertime_in_physical(i, pp)) * cell[i].DtMass;
                     if(dMass * cell[i].dMass < 0) {dMass = 0;}
                     if((fabs(dMass) > fabs(cell[i].dMass))) {dMass = cell[i].dMass;}
+#endif
                     cell[i].dMass -= dMass;
                 }
             } else {dMass = cell[i].dMass;}
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+            if(mode == 0 && All.NumCurrentTiStep == 0) {dMass = 0.5 * cell[i].dMass;} /* the first opening half-kick: the other half of what the faces booked would close a step that never was (dMass is zeroed below) */
+#endif
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+            dMass += dMass_sync;
+#endif
             if(dMass < -0.99 * cell[i].MassTrue) {dMass = -0.99 * cell[i].MassTrue;}
 
             mass_old = cell[i].MassTrue; mass_pred = pp[i].Mass; mass_new = mass_old + dMass; cell[i].MassTrue = mass_new;
@@ -388,22 +406,46 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
     }
 #endif
 #if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    double dv_sync = 0;
+    if(pp[i].Type == 0 && cell[i].dVolumeSync != 0 && (mode == 0 || (regular_closing_kick && timebin_active[pp[i].TimeBin])))
+    {
+        /* what completes an opening half-kick already made: combined with dv_kick below before the volume floor so opposing terms cancel and any limiting is counted */
+        dv_sync = cell[i].dVolumeSync;
+        cell[i].dVolumeSync = 0;
+    }
+    if(pp[i].Type == 0 && (cell[i].dVolume != 0 || dv_sync != 0) && cell[i].Volume_ExplicitInt > 0 && isfinite(cell[i].Volume_ExplicitInt))
+#else
     if(pp[i].Type == 0 && cell[i].dVolume != 0 && cell[i].Volume_ExplicitInt > 0 && isfinite(cell[i].Volume_ExplicitInt))
+#endif
     {
         double dv_kick = 0;
-        if(mode != 0)
+        if(cell[i].dVolume != 0)
         {
-            if(regular_closing_kick)
+            if(mode != 0)
             {
-                dv_kick = ((tend - tstart) * unit_integertime_in_physical(i, pp)) * cell[i].DtVolume * All.cf_a3inv;
-                if(dv_kick * cell[i].dVolume < 0) {dv_kick = 0;}
-                if(fabs(dv_kick) > fabs(cell[i].dVolume)) {dv_kick = cell[i].dVolume;}
-                cell[i].dVolume -= dv_kick;
+                if(regular_closing_kick)
+                {
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+                    if(timebin_active[pp[i].TimeBin]) {dv_kick = 0.5 * cell[i].dVolume;} /* as for the mass above: the closing half of what each face booked */
+#else
+                    dv_kick = ((tend - tstart) * unit_integertime_in_physical(i, pp)) * cell[i].DtVolume * All.cf_a3inv;
+                    if(dv_kick * cell[i].dVolume < 0) {dv_kick = 0;}
+                    if(fabs(dv_kick) > fabs(cell[i].dVolume)) {dv_kick = cell[i].dVolume;}
+#endif
+                    cell[i].dVolume -= dv_kick;
+                }
+            } else {
+                dv_kick = cell[i].dVolume;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+                if(All.NumCurrentTiStep == 0) {dv_kick = 0.5 * cell[i].dVolume;} /* the first opening half-kick, as for the mass above */
+#endif
+                cell[i].dVolume = 0;
             }
-        } else {
-            dv_kick = cell[i].dVolume;
-            cell[i].dVolume = 0;
         }
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        dv_kick += dv_sync;
+#endif
         const double v_old = cell[i].Volume_ExplicitInt;
         double v_kicked = v_old + dv_kick;
         if(v_kicked <= 0.1 * v_old) {
@@ -411,10 +453,12 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
             swept_volume_limiter_count(swept_volume_limiter_counts_ptr, SWEPT_VOLUME_LIMITER_KICK_DECREMENT);
         }
         cell[i].Volume_ExplicitInt = v_kicked;
+#ifndef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE /* the conserved volume of a cell inside its step holds exchange booked ahead; its predicted volume follows the drift (DtVolume), as its predicted mass does */
         if(!timebin_active[pp[i].TimeBin]) {
             cell[i].Volume_Pred = v_kicked;
             if(pp[i].Mass > 0 && v_kicked > 0) {cell[i].Density = pp[i].Mass / v_kicked;}
         }
+#endif
     }
 #endif
 
@@ -738,7 +782,7 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
             if(mode == 1)
             {
                 cell[i].VelPred = pp[i].Vel;
-#if defined(PMGRID) && defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 5 || HYDRO_FIX_MESH_MOTION == 6)
+#if defined(PMGRID) && defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 5 || HYDRO_FIX_MESH_MOTION == 6 || HYDRO_FIX_MESH_MOTION == 8)
                 /* On interior sync points of a longer PM step, pp[i].Vel carries the PM midpoint half-kick,
                    whereas VelPred is the instantaneous velocity at All.Ti_Current (which drift_particle_impl
                    advances by GravPM * dt_pm from now). Shifting VelPred from the PM midpoint to Ti_Current

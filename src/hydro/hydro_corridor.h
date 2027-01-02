@@ -271,6 +271,10 @@ struct corridor_import_payload {
     decltype(particle_data::KernelRadius) KernelRadius;
     decltype(particle_data::Ti_current) Ti_current;
     decltype(particle_data::dt_step) dt_step;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    decltype(particle_data::Ti_begstep) Ti_begstep;
+    decltype(particle_data::dt_step_prev) dt_step_prev;
+#endif
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
     decltype(particle_data::TimestepDilationFactor) TimestepDilationFactor;
 #endif
@@ -449,6 +453,9 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_pack_one(
     dst.Mass         = p.Mass;
     dst.KernelRadius = p.KernelRadius;
     dst.dt_step      = p.dt_step;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    dst.Ti_begstep = p.Ti_begstep; dst.dt_step_prev = p.dt_step_prev;
+#endif
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
     dst.TimestepDilationFactor = p.TimestepDilationFactor;
 #endif
@@ -624,6 +631,9 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
     p.Mass         = src.Mass;
     p.KernelRadius = src.KernelRadius;
     p.dt_step      = src.dt_step;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    p.Ti_begstep = src.Ti_begstep; p.dt_step_prev = src.dt_step_prev;
+#endif
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
     p.TimestepDilationFactor = src.TimestepDilationFactor;
 #endif
@@ -774,6 +784,9 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     c.ParticleVel = src.ParticleVel;
     c.dMass       = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    c.dMassSync   = 0;
+#endif
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
     c.dHydroMomentum = {};
     c.dHydroEnergy   = 0;

@@ -1492,6 +1492,9 @@ int split_particle_i(int i, int n_particles_split)
         dmass = mass_of_new_particle * CellP[i].dMass;
         CellP[j].dMass = dmass;
         CellP[i].dMass -= dmass;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        CellP[j].dMassSync = mass_of_new_particle * CellP[i].dMassSync; CellP[i].dMassSync -= CellP[j].dMassSync;
+#endif
         CellP[j].GravWorkTerm = {}; CellP[i].GravWorkTerm = {}; //= mass_of_new_particle * ...; //appears more stable with this zero'd
         CellP[j].MassTrue = mass_of_new_particle * CellP[i].MassTrue;
         CellP[i].MassTrue -= CellP[j].MassTrue;
@@ -1508,6 +1511,9 @@ int split_particle_i(int i, int n_particles_split)
         CellP[j].Volume_Target = mass_of_new_particle * CellP[i].Volume_Target; CellP[i].Volume_Target -= CellP[j].Volume_Target;
         CellP[j].DtVolume = mass_of_new_particle * CellP[i].DtVolume; CellP[i].DtVolume -= CellP[j].DtVolume;
         CellP[j].dVolume = mass_of_new_particle * CellP[i].dVolume; CellP[i].dVolume -= CellP[j].dVolume;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        CellP[j].dVolumeSync = mass_of_new_particle * CellP[i].dVolumeSync; CellP[i].dVolumeSync -= CellP[j].dVolumeSync;
+#endif
 #endif
 #ifdef HYDRO_EXACT_FACE_CLOSURE
         CellP[i].FaceClosurePhi[0] = CellP[i].FaceClosurePhi[1] = CellP[i].FaceClosurePhi[2] = 0;
@@ -1869,6 +1875,9 @@ int merge_particles_ij(int i, int j, double target_share)
     CellP[i].DtMass=0;
     CellP[j].dMass = CellP[i].dMass + CellP[j].dMass;
     CellP[i].dMass = 0;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    CellP[j].dMassSync += CellP[i].dMassSync; CellP[i].dMassSync = 0;
+#endif
 #endif
 
     /* make sure to update the conserved variables correctly: mass and momentum are easy, energy is non-trivial */
@@ -2122,6 +2131,9 @@ int merge_particles_ij(int i, int j, double target_share)
                                + ((CellP[j].Volume_Target > 0) ? (double)CellP[j].Volume_Target : volume_before_merger_j);
         if(!i_rates_already_applied) {CellP[j].DtVolume += CellP[i].DtVolume;} /* rate: see i_rates_already_applied */
         CellP[j].dVolume += CellP[i].dVolume;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        CellP[j].dVolumeSync += CellP[i].dVolumeSync; CellP[i].dVolumeSync = 0;
+#endif
         CellP[i].Volume_ExplicitInt = 0;
         CellP[i].Volume_Pred = 0;
         CellP[i].Volume_Target = 0;

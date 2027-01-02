@@ -29,13 +29,33 @@ struct hydro_swept_volume_pair_in {
     double Volume_Target_j;
     double dgcl_reg_alpha;
     bool include_mfm_sm;
+    double dt_sync; /* HYDRO_TIMEBIN_CONSISTENT_EXCHANGE: half of (this face's step now - the step its last opening half-kick was booked with); 0 otherwise */
 };
 
 struct hydro_swept_volume_pair_out {
     double dt_volume_rate_i;
     double dvolume_i;
     double dvolume_j_crossbin;
+    double dvolume_sync_i;
+    double dvolume_sync_j_crossbin;
 };
+
+/* HYDRO_TIMEBIN_CONSISTENT_EXCHANGE. A face is evaluated whenever the shorter-stepped of its two cells ends a step, and books flux * (that step): half
+ * closes the face's step that just ended, half opens its next one. The opening half is therefore booked with the step before the timesteps are
+ * reassigned. This returns half the difference between the step the face just completed and the one its opening half was booked with, in integer
+ * time: flux * this completes that opening half-kick (with the flux of now, a second-order difference). Zero whenever the step did not change. */
+template <typename TI>
+KOKKOS_INLINE_FUNCTION
+double hydro_timebin_face_sync_halfstep(TI ti_current, TI beg_i, TI step_i, TI prev_i, TI beg_j, TI step_j, TI prev_j)
+{
+    const TI d_new = (step_i < step_j) ? step_i : step_j;
+    const TI beg   = (beg_i > beg_j) ? beg_i : beg_j;   /* the start of the face's step: that of the cell whose step began last */
+    if(d_new <= 0 || beg + d_new != ti_current) {return 0.0;} /* not on the regular nested schedule (first evaluation, a woken cell) */
+    const TI D_i = (beg_i == beg && prev_i > 0) ? prev_i : step_i; /* the step each cell was on when the face was last evaluated */
+    const TI D_j = (beg_j == beg && prev_j > 0) ? prev_j : step_j;
+    const TI d_old = (D_i < D_j) ? D_i : D_j;
+    return 0.5 * ((double)d_new - (double)d_old);
+}
 
 /* Pairwise-antisymmetric Discrete Geometric Conservation Law (DGCL) swept-volume
  * flux across meshless face (i, j).
@@ -77,13 +97,17 @@ hydro_swept_volume_pair_out hydro_compute_swept_volume_pair(const hydro_swept_vo
             v_pair_flux += in.dgcl_reg_alpha * in.Face_Area_Norm * vsig_phys * (dv_err / denom_v);
         }
     }
-    hydro_swept_volume_pair_out out = {v_pair_flux, 0.0, 0.0};
+    hydro_swept_volume_pair_out out = {v_pair_flux, 0.0, 0.0, 0.0, 0.0};
     const double dt_fac_vol = in.dt_hydrostep_i * in.cf_a3inv;
     if(in.dt_hydrostep_i <= in.dt_hydrostep_j) {
         out.dvolume_i = v_pair_flux * dt_fac_vol;
     }
     if(in.dt_hydrostep_i < in.dt_hydrostep_j) {
         out.dvolume_j_crossbin = -v_pair_flux * dt_fac_vol;
+    }
+    if(in.dt_sync != 0.0) { /* booked by the same side as the exchange itself */
+        if(in.dt_hydrostep_i <= in.dt_hydrostep_j) {out.dvolume_sync_i = v_pair_flux * in.dt_sync * in.cf_a3inv;}
+        if(in.dt_hydrostep_i < in.dt_hydrostep_j) {out.dvolume_sync_j_crossbin = -v_pair_flux * in.dt_sync * in.cf_a3inv;}
     }
     return out;
 }

@@ -26,6 +26,9 @@ extern struct gas_cell_data
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     MyDouble MassTrue;              /*!< true particle mass ('mass' now is -predicted- mass */
     MyDouble dMass;                 /*!< change in particle masses from hydro step (conserved variable) */
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    MyDouble dMassSync;             /*!< pairwise mass that completes the opening half-kick of a face whose step changed: all of it belongs to the closing kick */
+#endif
     MyDouble DtMass;                /*!< rate-of-change of particle masses (for drifting) */
     Vec3<MyDouble> GravWorkTerm;    /*!< MFV: sum over faces of the transferred mass flux times the pair separation, per unit cell mass; dot with the gravitational acceleration gives the specific heating rate that repays the potential energy of the exchanged mass */
     Vec3<MyDouble> ParticleVel;     /*!< actual velocity of the mesh-generating points */
@@ -113,6 +116,9 @@ extern struct gas_cell_data
     MyDouble Volume_Pred;           /*!< drifted/predicted cell volume at current evaluation time */
     MyDouble Volume_Target;         /*!< normalized kernel/PU target cell volume (sum_i Volume_Target == V_box) for pairwise volume-error diffusion */
     MyDouble dVolume;               /*!< pairwise-exchanged swept cell volume increment across active/inactive timestep bins */
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    MyDouble dVolumeSync;           /*!< pairwise swept volume that completes the opening half-kick of a face whose step changed: all of it belongs to the closing kick */
+#endif
 #ifndef GENERAL_RELATIVITY
     MyDouble DtVolume;              /*!< pairwise-antisymmetric swept face-volume rate dV/dt = -sum_j A_ij . v_eff_ij */
 #endif

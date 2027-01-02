@@ -327,6 +327,9 @@ void find_timesteps(void)
                 }
                 ti_step_old = P[i].dt_step;
                 P[i].Ti_begstep += ti_step_old;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+                P[i].dt_step_prev = (ti_step_old > 0) ? ti_step_old : ti_step; /* the first step has none before it */
+#endif
                 P[i].dt_step = ti_step;
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
                 update_sink_gas_search_schedule(i);
@@ -474,6 +477,9 @@ void find_timesteps(void)
 
         ti_step_old = P[i].dt_step;
         P[i].Ti_begstep += ti_step_old;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+        P[i].dt_step_prev = (ti_step_old > 0) ? ti_step_old : ti_step; /* the first step has none before it */
+#endif
         P[i].dt_step = ti_step;
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
         update_sink_gas_search_schedule(i);
@@ -951,6 +957,9 @@ void process_wake_ups(void)
 		   not integrated twice, and the new step starts there. A step is still read from integertime_step(),
 		   never derived from the bin. */
 		P[idx_p].Ti_begstep = All.Ti_Current; P[idx_p].dt_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+		P[idx_p].dt_step_prev = P[idx_p].dt_step; /* a woken cell's faces are not on the regular schedule: no completion is booked for them */
+#endif
 #if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
         /* a wakeup starts a new step for this particle, so freeze its dilation factor at the
            position it now holds, as a normal timestep assignment would. Where the old step was

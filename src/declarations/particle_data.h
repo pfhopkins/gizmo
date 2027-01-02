@@ -381,6 +381,9 @@ extern ALIGN(32) struct particle_data
 #endif
     
     integertime dt_step;
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+    integertime dt_step_prev;       /*!< the step this particle had before its current one */
+#endif
     
 #if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) || defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION)
     MyFloat Time_Of_Last_MergeSplit;

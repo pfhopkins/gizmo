@@ -206,6 +206,7 @@ static void solid_neighbour_velocity_gradient(const struct temporary_data_topass
 }
 #endif
 
+
 void construct_gradient(Vec3<MyDouble>& grad, int i)
 {
     construct_gradient_impl(grad, CellP[i].ConditionNumber, CellP[i].Density,
@@ -533,8 +534,12 @@ void GradientsSpec::apply_active_writeback(const neighbor_loop_args& args,
         }
 #endif
 
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6) && !(defined(HYDRO_EXACT_FACE_CLOSURE) && (NUMDIMS == 1))
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==6)||(HYDRO_FIX_MESH_MOTION==8)) && !(defined(HYDRO_EXACT_FACE_CLOSURE) && (NUMDIMS == 1))
         ASSIGN_ADD_PRESET(passer[i].GlassAcc, out->GlassAcc, 0);
+#endif
+#ifdef HYDRO_QUADRATIC_VELOCITY_GRADIENT
+        for(int kq = 0; kq < QUADGRAD_NA; kq++) { ASSIGN_ADD_PRESET(passer[i].QuadGrad.A[kq], out->QuadGrad.A[kq], 0); }
+        for(int kc = 0; kc < 3; kc++) { for(int kq = 0; kq < QUADGRAD_NQ; kq++) { ASSIGN_ADD_PRESET(passer[i].QuadGrad.b[kc][kq], out->QuadGrad.b[kc][kq], 0); } }
 #endif
 #ifdef SPHAV_CD10_VISCOSITY_SWITCH
         ASSIGN_ADD_PRESET(CellP[i].alpha_limiter, out->alpha_limiter, 0);
@@ -3173,6 +3178,15 @@ void hydro_gradient_calc(void)
         (void)k; (void)k1;
         gradient_construct_core_grads_impl(CellP[i].Gradients, CellP[i].ConditionNumber,
                                            CellP[i].Density, P[i].DrkernNgbFactor, CellP[i].NV_T);
+#ifdef HYDRO_QUADRATIC_VELOCITY_GRADIENT
+        {   /* replace the matrix velocity gradient by the quadratic-fit one before the vorticity, the limiters and the mesh kick read it;
+               a cell whose stencil cannot support the fit keeps the matrix gradient */
+            double quad_grad_v[3][3];
+            if(quadratic_gradient_solve(passer_base[i].QuadGrad, P[i].KernelRadius, quad_grad_v)) {
+                for(int kc = 0; kc < 3; kc++) { for(int kd = 0; kd < 3; kd++) { CellP[i].Gradients.Velocity[kc][kd] = quad_grad_v[kc][kd]; } }
+            }
+        }
+#endif
 #if HYDRO_REGULAR_GRID_STATIC
         regular_grid_construct_core_grads_impl(CellP[i].Gradients, passer_base[i], All.RegularGridDx);
 #endif
@@ -3385,7 +3399,7 @@ void hydro_gradient_calc(void)
 
         gradient_transport_finalize(i, passer_base[i], limiter);
 
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6) && !(defined(HYDRO_EXACT_FACE_CLOSURE) && (NUMDIMS == 1))
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==6)||(HYDRO_FIX_MESH_MOTION==8)) && !(defined(HYDRO_EXACT_FACE_CLOSURE) && (NUMDIMS == 1))
         if(All.Time > 0) {
             double cs_invelunits = CellP[i].effective_soundspeed() * All.cf_atime;
             double L_i_code = P[i].Get_Particle_Size();
@@ -3393,8 +3407,20 @@ void hydro_gradient_calc(void)
             double velnorm = dvel.norm();
             double dtx = get_particle_timestep_in_physical(i, P);
             if(velnorm > 0 && dtx > 0) {
+#if (HYDRO_FIX_MESH_MOTION==8)
+                /* HYDRO_FIX_MESH_MOTION=8: the regularising kick of mode 6 with the speed scale L |grad v| in place of c_s/2. A fixed
+                   fraction of c_s is, at low Mach number, a large slip between mesh and fluid; the shear across a cell shrinks with
+                   the cell size on smooth flow and still acts where the mesh is being sheared. Same Courant cap as mode 6. */
+                double gradv2 = 0;
+                for(int ka = 0; ka < NUMDIMS; ka++) { for(int kb = 0; kb < NUMDIMS; kb++) { gradv2 += CellP[i].Gradients.Velocity[ka][kb] * CellP[i].Gradients.Velocity[ka][kb]; } }
+                const double kick_speed = L_i_code * sqrt(gradv2); /* code velocity units, as cs_invelunits */
+                (void)cs_invelunits;
+                double v00 = DMIN(kick_speed * (0.5 * velnorm),
+                                  0.5 * All.CourantFac * (L_i_code / dtx) / All.cf_a2inv);
+#else
                 double v00 = 0.5 * DMIN(cs_invelunits * (0.5 * velnorm),
                                        All.CourantFac * (L_i_code / dtx) / All.cf_a2inv);
+#endif
                 CellP[i].ParticleVel += v00 * (dvel / velnorm);
             }
         }

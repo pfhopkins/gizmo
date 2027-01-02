@@ -44,6 +44,14 @@ static inline GIZMO_GPU_FUNCTION void reconstruct_face_states(
             const double dq_rec_i = fabs(*Q_R - Q_i), dq_rec_j = fabs(*Q_L - Q_j);
             if(DMAX(dq_rec_i, dq_rec_j) <= 0.75 * dq_pair + 1e-12) smooth_face = 1;
         }
+#ifdef HYDRO_STENCIL_LIMITER_SIGNED_GATE
+        else {
+            /* a signed quantity reconstructed with mode > 0 (a face-frame velocity component whose two cell values are not
+               both positive) reaches neither test above, so it always took the pairwise clamp. Treat the face as smooth
+               when the two reconstructions do not open the jump beyond the cell-to-cell difference. */
+            if(fabs(*Q_R - *Q_L) <= fabs(Q_i - Q_j)) smooth_face = 1;
+        }
+#endif
         if(smooth_face) {
             if(mode > 0 && Q_i > 0.0 && Q_j > 0.0) {
                 const double q_floor = 0.25 * DMIN(Q_i, Q_j);

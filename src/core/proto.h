@@ -140,6 +140,9 @@ void find_timesteps(void);
 void compute_stellar_feedback(void);
 #endif
 void compute_hydro_densities_and_forces(void);
+#ifdef HYDRO_TIMEBIN_CONSISTENT_EXCHANGE
+void compute_initial_hydro_forces_only(void);
+#endif
 void compute_grav_accelerations(void);
 
 GIZMO_GPU_FUNCTION void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);

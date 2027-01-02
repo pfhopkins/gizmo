@@ -277,7 +277,7 @@ struct DensityAccumData {
     SymmetricTensor2<MyDouble> NV_T;
     Vec3<MyDouble>             NV_T_face_weights;
 
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||((HYDRO_FIX_MESH_MOTION==6)||(HYDRO_FIX_MESH_MOTION==8)))
     Vec3<MyDouble>             ParticleVel;
 #endif
 
@@ -418,7 +418,7 @@ struct DensityActiveState {
     && !defined(HYDRO_SPH) \
     && !defined(HYDRO_MULTIFLUID) \
     && !defined(KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE) \
-    && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION == 5) || (HYDRO_FIX_MESH_MOTION == 6)))
+    && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION == 5) || ((HYDRO_FIX_MESH_MOTION == 6) || (HYDRO_FIX_MESH_MOTION == 8))))
 #define GIZMO_DENSITY_MODE_D_HBM_MIRROR 1
 #endif
 
@@ -685,7 +685,7 @@ struct DensitySpec {
         if (peer.KernelVolume_ForeignMax > local.KernelVolume_ForeignMax) local.KernelVolume_ForeignMax = peer.KernelVolume_ForeignMax; /* MAX, not ADD */
 #endif
 
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||((HYDRO_FIX_MESH_MOTION==6)||(HYDRO_FIX_MESH_MOTION==8)))
         local.ParticleVel[0] += peer.ParticleVel[0];
         local.ParticleVel[1] += peer.ParticleVel[1];
         local.ParticleVel[2] += peer.ParticleVel[2];
@@ -1282,7 +1282,7 @@ struct DensitySpec {
         accum.KernelVolume_Foreign = 0;
         accum.KernelVolume_ForeignMax = 0;   /* MAX-reduction sentinel (contributions are >= 0) */
 #endif
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||((HYDRO_FIX_MESH_MOTION==6)||(HYDRO_FIX_MESH_MOTION==8)))
         accum.ParticleVel[0] = 0; accum.ParticleVel[1] = 0; accum.ParticleVel[2] = 0;
 #endif
 #ifdef HYDRO_SPH
@@ -1612,7 +1612,7 @@ struct DensitySpec {
         /* Always-on accumulators (legacy line 206-217). */
         accum.Ngb += wk;
         accum.Rho += mj_wk;
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||((HYDRO_FIX_MESH_MOTION==6)||(HYDRO_FIX_MESH_MOTION==8)))
         if (i_active.Type == 0 && r == 0) {
             accum.ParticleVel[0] += mj_wk * (double)CellPj->VelPred[0];
             accum.ParticleVel[1] += mj_wk * (double)CellPj->VelPred[1];
@@ -1686,7 +1686,7 @@ struct DensitySpec {
                 pos_i_md[0] = i_active.pos[0]; pos_i_md[1] = i_active.pos[1]; pos_i_md[2] = i_active.pos[2];
                 NGB_SHEARBOX_BOUNDARY_VELCORR_(pos_i_md, neighbor.pos_j, dv, 1);
             }
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||((HYDRO_FIX_MESH_MOTION==6)||(HYDRO_FIX_MESH_MOTION==8)))
             accum.ParticleVel[0] += mj_wk * ((double)i_active.Vel[0] - dv[0]);
             accum.ParticleVel[1] += mj_wk * ((double)i_active.Vel[1] - dv[1]);
             accum.ParticleVel[2] += mj_wk * ((double)i_active.Vel[2] - dv[2]);

@@ -33,6 +33,10 @@
 #define HYDRO_EXACT_FACE_CLOSURE /* the dual-moment closure is built on the exact zeroth-moment closure */
 #endif
 
+#if defined(HYDRO_STENCIL_LIMITER_SIGNED_GATE) && !defined(HYDRO_STENCIL_ONLY_LIMITER)
+#error "HYDRO_STENCIL_LIMITER_SIGNED_GATE extends the smooth-face test of HYDRO_STENCIL_ONLY_LIMITER, which must be enabled as well"
+#endif
+
 /* ----- periodic Cartesian pseudospectral Euler hydrodynamics (hydro/pseudospectral_hydro.h) -----
  * Early block: defaults and auto-enables needed before default hydro/mesh/timestep blocks run.
  * Full physics compatibility checks live at the end of this file after all auto-enable blocks. */
@@ -79,6 +83,10 @@
 #else
 #define HYDRO_MESHLESS_FINITE_MASS   /* otherwise default to MFM if nothing is specified */
 #endif
+#endif
+
+#if defined(HYDRO_TIMEBIN_CONSISTENT_EXCHANGE) && !defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+#error "HYDRO_TIMEBIN_CONSISTENT_EXCHANGE acts on the pairwise mass (HYDRO_MESHLESS_FINITE_VOLUME) and swept-volume (HYDRO_EXPLICIT_SWEPT_VOLUME) exchange: enable one of them."
 #endif
 
 /* ----- general relativity (gr/gr.h): Lupi 2023 (GR hydro). The metric is prescribed (no self-gravity) ----- */
@@ -2751,8 +2759,9 @@
 #if defined(MERGE_SPLIT_HARDCODE_MIN_MASS) || defined(PARTICLE_EXCISION) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z)
 #error "HYDRO_DIFFERENTIABLE is incompatible with particle creation/removal flags (MERGE_SPLIT_HARDCODE_MIN_MASS, PARTICLE_EXCISION, BOX_OUTFLOW_*)"
 #endif
-#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(HYDRO_EXACT_FACE_CLOSURE) || defined(HYDRO_SHIFTED_FACE_CENTROID) || defined(HYDRO_STENCIL_ONLY_LIMITER) || defined(HYDRO_SMOOTH_EXTREMA_LIMITER) \
-    || defined(HYDRO_LLOYD_STEERING_CHI) || defined(HYDRO_EPS_PVEL_VAL) || defined(HYDRO_UNSMOOTHED_MESH_VEL) || defined(HYDRO_DISABLE_ENTROPIC_FACE_SWITCH) || defined(TRANSPORT_SUBCYCLE)
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(HYDRO_TIMEBIN_CONSISTENT_EXCHANGE) || defined(HYDRO_EXACT_FACE_CLOSURE) || defined(HYDRO_SHIFTED_FACE_CENTROID) || defined(HYDRO_STENCIL_ONLY_LIMITER) || defined(HYDRO_SMOOTH_EXTREMA_LIMITER) \
+    || defined(HYDRO_LLOYD_STEERING_CHI) || defined(HYDRO_EPS_PVEL_VAL) || defined(HYDRO_UNSMOOTHED_MESH_VEL) || defined(HYDRO_DISABLE_ENTROPIC_FACE_SWITCH) || defined(TRANSPORT_SUBCYCLE) \
+    || defined(HYDRO_STENCIL_LIMITER_SIGNED_GATE) || defined(HYDRO_QUADRATIC_VELOCITY_GRADIENT)
 #error "HYDRO_DIFFERENTIABLE has no adjoint of the swept-volume, face-closure, limiter and mesh-velocity options, or of TRANSPORT_SUBCYCLE"
 #endif
 #if defined(GRAVITY_ANALYTIC) || defined(EOS_ENFORCE_ADIABAT) || defined(HYDRO_GENERATE_TARGET_MESH) || defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) \
