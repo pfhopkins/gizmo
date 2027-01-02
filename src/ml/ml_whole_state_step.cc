@@ -1659,18 +1659,68 @@ GIZMO_GPU_FUNCTION static inline bool ws_extract_features_impl(int i, int ngas,
     const double M_jump = (dt_nat_i > 0) ? ((double)dti_macro / (double)dt_nat_i) : 1.0;
 
     const double inv_v2 = 1.0 / (v_sig * v_sig);
-    double raw0[3] = {a_tot[0] * h_i * inv_v2, a_tot[1] * h_i * inv_v2, a_tot[2] * h_i * inv_v2};
-    double raw1[3] = {v_own[0] / v_sig, v_own[1] / v_sig, v_own[2] / v_sig};
-    double mag0 = 0.0, mag1 = 0.0, mag2 = 0.0, mag3 = 0.0, mag_ag = 0.0, mag_gp = 0.0;
-    ws_reg_vec(raw0, basis.w[0], mag0);
-    ws_reg_vec(raw1, basis.w[1], mag1);
-    double cross01[3] = {
-        basis.w[0][1]*basis.w[1][2] - basis.w[0][2]*basis.w[1][1],
-        basis.w[0][2]*basis.w[1][0] - basis.w[0][0]*basis.w[1][2],
-        basis.w[0][0]*basis.w[1][1] - basis.w[0][1]*basis.w[1][0]
-    };
-    ws_reg_vec(cross01, basis.w[2], mag2);
+    const double mag0 = atot_mag * h_i * inv_v2;
+    const double mag1 = vown_mag / v_sig;
 
+    /* Strictly orthonormal right-handed local frame (e0, e1, e2):
+     *   e0 along own velocity (fallback: a_tot, then +x),
+     *   e1 along perpendicular component of a_tot (fallback: orthogonalized axis),
+     *   e2 = e0 x e1, w[3] = 0.
+     * Eliminates degenerate/non-orthogonal basis entanglement in ws_project_tikhonov4
+     * while remaining 100% SO(3)-equivariant, scale-free, and pure-ML (zero classical base). */
+    double e0[3];
+    if(vown_mag > 1.0e-30 * v_sig) {
+        const double inv_vo = 1.0 / vown_mag;
+        e0[0] = v_own[0] * inv_vo;
+        e0[1] = v_own[1] * inv_vo;
+        e0[2] = v_own[2] * inv_vo;
+    } else if(atot_mag > 0.0) {
+        const double inv_at = 1.0 / atot_mag;
+        e0[0] = a_tot[0] * inv_at;
+        e0[1] = a_tot[1] * inv_at;
+        e0[2] = a_tot[2] * inv_at;
+    } else {
+        e0[0] = 1.0; e0[1] = 0.0; e0[2] = 0.0;
+    }
+    const double a_par = a_tot[0]*e0[0] + a_tot[1]*e0[1] + a_tot[2]*e0[2];
+    const double a_perp_vec[3] = {
+        a_tot[0] - a_par * e0[0],
+        a_tot[1] - a_par * e0[1],
+        a_tot[2] - a_par * e0[2]
+    };
+    const double a_perp_mag = sqrt(a_perp_vec[0]*a_perp_vec[0] +
+                                   a_perp_vec[1]*a_perp_vec[1] +
+                                   a_perp_vec[2]*a_perp_vec[2]);
+    const double mag2 = a_perp_mag * h_i * inv_v2;
+    double e1[3];
+    if(a_perp_mag > 1.0e-12 * DMAX(atot_mag, 1.0e-30)) {
+        const double inv_ap = 1.0 / a_perp_mag;
+        e1[0] = a_perp_vec[0] * inv_ap;
+        e1[1] = a_perp_vec[1] * inv_ap;
+        e1[2] = a_perp_vec[2] * inv_ap;
+    } else {
+        const double r0 = (fabs(e0[0]) < 0.9) ? 1.0 : 0.0;
+        const double r1 = (fabs(e0[0]) < 0.9) ? 0.0 : 1.0;
+        const double dot_r = r0 * e0[0] + r1 * e0[1];
+        double tx = r0 - dot_r * e0[0];
+        double ty = r1 - dot_r * e0[1];
+        double tz = -dot_r * e0[2];
+        const double tn = DMAX(sqrt(tx*tx + ty*ty + tz*tz), 1.0e-30);
+        e1[0] = tx / tn; e1[1] = ty / tn; e1[2] = tz / tn;
+    }
+    const double e2[3] = {
+        e0[1]*e1[2] - e0[2]*e1[1],
+        e0[2]*e1[0] - e0[0]*e1[2],
+        e0[0]*e1[1] - e0[1]*e1[0]
+    };
+    for(int d = 0; d < 3; ++d) {
+        basis.w[0][d] = e0[d];
+        basis.w[1][d] = e1[d];
+        basis.w[2][d] = e2[d];
+        basis.w[3][d] = 0.0;
+    }
+
+    double mag3 = 0.0, mag_ag = 0.0, mag_gp = 0.0;
     double raw3[3] = {0.0, 0.0, 0.0};
 #ifdef COMPUTE_JERK_IN_GRAVTREE
     raw3[0] = (double)pp[i].GravJerk[0] * a2inv * dt_phys * h_i * inv_v2;
@@ -1688,7 +1738,8 @@ GIZMO_GPU_FUNCTION static inline bool ws_extract_features_impl(int i, int ngas,
         raw3[2] = a_grav[2] * h_i * inv_v2;
     }
 #endif
-    ws_reg_vec(raw3, basis.w[3], mag3);
+    double w3_tmp[3];
+    ws_reg_vec(raw3, w3_tmp, mag3);
 
     double raw_ag[3] = {a_grav[0] * h_i * inv_v2, a_grav[1] * h_i * inv_v2, a_grav[2] * h_i * inv_v2};
     double w_ag[3];
@@ -1802,14 +1853,15 @@ GIZMO_GPU_FUNCTION static inline bool ws_extract_features_impl(int i, int ngas,
         x_in[c++] = 0.0;
 #endif
     } else {
-        /* Pure-ML dimensionless SO(3)-invariant kinematic input features for collisionless rows
-         * (zero classical base added to outputs): asinh-encoded |v|dt/h, 0.5|a|dt^2/h, |a|dt/v_sig,
-         * |a_grav|dt/v_sig, plus normalized speed and scale factor. */
+        /* Pure-ML dimensionless orthonormal-frame kinematic input features for collisionless rows
+         * (zero classical base added to outputs): aligned directly to (e0, e1) coordinates. */
+        const double a_par_norm  = a_par * h_i * inv_v2;
+        const double a_perp_norm = a_perp_mag * h_i * inv_v2;
         x_in[c++] = ws_asinh_encode(tau_step * mag1);
-        x_in[c++] = ws_asinh_encode(0.5 * tau_step * tau_step * mag0);
-        x_in[c++] = ws_asinh_encode(tau_step * mag0);
-        x_in[c++] = ws_asinh_encode(tau_step * mag_ag);
-        x_in[c++] = bnd(log(vown_mag / DMAX(ks.v_rms_type[tp], 1.0e-30) + 1.0e-6));
+        x_in[c++] = ws_asinh_encode(0.5 * tau_step * tau_step * a_par_norm);
+        x_in[c++] = ws_asinh_encode(0.5 * tau_step * tau_step * a_perp_norm);
+        x_in[c++] = ws_asinh_encode(tau_step * a_par_norm);
+        x_in[c++] = ws_asinh_encode(tau_step * a_perp_norm);
         x_in[c++] = bnd(log(a + 1.0e-6));
     }
     for(int d = 0; d < WS_IN_DIM; ++d) {if(!isfinite(x_in[d])) {return false;}}
@@ -9869,10 +9921,10 @@ void ml_whole_state_step_register(void)
     if(g_ml_whole_state_mode_param != 2) {return;}
 
     const char *op_names[WS_N_OPS] = {
-        "ml_ws_top_cl_d2", "ml_ws_top_gas_d2", "ml_ws_sub_cl_d2", "ml_ws_sub_gas_d2",
-        "ml_ws_l1_cl_d2", "ml_ws_l1_gas_d2",
-        "ml_ws_l1_gdir_cl_d2", "ml_ws_l1_gdir_gas_d2",
-        "ml_ws_l1_gmult_cl_d2", "ml_ws_l1_gmult_gas_d2",
+        "ml_ws_top_cl_d3", "ml_ws_top_gas_d3", "ml_ws_sub_cl_d3", "ml_ws_sub_gas_d3",
+        "ml_ws_l1_cl_d3", "ml_ws_l1_gas_d3",
+        "ml_ws_l1_gdir_cl_d3", "ml_ws_l1_gdir_gas_d3",
+        "ml_ws_l1_gmult_cl_d3", "ml_ws_l1_gmult_gas_d3",
         "ml_ws_l1_pot"
     };
     for(int op = 0; op < WS_N_OPS; ++op) {
@@ -9937,7 +9989,7 @@ void ml_whole_state_step_register(void)
         spec.shape_spec.input         = (uint64_t)WS_IN_DIM;
         spec.shape_spec.output        = (uint64_t)d_out;
         spec.shape_spec.value_targets = (uint64_t)d_out;
-        spec.shape_spec.schema        = (360ULL + (uint64_t)op) +
+        spec.shape_spec.schema        = (380ULL + (uint64_t)op) +
                                         ((uint64_t)WS_IN_DIM << 8) + ((uint64_t)d_out << 16);
         spec.shape_spec.units         = 1ULL;
         spec.shape_spec.context       = 1ULL;

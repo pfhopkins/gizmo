@@ -5074,8 +5074,19 @@ void release_device_pools(void)
         if(sl.pub_ev_created)        {sl.pub_ev.destroy();        sl.pub_ev_created        = false;}
         if(sl.pub_h2d_ev_created)    {sl.pub_h2d_ev.destroy();    sl.pub_h2d_ev_created    = false;}
         if(sl.dev_submit_ev_created) {sl.dev_submit_ev.destroy(); sl.dev_submit_ev_created = false;}
+        if(sl.train_ev_pending || sl.train_cancel_pending) {
+            /* Stream was drained by quarantine recovery, so a faulted/cancelled train commit
+             * may have partially updated slay.work: invalidate work bank cleanly so the next
+             * attempt cold-starts rather than reusing mismatched Adam state. */
+            sl.keep_adam              = false;
+            sl.dev_work_ready         = false;
+            sl.work_adam_step         = 0;
+        }
+        sl.train_cancel_pending   = false;
+        sl.pending_train_steps    = 0;
+        sl.pending_work_adam_step = 0;
         sl.freeze_ev_pending = sl.split_ev_pending = sl.train_ev_pending = sl.val_ev_pending = sl.pub_ev_pending = false;
-    sl.last_freeze_was_split = false;
+        sl.last_freeze_was_split = false;
         sl.pub_h2d_local_busy = false;
         sl.pub_h2d_ev_valid   = false;
         sl.pub_h2d_dst_idx    = -1;
@@ -5945,8 +5956,19 @@ void quarantine_recover_complete(void)
         sl.dag_stage                 = -1;
         sl.freeze_wait_remote_polls  = 0;
         sl.freeze_sub                = FreezeSubstate::Idle;
+        if(sl.train_ev_pending || sl.train_cancel_pending) {
+            /* Stream was drained by quarantine recovery, so a faulted/cancelled train commit
+             * may have partially updated slay.work: invalidate work bank cleanly so the next
+             * attempt cold-starts rather than reusing mismatched Adam state. */
+            sl.keep_adam              = false;
+            sl.dev_work_ready         = false;
+            sl.work_adam_step         = 0;
+        }
+        sl.train_cancel_pending   = false;
+        sl.pending_train_steps    = 0;
+        sl.pending_work_adam_step = 0;
         sl.freeze_ev_pending = sl.split_ev_pending = sl.train_ev_pending = sl.val_ev_pending = sl.pub_ev_pending = false;
-    sl.last_freeze_was_split = false;
+        sl.last_freeze_was_split = false;
         sl.pub_h2d_local_busy = false;
         sl.pub_h2d_ev_valid   = false;
         sl.pub_h2d_dst_idx    = -1;
