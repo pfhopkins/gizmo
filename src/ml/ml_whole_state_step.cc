@@ -11981,13 +11981,10 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
 #endif
                                 const particle_data *kp = P;
                                 const double cx0 = x0_s[0], cy0 = x0_s[1], cz0 = x0_s[2];
-                                Kokkos::View<long long*, Kokkos::DefaultExecutionSpace> d_seen("ws_pot_seen", 1);
-                                Kokkos::View<int*, Kokkos::DefaultExecutionSpace> d_out_n("ws_pot_out_n", 1);
                                 Kokkos::View<int*, Kokkos::DefaultExecutionSpace> d_out("ws_pot_out", kPotCap);
-                                Kokkos::deep_copy(d_seen, 0LL);
-                                Kokkos::deep_copy(d_out_n, 0);
+                                /* 1. Zero-atomic parallel_reduce for the 7 periodic extrema. */
                                 WsPotExtVal ext_res{};
-                                Kokkos::parallel_reduce("ws_pot_seed_sel_gpu", Kokkos::RangePolicy<int>(0, NumPart),
+                                Kokkos::parallel_reduce("ws_pot_seed_ext_gpu", Kokkos::RangePolicy<int>(0, NumPart),
                                     KOKKOS_LAMBDA(const int i, WsPotExtVal &acc) {
                                         if(kp[i].Mass <= 0.0) {return;}
 #ifdef KETJU_REGULARIZATION
@@ -11995,11 +11992,6 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
 #endif
                                         const int tb = (int)kp[i].TimeBin;
                                         if(!(tb > 0 && tb < pot_bin_ceil)) {return;}
-                                        const long long s_idx = Kokkos::atomic_fetch_add(&d_seen(0), 1LL);
-                                        if((s_idx % stride) == 0LL) {
-                                            const int pos = Kokkos::atomic_fetch_add(&d_out_n(0), 1);
-                                            if(pos < kPotCap) {d_out(pos) = i;}
-                                        }
                                         double dx = (double)kp[i].Pos[0] - cx0;
                                         double dy = (double)kp[i].Pos[1] - cy0;
                                         double dz = (double)kp[i].Pos[2] - cz0;
@@ -12013,8 +12005,29 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                                         if(acc.idx[5] < 0 || dz > acc.val[5] || (dz == acc.val[5] && i < acc.idx[5])) {acc.val[5] = dz; acc.idx[5] = i;}
                                         if(isfinite(r) && (acc.idx[6] < 0 || r > acc.val[6] || (r == acc.val[6] && i < acc.idx[6]))) {acc.val[6] = r; acc.idx[6] = i;}
                                     }, ext_res);
-                                auto h_out_n = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_out_n);
-                                const int n_out = std::min(h_out_n(0), kPotCap);
+                                /* 2. Zero-atomic deterministic parallel_scan for exact ascending strided selection. */
+                                long long total_elig_scan = 0;
+                                Kokkos::parallel_scan("ws_pot_seed_sel_gpu", Kokkos::RangePolicy<int>(0, NumPart),
+                                    KOKKOS_LAMBDA(const int i, long long &update, const bool final_pass) {
+                                        bool elig = (kp[i].Mass > 0.0);
+#ifdef KETJU_REGULARIZATION
+                                        if(kp[i].KetjuIntegrated != 0) {elig = false;}
+#endif
+                                        if(elig) {
+                                            const int tb = (int)kp[i].TimeBin;
+                                            if(!(tb > 0 && tb < pot_bin_ceil)) {elig = false;}
+                                        }
+                                        const long long s_idx = update;
+                                        if(elig) {
+                                            if(final_pass && (s_idx % stride) == 0LL) {
+                                                const long long pos = s_idx / stride;
+                                                if(pos >= 0 && pos < (long long)kPotCap) {d_out((int)pos) = i;}
+                                            }
+                                            update += 1LL;
+                                        }
+                                    }, total_elig_scan);
+                                const long long n_out_ll = (total_elig_scan > 0) ? ((total_elig_scan + stride - 1LL) / stride) : 0LL;
+                                const int n_out = (int)std::min(n_out_ll, (long long)kPotCap);
                                 pot_idx.resize((size_t)std::max(0, n_out));
                                 if(n_out > 0) {
                                     auto h_out = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Kokkos::subview(d_out, std::make_pair(0, n_out)));
