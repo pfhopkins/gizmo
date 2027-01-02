@@ -3495,7 +3495,7 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
                                                 for(int d = 0; d < 3; ++d) {dB[d] += cb * b.w[m][d];}
                                             }
                                             for(int d = 0; d < 3; ++d) {
-                                                const double bt = (double)c_base.B[d] + dB[d] * b.b_scale;
+                                                const double bt = (double)kc[i].B[d] + dB[d] * b.b_scale;
                                                 if(!isfinite(bt)) {row_ok = false; break;}
                                                 r_loc.B_tgt[d] = bt;
                                             }
