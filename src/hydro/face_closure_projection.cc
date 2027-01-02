@@ -1998,6 +1998,8 @@ void face_closure_projection_calc(void)
                             }
                         }
 
+                        if(it + 1 == max_cg1) break;
+
                         double beta_col[3] = {0, 0, 0};
                         int restart_col[3] = {0, 0, 0};
                         int cg_update_col[3] = {0, 0, 0};

@@ -1058,7 +1058,7 @@ void gradient_accumulate_neighbor_transport(const struct Quantities_for_Transpor
 }
 #endif
 
-/* =====================================================================#endif
+/* =========================================================================
 
  * Device-callable gradient construction and slope-limiting helpers (SSOT
  * shared by host gradients_loop.cc wrappers and GPU gradient-finalize kernels).
