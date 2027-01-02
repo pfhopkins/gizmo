@@ -683,16 +683,15 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     int let_reason_mask_loc = 0;
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
     if(elig_local && NTask > 1) {
-        int horizon_only = 0;
-        int let_reason = 0;
-        if(!let_can_refresh_direct_ex(npart, Numnodestree, g_force_treebuild_generation, active_bin_mask,
-                                      &horizon_only, &let_reason)) {
-            if(let_reason >= 1 && let_reason <= 6) {let_reason_mask_loc |= (1 << (let_reason - 1));}
-            if(MaxForeignNodes > 0) {
-                need_fresh_let_loc = 1;
-            } else {
-                elig_local = 0;
-            }
+        /* [BLOCKED_ON: OTH-04] Bypass mode=direct LET refresh on refit: 16N CAAR 6261319 showed
+         * 98/98 direct refits immediately hitting ~4.6k missing foreign children, declining
+         * let_patch_shortfalls (0x8/0x20), and triggering full rebuild replays (+10.10s treebuild,
+         * +3.58s treewalk+treeimbal, +2.51TB LET payload). Use fresh_let until active-horizon
+         * incremental LET patching lands. */
+        if(MaxForeignNodes > 0) {
+            need_fresh_let_loc = 1;
+        } else {
+            elig_local = 0;
         }
     }
 #endif
