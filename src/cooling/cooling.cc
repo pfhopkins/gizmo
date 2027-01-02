@@ -14091,7 +14091,9 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             const bool need_halo_fence = (tot_send > 0)
                 || ghost_plan_device_recv_any_in_use()
                 || (g_kick_host_dyn_h2d_inflight != 0)
-                || use_dual_stream;
+                || use_dual_stream
+                || sample
+                || (causal_on && g_tsub_kick_split.int_pending);
             bool did_halo_fence = false;
             try {
                 if(sample) {events_ok = g_tsub_kick_split.begin(exec);}
