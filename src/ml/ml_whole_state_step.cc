@@ -1755,7 +1755,11 @@ GIZMO_GPU_FUNCTION static inline bool ws_extract_features_impl(int i, int ngas,
         ws_reg_vec(raw_gp, w_gp, mag_gp);
     }
 
-    basis.h_i     = h_code;
+    /* Scale-free comoving step-displacement length scale: equals h_code for CFL<1 gas,
+     * and bounds collisionless |dx| / l_disp <= O(1) strictly inside asinh's linear regime. */
+    const double l_disp      = DMAX(h_code, vown_mag * dt_phys / a);
+    const double l_disp_phys = l_disp * a;
+    basis.h_i     = l_disp;
     basis.v_sig   = v_sig * a;
     basis.u_scale = is_gas ? DMAX((double)cell[i].InternalEnergy, 1.0e-30) : 1.0;
     basis.b_scale = is_gas ? (sqrt(4.0 * M_PI * rho_i) * v_sig * (m_i / rho_i)) : 1.0;
@@ -1858,12 +1862,14 @@ GIZMO_GPU_FUNCTION static inline bool ws_extract_features_impl(int i, int ngas,
 #endif
     } else {
         /* Pure-ML dimensionless orthonormal-frame kinematic input features for collisionless rows
-         * (zero classical base added to outputs): aligned directly to (e0, e1) coordinates. */
+         * (zero classical base added to outputs): position inputs normalized by l_disp_phys to match
+         * cx[0..1], velocity inputs aligned to (e0, e1). */
+        const double tau_disp    = dt_phys * v_sig / l_disp_phys;
         const double a_par_norm  = a_par * h_i * inv_v2;
         const double a_perp_norm = a_perp_mag * h_i * inv_v2;
-        x_in[c++] = ws_asinh_encode(tau_step * mag1);
-        x_in[c++] = ws_asinh_encode(0.5 * tau_step * tau_step * a_par_norm);
-        x_in[c++] = ws_asinh_encode(0.5 * tau_step * tau_step * a_perp_norm);
+        x_in[c++] = ws_asinh_encode(tau_disp * mag1);
+        x_in[c++] = ws_asinh_encode(0.5 * dt_phys * dt_phys * a_par / l_disp_phys);
+        x_in[c++] = ws_asinh_encode(0.5 * dt_phys * dt_phys * a_perp_mag / l_disp_phys);
         x_in[c++] = ws_asinh_encode(tau_step * a_par_norm);
         x_in[c++] = ws_asinh_encode(tau_step * a_perp_norm);
         x_in[c++] = bnd(log(a + 1.0e-6));
@@ -9925,10 +9931,10 @@ void ml_whole_state_step_register(void)
     if(g_ml_whole_state_mode_param != 2) {return;}
 
     const char *op_names[WS_N_OPS] = {
-        "ml_ws_top_cl_d4", "ml_ws_top_gas_d4", "ml_ws_sub_cl_d4", "ml_ws_sub_gas_d4",
-        "ml_ws_l1_cl_d4", "ml_ws_l1_gas_d4",
-        "ml_ws_l1_gdir_cl_d4", "ml_ws_l1_gdir_gas_d4",
-        "ml_ws_l1_gmult_cl_d4", "ml_ws_l1_gmult_gas_d4",
+        "ml_ws_top_cl_d5", "ml_ws_top_gas_d5", "ml_ws_sub_cl_d5", "ml_ws_sub_gas_d5",
+        "ml_ws_l1_cl_d5", "ml_ws_l1_gas_d5",
+        "ml_ws_l1_gdir_cl_d5", "ml_ws_l1_gdir_gas_d5",
+        "ml_ws_l1_gmult_cl_d5", "ml_ws_l1_gmult_gas_d5",
         "ml_ws_l1_pot"
     };
     for(int op = 0; op < WS_N_OPS; ++op) {
@@ -9993,7 +9999,7 @@ void ml_whole_state_step_register(void)
         spec.shape_spec.input         = (uint64_t)WS_IN_DIM;
         spec.shape_spec.output        = (uint64_t)d_out;
         spec.shape_spec.value_targets = (uint64_t)d_out;
-        spec.shape_spec.schema        = (400ULL + (uint64_t)op) +
+        spec.shape_spec.schema        = (420ULL + (uint64_t)op) +
                                         ((uint64_t)WS_IN_DIM << 8) + ((uint64_t)d_out << 16);
         spec.shape_spec.units         = 1ULL;
         spec.shape_spec.context       = 1ULL;
@@ -10038,7 +10044,8 @@ void ml_whole_state_step_register(void)
                     gates[c].tol_bias = 0.002;
                     gates[c].tol_max  = 0.08;
                 } else {
-                    gates[c].tol_rms  = (cls == 1 && c == 2 * WS_NVEC) ? 0.03 : 0.04;
+                    /* Tighten L0 position RMS gate 2x (0.04 -> 0.02) on step-displacement scale l_disp. */
+                    gates[c].tol_rms  = (c < WS_NVEC) ? 0.02 : ((cls == 1 && c == 2 * WS_NVEC) ? 0.03 : 0.04);
                     gates[c].tol_bias = 0.01;
                     gates[c].tol_max  = 0.25;
                 }
