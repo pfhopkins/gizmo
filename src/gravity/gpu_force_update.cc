@@ -47,11 +47,6 @@
 
 #include <Kokkos_Core.hpp>
 #include <Kokkos_Sort.hpp>
-#if defined(KOKKOS_ENABLE_HIP)
-#include <rocprim/device/device_radix_sort.hpp>
-#elif defined(KOKKOS_ENABLE_CUDA)
-#include <cub/device/device_radix_sort.cuh>
-#endif
 
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
@@ -7591,8 +7586,6 @@ struct GpuPmPool {
     size_t field_cap = 0;
     void  *hot_ids = nullptr;
     size_t hot_ids_cap = 0;
-    void  *sort_temp = nullptr;
-    size_t sort_temp_cap = 0;
     void  *host_idx = nullptr;
     size_t host_idx_cap = 0;
     bool   host_idx_pinned = false;
@@ -7865,40 +7858,13 @@ static void pm_sparse_deposit_team(const PmMeshGeometry &geom, const particle_da
     });
 }
 
-static size_t pm_packed64_radix_temp_bytes(size_t M)
-{
-    if(M == 0) {return 0;}
-#if defined(KOKKOS_ENABLE_HIP)
-    PmExec exec;
-    size_t temp_bytes = 0;
-    rocprim::double_buffer<uint64_t> qk(nullptr, nullptr);
-    if(rocprim::radix_sort_keys(nullptr, temp_bytes, qk, (unsigned int) M, 32, 64, exec.hip_stream()) != hipSuccess) {
-        return 0;
-    }
-    return temp_bytes > 0 ? temp_bytes : 256u;
-#elif defined(KOKKOS_ENABLE_CUDA)
-    PmExec exec;
-    size_t temp_bytes = 0;
-    cub::DoubleBuffer<uint64_t> qk(nullptr, nullptr);
-    if(cub::DeviceRadixSort::SortKeys(nullptr, temp_bytes, qk, (int) M, 32, 64, exec.cuda_stream()) != cudaSuccess) {
-        return 0;
-    }
-    return temp_bytes > 0 ? temp_bytes : 256u;
-#else
-    (void) M;
-    return 0;
-#endif
-}
-
 /* Fast sparse builder for grid <= 1625 (32-bit cell key in upper 32 bits, 32-bit corner ID
- * in lower 32 bits initialized strictly ascending 0..M-1). On HIP/CUDA, stable radix sort over
- * bits [32, 64) produces the bit-identical order in 4 radix passes while ping-ponging across
- * already-allocated (packed, gidx_dev). */
+ * in lower 32 bits initialized strictly ascending 0..M-1). Uses Kokkos::sort (proven
+ * exact order; Stage 166 begin_bit=32 rocprim radix sort produced unsorted gidx on CAAR rank 18). */
 static int pm_sparse_build_mesh_packed64(const PmMeshGeometry &geom, const particle_data *pp,
                                          int n_valid, int *valid_pid, int *sparse_corner_map,
                                          int *seg_start,
                                          uint64_t *packed, uint64_t *gidx_dev,
-                                         void *sort_temp, size_t sort_temp_bytes,
                                          uint64_t **sorted_out, uint64_t **gidx_dev_out)
 {
     const int M = n_valid * 8;
@@ -7928,37 +7894,7 @@ static int pm_sparse_build_mesh_packed64(const PmMeshGeometry &geom, const parti
 
     uint64_t *sorted_packed = packed;
     uint64_t *out_gidx = gidx_dev;
-#if defined(KOKKOS_ENABLE_HIP)
-    if(sort_temp && sort_temp_bytes > 0) {
-        PmExec exec;
-        rocprim::double_buffer<uint64_t> d_keys(packed, gidx_dev);
-        size_t tb = sort_temp_bytes;
-        if(rocprim::radix_sort_keys(sort_temp, tb, d_keys, (unsigned int) M, 32, 64, exec.hip_stream()) != hipSuccess) {
-            return -1;
-        }
-        sorted_packed = d_keys.current();
-        out_gidx = d_keys.alternate();
-    } else {
-        Kokkos::sort(PmExec(), PmDeviceView<uint64_t>(packed, (size_t) M));
-    }
-#elif defined(KOKKOS_ENABLE_CUDA)
-    if(sort_temp && sort_temp_bytes > 0) {
-        PmExec exec;
-        cub::DoubleBuffer<uint64_t> d_keys(packed, gidx_dev);
-        size_t tb = sort_temp_bytes;
-        if(cub::DeviceRadixSort::SortKeys(sort_temp, tb, d_keys, (int) M, 32, 64, exec.cuda_stream()) != cudaSuccess) {
-            return -1;
-        }
-        sorted_packed = d_keys.current();
-        out_gidx = d_keys.alternate();
-    } else {
-        Kokkos::sort(PmExec(), PmDeviceView<uint64_t>(packed, (size_t) M));
-    }
-#else
-    (void) sort_temp;
-    (void) sort_temp_bytes;
     Kokkos::sort(PmExec(), PmDeviceView<uint64_t>(packed, (size_t) M));
-#endif
 
     int count = 0;
     Kokkos::parallel_scan("gpu_pm_sparse_dedup64", Kokkos::RangePolicy<PmExec>(0, M),
@@ -8085,12 +8021,11 @@ extern "C" int gpu_pm_pool_trim_if_idle(void)
         }
     }
     if(g_pm_pool.in_use) {return trimmed;}
-    if(g_pm_pool.workspace || g_pm_pool.field || g_pm_pool.hot_ids || g_pm_pool.sort_temp) {
+    if(g_pm_pool.workspace || g_pm_pool.field || g_pm_pool.hot_ids) {
         Kokkos::fence("gpu_pm_pool_trim");
         if(g_pm_pool.workspace) {gizmo_gpu_free_device(g_pm_pool.workspace); g_pm_pool.workspace = nullptr; g_pm_pool.workspace_cap = 0; trimmed = 1;}
         if(g_pm_pool.field)     {gizmo_gpu_free_device(g_pm_pool.field);     g_pm_pool.field     = nullptr; g_pm_pool.field_cap     = 0; trimmed = 1;}
         if(g_pm_pool.hot_ids)   {gizmo_gpu_free_device(g_pm_pool.hot_ids);   g_pm_pool.hot_ids   = nullptr; g_pm_pool.hot_ids_cap   = 0; trimmed = 1;}
-        if(g_pm_pool.sort_temp) {gizmo_gpu_free_device(g_pm_pool.sort_temp); g_pm_pool.sort_temp = nullptr; g_pm_pool.sort_temp_cap = 0; trimmed = 1;}
     }
     if(g_pm_pool.host_idx) {
         pm_free_host_buf(g_pm_pool.host_idx, g_pm_pool.host_idx_pinned);
@@ -8439,16 +8374,9 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
             if(n_valid < NumPart && !pm_checked_mul((size_t) n_valid, sizeof(int), &pid_bytes)) {return nullptr;}
             if(!pm_checked_mul(M + 1u, sizeof(int), &seg_bytes) ||
                !pm_checked_mul(M, sizeof(double), &rho_bytes)) {return nullptr;}
-            size_t radix_temp_bytes = 0;
             if(use_packed_keys) {
                 if(!pm_checked_mul(M, sizeof(uint64_t), &pair_bytes)) {return nullptr;}
-                radix_temp_bytes = pm_packed64_radix_temp_bytes(M);
-                if(radix_temp_bytes > 0) {
-                    sort_extra = (mesh->uses_pool && g_pm_pool.sort_temp && g_pm_pool.sort_temp_cap >= radix_temp_bytes)
-                               ? 0 : radix_temp_bytes;
-                } else {
-                    if(!pm_checked_mul(2u, pair_bytes, &sort_extra)) {return nullptr;} /* Kokkos::sort internal temp */
-                }
+                if(!pm_checked_mul(2u, pair_bytes, &sort_extra)) {return nullptr;} /* Kokkos::sort internal temp */
             } else {
                 const size_t n_tiles = (M + 255u) / 256u;
                 size_t n_hist = 0;
@@ -8506,22 +8434,10 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
             if(use_packed_keys) {
                 auto *packed = reinterpret_cast<uint64_t *>(base + off_pa);
                 auto *alt_gidx = reinterpret_cast<uint64_t *>(base + off_pb);
-                void *sort_temp = nullptr;
-                bool owns_sort_temp = false;
-                if(radix_temp_bytes > 0) {
-                    sort_temp = pm_acquire_dev_buf(mesh->uses_pool, g_pm_pool.sort_temp, g_pm_pool.sort_temp_cap,
-                                                   GIZMO_PM_DEV_WORK_RETAIN_CAP, radix_temp_bytes, "pm_radix_tmp",
-                                                   owns_sort_temp);
-                }
                 uint64_t *sorted_packed = packed;
                 count = pm_sparse_build_mesh_packed64(
                     geom, pp, n_valid, valid_pid, sparse_cmap, seg_start,
-                    packed, alt_gidx, sort_temp, sort_temp ? radix_temp_bytes : 0,
-                    &sorted_packed, &gidx_dev);
-                if(owns_sort_temp && sort_temp) {
-                    Kokkos::DefaultExecutionSpace{}.fence("pm_radix_tmp_free");
-                    gizmo_gpu_free_device(sort_temp);
-                }
+                    packed, alt_gidx, &sorted_packed, &gidx_dev);
                 sort_dt = my_second() - sort_start;
                 if(count < 0) {return nullptr;}
                 pm_sparse_deposit_team(geom, pp, valid_pid, sorted_packed, seg_start, rho, count, hot_ids);
