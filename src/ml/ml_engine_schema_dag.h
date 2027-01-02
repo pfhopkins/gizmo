@@ -216,6 +216,7 @@ struct SidecarSlotState {
     double   timebase_interval     = 0.0;
     double   cum_mixed_excl        = 0.0;
     double   cum_offered_pop       = 0.0;
+    uint64_t validation_policy_hash = 0;
 };
 
 /* Exact Case 1 / Case 2 / Case 3 integer split_tick reconciliation result */

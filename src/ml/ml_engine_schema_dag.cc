@@ -431,7 +431,9 @@ struct SchemaSlotState {
     int            freeze_batch_size   = 16; /* dynamically sized for <= 0.25 ms host launch */
     int            freeze_wait_remote_polls = 0;
     bool           owner_changed_on_restart = false;
+    bool           has_pending_restart_sidecar = false;
     uint64_t       pending_restart_cert_mask = 0;
+    uint64_t       pending_restart_policy_hash = 0;
     int            age_dispatches      = 0;
     int            cost_refusals       = 0;
     bool           train_lat_measured  = false;
@@ -472,9 +474,12 @@ struct SchemaSlotState {
     uint64_t       pending_pub_req_tok      = 0;
     uint64_t       pending_pub_cert_mask    = 0;
     uint64_t       pending_pub_ctx_hash     = 0;
+    uint64_t       pending_pub_policy_hash  = 0;
     uint64_t       published_cert_mask      = 0;
     uint64_t       published_ctx_hash       = 0;
+    uint64_t       published_policy_hash    = 0;
     uint64_t       active_attempt_ctx_hash  = 0;
+    uint64_t       active_attempt_policy_hash = 0;
     uint64_t       n_train                  = 0;
     uint64_t       n_hold                   = 0;
     std::vector<double> pub_wire_host;
@@ -506,6 +511,7 @@ struct SchemaSlotState {
     uint64_t            staged_topo_epoch        = 0;
     uint64_t            staged_content_hash      = 0;
     uint64_t            staged_ctx_hash          = 0;
+    uint64_t            staged_policy_hash       = 0;
     std::vector<double> staged_params;
     std::vector<double> staged_aux;
     std::vector<double> staged_lower;
@@ -675,6 +681,54 @@ static inline uint64_t target_output_count(const ml_schema::ShapeView &sv)
         return std::max<uint64_t>(1ULL, sv.spec.value_targets + sv.spec.gradient_targets);
     }
     return std::max<uint64_t>(1ULL, sv.spec.output);
+}
+
+static uint64_t compute_validation_policy_hash(const SchemaOpState &op, const SchemaSlotState &sl)
+{
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_u64 = [&](uint64_t v) {
+        h = ml_fnv1a64_bytes(&v, sizeof(v), h);
+    };
+    auto mix_i32 = [&](int32_t v) {
+        h = ml_fnv1a64_bytes(&v, sizeof(v), h);
+    };
+    auto mix_d64 = [&](double v) {
+        if(v == 0.0) {v = 0.0;} /* canonicalize -0.0 -> +0.0 */
+        uint64_t bits = 0ULL;
+        std::memcpy(&bits, &v, sizeof(bits));
+        h = ml_fnv1a64_bytes(&bits, sizeof(bits), h);
+    };
+    const uint64_t policy_ver = 2ULL;
+    mix_u64(policy_ver);
+    mix_u64(op.spec.standardize_outputs ? 1ULL : 0ULL);
+    mix_u64(target_output_count(op.agreed_shape.view()));
+    mix_u64(static_cast<uint64_t>(op.spec.n_strata));
+    mix_d64(op.spec.gate_tol_med);
+    mix_d64(op.spec.gate_tol_p95);
+    mix_d64(op.spec.gate_tol_max);
+    mix_d64(op.spec.min_samples_per_param);
+    mix_u64(static_cast<uint64_t>(sl.slot_out_gates.size()));
+    for(const OutputGateSpec &g : sl.slot_out_gates) {
+        mix_d64(g.scale);
+        mix_d64(g.asinh_s);
+        mix_d64(g.tol_rms);
+        mix_d64(g.tol_rms_r);
+        mix_d64(g.tol_rms_f);
+        mix_d64(g.tol_bias);
+        mix_d64(g.tol_bias_r);
+        mix_d64(g.tol_bias_f);
+        mix_d64(g.tol_max);
+        mix_i32(g.level_in_col);
+        mix_d64(g.level_in_half);
+        mix_d64(g.level_in_mid);
+        mix_d64(g.level_min);
+        mix_i32(g.slope_in_col);
+        mix_d64(g.tol_slope);
+        mix_d64(g.slope_min_var);
+        mix_i32(g.err_log_scale_col);
+        /* Note: loss_weight is training-only, not part of validation policy. */
+    }
+    return (h == 0ULL) ? 1ULL : h;
 }
 
 static inline uint64_t std_aux_count_for_spec(const ml_schema::ShapeSpec &sp)
@@ -3378,6 +3432,7 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
 static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op, const ExecSpace &bg_exec)
 {
     if(!sl.active_backing || sl.n_hold < 8ULL || !sl.dag_ev_created) {return false;}
+    sl.active_attempt_policy_hash = compute_validation_policy_hash(op, sl);
     SchemaArenaBacking &bk = *sl.active_backing;
     const ml_schema::ShapeView sv = op.agreed_shape.view();
     const auto &slay = bk.layout.slots[0];
@@ -4014,6 +4069,7 @@ static bool publish_stage_finalize_host(SchemaSlotState &sl, const SchemaOpState
     sl.staged_topo_epoch   = sl.active_topology_ep;
     sl.staged_content_hash = chash;
     sl.staged_ctx_hash     = sl.active_attempt_ctx_hash;
+    sl.staged_policy_hash  = sl.active_attempt_policy_hash;
     sl.staged_params      = sl.work_params;
     sl.staged_aux         = sl.work_aux;
     sl.staged_lower       = sl.work_lower;
@@ -4757,8 +4813,10 @@ bool init_runtime_collective(MPI_Comm world_comm, int legacy_n_ops,
                     comoving_integration_on, sl.sim_incarnation);
                 sl.durable_attempt_watermark = std::max(sl.durable_attempt_watermark, sc.durable_attempt_watermark);
                 /* Owner-change Adam reset: reset keep_adam=false on any owner mismatch */
-                sl.owner_changed_on_restart  = (sc.owner_rank != sl.owner_rank);
-                sl.pending_restart_cert_mask = sc.published_cert_mask;
+                sl.owner_changed_on_restart    = (sc.owner_rank != sl.owner_rank);
+                sl.has_pending_restart_sidecar = true;
+                sl.pending_restart_cert_mask   = sc.published_cert_mask;
+                sl.pending_restart_policy_hash = sc.validation_policy_hash;
                 if(sl.owner_changed_on_restart) {
                     sl.keep_adam = false;
                     std::fill(sl.work_m1.begin(), sl.work_m1.end(), 0.0);
@@ -5751,6 +5809,15 @@ void set_slot_output_gates(int op_id, int slot_id,
     sl.slot_out_gates.assign(d_out, def);
     for(size_t o = 0; o < n_use; o++) {
         sl.slot_out_gates[o] = gates[o];
+    }
+    const uint64_t new_policy_hash = compute_validation_policy_hash(op, sl);
+    if(sl.active_pub_idx >= 0 && sl.published_policy_hash != new_policy_hash) {
+        /* Revoke stale deployment authority immediately while leaving active ring-slot
+         * refcounts to drain safely and preserving sl.work_* for warm-start retraining. */
+        sl.active_pub_idx        = -1;
+        sl.published_gen         = 0;
+        sl.published_cert_mask   = 0;
+        sl.published_policy_hash = 0;
     }
 }
 
@@ -6792,6 +6859,7 @@ int collective_publish_schema_slots(MPI_Comm comm, uint64_t current_topology_epo
                 sl.last_committed_req_tok   = sl.pending_pub_req_tok;
                 sl.published_cert_mask      = sl.pending_pub_cert_mask;
                 sl.published_ctx_hash       = sl.pending_pub_ctx_hash;
+                sl.published_policy_hash    = sl.pending_pub_policy_hash;
                 sl.pub_h2d_semantic_pending = false;
                 sl.pub_h2d_local_busy       = false;
                 sl.pub_h2d_ev_valid         = false;
@@ -6818,6 +6886,7 @@ int collective_publish_schema_slots(MPI_Comm comm, uint64_t current_topology_epo
             uint64_t content_hash;
             uint64_t cert_mask;
             uint64_t ctx_hash;
+            uint64_t policy_hash;
             uint64_t n_params;
             uint64_t n_aux;
             uint64_t n_in;
@@ -6836,6 +6905,7 @@ int collective_publish_schema_slots(MPI_Comm comm, uint64_t current_topology_epo
             hdr.content_hash        = sl.staged_content_hash;
             hdr.cert_mask           = sl.certified_strata_mask;
             hdr.ctx_hash            = sl.staged_ctx_hash;
+            hdr.policy_hash         = sl.staged_policy_hash;
             hdr.n_params            = sv.parameters;
             hdr.n_aux               = sv.auxiliary;
             hdr.n_in                = sv.spec.input;
@@ -6864,6 +6934,8 @@ int collective_publish_schema_slots(MPI_Comm comm, uint64_t current_topology_epo
                         hdr.parent_gen == sl.published_gen &&
                         hdr.logical_shape_epoch == op.logical_shape_epoch &&
                         hdr.shape_hash == sv.hash &&
+                        hdr.policy_hash != 0ULL &&
+                        hdr.policy_hash == compute_validation_policy_hash(op, sl) &&
                         hdr.n_params == sv.parameters &&
                         hdr.n_aux == sv.auxiliary &&
                         hdr.n_in == sv.spec.input &&
@@ -6958,6 +7030,7 @@ int collective_publish_schema_slots(MPI_Comm comm, uint64_t current_topology_epo
             sl.pending_pub_req_tok      = hdr.req_tok;
             sl.pending_pub_cert_mask    = hdr.cert_mask;
             sl.pending_pub_ctx_hash     = hdr.ctx_hash;
+            sl.pending_pub_policy_hash  = hdr.policy_hash;
             const int st = sl.pub_h2d_ev.query();
             int loc_done = (st == GIZMO_GPU_EVENT_COMPLETE) ? 1 : ((st == GIZMO_GPU_EVENT_NOT_READY) ? 0 : -1);
             int glob_done = 0;
@@ -6981,6 +7054,7 @@ int collective_publish_schema_slots(MPI_Comm comm, uint64_t current_topology_epo
                 sl.last_committed_req_tok   = hdr.req_tok;
                 sl.published_cert_mask      = hdr.cert_mask;
                 sl.published_ctx_hash       = hdr.ctx_hash;
+                sl.published_policy_hash    = hdr.policy_hash;
                 sl.pub_h2d_semantic_pending = false;
                 sl.pub_h2d_local_busy       = false;
                 sl.pub_h2d_ev_valid         = false;
@@ -7010,6 +7084,7 @@ bool acquire_lease(int op_id, int slot_id, SchemaModelLease &out_lease)
     if(op.deferred || slot_id < 0 || slot_id >= op.n_slots) {return false;}
     SchemaSlotState &sl = g_slots[static_cast<size_t>(op.slot_base + slot_id)];
     if(!sl.active_backing || sl.active_pub_idx < 0 || sl.active_pub_idx >= ML_SCHEMA_PUBLISHED_RING) {return false;}
+    if(sl.published_policy_hash == 0ULL || sl.published_policy_hash != compute_validation_policy_hash(op, sl)) {return false;}
     PublishedRingSlot &ps = sl.published[sl.active_pub_idx];
     if(!ps.occupied) {return false;}
 
@@ -7961,6 +8036,7 @@ bool save_v3_and_sidecar(FILE *fd)
         sc.model_generation    = sl.published_gen;
         sc.last_committed_token = sl.last_committed_req_tok;
         sc.published_cert_mask = sl.published_cert_mask;
+        sc.validation_policy_hash = sl.published_policy_hash;
         sc.split_time          = sl.has_split_tick ? sl.split_time : 0.0; /* NEVER overwritten with All.Time! */
         sc.time_begin          = sl.time_begin;
         sc.timebase_interval   = sl.timebase_interval;
@@ -8028,7 +8104,7 @@ bool save_v3_and_sidecar(FILE *fd)
 
     SidecarHeader sh{};
     std::memcpy(sh.magic, "GMLSCS3", 8);
-    sh.version  = 3u;
+    sh.version  = 4u;
     sh.n_slots  = static_cast<uint32_t>(sc_list.size());
     sh.v3_bytes = static_cast<uint64_t>(v3_blob.size());
     uint64_t h = ml_fnv1a64_bytes(sc_list.data(), sc_list.size() * sizeof(SidecarSlotState));
@@ -8056,7 +8132,7 @@ bool load_v3_and_sidecar_staged(FILE *fd, bool saw_eof)
         if(pos0 >= 0) {std::fseek(fd, pos0, SEEK_SET);}
         return true;
     }
-    if(sh.version != 3u || sh.n_slots > static_cast<uint32_t>(ML_SCHEMA_MAX_SLOTS_TOTAL)) {
+    if(sh.version != 4u || sh.n_slots > static_cast<uint32_t>(ML_SCHEMA_MAX_SLOTS_TOTAL)) {
         return false;
     }
     std::vector<SidecarSlotState> sc_list(sh.n_slots);
@@ -8248,23 +8324,52 @@ static bool restore_staged_v3_to_backings(MPI_Comm comm)
         for(const auto &pr : restored) {
             SchemaSlotState &sl = g_slots[pr.gs];
             const auto &op = g_ops[static_cast<size_t>(sl.op_id)];
-            sl.published[0].occupied  = true;
-            sl.active_pub_idx         = 0;
-            sl.published_gen          = pr.gen;
-            sl.last_committed_req_tok = pr.last_req;
-            sl.published_cert_mask    = sl.pending_restart_cert_mask;
+            if(!sl.has_pending_restart_sidecar && !g_staged_sidecar.empty()) {
+                for(const auto &sc : g_staged_sidecar) {
+                    if(sl.slot_id == sc.slot_id && std::strcmp(op.spec.name, sc.op_name) == 0) {
+                        sl.has_pending_restart_sidecar = true;
+                        sl.pending_restart_cert_mask   = sc.published_cert_mask;
+                        sl.pending_restart_policy_hash = sc.validation_policy_hash;
+                        break;
+                    }
+                }
+            }
+            const uint64_t cur_policy_hash = compute_validation_policy_hash(op, sl);
+            const bool policy_ok = (sl.pending_restart_policy_hash != 0ULL &&
+                                    sl.pending_restart_policy_hash == cur_policy_hash);
+            if(policy_ok) {
+                sl.published[0].occupied  = true;
+                sl.active_pub_idx         = 0;
+                sl.published_gen          = pr.gen;
+                sl.last_committed_req_tok = pr.last_req;
+                sl.published_cert_mask    = sl.pending_restart_cert_mask;
+                sl.published_policy_hash  = sl.pending_restart_policy_hash;
+            } else {
+                /* Reject stale deployment authority while preserving safe model ownership & warm-start weights. */
+                sl.published[0].occupied  = false;
+                sl.active_pub_idx         = -1;
+                sl.published_gen          = 0;
+                sl.last_committed_req_tok = pr.last_req;
+                sl.published_cert_mask    = 0;
+                sl.published_policy_hash  = 0;
+            }
+            sl.has_pending_restart_sidecar = false;
+            sl.pending_restart_policy_hash = 0;
+            sl.pending_restart_cert_mask   = 0;
             sl.work_params            = pr.env->canonical.parameters;
             sl.work_aux               = pr.env->canonical.auxiliary;
             sl.work_lower             = pr.env->canonical.metadata.lower;
             sl.work_upper             = pr.env->canonical.metadata.upper;
             sl.work_frame             = pr.env->canonical.metadata.frame;
-            if(sl.owner_rank == g_my_rank && !sl.owner_changed_on_restart &&
+            if(policy_ok && sl.owner_rank == g_my_rank && !sl.owner_changed_on_restart &&
                pr.env->canonical.moment1.size() == sl.work_params.size() &&
                pr.env->canonical.moment2.size() == sl.work_params.size()) {
                 sl.work_m1        = pr.env->canonical.moment1;
                 sl.work_m2        = pr.env->canonical.moment2;
                 sl.work_adam_step = pr.env->canonical.adam_step;
                 sl.keep_adam      = (sl.work_adam_step > 0);
+            } else if(!policy_ok) {
+                sl.keep_adam      = false;
             }
             sync_work_host_to_device(sl, op, rx);
             rx.fence("ml_restart_work_h2d");
@@ -8572,6 +8677,7 @@ bool self_test_phase41_all(MPI_Comm comm)
                 g_slots[0].staged_req_tok     = g_slots[0].last_committed_req_tok + 1ULL;
                 g_slots[0].staged_parent_gen  = gen_before;
                 g_slots[0].staged_topo_epoch  = 1ULL;
+                g_slots[0].staged_policy_hash = compute_validation_policy_hash(g_ops[0], g_slots[0]);
                 /* Recompute content_hash for parent_gen + 1 */
                 ml_schema::Model cm{};
                 cm.name = g_ops[0].spec.name; cm.shape = g_ops[0].agreed_shape;
