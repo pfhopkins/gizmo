@@ -3452,7 +3452,8 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
         if(!std::isfinite(g.tol_max) || g.tol_max <= 0.0) {g.tol_max = tol_max;}
         if(!std::isfinite(g.level_min) || g.level_min <= 0.0) {g.level_min = 1.0e-4;}
         if(g.slope_in_col >= static_cast<int32_t>(D_in)) {g.slope_in_col = -1;}
-        if(g.err_log_scale_col >= static_cast<int32_t>(D_in)) {g.err_log_scale_col = -1;}
+        /* Fail closed on malformed declared err_log_scale_col instead of silently disabling physical scaling. */
+        if(g.err_log_scale_col < -1 || g.err_log_scale_col >= static_cast<int32_t>(D_in)) {return false;}
         if(!std::isfinite(g.tol_slope) || g.tol_slope < 0.0) {g.tol_slope = 0.0;}
         if(!std::isfinite(g.slope_min_var) || g.slope_min_var <= 0.0) {g.slope_min_var = 1.0e-4;}
         bk.pin_out_gates(o) = g;
@@ -6620,7 +6621,10 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
             const int st = poll_ev(sl.dag_ev, ML_DAG_TRAIN_QUANTUM);
             if(st == GIZMO_GPU_EVENT_NOT_READY) {return false;}
             sl.train_ev_pending = false;
-            if(st == GIZMO_GPU_EVENT_ERROR) {return finish_return(true);}
+            if(st == GIZMO_GPU_EVENT_ERROR) {
+                sl.work_bank_uncertain = true;
+                return finish_return(true);
+            }
             finalize_train_chunk_host(sl);
             if(!sl.dag_active || sl.dag_stage != ML_DAG_TRAIN_QUANTUM) {
                 return finish_return(true);
@@ -6636,6 +6640,7 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
         }
         if(!train_chunk_device(sl, op, chunk, bg_exec)) {
             if(sl.quarantined) {
+                sl.work_bank_uncertain = true;
                 out_entered_quarantine = true;
                 out_quar_gslot = sl.gslot;
                 out_quar_stage = ML_DAG_TRAIN_QUANTUM;
@@ -6646,7 +6651,9 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
         }
         if(sync_now) {
             if(sl.dag_ev.synchronize() != 0) {
-                sl.quarantined = true;
+                sl.train_ev_pending    = false;
+                sl.work_bank_uncertain = true;
+                sl.quarantined         = true;
                 out_entered_quarantine = true;
                 out_quar_gslot = sl.gslot;
                 out_quar_stage = ML_DAG_TRAIN_QUANTUM;
