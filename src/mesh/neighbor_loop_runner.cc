@@ -772,7 +772,7 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
     } else if(use_omp) {
         mode_b_host_tree_ensure_for_host_fallback_if_worth((long)N);
     }
-    if(N > 0 && !mode_b_host_tree_view_if_ready()) {gpu_top_bounds_drain_async();}
+    if(N > 0) {gpu_top_bounds_drain_async();}
     if(use_omp) {
         mode_b_host_walk_lease();   /* the walks below read the node arrays when the host view is absent */
         const int omp_chunk = nlr_modeb_omp_chunk(N, MODEB_OMP_CHUNK_ACTIVE);
@@ -907,7 +907,7 @@ static void collect_candidates_for_remote_queries(
     }
     if(use_omp) {
         mode_b_host_tree_ensure_for_host_fallback_if_worth((long)K);
-        if(!mode_b_host_tree_view_if_ready()) {gpu_top_bounds_drain_async();}
+        gpu_top_bounds_drain_async();
         const int omp_chunk = nlr_modeb_omp_chunk(K, MODEB_OMP_CHUNK_RECV);
         (void)omp_chunk;
 #ifdef _OPENMP
@@ -5316,7 +5316,7 @@ static bool mode_b_native_prepare_peer(
                     const bool use_omp_raw = (n_missing >= 2) &&
                         gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
                                                 (long long)n_missing * nlr_spec_modeb_omp_work_per_active_v<Spec>);
-                    if(use_omp_raw && !mode_b_host_tree_view_if_ready()) {gpu_top_bounds_drain_async();}
+                    if(use_omp_raw) {gpu_top_bounds_drain_async();}
 #ifdef _OPENMP
                     const int omp_chunk = nlr_modeb_omp_chunk(n_missing, MODEB_OMP_CHUNK_RECV);
 #else

@@ -1219,6 +1219,45 @@ extern "C" int gpu_mode_b_host_tree_sync_nodes_device(struct ModeBHostNode *dst_
     return 0;
 }
 
+extern "C" int gpu_mode_b_host_tree_sync_nodes_device_async(struct ModeBHostNode *dst_nodes, const int *node_list_dev,
+                                                            const int *d_count, int max_n, const int *d_overflow,
+                                                            int tree_base, int num_nodes)
+{
+    if(!dst_nodes || dst_nodes != s_mbht_nodes || (size_t) num_nodes > s_mbht_nodes_cap) {return -1;}
+    if(!gpu_gravity_tree_mirror_canonical() || num_nodes <= 0 || !node_list_dev || !d_count || max_n <= 0) {return -1;}
+    const auto *soa_ptr = gpu_gravity_tree_soa();
+    if(!soa_ptr || num_nodes > soa_ptr->hmax_per_type_cap) {return -1;}
+    const struct gpu_gravity_tree_soa_t soa_v = *soa_ptr;
+    const int sync_stamp = ++GlobFlag;
+    const int launch_n = (max_n < 4096) ? max_n : 4096;
+    try {
+        Kokkos::DefaultExecutionSpace exec_space;
+        Kokkos::parallel_for("gpu_mode_b_sync_nodes_async",
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec_space, 0, launch_n),
+                             KOKKOS_LAMBDA(const int tid) {
+            if(d_overflow && *d_overflow) {return;}
+            int n = *d_count;
+            if(n <= 0) {return;}
+            if(n > max_n) {n = max_n;}
+            for(int k = tid; k < n; k += launch_n) {
+                const int off = node_list_dev[k] - tree_base;
+                if(off < 0 || off >= num_nodes) {continue;}
+                if(Kokkos::atomic_exchange(&soa_v.flag[off], sync_stamp) == sync_stamp) {continue;}
+                ModeBHostNode dst;
+                gpu_mode_b_pack_one_node_soa(dst, soa_v, off);
+                dst_nodes[off] = dst;
+            }
+        });
+    } catch(const std::exception &e) {
+        (void) topo_finalize_handle_exception("gpu_mode_b_sync_nodes_async", e.what());
+        return -1;
+    } catch(...) {
+        (void) topo_finalize_handle_exception("gpu_mode_b_sync_nodes_async", "unknown");
+        return -1;
+    }
+    return 0;
+}
+
 /* Both compact streams are unique and disjoint. The caller fenced their producer. */
 extern "C" int gpu_mode_b_host_tree_publish_unique_kicks(ModeBHostNode *dst, int base, int num_nodes,
                                                         const int *full, int nfull,

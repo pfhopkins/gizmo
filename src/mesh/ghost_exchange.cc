@@ -3776,7 +3776,7 @@ static void gx_walk_export_discover(
         }
         if(gpu_gravity_tree_slabs_are_raw_ipc()) {mode_b_host_tree_ensure_for_host_fallback();}
         else {mode_b_host_tree_ensure_for_host_fallback_if_worth(device_sender_done ? 0 : (long)n_local_queries);}
-        if(!mode_b_host_tree_view_if_ready() && gpu_top_bounds_async_is_pending()) {gpu_top_bounds_drain_async();}
+        if(gpu_top_bounds_async_is_pending()) {gpu_top_bounds_drain_async();}
         const ModeBTopleafMap &map = *map_ptr;
         auto &tsink = s_tsink;
 #ifdef _OPENMP
@@ -4492,7 +4492,7 @@ static void gx_walk_export_discover(
     if(receiver_ok && !receiver_done_on_device && tot_r > 0) {
         if(gpu_gravity_tree_slabs_are_raw_ipc()) {mode_b_host_tree_ensure_for_host_fallback();}
         else {mode_b_host_tree_ensure_for_host_fallback_if_worth(tot_r);}
-        if(!mode_b_host_tree_view_if_ready() && gpu_top_bounds_async_is_pending()) {gpu_top_bounds_drain_async();}
+        if(gpu_top_bounds_async_is_pending()) {gpu_top_bounds_drain_async();}
 #ifdef _OPENMP
         const int nthr_rcv = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, tot_r) ? std::max(1, omp_get_max_threads()) : 1;
 #else

@@ -1894,6 +1894,7 @@ void find_next_sync_point_and_drift(integertime ti_next_kick_global)
 
   while(ti_next_kick_global >= All.Ti_nextoutput && All.Ti_nextoutput >= 0)
     {
+        gpu_top_bounds_drain_async();
         gpu_finish_first_halfstep_kick(false);
         All.Ti_Current = All.Ti_nextoutput;
 
@@ -1997,6 +1998,7 @@ void find_next_sync_point_and_drift(integertime ti_next_kick_global)
    * may still need to old list in the dynamic tree update */
   /* drift_particle modifies KernelRadius — batch-mark h-dirty for SIDX. */
   if(step_drift_candidates(All.Ti_Current)) {return;}
+  gpu_top_bounds_drain_async();
   step_sync_legacy_timebin_links();
   std::vector<int> _drift_marked;
   /* Collect the active particles first, then drift them.  drift_particle reads and

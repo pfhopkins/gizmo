@@ -344,7 +344,7 @@ static bool shock_route_exchange(const std::vector<std::vector<OwnerQuery>> &out
         if(!skip_group && next > 0) {
             if(gpu_gravity_tree_slabs_are_raw_ipc()) {mode_b_host_tree_ensure_for_host_fallback();}
             else {mode_b_host_tree_ensure_for_host_fallback_if_worth((long)next);}
-            if(!mode_b_host_tree_view_if_ready()) {gpu_top_bounds_drain_async();}
+            gpu_top_bounds_drain_async();
         }
 #ifdef _OPENMP
 #pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, next)) reduction(|:group_error)
@@ -403,7 +403,7 @@ static bool shock_route_batch(const std::vector<OwnerQuery> &queries,
     if(!queries.empty() && !gizmo_controlled_stop_local_reason()) {
         if(gpu_gravity_tree_slabs_are_raw_ipc()) {mode_b_host_tree_ensure_for_host_fallback();}
         else {mode_b_host_tree_ensure_for_host_fallback_if_worth((long)queries.size());}
-        if(!mode_b_host_tree_view_if_ready()) {gpu_top_bounds_drain_async();}
+        gpu_top_bounds_drain_async();
     }
     size_t cursor = 0;
     while(shock_max_all(cursor < queries.size())) {
