@@ -19428,6 +19428,13 @@ static uint64_t gx_top_part_dtask_seq = 0;
 static int      gx_top_part_n_leaves = 0;
 static int      gx_top_part_task     = -1;
 
+/* Owned leaf ordinals depend on ownership, not tree node numbering. Keep this
+ * host-only list across tree/DNI refreshes; it owns no device or pinned storage. */
+static std::vector<int> gx_top_owned_leaves;
+static uint64_t gx_top_owned_dtask_seq = 0;
+static int gx_top_owned_n_leaves = 0;
+static int gx_top_owned_task = -1;
+
 void gx_top_leaf_map_release(void)
 {
     if(gx_top_leaf_map || gx_top_local_nodes || gx_top_local_pin) {
@@ -19443,6 +19450,9 @@ void gx_top_leaf_map_release(void)
     gx_top_local_pin = nullptr; gx_top_local_pin_cap = 0;
     gx_top_part_tree_gen = -1; gx_top_part_dni_seq = 0; gx_top_part_dtask_seq = 0;
     gx_top_part_n_leaves = 0; gx_top_part_task = -1;
+    std::vector<int>().swap(gx_top_owned_leaves);
+    gx_top_owned_dtask_seq = 0;
+    gx_top_owned_n_leaves = 0; gx_top_owned_task = -1;
 }
 
 void gx_top_leaf_map_tree_rebuilt(void)
@@ -19455,6 +19465,8 @@ void gx_top_leaf_map_tree_rebuilt(void)
     gx_top_part_dni_seq = 0;
     gx_top_part_dtask_seq = 0;
     gx_top_part_n_leaves = 0;
+    /* Ownership ordinals survive tree-only invalidation. A changed DomainTask
+     * upload sequence/count/rank will miss their independent key below. */
 }
 
 void gx_top_leaf_map_discard_for_tree(void)
@@ -19604,37 +19616,59 @@ static bool gx_top_leaf_partition_acquire(const struct GxDeviceTreeView *tree,
         std::vector<int> local_h;
         const int tbase = tree->node_base;
         const uint64_t owner_epoch = gpu_peano_walk_domain_task_epoch();
+        const bool owned_hit = gx_top_owned_dtask_seq == cur_dtask_seq &&
+            gx_top_owned_n_leaves == n_leaves && gx_top_owned_task == ThisTask;
         try {
-            if(DomainStartList && DomainEndList && All.DomainSegmentsPerRank > 0) {
+            if(!owned_hit) {
+                /* A failed rebuild cannot leave a prior ownership key valid. */
+                gx_top_owned_dtask_seq = 0;
+                std::vector<int> owned;
                 if(n_leaves != NTopleaves) {return false;}
-                /* Existing producer-owned API used by LET/SRM: sorted complete
-                 * owned leaf ordinals from current rank segments, not a new owner map. */
-                const int count = domain_collect_owned_topleaves(nullptr, 0);
-                if(count < 0 || count > n_leaves) {return false;}
-                local_h.resize((size_t)count);
-                if(count > 0 && domain_collect_owned_topleaves(local_h.data(), count) != count) {return false;}
+                if(DomainStartList && DomainEndList && All.DomainSegmentsPerRank > 0) {
+                    const int count = domain_collect_owned_topleaves(nullptr, 0);
+                    if(count < 0 || count > n_leaves) {return false;}
+                    owned.resize((size_t)count);
+                    if(count > 0 && domain_collect_owned_topleaves(owned.data(), count) != count) {return false;}
+                } else {
+                    /* Preserve the exact scan when rank segments are absent. */
+                    owned.reserve((size_t)(n_leaves / std::max(1, NTask) + 32));
+                    for(int l = 0; l < n_leaves; ++l) {
+                        const int nd = DomainNodeIndex[l];
+                        if(nd < tbase || nd - tbase >= span) {return false;}
+                        if(DomainTask[l] == ThisTask) {owned.push_back(l);}
+                    }
+                }
                 int previous_leaf = -1;
-                for(int &leaf_or_node : local_h) {
-                    const int leaf = leaf_or_node;
+                for(const int leaf : owned) {
                     if(leaf <= previous_leaf || leaf < 0 || leaf >= n_leaves || DomainTask[leaf] != ThisTask) {return false;}
                     previous_leaf = leaf;
-                    const int nd = DomainNodeIndex[leaf];
-                    if(nd < tbase || nd - tbase >= span) {return false;}
-                    leaf_or_node = nd;
                 }
-            } else {
-                /* Preserve exact full-scan fallback when rank segments are absent. */
-                local_h.reserve((size_t)(n_leaves / std::max(1, NTask) + 32));
-                for(int l = 0; l < n_leaves; ++l) {
-                    const int nd = DomainNodeIndex[l];
-                    if(nd < tbase || nd - tbase >= span) {return false;}
-                    if(DomainTask[l] == ThisTask) {local_h.push_back(nd);}
-                }
+                uint64_t owner_seq = 0;
+                if(gpu_peano_walk_domain_task_epoch() != owner_epoch ||
+                   !gpu_peano_walk_domain_task_current(&owner_seq) || owner_seq != cur_dtask_seq) {return false;}
+                gx_top_owned_leaves.swap(owned);
+                gx_top_owned_dtask_seq = cur_dtask_seq;
+                gx_top_owned_n_leaves = n_leaves;
+                gx_top_owned_task = ThisTask;
+            }
+            /* Resolve only the owned ordinals against THIS tree's DNI. The cache
+             * never stores absolute node IDs or reuses an earlier device upload. */
+            if(n_leaves != NTopleaves) {return false;}
+            local_h.resize(gx_top_owned_leaves.size());
+            for(size_t k = 0; k < gx_top_owned_leaves.size(); ++k) {
+                const int leaf = gx_top_owned_leaves[k];
+                if(leaf < 0 || leaf >= n_leaves || DomainTask[leaf] != ThisTask) {return false;}
+                const int nd = DomainNodeIndex[leaf];
+                if(nd < tbase || nd - tbase >= span) {return false;}
+                local_h[k] = nd;
             }
         } catch(...) {
             return false;
         }
-        if(gpu_peano_walk_domain_task_epoch() != owner_epoch) {return false;}
+        uint64_t owner_seq = 0, node_seq = 0;
+        if(gpu_peano_walk_domain_task_epoch() != owner_epoch ||
+           !gpu_peano_walk_domain_task_current(&owner_seq) || owner_seq != cur_dtask_seq ||
+           !gpu_peano_walk_domain_node_index_current(&node_seq) || node_seq != cur_dni_seq) {return false;}
         const int nl = (int)local_h.size();
         if(nl > gx_top_local_nodes_cap) {
             if(gx_top_local_nodes) {
