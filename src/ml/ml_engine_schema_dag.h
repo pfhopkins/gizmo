@@ -312,7 +312,7 @@ bool submit_samples_device(int op_id, int slot_id,
 
 /* Non-blocking main-thread MPI + FIFO event progress (called inside Engine 1 idle polls) */
 bool has_transport_work(void);
-void progress_transport_and_staging(void);
+void progress_transport_and_staging(bool allow_new_staging = true);
 
 /* ---- Every-Step Attrition Piggyback ---- */
 void record_attrition_local(int gslot, long long mixed_excl_delta, long long offered_pop_delta);

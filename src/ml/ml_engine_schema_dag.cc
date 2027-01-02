@@ -5954,7 +5954,7 @@ bool has_transport_work(void)
     return false;
 }
 
-void progress_transport_and_staging(void)
+void progress_transport_and_staging(bool allow_new_staging)
 {
     if(g_transport_retained_local) {return;}
 
@@ -5989,8 +5989,8 @@ void progress_transport_and_staging(void)
         poll_local_pub_h2d(sl);
         poll_dev_submit_d2h(sl, op);
 
-        /* Retry held minted COLLECTING_TRAIN upload (NEVER drop!) */
-        if(sl.collecting_upload_pending && !sl.collecting_upload_busy && !sl.sealing) {
+        /* Retry held minted COLLECTING_TRAIN upload (NEVER drop!) only when staging is admitted */
+        if(allow_new_staging && sl.collecting_upload_pending && !sl.collecting_upload_busy && !sl.sealing) {
             const ExecSpace &ex = schema_bg_exec();
             if(enqueue_into_filling_stage(sl, sl.collecting_vals.data(), false,
                                           sl.collecting_meta.data(), sl.staged_rows_at_owner,
@@ -6039,13 +6039,13 @@ void progress_transport_and_staging(void)
                         else {all_done = false;}
                     }
                 }
-                if(all_done) {
+                if(all_done && allow_new_staging) {
                     if(!rp.credit_tags.empty()) {tag_mark_live(rp.credit_tags[0], false);}
                     if(!rp.data_tags.empty())   {tag_mark_live(rp.data_tags[0], false);}
                     owner_ingest_completed_recv_pool(sl, op, p);
                 }
             }
-            owner_try_issue_credits(sl, op);
+            if(allow_new_staging) {owner_try_issue_credits(sl, op);}
         }
     }
 }

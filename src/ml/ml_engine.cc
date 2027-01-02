@@ -838,7 +838,7 @@ void ml_engine_idle_window_end(int phase_id)
      * Closed-loop overrun control: if a quantum launched in this phase is still running after the
      * phase closes, immediately halve this phase's adaptive budget toward 0.10 ms with exponential backoff. */
     if(ml_schema_dag::has_transport_work()) {
-        ml_schema_dag::progress_transport_and_staging();
+        ml_schema_dag::progress_transport_and_staging(false);
     }
     const bool win_launched = g_phase_win_launched[phase_id];
     g_phase_win_launched[phase_id] = false;
@@ -1003,7 +1003,7 @@ bool ml_engine_idle_tick_if_ready(int phase_id)
     if((now - g_phase_last_tick_t[phase_id]) < 2.0e-3) {return false;}
     g_phase_last_tick_t[phase_id] = now;
     if(ml_schema_dag::has_transport_work()) {
-        ml_schema_dag::progress_transport_and_staging();
+        ml_schema_dag::progress_transport_and_staging(false);
     }
     if(g_job_inflight) {ml_engine_poll_and_publish();}
     (void)ml_engine_dag_poll();
@@ -1015,6 +1015,9 @@ bool ml_engine_idle_tick_if_ready(int phase_id)
     if(!ml_primary_stream_is_idle()) {
         g_stat_primary_busy_skips++;
         return false;
+    }
+    if(ml_schema_dag::has_transport_work()) {
+        ml_schema_dag::progress_transport_and_staging(true);
     }
     const double tick_rem_ms = (phase_id == ML_IDLE_PHASE_TREEBUILD) ? std::min(rem_ms, 32.0) : rem_ms;
     if((ml_engine_num_operators() > 0 || ml_schema_dag::total_schema_slots() > 0) &&

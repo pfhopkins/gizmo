@@ -1029,6 +1029,7 @@ struct WsStepState {
     std::vector<int>         l1_ro_bins;
     std::vector<integertime> l1_ro_ti;
     bool                     l1_ro_valid_this_step = false;
+    bool                     l1_ro_deferred_to_native = false;
     int                      l1_ro_dom_bin = 0;
     integertime              l1_ro_dti_dom = 0;
     integertime              l1_ro_ti_next_coarse = TIMEBASE;
@@ -5007,6 +5008,7 @@ static bool ws_l1_run_readonly_bins(double dt_disp, bool charge_to_capture = fal
 {
     const double t0 = MPI_Wtime();
     g_wss.l1_ro_valid_this_step = false;
+    g_wss.l1_ro_deferred_to_native = false;
     const double dt_turb_drv =
 #if defined(TURB_DRIVING) && !defined(TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE)
         1.9 * st_return_dt_between_updates();
@@ -8111,6 +8113,7 @@ static void ws_l1_capture_shadow_samples_and_ledger(int chosen_s, int chosen_reg
 static void ws_l1_before_find_timesteps(double dt_disp)
 {
     g_wss.l1_ro_valid_this_step = false;
+    g_wss.l1_ro_deferred_to_native = false;
     if(g_ml_whole_state_mode_param != 2) {return;}
     if(g_wss.l1_active || g_wss.modeb.staged || g_wss.parity_failed || !ws_mutually_exclusive_clear()) {return;}
     if(g_wss.macro_active && !ws_retire_woken_l0_interior()) {return;}
@@ -8283,6 +8286,19 @@ static void ws_l1_before_find_timesteps(double dt_disp)
     bool any_pot_cap_cand = false;
     eval_l1_slot_cands(n_act_glob, b_dom_for_s, any_deploy_cand, any_cap_cand, any_pot_cap_cand);
     if(!any_deploy_cand && !any_cap_cand && !any_pot_cap_cand) {return;}
+
+    const bool need_pre_l1_ro = any_deploy_cand
+#if ML_ANY_GRAVITY_ACTIVE
+        || (any_cap_cand && !g_wss.macro_active && pot_ready_all)
+#endif
+        ;
+    if(!need_pre_l1_ro) {
+        g_wss.l1_ro_deferred_to_native = true;
+        g_wss.l1_ro_dom_bin = b_dom;
+        g_wss.l1_ro_dti_dom = GET_INTEGERTIME_FROM_TIMEBIN(b_dom);
+        g_wss.l1_ro_ti_next_coarse = ti_next_coarse;
+        return;
+    }
 
     if(!ws_l1_run_readonly_bins(dt_disp, (!any_deploy_cand && (any_cap_cand || any_pot_cap_cand)))) {return;}
     g_wss.l1_ro_dom_bin = b_dom;
@@ -8781,8 +8797,31 @@ static void ws_l1_before_find_timesteps(double dt_disp)
 static void ws_l1_after_find_timesteps_native(double dt_disp)
 {
     if(g_ml_whole_state_mode_param != 2 || g_wss.l1_active || g_wss.macro_active) {return;}
-    if(!g_wss.l1_ro_valid_this_step) {return;}
     if(g_wss.l1_pending_audit.active) {return;}
+
+    if(g_wss.l1_ro_deferred_to_native) {
+        g_wss.l1_ro_deferred_to_native = false;
+        const double t_def0 = MPI_Wtime();
+        const int n_act = (int)ActiveParticleList.size();
+        g_wss.l1_ro_idx.resize((size_t)n_act);
+        g_wss.l1_ro_bins.resize((size_t)n_act);
+        g_wss.l1_ro_ti.resize((size_t)n_act);
+        for(int a = 0; a < n_act; ++a) {
+            const int i = ActiveParticleList[(size_t)a];
+            g_wss.l1_ro_idx[(size_t)a] = i;
+            const int tb = (i >= 0 && i < NumPart) ? (int)P[i].TimeBin : 0;
+            g_wss.l1_ro_bins[(size_t)a] = tb;
+            g_wss.l1_ro_ti[(size_t)a] = (tb > 0 && tb < TIMEBINS) ? GET_INTEGERTIME_FROM_TIMEBIN(tb) : 0;
+        }
+        g_wss.l1_ro_valid_this_step = true;
+        const double dt_def = MPI_Wtime() - t_def0;
+        g_wss.wall_l1_capture_s += dt_def;
+        g_wss.wall_capture_s    += dt_def;
+        ws_l1_open_capture_slots(dt_disp);
+        return;
+    }
+
+    if(!g_wss.l1_ro_valid_this_step) {return;}
 
     g_wss.l1_parity_checked++;
     if(g_wss.l1_parity_checked <= 5 || (g_wss.l1_parity_checked % 32) == 0) {
@@ -11194,11 +11233,90 @@ void ml_whole_state_on_interior_pm_kick(double dt_gravkick)
 #endif
 }
 
-static bool ws_any_l0_slot_published(void)
+#if ML_ANY_GRAVITY_ACTIVE && !defined(BOX_SHEARING)
+struct WsPotBoxWrap {
+    double hx = 0.0, sx = 0.0, hy = 0.0, sy = 0.0, hz = 0.0, sz = 0.0;
+    bool px = false, py = false, pz = false;
+    KOKKOS_INLINE_FUNCTION void wrap(double &dx, double &dy, double &dz) const {
+        if(py) {dy = (dy > hy) ? (dy - sy) : ((dy < -hy) ? (dy + sy) : dy);}
+        if(px) {dx = (dx > hx) ? (dx - sx) : ((dx < -hx) ? (dx + sx) : dx);}
+        if(pz) {dz = (dz > hz) ? (dz - sz) : ((dz < -hz) ? (dz + sz) : dz);}
+    }
+};
+
+struct WsPotCntVal {
+    long long n_all, n_in;
+    int first_all, first_in, min_bin;
+    KOKKOS_INLINE_FUNCTION WsPotCntVal()
+        : n_all(0), n_in(0), first_all(0x7fffffff), first_in(0x7fffffff), min_bin(TIMEBINS) {}
+    KOKKOS_INLINE_FUNCTION void operator+=(const WsPotCntVal &rhs) {
+        n_all += rhs.n_all;
+        n_in  += rhs.n_in;
+        if(rhs.first_all < first_all) {first_all = rhs.first_all;}
+        if(rhs.first_in  < first_in)  {first_in  = rhs.first_in;}
+        if(rhs.min_bin   < min_bin)   {min_bin   = rhs.min_bin;}
+    }
+};
+
+struct WsPotComVal {
+    double c0, c1, c2, c3, c5, c6, c7, c8;
+    KOKKOS_INLINE_FUNCTION WsPotComVal()
+        : c0(0.0), c1(0.0), c2(0.0), c3(0.0), c5(0.0), c6(0.0), c7(0.0), c8(0.0) {}
+    KOKKOS_INLINE_FUNCTION void operator+=(const WsPotComVal &r) {
+        c0 += r.c0; c1 += r.c1; c2 += r.c2; c3 += r.c3;
+        c5 += r.c5; c6 += r.c6; c7 += r.c7; c8 += r.c8;
+    }
+};
+
+struct WsPotExtVal {
+    int idx[7];
+    double val[7];
+    KOKKOS_INLINE_FUNCTION WsPotExtVal() {
+        for(int e = 0; e < 7; ++e) {idx[e] = -1;}
+        val[0] = 1.0e300; val[1] = -1.0e300;
+        val[2] = 1.0e300; val[3] = -1.0e300;
+        val[4] = 1.0e300; val[5] = -1.0e300;
+        val[6] = -1.0;
+    }
+    KOKKOS_INLINE_FUNCTION void operator+=(const WsPotExtVal &r) {
+        for(int e = 0; e < 7; ++e) {
+            if(r.idx[e] < 0) {continue;}
+            const bool is_min = (e == 0 || e == 2 || e == 4);
+            const bool better = (idx[e] < 0) ||
+                (is_min ? (r.val[e] < val[e]) : (r.val[e] > val[e])) ||
+                (r.val[e] == val[e] && r.idx[e] < idx[e]);
+            if(better) {val[e] = r.val[e]; idx[e] = r.idx[e];}
+        }
+    }
+};
+#endif
+
+static bool ws_any_l0_slot_deployable_now(integertime t0, bool pm_synced_t0, integertime ti_pm_nat_t0)
 {
+    const integertime dti_top = g_wss.ro_dti_top;
     for(int op = 0; op < WS_N_OPS_L0; ++op) {
         if(g_wss.op_id[op] < 0) {continue;}
         for(int k = 0; k < WS_NK_ALL; ++k) {
+            const int K = WS_K_LIST[k];
+            if(K >= 2) {
+                if(!pm_synced_t0) {continue;}
+                if(dti_top > 0) {
+                    if(dti_top > TIMEBASE / (integertime)K) {continue;}
+                    const integertime dti_macro = (integertime)K * dti_top;
+                    if((t0 % dti_macro) != 0) {continue;}
+#ifdef PMGRID
+                    if(ti_pm_nat_t0 < dti_top || ti_pm_nat_t0 > dti_macro || (dti_macro % ti_pm_nat_t0) != 0) {continue;}
+#endif
+                }
+            } else {
+#ifdef PMGRID
+                if(dti_top > 0) {
+                    const bool pm_ok = (pm_synced_t0 && ti_pm_nat_t0 == dti_top) ||
+                                       (!pm_synced_t0 && All.PM_Ti_endstep > t0 + dti_top);
+                    if(!pm_ok) {continue;}
+                }
+#endif
+            }
             const int sl = ws_op_slot_for_k(op, k);
             if(sl < 0) {continue;}
             uint64_t pgen = 0, pcm = 0, ptok = 0;
@@ -11218,6 +11336,7 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
     g_wss.ro_deferred_to_native = false;
     g_wss.req_strata_valid_this_step = false;
     g_wss.l1_ro_valid_this_step = false;
+    g_wss.l1_ro_deferred_to_native = false;
 
     if(Flag_FullStep == 0) {
         if(!g_wss.macro_active && !g_wss.l1_active && !g_wss.modeb.staged) {
@@ -11249,8 +11368,9 @@ void ml_whole_state_before_find_timesteps(double dt_disp)
 #endif
 
     const long long next_ro_step = g_wss.parity_checked_steps + 1;
-    const bool need_parity = (next_ro_step <= 3) || ((next_ro_step % 10) == 0);
-    int can_defer_loc = (g_ml_whole_state_mode_param == 2 && !need_parity && !ws_any_l0_slot_published()) ? 1 : 0;
+    const bool need_parity = (next_ro_step <= 3) || ((next_ro_step % 32) == 0);
+    int can_defer_loc = (g_ml_whole_state_mode_param == 2 && !need_parity &&
+                         !ws_any_l0_slot_deployable_now(t0, g_wss.pm_synced_at_t0, g_wss.ti_pm_nat_at_t0)) ? 1 : 0;
     int can_defer_glob = 0;
     MPI_Allreduce(&can_defer_loc, &can_defer_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(can_defer_glob != 0) {
@@ -11569,7 +11689,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
             return;
         }
         g_wss.parity_checked_steps++;
-        if(g_wss.parity_checked_steps <= 3 || (g_wss.parity_checked_steps % 10) == 0) {
+        if(g_wss.parity_checked_steps <= 3 || (g_wss.parity_checked_steps % 32) == 0) {
             const double t_par0 = MPI_Wtime();
             long long mis_loc = 0;
             long long sample_loc[4] = {-1, -1, -1, -1}; /* ID, Type, nat_bin, ro_bin */
@@ -11642,26 +11762,59 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                     int pend_glob = 0;
                     MPI_Allreduce(&pend_loc, &pend_glob, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
                     if(pend_glob == 0) {
-                        gizmo_gpu_sync_all();
+#if !defined(BOX_SHEARING)
+                        const bool use_gpu_pot_seed = ws_can_run_gpu_inplace(NumPart);
+#else
+                        const bool use_gpu_pot_seed = false;
+#endif
+                        const int ro_top_bin_cap = g_wss.ro_top_bin;
                         long long n_elig_all_loc = 0, n_elig_in_loc = 0;
                         int first_all_loc = NumPart, first_in_loc = NumPart;
                         int min_bin_loc = TIMEBINS;
+                        if(use_gpu_pot_seed) {
+                            const particle_data *kp = P;
+                            WsPotCntVal cnt_res{};
+                            Kokkos::parallel_reduce("ws_pot_seed_cnt_gpu", Kokkos::RangePolicy<int>(0, NumPart),
+                                KOKKOS_LAMBDA(const int i, WsPotCntVal &acc) {
+                                    if(kp[i].Mass <= 0.0) {return;}
+#ifdef KETJU_REGULARIZATION
+                                    if(kp[i].KetjuIntegrated != 0) {return;}
+#endif
+                                    const int tb = (int)kp[i].TimeBin;
+                                    if(tb > 0 && tb < ro_top_bin_cap) {
+                                        acc.n_all += 1;
+                                        if(i < acc.first_all) {acc.first_all = i;}
+                                        if(tb < acc.min_bin)  {acc.min_bin = tb;}
+                                        if(tb < ro_top_bin_cap - 1) {
+                                            acc.n_in += 1;
+                                            if(i < acc.first_in) {acc.first_in = i;}
+                                        }
+                                    }
+                                }, cnt_res);
+                            n_elig_all_loc = cnt_res.n_all;
+                            n_elig_in_loc  = cnt_res.n_in;
+                            first_all_loc  = (cnt_res.first_all < NumPart) ? cnt_res.first_all : NumPart;
+                            first_in_loc   = (cnt_res.first_in  < NumPart) ? cnt_res.first_in  : NumPart;
+                            min_bin_loc    = cnt_res.min_bin;
+                        } else {
+                            gizmo_gpu_sync_all();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:n_elig_all_loc,n_elig_in_loc) reduction(min:first_all_loc,first_in_loc,min_bin_loc)
 #endif
-                        for(int i = 0; i < NumPart; ++i) {
-                            if(P[i].Mass <= 0.0) {continue;}
+                            for(int i = 0; i < NumPart; ++i) {
+                                if(P[i].Mass <= 0.0) {continue;}
 #ifdef KETJU_REGULARIZATION
-                            if(P[i].KetjuIntegrated != 0) {continue;}
+                                if(P[i].KetjuIntegrated != 0) {continue;}
 #endif
-                            const int tb = (int)P[i].TimeBin;
-                            if(tb > 0 && tb < g_wss.ro_top_bin) {
-                                n_elig_all_loc++;
-                                if(i < first_all_loc) {first_all_loc = i;}
-                                if(tb < min_bin_loc)  {min_bin_loc = tb;}
-                                if(tb < g_wss.ro_top_bin - 1) {
-                                    n_elig_in_loc++;
-                                    if(i < first_in_loc) {first_in_loc = i;}
+                                const int tb = (int)P[i].TimeBin;
+                                if(tb > 0 && tb < ro_top_bin_cap) {
+                                    n_elig_all_loc++;
+                                    if(i < first_all_loc) {first_all_loc = i;}
+                                    if(tb < min_bin_loc)  {min_bin_loc = tb;}
+                                    if(tb < ro_top_bin_cap - 1) {
+                                        n_elig_in_loc++;
+                                        if(i < first_in_loc) {first_in_loc = i;}
+                                    }
                                 }
                             }
                         }
@@ -11675,9 +11828,9 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                          * require dti_l1 >= ro_dti_top); exclude them so outer-halo scales never
                          * dilute inner-cusp normalization (r0, a0) or training capacity. */
                         const bool use_inner_ceil = (min_bin_glob < TIMEBINS &&
-                                                     (g_wss.ro_top_bin - min_bin_glob) >= 3 &&
+                                                     (ro_top_bin_cap - min_bin_glob) >= 3 &&
                                                      nel_glob[1] >= 64);
-                        const int pot_bin_ceil = use_inner_ceil ? (g_wss.ro_top_bin - 1) : g_wss.ro_top_bin;
+                        const int pot_bin_ceil = use_inner_ceil ? (ro_top_bin_cap - 1) : ro_top_bin_cap;
                         const integertime pot_dti_ceil = (pot_bin_ceil > 0 && pot_bin_ceil < TIMEBINS)
                                                        ? GET_INTEGERTIME_FROM_TIMEBIN(pot_bin_ceil)
                                                        : g_wss.ro_dti_top;
@@ -11701,35 +11854,93 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                             MPI_Allreduce(&src_r_loc, &src_r_glob, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
                             if(src_r_glob < NTask) {
                                 if(ThisTask == src_r_glob && first_elig_loc < NumPart) {
-                                    anc_s[0] = (double)P[first_elig_loc].Pos[0];
-                                    anc_s[1] = (double)P[first_elig_loc].Pos[1];
-                                    anc_s[2] = (double)P[first_elig_loc].Pos[2];
+                                    if(use_gpu_pot_seed) {
+                                        Kokkos::View<double*, Kokkos::DefaultExecutionSpace> d_anc("ws_pot_anc", 3);
+                                        const particle_data *kp = P;
+                                        const int fa = first_elig_loc;
+                                        Kokkos::parallel_for("ws_pot_anc_gpu", Kokkos::RangePolicy<int>(0, 1),
+                                            KOKKOS_LAMBDA(const int) {
+                                                d_anc(0) = (double)kp[fa].Pos[0];
+                                                d_anc(1) = (double)kp[fa].Pos[1];
+                                                d_anc(2) = (double)kp[fa].Pos[2];
+                                            });
+                                        auto h_anc = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_anc);
+                                        anc_s[0] = h_anc(0); anc_s[1] = h_anc(1); anc_s[2] = h_anc(2);
+                                    } else {
+                                        anc_s[0] = (double)P[first_elig_loc].Pos[0];
+                                        anc_s[1] = (double)P[first_elig_loc].Pos[1];
+                                        anc_s[2] = (double)P[first_elig_loc].Pos[2];
+                                    }
                                 }
                                 MPI_Bcast(anc_s, 3, MPI_DOUBLE, src_r_glob, MPI_COMM_WORLD);
                             }
-                            double c0 = 0.0, c1 = 0.0, c2 = 0.0, c3 = 0.0;
-                            double c5 = 0.0, c6 = 0.0, c7 = 0.0, c8 = 0.0;
+                            double cloc_s[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                            if(use_gpu_pot_seed) {
+                                WsPotBoxWrap bw{};
+#if defined(BOX_PERIODIC) && !(defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X))
+                                bw.px = true; bw.hx = boxHalf_X; bw.sx = boxSize_X;
+#endif
+#if defined(BOX_PERIODIC) && !(defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y))
+                                bw.py = true; bw.hy = boxHalf_Y; bw.sy = boxSize_Y;
+#endif
+#if defined(BOX_PERIODIC) && !(defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z))
+                                bw.pz = true; bw.hz = boxHalf_Z; bw.sz = boxSize_Z;
+#endif
+                                const particle_data *kp = P;
+                                const double ax = anc_s[0], ay = anc_s[1], az = anc_s[2];
+                                WsPotComVal com_res{};
+                                Kokkos::parallel_reduce("ws_pot_seed_com_gpu", Kokkos::RangePolicy<int>(0, NumPart),
+                                    KOKKOS_LAMBDA(const int i, WsPotComVal &acc) {
+                                        if(kp[i].Mass <= 0.0) {return;}
+#ifdef KETJU_REGULARIZATION
+                                        if(kp[i].KetjuIntegrated != 0) {return;}
+#endif
+                                        const int tb = (int)kp[i].TimeBin;
+                                        if(!(tb > 0 && tb < pot_bin_ceil)) {return;}
+                                        double dx = (double)kp[i].Pos[0] - ax;
+                                        double dy = (double)kp[i].Pos[1] - ay;
+                                        double dz = (double)kp[i].Pos[2] - az;
+                                        bw.wrap(dx, dy, dz);
+                                        const double m = (double)kp[i].Mass;
+                                        acc.c0 += m * dx; acc.c1 += m * dy; acc.c2 += m * dz; acc.c3 += m;
+                                        const double ag0 = (double)kp[i].GravAccel[0];
+                                        const double ag1 = (double)kp[i].GravAccel[1];
+                                        const double ag2 = (double)kp[i].GravAccel[2];
+                                        if(isfinite(ag0) && isfinite(ag1) && isfinite(ag2)) {
+                                            const double wa2 = m * (ag0*ag0 + ag1*ag1 + ag2*ag2);
+                                            if(isfinite(wa2) && wa2 > 0.0) {
+                                                acc.c5 += wa2 * dx; acc.c6 += wa2 * dy; acc.c7 += wa2 * dz; acc.c8 += wa2;
+                                            }
+                                        }
+                                    }, com_res);
+                                cloc_s[0] = com_res.c0; cloc_s[1] = com_res.c1; cloc_s[2] = com_res.c2; cloc_s[3] = com_res.c3;
+                                cloc_s[4] = com_res.c5; cloc_s[5] = com_res.c6; cloc_s[6] = com_res.c7; cloc_s[7] = com_res.c8;
+                            } else {
+                                double c0 = 0.0, c1 = 0.0, c2 = 0.0, c3 = 0.0;
+                                double c5 = 0.0, c6 = 0.0, c7 = 0.0, c8 = 0.0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:c0,c1,c2,c3,c5,c6,c7,c8)
 #endif
-                            for(int i = 0; i < NumPart; ++i) {
-                                if(!is_l1_pot_elig(i)) {continue;}
-                                double dx = (double)P[i].Pos[0] - anc_s[0];
-                                double dy = (double)P[i].Pos[1] - anc_s[1];
-                                double dz = (double)P[i].Pos[2] - anc_s[2];
-                                NEAREST_XYZ(dx, dy, dz, -1);
-                                const double m = (double)P[i].Mass;
-                                c0 += m * dx; c1 += m * dy; c2 += m * dz; c3 += m;
-                                double ag[3];
-                                const gas_cell_data *ci = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? &CellP[i] : nullptr;
-                                if(ws_extract_grav_sr_part(P[i], ci, ag)) {
-                                    const double wa2 = m * (ag[0]*ag[0] + ag[1]*ag[1] + ag[2]*ag[2]);
-                                    if(std::isfinite(wa2) && wa2 > 0.0) {
-                                        c5 += wa2 * dx; c6 += wa2 * dy; c7 += wa2 * dz; c8 += wa2;
+                                for(int i = 0; i < NumPart; ++i) {
+                                    if(!is_l1_pot_elig(i)) {continue;}
+                                    double dx = (double)P[i].Pos[0] - anc_s[0];
+                                    double dy = (double)P[i].Pos[1] - anc_s[1];
+                                    double dz = (double)P[i].Pos[2] - anc_s[2];
+                                    NEAREST_XYZ(dx, dy, dz, -1);
+                                    const double m = (double)P[i].Mass;
+                                    c0 += m * dx; c1 += m * dy; c2 += m * dz; c3 += m;
+                                    double ag[3];
+                                    const gas_cell_data *ci = (P[i].Type == 0 && CellP != nullptr && i < N_gas) ? &CellP[i] : nullptr;
+                                    if(ws_extract_grav_sr_part(P[i], ci, ag)) {
+                                        const double wa2 = m * (ag[0]*ag[0] + ag[1]*ag[1] + ag[2]*ag[2]);
+                                        if(std::isfinite(wa2) && wa2 > 0.0) {
+                                            c5 += wa2 * dx; c6 += wa2 * dy; c7 += wa2 * dz; c8 += wa2;
+                                        }
                                     }
                                 }
+                                cloc_s[0] = c0; cloc_s[1] = c1; cloc_s[2] = c2; cloc_s[3] = c3;
+                                cloc_s[4] = c5; cloc_s[5] = c6; cloc_s[6] = c7; cloc_s[7] = c8;
                             }
-                            double cloc_s[8] = {c0, c1, c2, c3, c5, c6, c7, c8};
                             double cglob_s[8]{};
                             MPI_Allreduce(cloc_s, cglob_s, 8, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
                             double x0_s[3] = {anc_s[0], anc_s[1], anc_s[2]};
@@ -11747,70 +11958,128 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                                 (void)box_wrap_position_to_primary_image(x0_w);
                                 x0_s[0] = (double)x0_w[0]; x0_s[1] = (double)x0_w[1]; x0_s[2] = (double)x0_w[2];
                             }
-                            /* Ceiling division guarantees <= 65536 strided samples plus 7 periodic extrema. */
-                            const long long stride = std::max(1LL, (n_elig_loc + 65535LL) / 65536LL);
                             std::vector<int> pot_idx;
-                            pot_idx.reserve((size_t)std::min(n_elig_loc, 65536LL) + 8u);
                             int ext_i[7] = {-1, -1, -1, -1, -1, -1, -1};
-                            double ext_v[7] = {1.0e300, -1.0e300, 1.0e300, -1.0e300, 1.0e300, -1.0e300, -1.0};
+                            if(use_gpu_pot_seed) {
+                                /* GPU-side strided selection (<= 16384 samples) + 7 periodic extrema */
+                                const int kPotCap = 16384;
+                                const long long stride = std::max(1LL, (n_elig_loc + (long long)(kPotCap - 1)) / (long long)kPotCap);
+                                WsPotBoxWrap bw{};
+#if defined(BOX_PERIODIC) && !(defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X))
+                                bw.px = true; bw.hx = boxHalf_X; bw.sx = boxSize_X;
+#endif
+#if defined(BOX_PERIODIC) && !(defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y))
+                                bw.py = true; bw.hy = boxHalf_Y; bw.sy = boxSize_Y;
+#endif
+#if defined(BOX_PERIODIC) && !(defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z))
+                                bw.pz = true; bw.hz = boxHalf_Z; bw.sz = boxSize_Z;
+#endif
+                                const particle_data *kp = P;
+                                const double cx0 = x0_s[0], cy0 = x0_s[1], cz0 = x0_s[2];
+                                Kokkos::View<long long*, Kokkos::DefaultExecutionSpace> d_seen("ws_pot_seen", 1);
+                                Kokkos::View<int*, Kokkos::DefaultExecutionSpace> d_out_n("ws_pot_out_n", 1);
+                                Kokkos::View<int*, Kokkos::DefaultExecutionSpace> d_out("ws_pot_out", kPotCap);
+                                Kokkos::deep_copy(d_seen, 0LL);
+                                Kokkos::deep_copy(d_out_n, 0);
+                                WsPotExtVal ext_res{};
+                                Kokkos::parallel_reduce("ws_pot_seed_sel_gpu", Kokkos::RangePolicy<int>(0, NumPart),
+                                    KOKKOS_LAMBDA(const int i, WsPotExtVal &acc) {
+                                        if(kp[i].Mass <= 0.0) {return;}
+#ifdef KETJU_REGULARIZATION
+                                        if(kp[i].KetjuIntegrated != 0) {return;}
+#endif
+                                        const int tb = (int)kp[i].TimeBin;
+                                        if(!(tb > 0 && tb < pot_bin_ceil)) {return;}
+                                        const long long s_idx = Kokkos::atomic_fetch_add(&d_seen(0), 1LL);
+                                        if((s_idx % stride) == 0LL) {
+                                            const int pos = Kokkos::atomic_fetch_add(&d_out_n(0), 1);
+                                            if(pos < kPotCap) {d_out(pos) = i;}
+                                        }
+                                        double dx = (double)kp[i].Pos[0] - cx0;
+                                        double dy = (double)kp[i].Pos[1] - cy0;
+                                        double dz = (double)kp[i].Pos[2] - cz0;
+                                        bw.wrap(dx, dy, dz);
+                                        const double r = sqrt(dx * dx + dy * dy + dz * dz);
+                                        if(acc.idx[0] < 0 || dx < acc.val[0] || (dx == acc.val[0] && i < acc.idx[0])) {acc.val[0] = dx; acc.idx[0] = i;}
+                                        if(acc.idx[1] < 0 || dx > acc.val[1] || (dx == acc.val[1] && i < acc.idx[1])) {acc.val[1] = dx; acc.idx[1] = i;}
+                                        if(acc.idx[2] < 0 || dy < acc.val[2] || (dy == acc.val[2] && i < acc.idx[2])) {acc.val[2] = dy; acc.idx[2] = i;}
+                                        if(acc.idx[3] < 0 || dy > acc.val[3] || (dy == acc.val[3] && i < acc.idx[3])) {acc.val[3] = dy; acc.idx[3] = i;}
+                                        if(acc.idx[4] < 0 || dz < acc.val[4] || (dz == acc.val[4] && i < acc.idx[4])) {acc.val[4] = dz; acc.idx[4] = i;}
+                                        if(acc.idx[5] < 0 || dz > acc.val[5] || (dz == acc.val[5] && i < acc.idx[5])) {acc.val[5] = dz; acc.idx[5] = i;}
+                                        if(isfinite(r) && (acc.idx[6] < 0 || r > acc.val[6] || (r == acc.val[6] && i < acc.idx[6]))) {acc.val[6] = r; acc.idx[6] = i;}
+                                    }, ext_res);
+                                auto h_out_n = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_out_n);
+                                const int n_out = std::min(h_out_n(0), kPotCap);
+                                pot_idx.resize((size_t)std::max(0, n_out));
+                                if(n_out > 0) {
+                                    auto h_out = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Kokkos::subview(d_out, std::make_pair(0, n_out)));
+                                    for(int q = 0; q < n_out; ++q) {pot_idx[(size_t)q] = h_out(q);}
+                                }
+                                for(int e = 0; e < 7; ++e) {ext_i[e] = ext_res.idx[e];}
+                            } else {
+                                /* Ceiling division guarantees <= 65536 strided samples plus 7 periodic extrema. */
+                                const long long stride = std::max(1LL, (n_elig_loc + 65535LL) / 65536LL);
+                                pot_idx.reserve((size_t)std::min(n_elig_loc, 65536LL) + 8u);
+                                double ext_v[7] = {1.0e300, -1.0e300, 1.0e300, -1.0e300, 1.0e300, -1.0e300, -1.0};
 #ifdef _OPENMP
 #pragma omp parallel
-                            {
-                                int lext_i[7] = {-1, -1, -1, -1, -1, -1, -1};
-                                double lext_v[7] = {1.0e300, -1.0e300, 1.0e300, -1.0e300, 1.0e300, -1.0e300, -1.0};
+                                {
+                                    int lext_i[7] = {-1, -1, -1, -1, -1, -1, -1};
+                                    double lext_v[7] = {1.0e300, -1.0e300, 1.0e300, -1.0e300, 1.0e300, -1.0e300, -1.0};
 #pragma omp for schedule(static) nowait
+                                    for(int i = 0; i < NumPart; ++i) {
+                                        if(!is_l1_pot_elig(i)) {continue;}
+                                        double dx = (double)P[i].Pos[0] - x0_s[0];
+                                        double dy = (double)P[i].Pos[1] - x0_s[1];
+                                        double dz = (double)P[i].Pos[2] - x0_s[2];
+                                        NEAREST_XYZ(dx, dy, dz, -1);
+                                        const double r = sqrt(dx * dx + dy * dy + dz * dz);
+                                        if(dx < lext_v[0]) {lext_v[0] = dx; lext_i[0] = i;}
+                                        if(dx > lext_v[1]) {lext_v[1] = dx; lext_i[1] = i;}
+                                        if(dy < lext_v[2]) {lext_v[2] = dy; lext_i[2] = i;}
+                                        if(dy > lext_v[3]) {lext_v[3] = dy; lext_i[3] = i;}
+                                        if(dz < lext_v[4]) {lext_v[4] = dz; lext_i[4] = i;}
+                                        if(dz > lext_v[5]) {lext_v[5] = dz; lext_i[5] = i;}
+                                        if(std::isfinite(r) && r > lext_v[6]) {lext_v[6] = r; lext_i[6] = i;}
+                                    }
+#pragma omp critical
+                                    {
+                                        if(lext_i[0] >= 0 && (ext_i[0] < 0 || lext_v[0] < ext_v[0] || (lext_v[0] == ext_v[0] && lext_i[0] < ext_i[0]))) {ext_v[0] = lext_v[0]; ext_i[0] = lext_i[0];}
+                                        if(lext_i[1] >= 0 && (ext_i[1] < 0 || lext_v[1] > ext_v[1] || (lext_v[1] == ext_v[1] && lext_i[1] < ext_i[1]))) {ext_v[1] = lext_v[1]; ext_i[1] = lext_i[1];}
+                                        if(lext_i[2] >= 0 && (ext_i[2] < 0 || lext_v[2] < ext_v[2] || (lext_v[2] == ext_v[2] && lext_i[2] < ext_i[2]))) {ext_v[2] = lext_v[2]; ext_i[2] = lext_i[2];}
+                                        if(lext_i[3] >= 0 && (ext_i[3] < 0 || lext_v[3] > ext_v[3] || (lext_v[3] == ext_v[3] && lext_i[3] < ext_i[3]))) {ext_v[3] = lext_v[3]; ext_i[3] = lext_i[3];}
+                                        if(lext_i[4] >= 0 && (ext_i[4] < 0 || lext_v[4] < ext_v[4] || (lext_v[4] == ext_v[4] && lext_i[4] < ext_i[4]))) {ext_v[4] = lext_v[4]; ext_i[4] = lext_i[4];}
+                                        if(lext_i[5] >= 0 && (ext_i[5] < 0 || lext_v[5] > ext_v[5] || (lext_v[5] == ext_v[5] && lext_i[5] < ext_i[5]))) {ext_v[5] = lext_v[5]; ext_i[5] = lext_i[5];}
+                                        if(lext_i[6] >= 0 && (ext_i[6] < 0 || lext_v[6] > ext_v[6] || (lext_v[6] == ext_v[6] && lext_i[6] < ext_i[6]))) {ext_v[6] = lext_v[6]; ext_i[6] = lext_i[6];}
+                                    }
+                                }
+                                long long seen_elig = 0;
                                 for(int i = 0; i < NumPart; ++i) {
                                     if(!is_l1_pot_elig(i)) {continue;}
+                                    if((seen_elig % stride) == 0) {pot_idx.push_back(i);}
+                                    seen_elig++;
+                                }
+#else
+                                long long seen_elig = 0;
+                                for(int i = 0; i < NumPart; ++i) {
+                                    if(!is_l1_pot_elig(i)) {continue;}
+                                    if((seen_elig % stride) == 0) {pot_idx.push_back(i);}
+                                    seen_elig++;
                                     double dx = (double)P[i].Pos[0] - x0_s[0];
                                     double dy = (double)P[i].Pos[1] - x0_s[1];
                                     double dz = (double)P[i].Pos[2] - x0_s[2];
                                     NEAREST_XYZ(dx, dy, dz, -1);
                                     const double r = sqrt(dx * dx + dy * dy + dz * dz);
-                                    if(dx < lext_v[0]) {lext_v[0] = dx; lext_i[0] = i;}
-                                    if(dx > lext_v[1]) {lext_v[1] = dx; lext_i[1] = i;}
-                                    if(dy < lext_v[2]) {lext_v[2] = dy; lext_i[2] = i;}
-                                    if(dy > lext_v[3]) {lext_v[3] = dy; lext_i[3] = i;}
-                                    if(dz < lext_v[4]) {lext_v[4] = dz; lext_i[4] = i;}
-                                    if(dz > lext_v[5]) {lext_v[5] = dz; lext_i[5] = i;}
-                                    if(std::isfinite(r) && r > lext_v[6]) {lext_v[6] = r; lext_i[6] = i;}
+                                    if(dx < ext_v[0]) {ext_v[0] = dx; ext_i[0] = i;}
+                                    if(dx > ext_v[1]) {ext_v[1] = dx; ext_i[1] = i;}
+                                    if(dy < ext_v[2]) {ext_v[2] = dy; ext_i[2] = i;}
+                                    if(dy > ext_v[3]) {ext_v[3] = dy; ext_i[3] = i;}
+                                    if(dz < ext_v[4]) {ext_v[4] = dz; ext_i[4] = i;}
+                                    if(dz > ext_v[5]) {ext_v[5] = dz; ext_i[5] = i;}
+                                    if(std::isfinite(r) && r > ext_v[6]) {ext_v[6] = r; ext_i[6] = i;}
                                 }
-#pragma omp critical
-                                {
-                                    if(lext_i[0] >= 0 && (ext_i[0] < 0 || lext_v[0] < ext_v[0] || (lext_v[0] == ext_v[0] && lext_i[0] < ext_i[0]))) {ext_v[0] = lext_v[0]; ext_i[0] = lext_i[0];}
-                                    if(lext_i[1] >= 0 && (ext_i[1] < 0 || lext_v[1] > ext_v[1] || (lext_v[1] == ext_v[1] && lext_i[1] < ext_i[1]))) {ext_v[1] = lext_v[1]; ext_i[1] = lext_i[1];}
-                                    if(lext_i[2] >= 0 && (ext_i[2] < 0 || lext_v[2] < ext_v[2] || (lext_v[2] == ext_v[2] && lext_i[2] < ext_i[2]))) {ext_v[2] = lext_v[2]; ext_i[2] = lext_i[2];}
-                                    if(lext_i[3] >= 0 && (ext_i[3] < 0 || lext_v[3] > ext_v[3] || (lext_v[3] == ext_v[3] && lext_i[3] < ext_i[3]))) {ext_v[3] = lext_v[3]; ext_i[3] = lext_i[3];}
-                                    if(lext_i[4] >= 0 && (ext_i[4] < 0 || lext_v[4] < ext_v[4] || (lext_v[4] == ext_v[4] && lext_i[4] < ext_i[4]))) {ext_v[4] = lext_v[4]; ext_i[4] = lext_i[4];}
-                                    if(lext_i[5] >= 0 && (ext_i[5] < 0 || lext_v[5] > ext_v[5] || (lext_v[5] == ext_v[5] && lext_i[5] < ext_i[5]))) {ext_v[5] = lext_v[5]; ext_i[5] = lext_i[5];}
-                                    if(lext_i[6] >= 0 && (ext_i[6] < 0 || lext_v[6] > ext_v[6] || (lext_v[6] == ext_v[6] && lext_i[6] < ext_i[6]))) {ext_v[6] = lext_v[6]; ext_i[6] = lext_i[6];}
-                                }
-                            }
-                            long long seen_elig = 0;
-                            for(int i = 0; i < NumPart; ++i) {
-                                if(!is_l1_pot_elig(i)) {continue;}
-                                if((seen_elig % stride) == 0) {pot_idx.push_back(i);}
-                                seen_elig++;
-                            }
-#else
-                            long long seen_elig = 0;
-                            for(int i = 0; i < NumPart; ++i) {
-                                if(!is_l1_pot_elig(i)) {continue;}
-                                if((seen_elig % stride) == 0) {pot_idx.push_back(i);}
-                                seen_elig++;
-                                double dx = (double)P[i].Pos[0] - x0_s[0];
-                                double dy = (double)P[i].Pos[1] - x0_s[1];
-                                double dz = (double)P[i].Pos[2] - x0_s[2];
-                                NEAREST_XYZ(dx, dy, dz, -1);
-                                const double r = sqrt(dx * dx + dy * dy + dz * dz);
-                                if(dx < ext_v[0]) {ext_v[0] = dx; ext_i[0] = i;}
-                                if(dx > ext_v[1]) {ext_v[1] = dx; ext_i[1] = i;}
-                                if(dy < ext_v[2]) {ext_v[2] = dy; ext_i[2] = i;}
-                                if(dy > ext_v[3]) {ext_v[3] = dy; ext_i[3] = i;}
-                                if(dz < ext_v[4]) {ext_v[4] = dz; ext_i[4] = i;}
-                                if(dz > ext_v[5]) {ext_v[5] = dz; ext_i[5] = i;}
-                                if(std::isfinite(r) && r > ext_v[6]) {ext_v[6] = r; ext_i[6] = i;}
-                            }
 #endif
+                            }
                             for(int e = 0; e < 7; ++e) {
                                 if(ext_i[e] >= 0 && std::find(pot_idx.begin(), pot_idx.end(), ext_i[e]) == pot_idx.end()) {
                                     pot_idx.push_back(ext_i[e]);
