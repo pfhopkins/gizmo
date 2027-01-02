@@ -6316,12 +6316,12 @@ static constexpr int       GRAV_S3_MAX_IPC_SLOTS  = 7; /* 0=tree/aux, 1=io, 2=wa
 static constexpr int       GRAV_S3_MAX_HELPERS_PER_DONOR = 4; /* avoid XGMI/HBM pileups on donor raw-IPC slabs */
 static constexpr int       GRAV_S3_MIN_DONOR_ACT  = 128;
 static constexpr int       GRAV_S3_MIN_SLICE_ACT  = 32;
-static constexpr long long GRAV_S3_MIN_DONOR_WORK = 1500000LL; /* cold fallback floor */
-static constexpr long long GRAV_S3_MIN_DONOR_WORK_WARM = 80000LL; /* zero-copy always-warm floor */
-static constexpr long long GRAV_S3_MIN_EXCESS_WORK = 800000LL; /* cold fallback excess */
-static constexpr long long GRAV_S3_MIN_EXCESS_WORK_WARM = 40000LL; /* zero-copy always-warm excess */
-static constexpr long long GRAV_S3_MIN_SLICE_WORK = 350000LL;  /* cold fallback slice */
-static constexpr long long GRAV_S3_MIN_SLICE_WORK_WARM = 25000LL; /* zero-copy always-warm slice */
+static constexpr long long GRAV_S3_MIN_DONOR_WORK = 1500000LL; /* uncalibrated/cold staging floor */
+static constexpr long long GRAV_S3_MIN_DONOR_WORK_WARM = 80000LL; /* warm or calibrated direct-IPC floor */
+static constexpr long long GRAV_S3_MIN_EXCESS_WORK = 800000LL; /* uncalibrated/cold staging excess */
+static constexpr long long GRAV_S3_MIN_EXCESS_WORK_WARM = 40000LL; /* warm or calibrated direct-IPC excess */
+static constexpr long long GRAV_S3_MIN_SLICE_WORK = 350000LL;  /* uncalibrated/cold staging slice */
+static constexpr long long GRAV_S3_MIN_SLICE_WORK_WARM = 25000LL; /* warm or calibrated direct-IPC slice */
 static constexpr int       GRAV_S3_TAG_READY      = 7101;
 static constexpr int       GRAV_S3_TAG_DONE       = 7102;
 
@@ -7192,7 +7192,12 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
             if(!cm_pred.nextnode_warm) {est_copy_bytes += offer_desc.node_nextnode_bytes;}
         }
     }
-    const bool warm_predicted = (direct_ipc_pred && cm_pred.nextnode_warm) || cm_pred.foreign_warm;
+    /* Keep uncalibrated/exploratory direct-IPC offers on the conservative cold floors until
+     * copy_work_per_byte > 0 prices the ~5 MiB nextnode async SDMA staging inside est_prep_work. */
+    const bool explore_candidate = (g_s3.consec_cost_declines >= 64);
+    const bool warm_predicted = cm_pred.foreign_warm
+        || (direct_ipc_pred && (cm_pred.nextnode_warm
+                                || (g_s3.copy_work_per_byte > 0.0 && !explore_candidate)));
     const long long my_min_donor_work = warm_predicted ? GRAV_S3_MIN_DONOR_WORK_WARM : GRAV_S3_MIN_DONOR_WORK;
     const long long my_min_excess_work = warm_predicted ? GRAV_S3_MIN_EXCESS_WORK_WARM : GRAV_S3_MIN_EXCESS_WORK;
     const long long my_min_slice_work = warm_predicted ? GRAV_S3_MIN_SLICE_WORK_WARM : GRAV_S3_MIN_SLICE_WORK;
@@ -7202,7 +7207,7 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
     /* Bounded exploratory retry: after 64 consecutive cost declines, probe one offer with
      * uncalibrated copy surcharge (without corrupting measured EWMA state) so recovery from
      * transient contention/faults naturally re-calibrates copy_work_per_byte. */
-    const bool explore_probe = (can_donor != 0 && g_s3.consec_cost_declines >= 64);
+    const bool explore_probe = (can_donor != 0 && explore_candidate);
     double est_prep_work = explore_probe ? 0.0 : (direct_ipc_pred ? g_s3.prep_fixed_work : g_s3.prep_work);
     if(!explore_probe && g_s3.copy_work_per_byte > 0.0) {
         /* Separate once-per-treebuild SharedSpace XNACK prefetch cost from pure HBM D2D copy rate. */
@@ -7309,8 +7314,9 @@ static void gpu_gravtree_s3_node_entry_ex(const int *idx, const int *d_idx,
         g_s3.win_declined_offers += can_donor;
         return;
     }
-    /* Gate: 1.10x when the max donor is truly zero-copy warm (makespan planner enforces net gain),
-     * keeping 1.35x whenever the max donor requires any slab/nextnode copy staging. */
+    /* Gate: 1.10x when the max donor is foreign-warm or calibrated direct-IPC (est_prep_work
+     * prices any ~5 MiB nextnode staging and the makespan planner enforces net gain), keeping
+     * 1.35x for cold slab staging or uncalibrated/exploratory direct-IPC offers. */
     const double gate_lhs = max_donor_warm ? 10.0 : 20.0;
     const double gate_rhs = max_donor_warm ? 11.0 : 27.0;
     if(gate_lhs * (double) n_elig * (double) max_donor_work <= gate_rhs * (double) sum_work) {
