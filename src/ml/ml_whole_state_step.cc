@@ -3154,6 +3154,8 @@ static bool ws_eval_residuals_pre_move(int k_idx, integertime dti_macro, integer
     ws_ensure_global_kinematics();
 
     const uint64_t cert_cls[WS_N_CLASSES] = {cert_cl, cert_gas};
+    const int k_val = WS_K_LIST[k_idx];
+    (void)k_val;
     const bool use_gpu_eval = want_gpu && g_wss.promoted_mask.is_shared() &&
                               g_wss.y_res_host.is_shared() && g_wss.d_ro_ti_valid &&
                               (g_wss.d_ro_ti != nullptr);
