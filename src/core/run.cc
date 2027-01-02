@@ -1727,6 +1727,11 @@ void calculate_non_standard_physics(void)
 
 #if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING)
     cooling_parent_routine(); // top-level cooling and chemistry subroutine //
+#ifdef TRANSPORT_SUBCYCLE
+    /* Overlap deferred transport-subcycle wakeup MPI_Waitall with in-flight GPU cooling
+     * (cooling never reads/writes P[].wakeup or WakeupDirty) before cooling_poll_device waits. */
+    ghost_writeback_finish_wakeup_prezeroed_gpu_async();
+#endif
     /* Keep adjacent to cooling_parent_routine(): async cool_sc_scatter drains inside this poll.
      * When star_formation_parent_routine() follows with no intervening MPI phase other than
      * rt_source_injection() (which polls any deferred cooling stop in its mandatory flags Allreduce
