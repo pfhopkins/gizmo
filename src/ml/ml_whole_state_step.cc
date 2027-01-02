@@ -90,7 +90,7 @@ static constexpr int WS_N_L1_REGIMES = 3; /* 0=fallback linear, 1=direct gravity
 static constexpr int WS_N_OPS_L1 = WS_N_L1_REGIMES * WS_N_CLASSES; /* 4..9: base, gdir, gmult x (cl, gas) */
 static constexpr int WS_OP_L1_POT = WS_N_OPS_L0 + WS_N_OPS_L1;     /* 10: Head::Potential residual */
 static constexpr int WS_N_OPS = WS_OP_L1_POT + 1; /* 11 ops; 14 + 30 + 1 = 45 slots (+2 cool = 47 <= 48) */
-static constexpr long long WS_L1_POT_N_TARGET = 4096LL;
+static constexpr long long WS_L1_POT_N_TARGET = 16384LL;
 static constexpr int WS_OUT_DIM_CL = 8; /* 4 (dx) + 4 (dv) */
 #ifdef MAGNETIC
 static constexpr int WS_OUT_DIM_GAS = 13; /* 4 (dx) + 4 (dv) + 1 (dxi) + 4 (dB) */
@@ -5406,7 +5406,7 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
             long long dc_exp = 0, rr_exp = 0;
             ghost_exchange_topology_stamp(&dc_exp, &rr_exp);
             const uint64_t topo_exp = ml_engine_pack_topology_epoch(dc_exp, rr_exp);
-            int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 1536, topo_exp, false, 0ULL) ? 1 : 0;
+            int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 2048, topo_exp, false, 0ULL) ? 1 : 0;
             int trig_glob = 0;
             MPI_Allreduce(&trig_loc, &trig_glob, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
             g_wss.l1_pot_accum_rows = 0;
@@ -5742,7 +5742,7 @@ static void ws_submit_live_neural_pot_samples(const std::vector<int> &active_idx
     if(g_wss.l1_pot_accum_rows >= min_freeze_rows) {
         /* Use Engine 1's clean monotonic request token (custom_req_tok = 0ULL); frame identity is bound
          * via pool_context_hash = fhash, and trigger status is MPI_LOR-synced across all ranks. */
-        int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 1536, topo, false, 0ULL) ? 1 : 0;
+        int trig_loc = ml_schema_dag::trigger_freeze_attempt(g_wss.op_id[WS_OP_L1_POT], 0, 2048, topo, false, 0ULL) ? 1 : 0;
         int trig_glob = 0;
         MPI_Allreduce(&trig_loc, &trig_glob, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
         if(trig_glob) {
@@ -9951,7 +9951,7 @@ void ml_whole_state_step_register(void)
             pspec.shape_spec.derivative_inputs = 3ULL;
             pspec.shape_spec.value_targets     = 0ULL;
             pspec.shape_spec.gradient_targets  = 3ULL;
-            pspec.shape_spec.schema            = 288ULL;
+            pspec.shape_spec.schema            = 289ULL;
             pspec.shape_spec.units             = 1ULL;
             pspec.shape_spec.context           = 1ULL;
             pspec.shape_spec.extra_auxiliary   = 4ULL;
@@ -9959,14 +9959,14 @@ void ml_whole_state_step_register(void)
              * ws_submit_live_neural_pot_samples with uniform row weights; relative-magnitude scaling
              * lives directly in the Head::Potential Huber loss without output re-standardization. */
             pspec.standardize_outputs          = false;
-            /* Data-driven C-infinity MultiAsinhRadial(3->48, M=12: origin-pinned anchor 0 +
-             * global centroid anchor 1 + 10 |g|^2-weighted cluster/cusp anchors) + H=48 SiLU
-             * ResNet (4753 <= 5120 params, 52 <= 256 aux, 38.4 KB shmem in fast-reverse<64,8>). */
+            /* Data-driven C-infinity MultiAsinhRadial(3->64, M=16: origin-pinned anchor 0 +
+             * global centroid anchor 1 + 14 |g|^2-weighted cluster/cusp anchors) + H=44 SiLU
+             * ResNet (4885 <= 5120 params, 68 <= 256 aux, stays inside fast-reverse<64,8>). */
             pspec.layers = {
-                {ml_schema::LayerKind::MultiAsinhRadial, ml_schema::Activation::Linear, 3ULL,  48ULL, 12ULL},
-                {ml_schema::LayerKind::Dense,            ml_schema::Activation::Silu,   48ULL, 48ULL, 0ULL},
-                {ml_schema::LayerKind::Residual,         ml_schema::Activation::Silu,   48ULL, 48ULL, 0ULL},
-                {ml_schema::LayerKind::Dense,            ml_schema::Activation::Linear, 48ULL, 1ULL,  0ULL}
+                {ml_schema::LayerKind::MultiAsinhRadial, ml_schema::Activation::Linear, 3ULL,  64ULL, 16ULL},
+                {ml_schema::LayerKind::Dense,            ml_schema::Activation::Silu,   64ULL, 44ULL, 0ULL},
+                {ml_schema::LayerKind::Residual,         ml_schema::Activation::Silu,   44ULL, 44ULL, 0ULL},
+                {ml_schema::LayerKind::Dense,            ml_schema::Activation::Linear, 44ULL, 1ULL,  0ULL}
             };
             pspec.n_global_target    = (uint64_t)WS_L1_POT_N_TARGET;
             pspec.n_slots            = 1;
@@ -9980,8 +9980,8 @@ void ml_whole_state_step_register(void)
             /* Head::Potential uses scale-free relative-magnitude Huber loss in pot_fwd_bwd_kernel
              * (|a_pred - gt| / sqrt(|gt|^2 + 0.04)), bounding extreme binary/clump outliers at 50%. */
             pspec.huber_delta        = 0.50;
-            pspec.gate_tol_med       = 0.05;
-            pspec.gate_tol_p95       = 0.20;
+            pspec.gate_tol_med       = 0.03;
+            pspec.gate_tol_p95       = 0.06;
             pspec.gate_tol_max       = 1.00;
             g_wss.op_id[op] = ml_schema_dag::register_schema_operator(pspec, MPI_COMM_WORLD);
             if(g_wss.op_id[op] >= 0) {
