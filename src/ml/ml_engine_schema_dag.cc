@@ -24,6 +24,7 @@
 #include <memory>
 #include <type_traits>
 #include <vector>
+#include <utility>
 
 namespace ml_schema_dag {
 
@@ -877,109 +878,405 @@ static bool device_has_room_bytes(uint64_t dev_bytes)
 #endif
 }
 
+
+/* Scratch reviewed allocation metadata. Baseline admission estimator is unchanged. */
+enum SlotPlanId { sp_nb_pin_arena,
+    sp_nb_pin_aux,
+    sp_nb_pin_authority_back,
+    sp_nb_pin_pool_ctrl_back,
+    sp_nb_pin_retained_vals_ab,
+    sp_nb_dev_arena,
+    sp_nb_dev_aux,
+    sp_nb_dev_authority,
+    sp_nb_dev_pool_ctrl,
+    sp_nb_dev_retained_vals_ab,
+    sp_nb_pin_authority_stage,
+    sp_nb_pin_pool_ctrl_stage,
+    sp_nb_pin_pool_desc_stage,
+    sp_nb_pin_catalog_stage,
+    sp_nb_pin_catalog_words_stage,
+    sp_nb_pin_completion,
+    sp_nb_dev_split_rcpt,
+    sp_nb_pin_split_rcpt,
+    sp_nb_dev_train_fault,
+    sp_nb_pin_train_fault,
+    sp_nb_dev_w_sum,
+    sp_nb_dev_st_err_sq,
+    sp_nb_dev_st_comp_se,
+    sp_nb_dev_st_comp_bias,
+    sp_nb_dev_st_comp_max,
+    sp_nb_dev_st_comp_tgt2,
+    sp_nb_dev_st_comp_lvl,
+    sp_nb_dev_st_comp_x,
+    sp_nb_dev_st_comp_x2,
+    sp_nb_dev_st_comp_ex,
+    sp_nb_dev_out_gates,
+    sp_nb_pin_out_gates,
+    sp_nb_dev_st_cnt,
+    sp_nb_dev_val_rcpt,
+    sp_nb_pin_val_rcpt,
+    sp_nb_dev_tape_offsets,
+    sp_nb_pin_pub_wire,
+    sp_nb_pin_pub_recv,
+    sp_nb_pin_pub_hdr,
+    sp_nb_pin_enq_vals,
+    sp_nb_pin_enq_fmeta,
+    sp_sl_stage_b_pin_vals,
+    sp_sl_stage_b_pin_fmeta,
+    sp_sl_stage_b_dev_vals,
+    sp_sl_stage_b_dev_fmeta,
+    sp_sl_pin_dev_submit_vals,
+    sp_sl_pin_dev_submit_fmeta,
+    sp_sl_pub_wire_host,
+    sp_sl_work_params,
+    sp_sl_work_m1,
+    sp_sl_work_m2,
+    sp_sl_work_aux,
+    sp_sl_work_lower,
+    sp_sl_work_upper,
+    sp_sl_work_frame,
+    sp_backing_object, sp_layout_slots, sp_count };
+#ifdef GIZMO_ML_STANDALONE_TEST
+static const char *const slot_plan_names[sp_count] = { "nb->pin_arena",
+    "nb->pin_aux",
+    "nb->pin_authority_back",
+    "nb->pin_pool_ctrl_back",
+    "nb->pin_retained_vals[ab]",
+    "nb->dev_arena",
+    "nb->dev_aux",
+    "nb->dev_authority",
+    "nb->dev_pool_ctrl",
+    "nb->dev_retained_vals[ab]",
+    "nb->pin_authority_stage",
+    "nb->pin_pool_ctrl_stage",
+    "nb->pin_pool_desc_stage",
+    "nb->pin_catalog_stage",
+    "nb->pin_catalog_words_stage",
+    "nb->pin_completion",
+    "nb->dev_split_rcpt",
+    "nb->pin_split_rcpt",
+    "nb->dev_train_fault",
+    "nb->pin_train_fault",
+    "nb->dev_w_sum",
+    "nb->dev_st_err_sq",
+    "nb->dev_st_comp_se",
+    "nb->dev_st_comp_bias",
+    "nb->dev_st_comp_max",
+    "nb->dev_st_comp_tgt2",
+    "nb->dev_st_comp_lvl",
+    "nb->dev_st_comp_x",
+    "nb->dev_st_comp_x2",
+    "nb->dev_st_comp_ex",
+    "nb->dev_out_gates",
+    "nb->pin_out_gates",
+    "nb->dev_st_cnt",
+    "nb->dev_val_rcpt",
+    "nb->pin_val_rcpt",
+    "nb->dev_tape_offsets",
+    "nb->pin_pub_wire",
+    "nb->pin_pub_recv",
+    "nb->pin_pub_hdr",
+    "nb->pin_enq_vals",
+    "nb->pin_enq_fmeta",
+    "sl.stage[b].pin_vals",
+    "sl.stage[b].pin_fmeta",
+    "sl.stage[b].dev_vals",
+    "sl.stage[b].dev_fmeta",
+    "sl.pin_dev_submit_vals",
+    "sl.pin_dev_submit_fmeta",
+    "sl.pub_wire_host",
+    "sl.work_params",
+    "sl.work_m1",
+    "sl.work_m2",
+    "sl.work_aux",
+    "sl.work_lower",
+    "sl.work_upper",
+    "sl.work_frame",
+    "backing_object", "layout_slots" };
+#endif
+enum SlotPlanSpace { SpDevice=0, SpPinned=1, SpHost=2 };
+struct SlotPlanExtent {
+    uint64_t count=0, instances=0, element_bytes=0, bytes=0;
+    unsigned space=SpHost, owner=0;
+};
+struct SlotStoragePlan {
+    ml_schema::Layout layout{};
+    ml_freeze::AuxLayout aux_layout{};
+    SlotPlanExtent extents[sp_count]{};
+    uint64_t bytes[3]{}, owner_bytes[2][3]{};
+    uint64_t stride=0, c_stage=0, wire_doubles=0, n_strata=0, n_lanes=0;
+    uint64_t a_bytes=0, x_bytes=0, ret_elems=0, d_out=0, st_comp=0, n_tape_offsets=0;
+    uint64_t n_rows=0, sender_rows=0, cohort=0;
+    bool current_constructor_complete=false, future_peak_complete=false;
+};
+static bool slot_plan_add(uint64_t a,uint64_t b,uint64_t &out) {
+    if(b>std::numeric_limits<uint64_t>::max()-a)return false;
+    out=a+b;return true;
+}
+static bool slot_plan_mul(uint64_t a,uint64_t b,uint64_t &out) {
+    if(b && a>std::numeric_limits<uint64_t>::max()/b)return false;
+    out=a*b;return true;
+}
+static bool slot_plan_put(SlotStoragePlan &p,SlotPlanId id,uint64_t count,uint64_t instances,
+                          uint64_t element_bytes,unsigned space,unsigned owner) {
+    uint64_t one=0,bytes=0,total=0,owned=0;
+    if(count>std::numeric_limits<size_t>::max() ||
+       !slot_plan_mul(count,element_bytes,one) || one>std::numeric_limits<size_t>::max() ||
+       !slot_plan_mul(one,instances,bytes) ||
+       !slot_plan_add(p.bytes[space],bytes,total) ||
+       !slot_plan_add(p.owner_bytes[owner][space],bytes,owned))return false;
+    p.extents[id]=SlotPlanExtent{count,instances,element_bytes,bytes,space,owner};
+    p.bytes[space]=total;p.owner_bytes[owner][space]=owned;return true;
+}
+template<class View> static ml_schema::Status slot_plan_view(SlotStoragePlan &p,SlotPlanId id,
+        uint64_t count,uint64_t instances,unsigned owner) {
+    using V=typename std::decay<View>::type;
+    using M=typename V::memory_space;
+    unsigned space=SpHost;
+    if(std::is_same<M,Kokkos::HostSpace>::value)space=SpHost;
+    else if(std::is_same<M,PinnedSpace>::value)space=SpPinned;
+    else if(kExecIsDevice && std::is_same<M,typename ExecSpace::memory_space>::value)space=SpDevice;
+    else return ml_schema::Status::Invalid;
+    return slot_plan_put(p,id,count,instances,sizeof(typename V::non_const_value_type),space,owner)
+        ? ml_schema::Status::Ready : ml_schema::Status::Overflow;
+}
+static ml_schema::Status build_slot_storage_plan(const ml_schema::ShapeView &sv,
+        const SchemaOpSpec &spec,uint64_t n_target,int n_ranks,bool is_owner,
+        bool host_pinned,SlotStoragePlan &out) {
+    if(n_ranks<1)return ml_schema::Status::Invalid;
+    SlotStoragePlan next{};
+    uint64_t c_stage=0,ret_elems_u=0,stage_elems=0,wire_doubles=0,two_in=0,wire_bytes=0;
+    uint64_t tape_offsets=0,st_comp_u=0;
+    const uint64_t freeze_cols=sv.sample_stride,stride=sv.sample_stride;
+    const uint64_t n_strata=static_cast<uint64_t>(std::max(1,spec.n_strata));
+    const uint64_t n_lanes=choose_schema_lanes(sv.parameters);
+    const uint64_t dout=target_output_count(sv);
+    if(!slot_plan_mul(2,n_target,c_stage) || !slot_plan_mul(n_target,freeze_cols,ret_elems_u) ||
+       !slot_plan_mul(c_stage,freeze_cols,stage_elems) ||
+       !slot_plan_mul(2,sv.spec.input,two_in) ||
+       !slot_plan_add(sv.parameters,sv.auxiliary,wire_doubles) ||
+       !slot_plan_add(wire_doubles,two_in,wire_doubles) ||
+       !slot_plan_add(wire_doubles,spec.frame_values,wire_doubles) ||
+       !slot_plan_mul(wire_doubles,sizeof(double),wire_bytes) ||
+       !slot_plan_add(wire_bytes,4096,wire_bytes) ||
+       !slot_plan_add(sv.layers.count,1,tape_offsets) ||
+       !slot_plan_mul(ML_SCHEMA_MAX_STRATA,dout,st_comp_u))return ml_schema::Status::Overflow;
+    for(uint64_t v:{c_stage,ret_elems_u,stage_elems,wire_doubles,tape_offsets,st_comp_u})
+        if(v>std::numeric_limits<size_t>::max())return ml_schema::Status::Overflow;
+    ml_schema::ResourceSpec rspec{};
+    rspec.slots=1;rspec.train_rows=n_target;rspec.holdout_rows=n_target;
+    rspec.training_lanes=n_lanes;rspec.inference_lanes=128;rspec.gradient_lanes=n_lanes;
+    rspec.pinned_wire_bytes=wire_bytes;rspec.device_backend=kExecIsDevice;rspec.frame_values=spec.frame_values;
+    auto status=ml_schema::build_layout(sv,rspec,next.layout);
+    if(status!=ml_schema::Status::Ready)return status;
+    ml_freeze::AuxSpec aspec{};
+    aspec.candidates=c_stage;aspec.retained=n_target;aspec.stride=freeze_cols;
+    aspec.strata=n_strata;aspec.pools=2;aspec.reductions=64;aspec.catalog_words=n_strata;
+    aspec.device_backend=kExecIsDevice;
+    status=ml_freeze::build_aux_layout(aspec,next.aux_layout);
+    if(status!=ml_schema::Status::Ready)return status;
+    if(next.layout.backend_bytes>std::numeric_limits<size_t>::max() ||
+       next.aux_layout.backend_bytes>std::numeric_limits<size_t>::max())return ml_schema::Status::Overflow;
+    const size_t a_bytes=std::max<size_t>(64,static_cast<size_t>(next.layout.backend_bytes));
+    const size_t x_bytes=std::max<size_t>(64,static_cast<size_t>(next.aux_layout.backend_bytes));
+    const size_t ret_elems=static_cast<size_t>(ret_elems_u),c_stage_sz=static_cast<size_t>(c_stage);
+    const size_t d_out_sz=static_cast<size_t>(dout),st_comp_sz=static_cast<size_t>(st_comp_u);
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_arena)>(next,sp_nb_pin_arena,(host_pinned)?(a_bytes):0,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_aux)>(next,sp_nb_pin_aux,(host_pinned)?(x_bytes):0,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_authority_back)>(next,sp_nb_pin_authority_back,(host_pinned)?(1):0,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_pool_ctrl_back)>(next,sp_nb_pin_pool_ctrl_back,(host_pinned)?(2):0,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_retained_vals[0])>(next,sp_nb_pin_retained_vals_ab,(host_pinned)?(ret_elems):0,2,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_arena)>(next,sp_nb_dev_arena,(!host_pinned)?(a_bytes):0,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_aux)>(next,sp_nb_dev_aux,(!host_pinned)?(x_bytes):0,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_authority)>(next,sp_nb_dev_authority,(!host_pinned)?(1):0,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_pool_ctrl)>(next,sp_nb_dev_pool_ctrl,(!host_pinned)?(2):0,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_retained_vals[0])>(next,sp_nb_dev_retained_vals_ab,(!host_pinned)?(ret_elems):0,2,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_authority_stage)>(next,sp_nb_pin_authority_stage,1,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_pool_ctrl_stage)>(next,sp_nb_pin_pool_ctrl_stage,2,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_pool_desc_stage)>(next,sp_nb_pin_pool_desc_stage,2,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_catalog_stage)>(next,sp_nb_pin_catalog_stage,static_cast<size_t>(n_strata),1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_catalog_words_stage)>(next,sp_nb_pin_catalog_words_stage,static_cast<size_t>(n_strata),1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_completion)>(next,sp_nb_pin_completion,1,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_split_rcpt)>(next,sp_nb_dev_split_rcpt,1,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_split_rcpt)>(next,sp_nb_pin_split_rcpt,1,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_train_fault)>(next,sp_nb_dev_train_fault,1,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_train_fault)>(next,sp_nb_pin_train_fault,1,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_w_sum)>(next,sp_nb_dev_w_sum,1,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_st_err_sq)>(next,sp_nb_dev_st_err_sq,ML_SCHEMA_MAX_STRATA,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_st_comp_se)>(next,sp_nb_dev_st_comp_se,st_comp_sz,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_st_comp_bias)>(next,sp_nb_dev_st_comp_bias,st_comp_sz,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_st_comp_max)>(next,sp_nb_dev_st_comp_max,st_comp_sz,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_st_comp_tgt2)>(next,sp_nb_dev_st_comp_tgt2,st_comp_sz,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_st_comp_lvl)>(next,sp_nb_dev_st_comp_lvl,st_comp_sz,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_st_comp_x)>(next,sp_nb_dev_st_comp_x,st_comp_sz,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_st_comp_x2)>(next,sp_nb_dev_st_comp_x2,st_comp_sz,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_st_comp_ex)>(next,sp_nb_dev_st_comp_ex,st_comp_sz,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_out_gates)>(next,sp_nb_dev_out_gates,d_out_sz,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_out_gates)>(next,sp_nb_pin_out_gates,d_out_sz,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_st_cnt)>(next,sp_nb_dev_st_cnt,ML_SCHEMA_MAX_STRATA,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_val_rcpt)>(next,sp_nb_dev_val_rcpt,1,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_val_rcpt)>(next,sp_nb_pin_val_rcpt,1,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().dev_tape_offsets)>(next,sp_nb_dev_tape_offsets,static_cast<size_t>(sv.layers.count + 1ULL),1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_pub_wire)>(next,sp_nb_pin_pub_wire,static_cast<size_t>(std::max<uint64_t>(1ULL, wire_doubles)),1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_pub_recv)>(next,sp_nb_pin_pub_recv,static_cast<size_t>(std::max<uint64_t>(1ULL, wire_doubles)),1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_pub_hdr)>(next,sp_nb_pin_pub_hdr,1,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_enq_vals)>(next,sp_nb_pin_enq_vals,c_stage_sz * static_cast<size_t>(freeze_cols),1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaArenaBacking>().pin_enq_fmeta)>(next,sp_nb_pin_enq_fmeta,c_stage_sz,1,0))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaSlotState>().stage[0].pin_vals)>(next,sp_sl_stage_b_pin_vals,(host_pinned)?(static_cast<size_t>(c_stage * freeze_cols)):0,2,1))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaSlotState>().stage[0].pin_fmeta)>(next,sp_sl_stage_b_pin_fmeta,(host_pinned)?(static_cast<size_t>(c_stage)):0,2,1))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaSlotState>().stage[0].dev_vals)>(next,sp_sl_stage_b_dev_vals,(!host_pinned)?(static_cast<size_t>(c_stage * freeze_cols)):0,2,1))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaSlotState>().stage[0].dev_fmeta)>(next,sp_sl_stage_b_dev_fmeta,(!host_pinned)?(static_cast<size_t>(c_stage)):0,2,1))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaSlotState>().pin_dev_submit_vals)>(next,sp_sl_pin_dev_submit_vals,static_cast<size_t>(std::max<uint64_t>(1ULL, n_target * stride)),1,1))!=ml_schema::Status::Ready)return status;
+    if((status=slot_plan_view<decltype(std::declval<SchemaSlotState>().pin_dev_submit_fmeta)>(next,sp_sl_pin_dev_submit_fmeta,static_cast<size_t>(std::max<uint64_t>(1ULL, n_target)),1,1))!=ml_schema::Status::Ready)return status;
+    if(!slot_plan_put(next,sp_sl_pub_wire_host,static_cast<size_t>(std::max<uint64_t>(1ULL, wire_doubles)),1,sizeof(double),SpHost,1))return ml_schema::Status::Overflow;
+    if(!slot_plan_put(next,sp_sl_work_params,static_cast<size_t>(sv.parameters),1,sizeof(double),SpHost,1))return ml_schema::Status::Overflow;
+    if(!slot_plan_put(next,sp_sl_work_m1,static_cast<size_t>(sv.parameters),1,sizeof(double),SpHost,1))return ml_schema::Status::Overflow;
+    if(!slot_plan_put(next,sp_sl_work_m2,static_cast<size_t>(sv.parameters),1,sizeof(double),SpHost,1))return ml_schema::Status::Overflow;
+    if(!slot_plan_put(next,sp_sl_work_aux,static_cast<size_t>(sv.auxiliary),1,sizeof(double),SpHost,1))return ml_schema::Status::Overflow;
+    if(!slot_plan_put(next,sp_sl_work_lower,static_cast<size_t>(sv.spec.input),1,sizeof(double),SpHost,1))return ml_schema::Status::Overflow;
+    if(!slot_plan_put(next,sp_sl_work_upper,static_cast<size_t>(sv.spec.input),1,sizeof(double),SpHost,1))return ml_schema::Status::Overflow;
+    if(!slot_plan_put(next,sp_sl_work_frame,static_cast<size_t>(spec.frame_values),1,sizeof(double),SpHost,1))return ml_schema::Status::Overflow;
+    if(!slot_plan_put(next,sp_backing_object,1,1,sizeof(SchemaArenaBacking),SpHost,0) ||
+       !slot_plan_put(next,sp_layout_slots,next.layout.slots.capacity(),1,sizeof(ml_schema::SlotLayout),SpHost,0))
+        return ml_schema::Status::Overflow;
+    next.stride=stride;next.c_stage=c_stage;next.wire_doubles=wire_doubles;
+    next.n_strata=n_strata;next.n_lanes=n_lanes;next.a_bytes=a_bytes;next.x_bytes=x_bytes;
+    next.ret_elems=ret_elems_u;next.d_out=dout;next.st_comp=st_comp_u;next.n_tape_offsets=tape_offsets;
+    next.n_rows=n_target;next.sender_rows=std::max<uint64_t>(1,n_target/static_cast<uint64_t>(n_ranks));
+    next.cohort=std::min<uint64_t>(static_cast<uint64_t>(n_ranks-1),std::max<uint64_t>(1,n_target/64));
+    next.current_constructor_complete=true;
+    // Lazy vector capacities, EOF obligations and opaque driver overhead are not an admission bound.
+    next.future_peak_complete=false;(void)is_owner;
+    out=std::move(next);return ml_schema::Status::Ready;
+}
+#ifdef GIZMO_ML_STANDALONE_TEST
+struct SlotStorageReport {
+    uint64_t current_constructor[3]{}, reachable_constructor[3]{}, policy_constructor[3]{};
+    uint64_t owner_slots=0, nonowner_slots=0, slots=0;
+    uint64_t possible_collect=0, possible_receive_payload=0, possible_send_payload=0, possible_eof_headers=0;
+    bool future_peak_complete=false;
+};
+// Inspection only, called after owner assignments and initial construction. Never an admission input.
+static ml_schema::Status report_slot_storage(SlotStorageReport &out) {
+    SlotStorageReport next{};
+    for(const auto &sl:g_slots) {
+        const auto &op=g_ops[static_cast<size_t>(sl.op_id)];
+        if(op.deferred || !sl.active_backing)continue;
+        SlotStoragePlan p{};
+        const bool owner=sl.owner_rank==g_my_rank;
+        const auto status=build_slot_storage_plan(op.agreed_shape.view(),op.spec,
+            op.agreed_n_global_target,g_n_ranks,owner,sl.host_pinned_backing,p);
+        if(status!=ml_schema::Status::Ready)return status;
+        next.slots++;if(owner)next.owner_slots++;else next.nonowner_slots++;
+        for(unsigned space=0;space<3;space++) {
+            uint64_t reserved=0,policy=0;
+            if(!slot_plan_add(next.current_constructor[space],p.bytes[space],next.current_constructor[space]) ||
+               !slot_plan_mul(p.owner_bytes[0][space],4,reserved) ||
+               !slot_plan_add(reserved,p.owner_bytes[1][space],policy) ||
+               !slot_plan_add(next.policy_constructor[space],policy,next.policy_constructor[space]))
+                return ml_schema::Status::Overflow;
+            next.reachable_constructor[space]=next.current_constructor[space];
+        }
+        uint64_t row=0,rows=0,peer=0,payload=0,collect=0,eof=0;
+        if(!slot_plan_mul(p.stride,sizeof(double),row) || !slot_plan_add(row,sizeof(SampleRowMeta),row) ||
+           !slot_plan_mul(p.sender_rows,row,rows) || !slot_plan_add(sizeof(DataWireHeader),rows,peer))
+            return ml_schema::Status::Overflow;
+        if(owner) {
+            if(!slot_plan_mul(p.n_rows,row,collect) ||
+               !slot_plan_add(next.possible_collect,collect,next.possible_collect) ||
+               !slot_plan_mul(peer,p.cohort,payload) || !slot_plan_mul(payload,2,payload) ||
+               !slot_plan_add(next.possible_receive_payload,payload,next.possible_receive_payload))
+                return ml_schema::Status::Overflow;
+        } else {
+            if(!slot_plan_mul(peer,2,payload) ||
+               !slot_plan_add(next.possible_send_payload,payload,next.possible_send_payload) ||
+               !slot_plan_mul(4,sizeof(DataWireHeader),eof) ||
+               !slot_plan_add(next.possible_eof_headers,eof,next.possible_eof_headers))
+                return ml_schema::Status::Overflow;
+        }
+    }
+    // Pending send/reply vectors, publication growth, retired epochs, preparation overlap and
+    // opaque event/allocator/driver storage have no proven bound here. Not usable for admission.
+    next.future_peak_complete=false;out=next;return ml_schema::Status::Ready;
+}
+
+#endif
 static bool allocate_slot_backing(SchemaSlotState &sl, const SchemaOpState &op, bool host_pinned)
 {
+    SlotStoragePlan storage_plan{};
+    if(build_slot_storage_plan(op.agreed_shape.view(),op.spec,op.agreed_n_global_target,
+            g_n_ranks,sl.owner_rank==g_my_rank,host_pinned,storage_plan)!=ml_schema::Status::Ready)return false;
+
     if(sl.retired_backings.size() > (size_t)ML_SCHEMA_MAX_RETIRED_BACKINGS) {
         g_stats.arena_deferred++;
         return false;
     }
-    const ml_schema::ShapeView sv = op.agreed_shape.view();
-    const uint64_t freeze_cols    = sv.sample_stride;
-    const uint64_t n_strata       = static_cast<uint64_t>(std::max(1, op.spec.n_strata));
-    const uint64_t wire_doubles   = sv.parameters + sv.auxiliary + 2ULL * sv.spec.input + op.spec.frame_values;
-
-    const uint64_t n_lanes = choose_schema_lanes(sv.parameters);
-    ml_schema::ResourceSpec rspec{};
-    rspec.slots             = 1;
-    rspec.train_rows        = op.agreed_n_global_target;
-    rspec.holdout_rows      = op.agreed_n_global_target;
-    rspec.training_lanes    = n_lanes;
-    rspec.inference_lanes   = 128;
-    rspec.gradient_lanes    = n_lanes;
-    rspec.pinned_wire_bytes = wire_doubles * sizeof(double) + 4096ULL;
-    rspec.device_backend    = kExecIsDevice;
-    rspec.frame_values      = op.spec.frame_values;
-
+    const ml_schema::ShapeView sv=op.agreed_shape.view();
+    const uint64_t freeze_cols=storage_plan.stride;
+    const uint64_t wire_doubles=storage_plan.wire_doubles;
     auto nb = std::make_unique<SchemaArenaBacking>();
     nb->resource_generation = sl.next_resource_gen++;
     nb->buffer_generation   = 1;
     nb->host_pinned         = host_pinned;
     nb->freeze_cols         = freeze_cols;
     nb->pub_wire_doubles    = wire_doubles;
-    if(ml_schema::build_layout(sv, rspec, nb->layout) != ml_schema::Status::Ready) {
-        return false;
-    }
-    ml_freeze::AuxSpec aspec{};
-    aspec.candidates     = 2ULL * op.agreed_n_global_target;
-    aspec.retained       = op.agreed_n_global_target;
-    aspec.stride         = freeze_cols;
-    aspec.strata         = n_strata;
-    aspec.pools          = 2;
-    aspec.reductions     = 64;
-    aspec.catalog_words  = n_strata;
-    aspec.device_backend = kExecIsDevice;
-    if(ml_freeze::build_aux_layout(aspec, nb->aux_layout) != ml_schema::Status::Ready) {
-        return false;
-    }
+    nb->layout=std::move(storage_plan.layout);
+    nb->aux_layout=storage_plan.aux_layout;
 
-    const size_t a_bytes = std::max<size_t>(64u, static_cast<size_t>(nb->layout.backend_bytes));
-    const size_t x_bytes = std::max<size_t>(64u, static_cast<size_t>(nb->aux_layout.backend_bytes));
-    const size_t ret_elems = static_cast<size_t>(op.agreed_n_global_target * freeze_cols);
-    const size_t c_stage_sz = static_cast<size_t>(2ULL * op.agreed_n_global_target);
+    const size_t a_bytes=static_cast<size_t>(storage_plan.a_bytes);
+    const size_t x_bytes=static_cast<size_t>(storage_plan.x_bytes);
     try {
         if(host_pinned) {
-            nb->pin_arena = Kokkos::View<unsigned char*, PinnedSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_schema_pin_arena"), a_bytes);
-            nb->pin_aux   = Kokkos::View<unsigned char*, PinnedSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_schema_pin_aux"), x_bytes);
+            nb->pin_arena = Kokkos::View<unsigned char*, PinnedSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_schema_pin_arena"), static_cast<size_t>(storage_plan.extents[sp_nb_pin_arena].count));
+            nb->pin_aux   = Kokkos::View<unsigned char*, PinnedSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_schema_pin_aux"), static_cast<size_t>(storage_plan.extents[sp_nb_pin_aux].count));
             std::memset(nb->pin_arena.data(), 0, a_bytes);
             std::memset(nb->pin_aux.data(), 0, x_bytes);
-            nb->pin_authority_back = Kokkos::View<ml_freeze::Control*, PinnedSpace>("ml_fr_pin_auth", 1);
-            nb->pin_pool_ctrl_back = Kokkos::View<ml_freeze::PoolControl*, PinnedSpace>("ml_fr_pin_pctrl", 2);
+            nb->pin_authority_back = Kokkos::View<ml_freeze::Control*, PinnedSpace>("ml_fr_pin_auth", static_cast<size_t>(storage_plan.extents[sp_nb_pin_authority_back].count));
+            nb->pin_pool_ctrl_back = Kokkos::View<ml_freeze::PoolControl*, PinnedSpace>("ml_fr_pin_pctrl", static_cast<size_t>(storage_plan.extents[sp_nb_pin_pool_ctrl_back].count));
             for(int ab = 0; ab < 2; ab++) {
-                nb->pin_retained_vals[ab] = Kokkos::View<double*, PinnedSpace>("ml_fr_pin_ret", ret_elems);
+                nb->pin_retained_vals[ab] = Kokkos::View<double*, PinnedSpace>("ml_fr_pin_ret", static_cast<size_t>(storage_plan.extents[sp_nb_pin_retained_vals_ab].count));
             }
         } else {
-            nb->dev_arena = Kokkos::View<unsigned char*, ExecSpace>("ml_schema_dev_arena", a_bytes);
-            nb->dev_aux   = Kokkos::View<unsigned char*, ExecSpace>("ml_schema_dev_aux", x_bytes);
-            nb->dev_authority = Kokkos::View<ml_freeze::Control*, ExecSpace>("ml_fr_dev_auth", 1);
-            nb->dev_pool_ctrl = Kokkos::View<ml_freeze::PoolControl*, ExecSpace>("ml_fr_dev_pctrl", 2);
+            nb->dev_arena = Kokkos::View<unsigned char*, ExecSpace>("ml_schema_dev_arena", static_cast<size_t>(storage_plan.extents[sp_nb_dev_arena].count));
+            nb->dev_aux   = Kokkos::View<unsigned char*, ExecSpace>("ml_schema_dev_aux", static_cast<size_t>(storage_plan.extents[sp_nb_dev_aux].count));
+            nb->dev_authority = Kokkos::View<ml_freeze::Control*, ExecSpace>("ml_fr_dev_auth", static_cast<size_t>(storage_plan.extents[sp_nb_dev_authority].count));
+            nb->dev_pool_ctrl = Kokkos::View<ml_freeze::PoolControl*, ExecSpace>("ml_fr_dev_pctrl", static_cast<size_t>(storage_plan.extents[sp_nb_dev_pool_ctrl].count));
             for(int ab = 0; ab < 2; ab++) {
-                nb->dev_retained_vals[ab] = Kokkos::View<double*, ExecSpace>("ml_fr_dev_ret", ret_elems);
+                nb->dev_retained_vals[ab] = Kokkos::View<double*, ExecSpace>("ml_fr_dev_ret", static_cast<size_t>(storage_plan.extents[sp_nb_dev_retained_vals_ab].count));
             }
         }
-        nb->pin_authority_stage     = Kokkos::View<ml_freeze::Control*, PinnedSpace>("ml_fr_stg_auth", 1);
-        nb->pin_pool_ctrl_stage     = Kokkos::View<ml_freeze::PoolControl*, PinnedSpace>("ml_fr_stg_pctrl", 2);
-        nb->pin_pool_desc_stage     = Kokkos::View<ml_freeze::PoolDescriptor*, PinnedSpace>("ml_fr_stg_pdesc", 2);
-        nb->pin_catalog_stage       = Kokkos::View<ml_freeze::CatalogEntry*, PinnedSpace>("ml_fr_stg_cat", static_cast<size_t>(n_strata));
-        nb->pin_catalog_words_stage = Kokkos::View<ml_freeze::Count*, PinnedSpace>("ml_fr_stg_cwords", static_cast<size_t>(n_strata));
-        nb->pin_completion          = Kokkos::View<ml_freeze::Completion*, PinnedSpace>("ml_fr_pin_comp", 1);
+        nb->pin_authority_stage     = Kokkos::View<ml_freeze::Control*, PinnedSpace>("ml_fr_stg_auth", static_cast<size_t>(storage_plan.extents[sp_nb_pin_authority_stage].count));
+        nb->pin_pool_ctrl_stage     = Kokkos::View<ml_freeze::PoolControl*, PinnedSpace>("ml_fr_stg_pctrl", static_cast<size_t>(storage_plan.extents[sp_nb_pin_pool_ctrl_stage].count));
+        nb->pin_pool_desc_stage     = Kokkos::View<ml_freeze::PoolDescriptor*, PinnedSpace>("ml_fr_stg_pdesc", static_cast<size_t>(storage_plan.extents[sp_nb_pin_pool_desc_stage].count));
+        nb->pin_catalog_stage       = Kokkos::View<ml_freeze::CatalogEntry*, PinnedSpace>("ml_fr_stg_cat", static_cast<size_t>(storage_plan.extents[sp_nb_pin_catalog_stage].count));
+        nb->pin_catalog_words_stage = Kokkos::View<ml_freeze::Count*, PinnedSpace>("ml_fr_stg_cwords", static_cast<size_t>(storage_plan.extents[sp_nb_pin_catalog_words_stage].count));
+        nb->pin_completion          = Kokkos::View<ml_freeze::Completion*, PinnedSpace>("ml_fr_pin_comp", static_cast<size_t>(storage_plan.extents[sp_nb_pin_completion].count));
 
-        nb->dev_split_rcpt   = Kokkos::View<SplitTHReceipt*, ExecSpace>("ml_split_dev_rcpt", 1);
-        nb->pin_split_rcpt   = Kokkos::View<SplitTHReceipt*, PinnedSpace>("ml_split_pin_rcpt", 1);
-        nb->dev_train_fault  = Kokkos::View<uint32_t*, ExecSpace>("ml_tr_dev_flt", 1);
-        nb->pin_train_fault  = Kokkos::View<uint32_t*, PinnedSpace>("ml_tr_pin_flt", 1);
-        nb->dev_w_sum        = Kokkos::View<double*, ExecSpace>("ml_tr_dev_wsum", 1);
-        nb->dev_st_err_sq    = Kokkos::View<double*, ExecSpace>("ml_val_st_sq", ML_SCHEMA_MAX_STRATA);
-        const size_t d_out_sz   = static_cast<size_t>(target_output_count(sv));
-        const size_t st_comp_sz = static_cast<size_t>(ML_SCHEMA_MAX_STRATA) * d_out_sz;
-        nb->dev_st_comp_se   = Kokkos::View<double*, ExecSpace>("ml_val_st_cse", st_comp_sz);
-        nb->dev_st_comp_bias = Kokkos::View<double*, ExecSpace>("ml_val_st_cbias", st_comp_sz);
-        nb->dev_st_comp_max  = Kokkos::View<double*, ExecSpace>("ml_val_st_cmax", st_comp_sz);
-        nb->dev_st_comp_tgt2 = Kokkos::View<double*, ExecSpace>("ml_val_st_ctgt2", st_comp_sz);
-        nb->dev_st_comp_lvl  = Kokkos::View<double*, ExecSpace>("ml_val_st_clvl", st_comp_sz);
-        nb->dev_st_comp_x    = Kokkos::View<double*, ExecSpace>("ml_val_st_cx", st_comp_sz);
-        nb->dev_st_comp_x2   = Kokkos::View<double*, ExecSpace>("ml_val_st_cx2", st_comp_sz);
-        nb->dev_st_comp_ex   = Kokkos::View<double*, ExecSpace>("ml_val_st_cex", st_comp_sz);
-        nb->dev_out_gates    = Kokkos::View<OutputGateSpec*, ExecSpace>("ml_val_dev_ogates", d_out_sz);
-        nb->pin_out_gates    = Kokkos::View<OutputGateSpec*, PinnedSpace>("ml_val_pin_ogates", d_out_sz);
-        nb->dev_st_cnt       = Kokkos::View<uint64_t*, ExecSpace>("ml_val_st_cnt", ML_SCHEMA_MAX_STRATA);
-        nb->dev_val_rcpt     = Kokkos::View<ValidationReceipt*, ExecSpace>("ml_val_dev_rcpt", 1);
-        nb->pin_val_rcpt     = Kokkos::View<ValidationReceipt*, PinnedSpace>("ml_val_pin_rcpt", 1);
-        nb->dev_tape_offsets = Kokkos::View<uint64_t*, ExecSpace>("ml_tape_offs", static_cast<size_t>(sv.layers.count + 1ULL));
-        nb->pin_pub_wire     = Kokkos::View<double*, PinnedSpace>("ml_pub_wire", static_cast<size_t>(std::max<uint64_t>(1ULL, wire_doubles)));
-        nb->pin_pub_recv     = Kokkos::View<double*, PinnedSpace>("ml_pub_recv", static_cast<size_t>(std::max<uint64_t>(1ULL, wire_doubles)));
-        nb->pin_pub_hdr      = Kokkos::View<ml_schema::ModelHeader*, PinnedSpace>("ml_pub_hdr", 1);
-        nb->pin_enq_vals     = Kokkos::View<double*, PinnedSpace>("ml_enq_vals", c_stage_sz * static_cast<size_t>(freeze_cols));
-        nb->pin_enq_fmeta    = Kokkos::View<ml_freeze::RowMeta*, PinnedSpace>("ml_enq_fmeta", c_stage_sz);
+        nb->dev_split_rcpt   = Kokkos::View<SplitTHReceipt*, ExecSpace>("ml_split_dev_rcpt", static_cast<size_t>(storage_plan.extents[sp_nb_dev_split_rcpt].count));
+        nb->pin_split_rcpt   = Kokkos::View<SplitTHReceipt*, PinnedSpace>("ml_split_pin_rcpt", static_cast<size_t>(storage_plan.extents[sp_nb_pin_split_rcpt].count));
+        nb->dev_train_fault  = Kokkos::View<uint32_t*, ExecSpace>("ml_tr_dev_flt", static_cast<size_t>(storage_plan.extents[sp_nb_dev_train_fault].count));
+        nb->pin_train_fault  = Kokkos::View<uint32_t*, PinnedSpace>("ml_tr_pin_flt", static_cast<size_t>(storage_plan.extents[sp_nb_pin_train_fault].count));
+        nb->dev_w_sum        = Kokkos::View<double*, ExecSpace>("ml_tr_dev_wsum", static_cast<size_t>(storage_plan.extents[sp_nb_dev_w_sum].count));
+        nb->dev_st_err_sq    = Kokkos::View<double*, ExecSpace>("ml_val_st_sq", static_cast<size_t>(storage_plan.extents[sp_nb_dev_st_err_sq].count));
+        nb->dev_st_comp_se   = Kokkos::View<double*, ExecSpace>("ml_val_st_cse", static_cast<size_t>(storage_plan.extents[sp_nb_dev_st_comp_se].count));
+        nb->dev_st_comp_bias = Kokkos::View<double*, ExecSpace>("ml_val_st_cbias", static_cast<size_t>(storage_plan.extents[sp_nb_dev_st_comp_bias].count));
+        nb->dev_st_comp_max  = Kokkos::View<double*, ExecSpace>("ml_val_st_cmax", static_cast<size_t>(storage_plan.extents[sp_nb_dev_st_comp_max].count));
+        nb->dev_st_comp_tgt2 = Kokkos::View<double*, ExecSpace>("ml_val_st_ctgt2", static_cast<size_t>(storage_plan.extents[sp_nb_dev_st_comp_tgt2].count));
+        nb->dev_st_comp_lvl  = Kokkos::View<double*, ExecSpace>("ml_val_st_clvl", static_cast<size_t>(storage_plan.extents[sp_nb_dev_st_comp_lvl].count));
+        nb->dev_st_comp_x    = Kokkos::View<double*, ExecSpace>("ml_val_st_cx", static_cast<size_t>(storage_plan.extents[sp_nb_dev_st_comp_x].count));
+        nb->dev_st_comp_x2   = Kokkos::View<double*, ExecSpace>("ml_val_st_cx2", static_cast<size_t>(storage_plan.extents[sp_nb_dev_st_comp_x2].count));
+        nb->dev_st_comp_ex   = Kokkos::View<double*, ExecSpace>("ml_val_st_cex", static_cast<size_t>(storage_plan.extents[sp_nb_dev_st_comp_ex].count));
+        nb->dev_out_gates    = Kokkos::View<OutputGateSpec*, ExecSpace>("ml_val_dev_ogates", static_cast<size_t>(storage_plan.extents[sp_nb_dev_out_gates].count));
+        nb->pin_out_gates    = Kokkos::View<OutputGateSpec*, PinnedSpace>("ml_val_pin_ogates", static_cast<size_t>(storage_plan.extents[sp_nb_pin_out_gates].count));
+        nb->dev_st_cnt       = Kokkos::View<uint64_t*, ExecSpace>("ml_val_st_cnt", static_cast<size_t>(storage_plan.extents[sp_nb_dev_st_cnt].count));
+        nb->dev_val_rcpt     = Kokkos::View<ValidationReceipt*, ExecSpace>("ml_val_dev_rcpt", static_cast<size_t>(storage_plan.extents[sp_nb_dev_val_rcpt].count));
+        nb->pin_val_rcpt     = Kokkos::View<ValidationReceipt*, PinnedSpace>("ml_val_pin_rcpt", static_cast<size_t>(storage_plan.extents[sp_nb_pin_val_rcpt].count));
+        nb->dev_tape_offsets = Kokkos::View<uint64_t*, ExecSpace>("ml_tape_offs", static_cast<size_t>(storage_plan.extents[sp_nb_dev_tape_offsets].count));
+        nb->pin_pub_wire     = Kokkos::View<double*, PinnedSpace>("ml_pub_wire", static_cast<size_t>(storage_plan.extents[sp_nb_pin_pub_wire].count));
+        nb->pin_pub_recv     = Kokkos::View<double*, PinnedSpace>("ml_pub_recv", static_cast<size_t>(storage_plan.extents[sp_nb_pin_pub_recv].count));
+        nb->pin_pub_hdr      = Kokkos::View<ml_schema::ModelHeader*, PinnedSpace>("ml_pub_hdr", static_cast<size_t>(storage_plan.extents[sp_nb_pin_pub_hdr].count));
+        nb->pin_enq_vals     = Kokkos::View<double*, PinnedSpace>("ml_enq_vals", static_cast<size_t>(storage_plan.extents[sp_nb_pin_enq_vals].count));
+        nb->pin_enq_fmeta    = Kokkos::View<ml_freeze::RowMeta*, PinnedSpace>("ml_enq_fmeta", static_cast<size_t>(storage_plan.extents[sp_nb_pin_enq_fmeta].count));
 
         nb->arena_bytes = a_bytes;
         nb->aux_bytes   = x_bytes;
@@ -999,7 +1296,7 @@ static bool allocate_slot_backing(SchemaSlotState &sl, const SchemaOpState &op, 
     }
 
     /* Precompute layer tape offsets [0..nl] on host and upload once (keep alive past init_ex.fence!) */
-    std::vector<uint64_t> h_offs(static_cast<size_t>(sv.layers.count + 1ULL), 0ULL);
+    std::vector<uint64_t> h_offs(static_cast<size_t>(storage_plan.n_tape_offsets), 0ULL);
     {
         uint64_t off = sv.spec.input;
         for(uint64_t l = 0; l < sv.layers.count; l++) {
@@ -1042,7 +1339,7 @@ static bool allocate_slot_backing(SchemaSlotState &sl, const SchemaOpState &op, 
     sl.active_ab_rows = 0;
 
     /* Allocate double-buffered freeze_dev_stage[0..1] (width = freeze_cols, ml_freeze::RowMeta directly on device) */
-    const uint64_t c_stage = 2ULL * op.agreed_n_global_target;
+    const uint64_t c_stage=storage_plan.c_stage;
     const uint64_t stride  = sv.sample_stride;
     for(int b = 0; b < 2; b++) {
         sl.stage[b].release();
@@ -1059,11 +1356,11 @@ static bool allocate_slot_backing(SchemaSlotState &sl, const SchemaOpState &op, 
         sl.stage[b].host_pinned         = host_pinned;
         try {
             if(host_pinned) {
-                sl.stage[b].pin_vals  = Kokkos::View<double*, PinnedSpace>("ml_stage_pin_v", static_cast<size_t>(c_stage * freeze_cols));
-                sl.stage[b].pin_fmeta = Kokkos::View<ml_freeze::RowMeta*, PinnedSpace>("ml_stage_pin_fm", static_cast<size_t>(c_stage));
+                sl.stage[b].pin_vals  = Kokkos::View<double*, PinnedSpace>("ml_stage_pin_v", static_cast<size_t>(storage_plan.extents[sp_sl_stage_b_pin_vals].count));
+                sl.stage[b].pin_fmeta = Kokkos::View<ml_freeze::RowMeta*, PinnedSpace>("ml_stage_pin_fm", static_cast<size_t>(storage_plan.extents[sp_sl_stage_b_pin_fmeta].count));
             } else {
-                sl.stage[b].dev_vals  = Kokkos::View<double*, ExecSpace>("ml_stage_dev_v", static_cast<size_t>(c_stage * freeze_cols));
-                sl.stage[b].dev_fmeta = Kokkos::View<ml_freeze::RowMeta*, ExecSpace>("ml_stage_dev_fm", static_cast<size_t>(c_stage));
+                sl.stage[b].dev_vals  = Kokkos::View<double*, ExecSpace>("ml_stage_dev_v", static_cast<size_t>(storage_plan.extents[sp_sl_stage_b_dev_vals].count));
+                sl.stage[b].dev_fmeta = Kokkos::View<ml_freeze::RowMeta*, ExecSpace>("ml_stage_dev_fm", static_cast<size_t>(storage_plan.extents[sp_sl_stage_b_dev_fmeta].count));
             }
         } catch(...) {
             return false;
@@ -1091,25 +1388,21 @@ static bool allocate_slot_backing(SchemaSlotState &sl, const SchemaOpState &op, 
     sl.dev_submit_from_fmeta = false;
     sl.pending_dev_submit_meta.clear();
     try {
-        sl.pin_dev_submit_vals = Kokkos::View<double*, PinnedSpace>(
-            "ml_dev_sub_pin",
-            static_cast<size_t>(std::max<uint64_t>(1ULL, op.agreed_n_global_target * stride)));
-        sl.pin_dev_submit_fmeta = Kokkos::View<ml_freeze::RowMeta*, PinnedSpace>(
-            "ml_dev_sub_fmeta",
-            static_cast<size_t>(std::max<uint64_t>(1ULL, op.agreed_n_global_target)));
+        sl.pin_dev_submit_vals = Kokkos::View<double*, PinnedSpace>("ml_dev_sub_pin", static_cast<size_t>(storage_plan.extents[sp_sl_pin_dev_submit_vals].count));
+        sl.pin_dev_submit_fmeta = Kokkos::View<ml_freeze::RowMeta*, PinnedSpace>("ml_dev_sub_fmeta", static_cast<size_t>(storage_plan.extents[sp_sl_pin_dev_submit_fmeta].count));
     } catch(...) {
         return false;
     }
-    sl.pub_wire_host.assign(static_cast<size_t>(std::max<uint64_t>(1ULL, wire_doubles)), 0.0);
+    sl.pub_wire_host.assign(static_cast<size_t>(storage_plan.extents[sp_sl_pub_wire_host].count), 0.0);
 
     /* Initialize host checkpoint mirror buffers (training itself runs 100% on GPU!) */
-    sl.work_params.assign(static_cast<size_t>(sv.parameters), 0.0);
-    sl.work_m1.assign(static_cast<size_t>(sv.parameters), 0.0);
-    sl.work_m2.assign(static_cast<size_t>(sv.parameters), 0.0);
-    sl.work_aux.assign(static_cast<size_t>(sv.auxiliary), 0.0);
-    sl.work_lower.assign(static_cast<size_t>(sv.spec.input), -1.0e30);
-    sl.work_upper.assign(static_cast<size_t>(sv.spec.input),  1.0e30);
-    sl.work_frame.assign(static_cast<size_t>(op.spec.frame_values), 0.0);
+    sl.work_params.assign(static_cast<size_t>(storage_plan.extents[sp_sl_work_params].count), 0.0);
+    sl.work_m1.assign(static_cast<size_t>(storage_plan.extents[sp_sl_work_m1].count), 0.0);
+    sl.work_m2.assign(static_cast<size_t>(storage_plan.extents[sp_sl_work_m2].count), 0.0);
+    sl.work_aux.assign(static_cast<size_t>(storage_plan.extents[sp_sl_work_aux].count), 0.0);
+    sl.work_lower.assign(static_cast<size_t>(storage_plan.extents[sp_sl_work_lower].count), -1.0e30);
+    sl.work_upper.assign(static_cast<size_t>(storage_plan.extents[sp_sl_work_upper].count), 1.0e30);
+    sl.work_frame.assign(static_cast<size_t>(storage_plan.extents[sp_sl_work_frame].count), 0.0);
     sl.work_adam_step = 0;
     sl.keep_adam      = false;
     sl.dev_work_ready = false;
@@ -4697,7 +4990,11 @@ bool set_schema_slot_owner(int op_id, int slot_id, int owner_rank)
     if(op_id < 0 || op_id >= static_cast<int>(g_ops.size())) {return false;}
     const auto &op = g_ops[static_cast<size_t>(op_id)];
     if(slot_id < 0 || slot_id >= op.n_slots || owner_rank < 0 || owner_rank >= g_n_ranks) {return false;}
-    g_slots[static_cast<size_t>(op.slot_base + slot_id)].owner_rank = owner_rank;
+    SchemaSlotState &sl = g_slots[static_cast<size_t>(op.slot_base + slot_id)];
+    /* Model/transport slot ownership is startup-only, including failed init attempts.
+     * Idempotent calls remain harmless; this does not restrict particle/domain migration. */
+    if(g_runtime_called) {return sl.owner_rank == owner_rank;}
+    sl.owner_rank = owner_rank;
     return true;
 }
 
@@ -4717,20 +5014,76 @@ bool init_runtime_collective(MPI_Comm world_comm, int legacy_n_ops,
     g_rt_ti_current        = cur_ti_current;
     g_rt_comoving          = comoving_integration_on;
 
-    /* Verify uniform operator registration across ALL ranks via ONE MPI_Allreduce(MIN)
-     * on {n_ops_tot, -n_ops_tot, n_sch_ops, -n_sch_ops}. */
-    const int n_sch_ops = static_cast<int>(g_ops.size());
-    const int n_ops_tot = legacy_n_ops + n_sch_ops;
-    int mm_loc[4]  = {n_ops_tot, -n_ops_tot, n_sch_ops, -n_sch_ops};
-    int mm_glob[4] = {0, 0, 0, 0};
-    MPI_Allreduce(mm_loc, mm_glob, 4, MPI_INT, MPI_MIN, world_comm);
+    /* Exact startup count/binding/owner agreement before any transport or backing setup.
+     * Fixed packet size remains identical even when registration counts disagree.
+     * This is not a certificate of operator names, shapes or every schema field. */
+    constexpr int kOpWords = 7;
+    constexpr int kOwnerWords = kOpWords + 2 * ML_SCHEMA_MAX_OPS;
+    constexpr int kPreflightWords = kOwnerWords + 2 * ML_SCHEMA_MAX_SLOTS_TOTAL;
+    int mm_loc[kPreflightWords]{};
+    int mm_glob[kPreflightWords]{};
+    bool metadata_ok = g_ops.size() <= static_cast<size_t>(ML_SCHEMA_MAX_OPS) &&
+                       g_slots.size() <= static_cast<size_t>(ML_SCHEMA_MAX_SLOTS_TOTAL) && g_n_ranks > 0;
+    const int n_sch_ops = g_ops.size() <= static_cast<size_t>(ML_SCHEMA_MAX_OPS)
+        ? static_cast<int>(g_ops.size()) : 0;
+    const bool count_ok = legacy_n_ops >= 0 &&
+                         legacy_n_ops <= std::numeric_limits<int>::max() - n_sch_ops;
+    metadata_ok = metadata_ok && count_ok;
+    const int n_ops_tot = count_ok ? legacy_n_ops + n_sch_ops : 0;
+    const int n_slots = g_slots.size() <= static_cast<size_t>(ML_SCHEMA_MAX_SLOTS_TOTAL)
+        ? static_cast<int>(g_slots.size()) : 0;
+    mm_loc[0] = n_ops_tot; mm_loc[1] = -n_ops_tot;
+    mm_loc[2] = n_sch_ops; mm_loc[3] = -n_sch_ops;
+    mm_loc[4] = n_slots;   mm_loc[5] = -n_slots;
+    int64_t expected_slots = 0;
+    for(int oi = 0; oi < ML_SCHEMA_MAX_OPS; oi++) {
+        int count = -1;
+        if(oi < n_sch_ops) {
+            const auto &op = g_ops[static_cast<size_t>(oi)];
+            if(op.n_slots >= 1 && op.n_slots <= ML_SCHEMA_MAX_SLOTS_PER_OP) {
+                count = op.n_slots;
+                if(op.slot_base != expected_slots) {metadata_ok = false;}
+                expected_slots += count;
+            } else {metadata_ok = false;}
+        }
+        mm_loc[kOpWords + 2 * oi]     = count;
+        mm_loc[kOpWords + 2 * oi + 1] = -count;
+    }
+    if(expected_slots != n_slots) {metadata_ok = false;}
+    for(int gs = 0; gs < ML_SCHEMA_MAX_SLOTS_TOTAL; gs++) {
+        int owner = -1;
+        if(gs < n_slots) {
+            const auto &sl = g_slots[static_cast<size_t>(gs)];
+            if(sl.owner_rank >= 0 && sl.owner_rank < g_n_ranks) {owner = sl.owner_rank;}
+            else {metadata_ok = false;}
+            bool binding_ok = sl.gslot == gs && sl.op_id >= 0 && sl.op_id < n_sch_ops && sl.slot_id >= 0;
+            if(binding_ok) {
+                const auto &op = g_ops[static_cast<size_t>(sl.op_id)];
+                binding_ok = op.slot_base >= 0 && sl.slot_id < op.n_slots &&
+                    static_cast<int64_t>(op.slot_base) + sl.slot_id == gs;
+            }
+            if(!binding_ok) {metadata_ok = false;}
+        }
+        /* Encoded owners/counts are validated nonnegative values or sentinel -1, never INT_MIN. */
+        mm_loc[kOwnerWords + 2 * gs]     = owner;
+        mm_loc[kOwnerWords + 2 * gs + 1] = -owner;
+    }
+    mm_loc[6] = metadata_ok ? 1 : 0;
+    MPI_Allreduce(mm_loc, mm_glob, kPreflightWords, MPI_INT, MPI_MIN, world_comm);
+    bool preflight_ok = (mm_glob[6] == 1);
+    for(int word = 0; word < 6; word += 2) {
+        if(mm_glob[word] != -mm_glob[word + 1]) {preflight_ok = false;}
+    }
+    for(int word = kOpWords; word < kPreflightWords; word += 2) {
+        if(mm_glob[word] != -mm_glob[word + 1]) {preflight_ok = false;}
+    }
     auto clear_staged_restart = [&]() {
         g_staged_sidecar.clear();
         g_staged_v3_records.clear();
         g_has_staged_v3        = false;
         g_v3_manifest_verified = false;
     };
-    if(mm_glob[0] != -mm_glob[1] || mm_glob[2] != -mm_glob[3]) {
+    if(!preflight_ok) {
         g_stats.digest_mismatch++;
         clear_staged_restart();
         return false;
@@ -6853,20 +7206,30 @@ int collective_publish_schema_slots(MPI_Comm comm, uint64_t current_topology_epo
                 }
                 g_stats.pub_rejected++;
             } else if(glob_h2d == 1) {
-                sl.published[sl.pending_pub_idx].occupied = true;
-                sl.active_pub_idx           = sl.pending_pub_idx;
-                sl.published_gen            = sl.pending_pub_gen;
-                sl.last_committed_req_tok   = sl.pending_pub_req_tok;
-                sl.published_cert_mask      = sl.pending_pub_cert_mask;
-                sl.published_ctx_hash       = sl.pending_pub_ctx_hash;
-                sl.published_policy_hash    = sl.pending_pub_policy_hash;
+                const int loc_pol = (sl.pending_pub_policy_hash != 0ULL &&
+                                     sl.pending_pub_policy_hash == compute_validation_policy_hash(op, sl)) ? 1 : 0;
+                int glob_pol = 0;
+                MPI_Allreduce(&loc_pol, &glob_pol, 1, MPI_INT, MPI_MIN, comm);
+                if(glob_pol == 1) {
+                    sl.published[sl.pending_pub_idx].occupied = true;
+                    sl.active_pub_idx           = sl.pending_pub_idx;
+                    sl.published_gen            = sl.pending_pub_gen;
+                    sl.last_committed_req_tok   = sl.pending_pub_req_tok;
+                    sl.published_cert_mask      = sl.pending_pub_cert_mask;
+                    sl.published_ctx_hash       = sl.pending_pub_ctx_hash;
+                    sl.published_policy_hash    = sl.pending_pub_policy_hash;
+                    committed++;
+                    g_stats.pub_committed++;
+                } else {
+                    /* Policy changed while H2D was in flight: retire local resource cleanly
+                     * without committing stale certification metadata or incrementing pub_committed. */
+                    g_stats.pub_rejected++;
+                }
                 sl.pub_h2d_semantic_pending = false;
                 sl.pub_h2d_local_busy       = false;
                 sl.pub_h2d_ev_valid         = false;
                 sl.pub_h2d_dst_idx          = -1;
                 sl.pending_pub_idx          = -1;
-                committed++;
-                g_stats.pub_committed++;
             }
             if(sl.pub_h2d_semantic_pending) {continue;}
         }
