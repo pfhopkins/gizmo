@@ -3452,6 +3452,7 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
         if(!std::isfinite(g.tol_max) || g.tol_max <= 0.0) {g.tol_max = tol_max;}
         if(!std::isfinite(g.level_min) || g.level_min <= 0.0) {g.level_min = 1.0e-4;}
         if(g.slope_in_col >= static_cast<int32_t>(D_in)) {g.slope_in_col = -1;}
+        if(g.err_log_scale_col >= static_cast<int32_t>(D_in)) {g.err_log_scale_col = -1;}
         if(!std::isfinite(g.tol_slope) || g.tol_slope < 0.0) {g.tol_slope = 0.0;}
         if(!std::isfinite(g.slope_min_var) || g.slope_min_var <= 0.0) {g.slope_min_var = 1.0e-4;}
         bk.pin_out_gates(o) = g;
@@ -3709,14 +3710,30 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                                     yp_p = base * ::expm1(dlpc);
                                     yt_p = base * ::expm1(dltc);
                                 }
-                                const double d  = yp_p - yt_p;
-                                const double ad = ::fabs(d);
+                                /* Optional per-row log-scale conversion back to physical units
+                                 * (e.g. L_disp -> h_code via exp(log(L/h))) before gating RMS/bias/max. */
+                                double r_sc = 1.0;
+                                if(g.err_log_scale_col >= 0) {
+                                    const double ls = row[g.err_log_scale_col];
+                                    if(!(ls == ls) || ls > 700.0 || ls < -700.0) {
+                                        Kokkos::atomic_exchange(&d_rcpt->nonfinite, 1u);
+                                        continue;
+                                    }
+                                    r_sc = ::exp(ls);
+                                    if(!(r_sc == r_sc) || !(r_sc > 0.0) || r_sc > 1.0e100) {
+                                        Kokkos::atomic_exchange(&d_rcpt->nonfinite, 1u);
+                                        continue;
+                                    }
+                                }
+                                const double d       = (yp_p - yt_p) * r_sc;
+                                const double yt_eval = yt_p * r_sc;
+                                const double ad      = ::fabs(d);
                                 const size_t idx = static_cast<size_t>(st) * static_cast<size_t>(D_out) +
                                                    static_cast<size_t>(o);
                                 Kokkos::atomic_add(&d_st_cse[idx], d * d);
                                 Kokkos::atomic_add(&d_st_cbias[idx], d);
                                 Kokkos::atomic_max(&d_st_cmax[idx], ad);
-                                Kokkos::atomic_add(&d_st_ctgt2[idx], yt_p * yt_p);
+                                Kokkos::atomic_add(&d_st_ctgt2[idx], yt_eval * yt_eval);
                                 if(g.level_in_col >= 0) {
                                     const double lvl = ::fabs(row[g.level_in_col] * g.level_in_half + g.level_in_mid);
                                     Kokkos::atomic_add(&d_st_clvl[idx], lvl);

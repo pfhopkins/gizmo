@@ -1783,7 +1783,9 @@ GIZMO_GPU_FUNCTION static inline bool ws_extract_features_impl(int i, int ngas,
     x_in[c++] = basis.w[0][0]*w3_tmp[0] + basis.w[0][1]*w3_tmp[1] + basis.w[0][2]*w3_tmp[2];
     x_in[c++] = basis.w[1][0]*w3_tmp[0] + basis.w[1][1]*w3_tmp[1] + basis.w[1][2]*w3_tmp[2];
     x_in[c++] = basis.w[2][0]*w3_tmp[0] + basis.w[2][1]*w3_tmp[1] + basis.w[2][2]*w3_tmp[2];
-    x_in[c++] = 0.0;
+    /* Slot 13 stores exact log(l_disp / h_code) so physical certification converts
+     * learned l_disp-normalized position errors back to exact h_code units. */
+    x_in[c++] = log(DMAX(l_disp / DMAX(h_code, 1.0e-30), 1.0));
     x_in[c++] = 0.0;
     x_in[c++] = 0.0;
     for(int p = 0; p < WS_NVEC; ++p) {
@@ -9931,10 +9933,10 @@ void ml_whole_state_step_register(void)
     if(g_ml_whole_state_mode_param != 2) {return;}
 
     const char *op_names[WS_N_OPS] = {
-        "ml_ws_top_cl_d5", "ml_ws_top_gas_d5", "ml_ws_sub_cl_d5", "ml_ws_sub_gas_d5",
-        "ml_ws_l1_cl_d5", "ml_ws_l1_gas_d5",
-        "ml_ws_l1_gdir_cl_d5", "ml_ws_l1_gdir_gas_d5",
-        "ml_ws_l1_gmult_cl_d5", "ml_ws_l1_gmult_gas_d5",
+        "ml_ws_top_cl_d6", "ml_ws_top_gas_d6", "ml_ws_sub_cl_d6", "ml_ws_sub_gas_d6",
+        "ml_ws_l1_cl_d6", "ml_ws_l1_gas_d6",
+        "ml_ws_l1_gdir_cl_d6", "ml_ws_l1_gdir_gas_d6",
+        "ml_ws_l1_gmult_cl_d6", "ml_ws_l1_gmult_gas_d6",
         "ml_ws_l1_pot"
     };
     for(int op = 0; op < WS_N_OPS; ++op) {
@@ -9999,7 +10001,7 @@ void ml_whole_state_step_register(void)
         spec.shape_spec.input         = (uint64_t)WS_IN_DIM;
         spec.shape_spec.output        = (uint64_t)d_out;
         spec.shape_spec.value_targets = (uint64_t)d_out;
-        spec.shape_spec.schema        = (420ULL + (uint64_t)op) +
+        spec.shape_spec.schema        = (440ULL + (uint64_t)op) +
                                         ((uint64_t)WS_IN_DIM << 8) + ((uint64_t)d_out << 16);
         spec.shape_spec.units         = 1ULL;
         spec.shape_spec.context       = 1ULL;
@@ -10039,13 +10041,15 @@ void ml_whole_state_step_register(void)
                 gates[c].asinh_s  = WS_ASINH_S;
                 /* Chained L1 sub-windows execute 16-32x per enclosing L0 window, so enforce 4-5x
                  * tighter per-step RMS/bias/max gates on L1 than single-shot L0 windows! */
+                /* Decouple l_disp learning conditioning from exact h_code physical certification:
+                 * convert position errors back via exp(x_in[13]) = l_disp/h_code and keep original gates. */
+                if(c < WS_NVEC) {gates[c].err_log_scale_col = 13;}
                 if(is_l1) {
                     gates[c].tol_rms  = 0.01;
                     gates[c].tol_bias = 0.002;
                     gates[c].tol_max  = 0.08;
                 } else {
-                    /* Tighten L0 position RMS gate 2x (0.04 -> 0.02) on step-displacement scale l_disp. */
-                    gates[c].tol_rms  = (c < WS_NVEC) ? 0.02 : ((cls == 1 && c == 2 * WS_NVEC) ? 0.03 : 0.04);
+                    gates[c].tol_rms  = (cls == 1 && c == 2 * WS_NVEC) ? 0.03 : 0.04;
                     gates[c].tol_bias = 0.01;
                     gates[c].tol_max  = 0.25;
                 }
