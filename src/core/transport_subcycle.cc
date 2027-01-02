@@ -1306,13 +1306,13 @@ static int transport_subcycle_reuse_kept_topology(void)
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
         /* Defer the prune vote into transport_level_assign()'s need_in Allreduce only when
          * tdt_precomputed_local is true (rank-uniform via flags vote), which guarantees
-         * tdt_exch is skipped and no collective runs between here and need_in. */
+         * tdt_exch is skipped; ghost_corridor_plan_build() may still run if invalid and
+         * drains stops collectively. */
         if(NTask > 1 && g_kept_topology.parked && tdt_precomputed_local) {
             g_tsub_prune_vote_deferred = 1;
             g_tsub_prune_any_active_local = prune_any_local;
             g_tsub_prune_failed_local = prune_fail_local;
             g_tsub_reuse_diag.prune += timediff(prune_t0, my_second());
-            g_tsub_reuse_diag.ok++;
             g_tsub_tdt_precomputed_in_restore = 1;
             return 1;
         }
@@ -2962,10 +2962,12 @@ static void transport_level_assign(void)
             return;
         }
         if(!gizmo_sym_any_active_global) {
+            g_tsub_reuse_diag.ok++;
             g_level_touched_rows.clear();
             transport_level_gpu_end(nullptr, 0);
             return;
         }
+        g_tsub_reuse_diag.ok++;
     }
     if(need_out[1]) {
         g_level_touched_rows.clear();
@@ -3412,14 +3414,26 @@ static void transport_level_assign(void)
 #endif
         }
     }
-    /* Piggyback per-class overlap eligibility onto the existing MPI_MIN collective.
-     * The lowered cutoff applies to resident multi-round work. Every rank uses the
-     * same class mask, including ranks that end up taking the synchronous fallback. */
-    int min_out[2 + TRANSPORT_LEVEL_MAX_CLASSES];
+    /* Piggyback per-class overlap eligibility and uniform corridor-alias readiness onto the
+     * existing MPI_MIN collective so the alias vs. build_device branch is strictly rank-uniform
+     * with zero extra collectives (P1-2). */
+    int min_out[3 + TRANSPORT_LEVEL_MAX_CLASSES];
+    int all_corridor_alias_ok = 0;
     if(fused_min_done) {
         for(int c = 0; c < 2 + n_classes; ++c) {min_out[c] = fused_min_out[c];}
+        min_out[2 + n_classes] = 0;
     } else {
-        int min_in[2 + TRANSPORT_LEVEL_MAX_CLASSES];
+        int alias_local_ok = 0;
+        if(globally_uniform_stride && !gizmo_hydro_corridor_mg_needs_all_gas()
+           && NTask > 1 && g_tsub_inactive_grads_certified) {
+            size_t alias_rb = transport_substep_ghost_record_bytes();
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+            const size_t alias_grad_rb = transport_gradient_ghost_record_bytes();
+            if(alias_grad_rb > alias_rb) {alias_rb = alias_grad_rb;}
+#endif
+            alias_local_ok = (alias_rb > 0) ? ghost_corridor_plan_alias_ready(alias_rb) : 0;
+        }
+        int min_in[3 + TRANSPORT_LEVEL_MAX_CLASSES];
         min_in[0] = k_min_local;
         min_in[1] = gizmo_controlled_stop_local_reason() ? -1 : sort_alloc_ok;
         {
@@ -3431,10 +3445,13 @@ static void transport_level_assign(void)
                 min_in[2 + c] = overlap ? -1 : 0;
             }
         }
+        min_in[2 + n_classes] = alias_local_ok;
         min_out[0] = sentinel;
         min_out[1] = 1;
         for(int c = 0; c < n_classes; c++) {min_out[2 + c] = 0;}
-        MPI_Allreduce(min_in, min_out, 2 + n_classes, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        min_out[2 + n_classes] = 0;
+        MPI_Allreduce(min_in, min_out, 3 + n_classes, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        all_corridor_alias_ok = min_out[2 + n_classes];
     }
     const int all_sort_ok = min_out[1];
     if(all_sort_ok < 0) {
@@ -3561,13 +3578,11 @@ static void transport_level_assign(void)
                 const int *h_strides = g_level_host_strides_populated ? g_level_slot_stride.data() : nullptr;
                 const int h_strides_len = g_level_host_strides_populated ? (int)g_level_slot_stride.size() : 0;
                 int dev_plan_rc = 0;
-                if(globally_uniform_stride && !gizmo_hydro_corridor_mg_needs_all_gas()
-                   && ghost_corridor_plan_is_valid() && g_tsub_inactive_grads_certified) {
+                if(all_corridor_alias_ok) {
                     int uniform_cls = 0;
                     for(int s = uniform_stride_val; s > 1 && uniform_cls + 1 < n_classes; s >>= 1) {++uniform_cls;}
                     dev_plan_rc = ghost_refresh_stride_plan_alias_corridor(uniform_cls, n_classes, max_rb);
-                }
-                if(dev_plan_rc <= 0) {
+                } else {
                     dev_plan_rc = ghost_refresh_stride_plan_build_device(
                         d_tagged, stamp_gen, stride_span, n_classes, max_rb, h_strides, h_strides_len);
                 }

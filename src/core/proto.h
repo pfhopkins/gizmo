@@ -1596,6 +1596,7 @@ int  ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len
 int  ghost_refresh_stride_plan_build_device(const uint64_t *d_tagged_strides, uint32_t stamp_gen,
                                             int stride_span, int n_classes, size_t max_rec_bytes,
                                             const int *h_slot_stride = nullptr, int h_slot_stride_len = 0);
+int  ghost_corridor_plan_alias_ready(size_t max_rec_bytes);
 int  ghost_refresh_stride_plan_alias_corridor(int uniform_cls, int n_classes, size_t max_rec_bytes);
 void ghost_refresh_stride_plan_preupload_device(void);
 int  ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int max_class);
