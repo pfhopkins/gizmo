@@ -427,6 +427,7 @@ struct SchemaSlotState {
     bool           active_warm_start   = true;
     int            train_steps_total   = 0;
     int            train_steps_done    = 0;
+    int            pending_train_steps = 0;
     int            freeze_batch_size   = 16; /* dynamically sized for <= 0.25 ms host launch */
     int            freeze_wait_remote_polls = 0;
     bool           owner_changed_on_restart = false;
@@ -488,6 +489,7 @@ struct SchemaSlotState {
     std::vector<double> work_upper;
     std::vector<double> work_frame;
     uint64_t            work_adam_step = 0;
+    uint64_t            pending_work_adam_step = 0;
     bool                keep_adam      = false;
     bool                dev_work_ready = false;
 
@@ -2480,9 +2482,13 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
     const auto &slay = bk.layout.slots[0];
     unsigned char *abase = static_cast<unsigned char *>(bk.arena_ptr());
 
-    double *d_params         = slice_ptr(abase, slay.work.parameters);
-    double *d_m1             = slice_ptr(abase, slay.work.moment1);
-    double *d_m2             = slice_ptr(abase, slay.work.moment2);
+    double *d_work_params    = slice_ptr(abase, slay.work.parameters);
+    double *d_work_m1        = slice_ptr(abase, slay.work.moment1);
+    double *d_work_m2        = slice_ptr(abase, slay.work.moment2);
+    double *d_params         = slice_ptr(abase, slay.private_models[0].parameters);
+    double *d_m1             = slice_ptr(abase, slay.private_models[0].moment1);
+    double *d_m2             = slice_ptr(abase, slay.private_models[0].moment2);
+    if(!d_work_params || !d_work_m1 || !d_work_m2 || !d_params || !d_m1 || !d_m2) {return false;}
     const double *d_aux      = slice_ptr(abase, slay.work.auxiliary);
     if(!d_aux) {
         for(uint64_t l = 0; l < sv.layers.count; l++) {
@@ -2540,8 +2546,10 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
     const double wd          = op.spec.weight_decay;
     const auto   opt_kind    = op.spec.optimizer;
 
-    /* Deterministic GPU Xavier initialization on cold start (zero host init loop!) */
-    if(sl.work_adam_step == 0 && !sl.keep_adam) {
+    /* Deterministic GPU Xavier initialization on cold start, or snapshot work -> candidate bank
+     * so slay.work stays untouched until the entire chunk finishes fault-free (transactional commit). */
+    uint64_t cand_adam_step = sl.work_adam_step;
+    if(cand_adam_step == 0 && !sl.keep_adam) {
         const uint64_t seed_base = 0x9E3779B97F4A7C15ULL ^ sv.hash ^ static_cast<uint64_t>(sl.gslot + 1);
         uint64_t last_param_l = nl;
         for(uint64_t l = 0; l < nl; l++) {
@@ -2580,7 +2588,15 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                 d_m1[p]     = 0.0;
                 d_m2[p]     = 0.0;
             });
-        sl.dev_work_ready = true;
+    } else {
+        Kokkos::parallel_for("ml_tr_snap_cand",
+            Kokkos::RangePolicy<ExecSpace>(bg_exec, 0, static_cast<int64_t>(n_params)),
+            KOKKOS_LAMBDA(const int64_t pi) {
+                const uint64_t p = static_cast<uint64_t>(pi);
+                d_params[p] = d_work_params[p];
+                d_m1[p]     = d_work_m1[p];
+                d_m2[p]     = d_work_m2[p];
+            });
     }
 
     Kokkos::parallel_for("ml_tr_clr_flt",
@@ -2610,7 +2626,7 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
 
     for(int step = 0; step < n_steps; step++) {
         const uint64_t step_seed = 0x9E3779B97F4A7C15ULL ^ sv.hash ^
-                                   (sl.work_adam_step * 0xBF58476D1CE4E5B9ULL) ^
+                                   (cand_adam_step * 0xBF58476D1CE4E5B9ULL) ^
                                    (static_cast<uint64_t>(sl.gslot + 1) * 0x94D049BB133111EBULL);
 
         if(!is_potential) {
@@ -3306,8 +3322,8 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
         const double lr_step = (tot_s > 1)
                              ? (lr * (0.02 + 0.98 * 0.5 * (1.0 + std::cos(3.14159265358979323846 * prog))))
                              : lr;
-        sl.work_adam_step++;
-        const double t_d = static_cast<double>(sl.work_adam_step);
+        cand_adam_step++;
+        const double t_d = static_cast<double>(cand_adam_step);
         const double bias1 = 1.0 - std::pow(0.9, t_d);
         const double bias2 = 1.0 - std::pow(0.999, t_d);
         Kokkos::parallel_for("ml_tr_opt_step",
@@ -3332,16 +3348,27 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                     Kokkos::atomic_exchange(d_fault, 1u);
                 }
             });
-        g_stats.train_steps_done++;
     }
+
+    /* Commit candidate bank -> slay.work strictly when zero faults occurred across the chunk. */
+    Kokkos::parallel_for("ml_tr_commit_cand",
+        Kokkos::RangePolicy<ExecSpace>(bg_exec, 0, static_cast<int64_t>(n_params)),
+        KOKKOS_LAMBDA(const int64_t pi) {
+            if(*d_fault != 0u) {return;}
+            const uint64_t p = static_cast<uint64_t>(pi);
+            d_work_params[p] = d_params[p];
+            d_work_m1[p]     = d_m1[p];
+            d_work_m2[p]     = d_m2[p];
+        });
 
     Kokkos::deep_copy(bg_exec, bk.pin_train_fault, bk.dev_train_fault);
     if(sl.dag_ev.record(bg_exec) != 0) {
         sl.quarantined = true;
         return false;
     }
-    sl.keep_adam        = true;
-    sl.train_ev_pending = true;
+    sl.pending_train_steps    = n_steps;
+    sl.pending_work_adam_step = cand_adam_step;
+    sl.train_ev_pending       = true;
     return true;
 }
 
@@ -5747,6 +5774,8 @@ bool trigger_freeze_attempt(int op_id, int slot_id, int total_train_steps,
     sl.active_warm_start        = warm_start;
     sl.train_steps_total        = std::max(1, total_train_steps);
     sl.train_steps_done         = 0;
+    sl.pending_train_steps      = 0;
+    sl.pending_work_adam_step   = 0;
     sl.freeze_wait_remote_polls = 0;
     sl.credit_backoff_calls     = 1u;
     sl.credit_skip_rem          = 0u;
@@ -5777,7 +5806,9 @@ void cancel_slot_attempt(int op_id, int slot_id)
     sl.sealing                  = false;
     sl.freeze_wait_remote_polls = 0;
     sl.freeze_ev_pending = sl.split_ev_pending = sl.train_ev_pending = sl.val_ev_pending = sl.pub_ev_pending = false;
-    sl.last_freeze_was_split = false;
+    sl.pending_train_steps    = 0;
+    sl.pending_work_adam_step = 0;
+    sl.last_freeze_was_split  = false;
 }
 
 bool get_slot_published_info(int op_id, int slot_id,
@@ -5932,6 +5963,8 @@ static void abort_slot_attempt(SchemaSlotState &sl, bool count_freeze_fail)
     sl.dag_active = false;
     sl.dag_stage  = -1;
     sl.freeze_sub = FreezeSubstate::Idle;
+    sl.pending_train_steps    = 0;
+    sl.pending_work_adam_step = 0;
     sl.freeze_ev_pending = sl.split_ev_pending = sl.train_ev_pending = sl.val_ev_pending = sl.pub_ev_pending = false;
     sl.last_freeze_was_split = false;
     if(count_freeze_fail) {g_stats.freeze_attempts_fail++;}
@@ -5981,9 +6014,17 @@ static void finalize_freeze_split_host(SchemaSlotState &sl)
 static void finalize_train_chunk_host(SchemaSlotState &sl)
 {
     if(sl.active_backing->pin_train_fault(0) != 0u) {
+        sl.pending_train_steps    = 0;
+        sl.pending_work_adam_step = sl.work_adam_step;
         abort_slot_attempt(sl, false);
         return;
     }
+    sl.train_steps_done       += sl.pending_train_steps;
+    g_stats.train_steps_done  += sl.pending_train_steps;
+    sl.work_adam_step          = sl.pending_work_adam_step;
+    sl.keep_adam               = true;
+    sl.dev_work_ready          = true;
+    sl.pending_train_steps     = 0;
     if(sl.train_steps_done >= sl.train_steps_total) {
         sl.dag_stage = ML_DAG_VALIDATE;
     }
@@ -6512,7 +6553,6 @@ bool dispatch_one_quantum(int target_gslot, int max_train_steps, bool sync_now,
             }
             return finish_return(true);
         }
-        sl.train_steps_done += chunk;
         if(sync_now) {
             if(sl.dag_ev.synchronize() != 0) {
                 sl.quarantined = true;
