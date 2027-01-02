@@ -282,58 +282,6 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
         if(!(mass_with_pending > 0)) {return false;}
     }
 #endif
-    double InternalEnergy_j = 0, InternalEnergy_j_0 = 0;
-    if(neighbor_particle.Type == 0 && neighbor_cell) {
-        InternalEnergy_j   = (double)Kokkos::atomic_load(&neighbor_cell->InternalEnergy);
-        InternalEnergy_j_0 = InternalEnergy_j;
-    }
-    double Vel_j[3], Vel_j_0[3];
-    for(int k = 0; k < 3; k++) { Vel_j[k] = (double)Kokkos::atomic_load(&neighbor_particle.Vel[k]); Vel_j_0[k] = Vel_j[k]; }
-
-    Vec3<double> dvel{Vel_j[0] - (double)local.Vel[0],
-                      Vel_j[1] - (double)local.Vel[1],
-                      Vel_j[2] - (double)local.Vel[2]};
-    NGB_SHEARBOX_BOUNDARY_VELCORR_(local.Pos, neighbor_particle.Pos, dvel, -1);
-
-#if defined(SINK_RETURN_ANGMOM_TO_GAS) || defined(SINK_RETURN_BFLUX)
-    double wk = 0, dwk_tmp = 0;
-    if(neighbor_particle.Type == 0) {
-        double hj = (double)neighbor_particle.KernelRadius;
-        double h_denom = (h_i > hj) ? h_i : hj;
-        double u = sqrt(r2) / h_denom;
-        if(u < 1) { kernel_main(u, 1.0, 1.0, &wk, &dwk_tmp, -1); } else { wk = 0; }
-    }
-#endif
-#if defined(SINK_RETURN_ANGMOM_TO_GAS)
-    if(neighbor_particle.Type == 0) {
-        Vec3<double> sam{(double)local.Sink_Specific_AngMom[0],
-                         (double)local.Sink_Specific_AngMom[1],
-                         (double)local.Sink_Specific_AngMom[2]};
-        Vec3<double> dlv = cross(sam, dpos) * (wk * (double)local.angmom_norm_topass_in_swallowloop);
-        for(int k = 0; k < 3; k++) Vel_j[k] += dlv[k];
-        out.accreted_momentum[0] -= Mass_j * dlv[0];
-        out.accreted_momentum[1] -= Mass_j * dlv[1];
-        out.accreted_momentum[2] -= Mass_j * dlv[2];
-        Vec3<double> cross_dl = cross(dpos, dlv);
-        out.accreted_J[0] -= Mass_j * cross_dl[0];
-        out.accreted_J[1] -= Mass_j * cross_dl[1];
-        out.accreted_J[2] -= Mass_j * cross_dl[2];
-    }
-#endif
-#if defined(SINK_RETURN_BFLUX)
-    if(neighbor_particle.Type == 0 && neighbor_cell &&
-       (double)local.kernel_norm_topass_in_swallowloop > 0) {
-        double b_frac = DMIN(0.1, (double)local.Dt / ((double)local.Sink_Mass_Reservoir / (double)local.Mdot))
-                        * wk / (double)local.kernel_norm_topass_in_swallowloop;
-        for(int k = 0; k < 3; k++) {
-            double dB = b_frac * (double)local.B[k];
-            Kokkos::atomic_add(&neighbor_cell->B[k],     (MyFloat)dB);
-            Kokkos::atomic_add(&neighbor_cell->BPred[k], (MyFloat)dB);
-            out.accreted_B[k] -= dB;
-        }
-    }
-#endif
-
     double f_accreted = 0;
 
     if(neighbor_particle.SwallowID == local.claim_token && Mass_j > 0 && r2 > 0) {
@@ -364,6 +312,66 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
             Kokkos::atomic_store(&neighbor_cell->MassTrue, (MyDouble)Mass_j);
         }
 #endif
+    }
+
+    double InternalEnergy_j = 0, InternalEnergy_j_0 = 0;
+    if(neighbor_particle.Type == 0 && neighbor_cell) {
+        InternalEnergy_j   = (double)Kokkos::atomic_load(&neighbor_cell->InternalEnergy);
+        InternalEnergy_j_0 = InternalEnergy_j;
+    }
+    double Vel_j[3], Vel_j_0[3];
+    for(int k = 0; k < 3; k++) { Vel_j[k] = (double)Kokkos::atomic_load(&neighbor_particle.Vel[k]); Vel_j_0[k] = Vel_j[k]; }
+
+    Vec3<double> dvel{Vel_j[0] - (double)local.Vel[0],
+                      Vel_j[1] - (double)local.Vel[1],
+                      Vel_j[2] - (double)local.Vel[2]};
+    NGB_SHEARBOX_BOUNDARY_VELCORR_(local.Pos, neighbor_particle.Pos, dvel, -1);
+
+#if defined(SINK_RETURN_ANGMOM_TO_GAS) || defined(SINK_RETURN_BFLUX)
+    double wk = 0, dwk_tmp = 0;
+    if(neighbor_particle.Type == 0) {
+        double hj = (double)neighbor_particle.KernelRadius;
+        double h_denom = (h_i > hj) ? h_i : hj;
+        double u = sqrt(r2) / h_denom;
+        if(u < 1) { kernel_main(u, 1.0, 1.0, &wk, &dwk_tmp, -1); } else { wk = 0; }
+    }
+#endif
+#if defined(SINK_RETURN_ANGMOM_TO_GAS)
+    if(neighbor_particle.Type == 0) {
+        Vec3<double> sam{(double)local.Sink_Specific_AngMom[0],
+                         (double)local.Sink_Specific_AngMom[1],
+                         (double)local.Sink_Specific_AngMom[2]};
+        Vec3<double> dlv = cross(sam, dpos) * (wk * (double)local.angmom_norm_topass_in_swallowloop);
+        for(int k = 0; k < 3; k++) Vel_j[k] += dlv[k];
+        double mass_return = Mass_j;
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+        /* Accreted momentum uses dvel from before this return; only the surviving gas carries the kick. */
+        if(neighbor_particle.SwallowID == local.claim_token && f_accreted > 0) {mass_return *= (1.0 - f_accreted);}
+#endif
+        out.accreted_momentum[0] -= mass_return * dlv[0];
+        out.accreted_momentum[1] -= mass_return * dlv[1];
+        out.accreted_momentum[2] -= mass_return * dlv[2];
+        Vec3<double> cross_dl = cross(dpos, dlv);
+        out.accreted_J[0] -= mass_return * cross_dl[0];
+        out.accreted_J[1] -= mass_return * cross_dl[1];
+        out.accreted_J[2] -= mass_return * cross_dl[2];
+    }
+#endif
+#if defined(SINK_RETURN_BFLUX)
+    if(neighbor_particle.Type == 0 && neighbor_cell &&
+       (double)local.kernel_norm_topass_in_swallowloop > 0) {
+        double b_frac = DMIN(0.1, (double)local.Dt / ((double)local.Sink_Mass_Reservoir / (double)local.Mdot))
+                        * wk / (double)local.kernel_norm_topass_in_swallowloop;
+        for(int k = 0; k < 3; k++) {
+            double dB = b_frac * (double)local.B[k];
+            Kokkos::atomic_add(&neighbor_cell->B[k],     (MyFloat)dB);
+            Kokkos::atomic_add(&neighbor_cell->BPred[k], (MyFloat)dB);
+            out.accreted_B[k] -= dB;
+        }
+    }
+#endif
+
+    if(neighbor_particle.SwallowID == local.claim_token && Mass_j > 0 && r2 > 0) {
         double mcount_for_conserve = f_accreted * Mass_j;
 #if (SINK_FOLLOW_ACCRETED_ANGMOM == 1)
         if(neighbor_particle.Type != 5) { mcount_for_conserve = 0; }
