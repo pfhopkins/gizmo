@@ -490,7 +490,19 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host,
  * which runs conservative post-drift invalidations and hard-exits rather than silently
  * abandoning drifted device state. */
 static constexpr int kModeBHdrWords            = 5; /* [0]=n_stale, [1]=n_out, [2]=outside, [3]=status, [4]=total_raw */
-static constexpr int kModeBHdrDeclinedPreDrift = 4; /* pre-drift capacity/LDS decline; zero particles drifted */
+static constexpr int kModeBHdrRange           = 1;
+static constexpr int kModeBHdrMalformed       = 2;
+static constexpr int kModeBHdrDeclinedPreDrift = 4; /* pre-drift capacity/LDS decline */
+
+/* Concurrent device producers OR independent bits; numeric order is not severity.
+ * Keep callers' legacy status codes while preserving malformed > range > decline. */
+static inline int mode_b_hdr_status_code(int bits)
+{
+    constexpr int known = kModeBHdrRange | kModeBHdrMalformed | kModeBHdrDeclinedPreDrift;
+    if((bits & ~known) != 0 || (bits & kModeBHdrMalformed) != 0) {return kModeBHdrMalformed;}
+    if((bits & kModeBHdrRange) != 0) {return kModeBHdrRange;}
+    return bits & kModeBHdrDeclinedPreDrift;
+}
 
 struct ModeBDeviceFilteredLease;
 bool mode_b_gpu_filter_drift_finish_device(ModeBDeviceFilteredLease &lease, bool eval_ok,
@@ -506,6 +518,8 @@ struct ModeBDeviceFilteredLease {
     size_t     raw_cap          = 0;       /* upper bound on h_n_stale and h_n_out */
     size_t     cands_cap        = 0;       /* upper bound on device candidate buffer & D2H cache copyback */
     int        n_queries        = 0;
+    const void *owner_cookie   = nullptr; /* nonowning identity of the single filter pool */
+    unsigned long long owner_token = 0;   /* monotone borrow serial; never reset on pool growth */
     bool       active           = false;
     bool       fused_eval       = false;
     bool       from_device_walk = false;

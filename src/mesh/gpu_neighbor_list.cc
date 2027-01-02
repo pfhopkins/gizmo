@@ -159,6 +159,7 @@ struct ModeBFilterPool {
     std::vector<int>  hc;
     int               in_use = 0;
     int               closed = 0;
+    unsigned long long lease_token = 0; /* persists across buffer frees/growth */
 };
 
 static ModeBFilterPool g_modeb_filter_pool;
@@ -553,6 +554,13 @@ static int mode_b_gpu_filter_drift_core_enqueue_device(
     bool &drift_in_flight,
     ModeBDeviceFilteredLease &lease_out)
 {
+    const unsigned long long owner_token = pool.lease_token + 1ULL;
+    if(owner_token == 0ULL) {
+        gizmo_fatal_hard_exit_reviewed(7792, "Mode B filter lease token exhausted",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    pool.lease_token = owner_token;
+    const int num_particles = NumPart;
     unsigned char *d_keep = pool.keep;
     int *d_counts = pool.counts;
     int *d_ro_mut = pool.ro;
@@ -573,13 +581,18 @@ static int mode_b_gpu_filter_drift_core_enqueue_device(
             KOKKOS_LAMBDA(const size_t k) {
                 const int aa = mode_b_gpu_raw_query(d_ro_in, n_queries, k);
                 const int j = d_leaves[k];
+                if(j < 0 || j >= num_particles) {
+                    d_keep[k] = 0;
+                    Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrRange);
+                    return;
+                }
                 const unsigned char keep = (unsigned char)mode_b_gpu_leaf_accept(
                     d_q[aa], j, type_mask, search_mode, radius_policy, j_reach_scale,
                     growth_fac, min_kr, pp, cell, ti_now, &tables, 1);
                 d_keep[k] = keep;
                 if(keep && !particle_is_current(j, pp, ti_now)) {
                     if(j < 0 || (size_t)j >= bitmap_slots) {
-                        Kokkos::atomic_store(&d_hdr[3], 1);
+                        Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrRange);
                     } else {
                         const uint32_t bit = 1u << ((uint32_t)j & 31u);
                         const uint32_t old = Kokkos::atomic_fetch_or(&d_stale_bits[(size_t)j >> 5], bit);
@@ -591,6 +604,21 @@ static int mode_b_gpu_filter_drift_core_enqueue_device(
                 }
             });
     }
+
+    /* All pre-drift writers have completed on the default stream. A team-local
+     * status check in scatter/refill cannot admit another team's partial batch.
+     * Drift consumes only this count, so reject globally before it can read IDs. */
+    Kokkos::parallel_for("modeb_predrift_admission", Kokkos::RangePolicy<int>(exec, 0, 1),
+        KOKKOS_LAMBDA(const int) {
+            const int count = d_hdr[0];
+            if(count < 0 || (size_t)count > raw_cap) {
+                Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed);
+            }
+            if(Kokkos::atomic_load(&d_hdr[3]) != 0) {
+                d_hdr[0] = 0;
+                d_hdr[1] = 0;
+            }
+        });
 
     const int launch_hint = (raw_cap < 4096u) ? (int)raw_cap : 4096;
     const int rc_drift = drift_particles_device_unique_async(
@@ -616,6 +644,7 @@ static int mode_b_gpu_filter_drift_core_enqueue_device(
         const size_t n_raw = raw_cap;
         Kokkos::parallel_scan("modeb_raw_keep_compact_single_q", Kokkos::RangePolicy<size_t>(exec, 0, n_raw),
             KOKKOS_LAMBDA(const size_t k, int64_t &pos, const bool final_pass) {
+                if(Kokkos::atomic_load(&d_hdr[3]) != 0) {return;}
                 const int n_st = d_hdr[0];
                 const int j = d_leaves[k];
                 const unsigned char init_keep = d_keep[k];
@@ -715,6 +744,7 @@ static int mode_b_gpu_filter_drift_core_enqueue_device(
             const size_t n_raw = raw_cap;
             Kokkos::parallel_scan("modeb_raw_keep_compact", Kokkos::RangePolicy<size_t>(exec, 0, n_raw),
                 KOKKOS_LAMBDA(const size_t k, int64_t &pos, const bool final_pass) {
+                    if(Kokkos::atomic_load(&d_hdr[3]) != 0) {return;}
                     const int64_t keep = d_keep[k] ? 1 : 0;
                     if(final_pass) {
                         if(keep && (size_t)pos < n_raw) { d_out[pos] = d_leaves[k]; }
@@ -722,7 +752,7 @@ static int mode_b_gpu_filter_drift_core_enqueue_device(
                             const int64_t total_out = pos + keep;
                             d_hdr[1] = (int)total_out;
                             if(total_out != (int64_t)d_ro_mut[n_queries]) {
-                                Kokkos::atomic_store(&d_hdr[3], 2);
+                                Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed);
                             }
                         }
                     }
@@ -739,6 +769,8 @@ static int mode_b_gpu_filter_drift_core_enqueue_device(
     lease_out.raw_cap          = raw_cap;
     lease_out.cands_cap        = raw_cap;
     lease_out.n_queries        = n_queries;
+    lease_out.owner_cookie     = &pool;
+    lease_out.owner_token      = owner_token;
     lease_out.active           = true;
     lease_out.fused_eval       = false;
     lease_out.from_device_walk = from_device_walk;
@@ -759,6 +791,12 @@ int mode_b_gpu_filter_drift_enqueue_device(const ModeBDeviceQuery *queries_host,
                                            mode_b_radius_policy_t radius_policy, double j_reach_scale,
                                            size_t min_raw_override, ModeBDeviceFilteredLease &lease_out)
 {
+    if(lease_out.active) {
+        gizmo_fatal_hard_exit_reviewed(7792, "Mode B enqueue received an active output lease",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    lease_out.owner_cookie = nullptr;
+    lease_out.owner_token = 0;
     lease_out.d_off = nullptr;
     lease_out.d_cands = nullptr;
     lease_out.d_hdr = nullptr;
@@ -1011,6 +1049,7 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
     double growth_fac,
     double min_kr,
     const struct particle_data *pp,
+    int num_particles,
     const struct gas_cell_data *cell,
     integertime ti_now,
     const DriftKickTableView *tables,
@@ -1026,7 +1065,7 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
     const bool oneway = (search_mode == MODE_B_SEARCH_ONEWAY);
     const bool use_sub = (start_nodes != nullptr && n_start > 0);
     if(use_sub && n_start > NODELISTLENGTH) {
-        if(tid == 0) { Kokkos::atomic_store(&d_hdr[3], 2); }
+        if(tid == 0) { Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed); }
         return -1;
     }
     const bool use_local_part = (!use_sub && local_topleaf_nodes != nullptr && n_local_topleaves > 0);
@@ -1056,7 +1095,7 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
                             if(cls == GxStartNode::EndOfList) { entry_k = cur_n_entries; done = 1; break; }
                             if(cls == GxStartNode::Skip) { continue; }
                             if(cls == GxStartNode::Malformed) {
-                                Kokkos::atomic_store(&d_hdr[3], 2);
+                                Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed);
                                 err = 1;
                                 break;
                             }
@@ -1068,7 +1107,7 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
                     if(done || err) { break; }
                     while(no >= 0 && nl < batch_cap) {
                         if(no >= tree.particle_slots && no < tree.node_base) {
-                            Kokkos::atomic_store(&d_hdr[3], 2);
+                            Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed);
                             err = 1;
                             break;
                         }
@@ -1080,7 +1119,7 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
                         } else if(no < tree.pseudo_start) {
                             const int kn = no - tree.node_base;
                             if(kn < 0 || kn >= tree.node_capacity) {
-                                Kokkos::atomic_store(&d_hdr[3], 2);
+                                Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed);
                                 err = 1;
                                 break;
                             }
@@ -1093,9 +1132,7 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
                                 kn, qx, qy, qz, h_q, tree, sym_hmax_per_type, sym_hmax_cap, sym_divVmax,
                                 max_kr, oneway, type_mask, j_reach_scale, last_widen_ti, last_widen_dt, open_err);
                             if(open_err != 0) {
-                                if(open_err == 2 || Kokkos::atomic_load(&d_hdr[3]) == 0) {
-                                    Kokkos::atomic_store(&d_hdr[3], open_err);
-                                }
+                                Kokkos::atomic_fetch_or(&d_hdr[3], open_err);
                                 err = 1;
                                 break;
                             }
@@ -1109,7 +1146,7 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
                         } else {
                             const int pseudo_index = no - tree.pseudo_start;
                             if(pseudo_index >= tree.n_topleaves) {
-                                Kokkos::atomic_store(&d_hdr[3], 2);
+                                Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed);
                                 err = 1;
                                 break;
                             }
@@ -1130,9 +1167,15 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
             if(err != 0) { return -1; }
             if(nl > 0) {
                 if(tid < nl) {
-                    s_acc[tid] = accept_all_raw ? 1 : mode_b_gpu_leaf_accept(
-                        q, s_leaf[tid], type_mask, search_mode, radius_policy, j_reach_scale,
-                        growth_fac, min_kr, pp, cell, ti_now, tables, 1);
+                    const int j = s_leaf[tid];
+                    if(j < 0 || j >= num_particles || j >= tree.local_particle_slots || j >= tree.particle_slots) {
+                        Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrRange);
+                        s_acc[tid] = 0;
+                    } else {
+                        s_acc[tid] = accept_all_raw ? 1 : mode_b_gpu_leaf_accept(
+                            q, j, type_mask, search_mode, radius_policy, j_reach_scale,
+                            growth_fac, min_kr, pp, cell, ti_now, tables, 1);
+                    }
                 }
                 team.team_barrier();
                 Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, 0, nl),
@@ -1171,7 +1214,7 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
             const int node_id = local_topleaf_nodes[lbase + tid];
             const int kn = node_id - tree.node_base;
             if(kn < 0 || kn >= tree.node_capacity) {
-                Kokkos::atomic_store(&d_hdr[3], 2);
+                Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed);
                 s_meta[2] = 1;
                 s_acc[tid] = 0;
             } else {
@@ -1180,9 +1223,7 @@ KOKKOS_INLINE_FUNCTION int mode_b_coop_walk_query_team(
                     kn, qx, qy, qz, h_q, tree, sym_hmax_per_type, sym_hmax_cap, sym_divVmax,
                     max_kr, oneway, type_mask, j_reach_scale, last_widen_ti, last_widen_dt, open_err);
                 if(open_err != 0) {
-                    if(open_err == 2 || Kokkos::atomic_load(&d_hdr[3]) == 0) {
-                        Kokkos::atomic_store(&d_hdr[3], open_err);
-                    }
+                    Kokkos::atomic_fetch_or(&d_hdr[3], open_err);
                     s_meta[2] = 1;
                     s_acc[tid] = 0;
                 } else {
@@ -1253,6 +1294,12 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
                                              double j_reach_scale,
                                              ModeBDeviceFilteredLease &lease_out)
 {
+    if(lease_out.active) {
+        gizmo_fatal_hard_exit_reviewed(7792, "Mode B enqueue received an active output lease",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    lease_out.owner_cookie = nullptr;
+    lease_out.owner_token = 0;
     lease_out.d_off = nullptr;
     lease_out.d_cands = nullptr;
     lease_out.d_hdr = nullptr;
@@ -1330,7 +1377,8 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
         using DU32 = Kokkos::View<uint32_t*, Dev, UV>;
 
         const size_t nq = (size_t)n_queries;
-        const size_t bitmap_slots = (size_t)((NumPart > 0) ? NumPart : 1);
+        const int num_particles = NumPart;
+        const size_t bitmap_slots = (size_t)((num_particles > 0) ? num_particles : 1);
         const size_t want_bits_words = (bitmap_slots + 31u) / 32u;
         const size_t want_inline = nq * (size_t)inline_cap;
         const bool has_peer_nl = (peer_nodelist_flat != nullptr && peer_nnodes != nullptr);
@@ -1441,7 +1489,7 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
                     team, s_leaf, s_acc, s_starts, s_meta, kTeamSize, d_q[aa], sn, ns,
                     d_local_tl, n_local_tl, tree, sym_hmax_pt, sym_hmax_cap, sym_divVmax, max_kr,
                     type_mask, search_mode, radius_policy, j_reach_scale,
-                    growth_fac, min_kr, pp, cell, ti_now, &tables,
+                    growth_fac, min_kr, pp, num_particles, cell, ti_now, &tables,
                     d_inline + (size_t)aa * (size_t)inline_cap, inline_cap, d_hdr);
                 if(team.team_rank() == 0) {
                     d_counts[aa] = (cnt > 0) ? cnt : 0;
@@ -1458,9 +1506,9 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
                         const int64_t tot = pos + (int64_t)c;
                         d_ro_raw[n_queries] = (tot <= (int64_t)INT_MAX) ? (int)tot : INT_MAX;
                         d_hdr[4] = (tot <= (int64_t)INT_MAX) ? (int)tot : INT_MAX;
-                        if(tot > (int64_t)call_raw_cap && d_hdr[3] == 0) {
+                        if(tot > (int64_t)call_raw_cap) {
                             d_hdr[0] = 0;
-                            Kokkos::atomic_store(&d_hdr[3], kModeBHdrDeclinedPreDrift);
+                            Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrDeclinedPreDrift);
                         }
                     }
                 }
@@ -1498,10 +1546,10 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
                         team, s_leaf, s_acc, s_starts, s_meta, kTeamSize, d_q[aa], sn, ns,
                         d_local_tl, n_local_tl, tree, sym_hmax_pt, sym_hmax_cap, sym_divVmax, max_kr,
                         type_mask, search_mode, radius_policy, j_reach_scale,
-                        growth_fac, min_kr, pp, cell, ti_now, &tables,
+                        growth_fac, min_kr, pp, num_particles, cell, ti_now, &tables,
                         d_leaves + raw_lo, cnt, d_hdr);
                     if(team.team_rank() == 0 && rcnt != cnt) {
-                        Kokkos::atomic_store(&d_hdr[3], 2);
+                        Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed);
                     }
                 }
                 team.team_barrier();
@@ -1512,10 +1560,15 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
                     [&](const int r) {
                         const int k = raw_lo + r;
                         const int j = d_leaves[k];
+                        if(j < 0 || j >= num_particles) {
+                            d_keep[k] = 0;
+                            Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrRange);
+                            return;
+                        }
                         d_keep[k] = (unsigned char)1u;
                         if(!particle_is_current(j, pp, ti_now)) {
                             if(j < 0 || (size_t)j >= bitmap_slots) {
-                                Kokkos::atomic_store(&d_hdr[3], 1);
+                                Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrRange);
                             } else {
                                 const uint32_t bit = 1u << ((uint32_t)j & 31u);
                                 const uint32_t old = Kokkos::atomic_fetch_or(&d_stale_bits[(size_t)j >> 5], bit);
@@ -1600,6 +1653,7 @@ int mode_b_gpu_coop_walk_to_host_cands_device(const ModeBDeviceQuery *queries_ho
     if(tree.particle_slots < num_local || tree.node_base >= tree.pseudo_start || tree.node_capacity <= 0) {
         return 0;
     }
+    const int num_particles = NumPart;
     const integertime ti_now = All.Ti_Current;
     const bool strict_ok = (gpu_gravity_tree_nodes_current_at(ti_now) != 0);
     const bool widen_armed = (tree.node_vmax && tree.node_ti && tree.drift_tables_ok);
@@ -1756,7 +1810,7 @@ int mode_b_gpu_coop_walk_to_host_cands_device(const ModeBDeviceQuery *queries_ho
                     team, s_leaf, s_acc, s_starts, s_meta, kTeamSize, d_q[aa], sn, ns,
                     d_local_tl, n_local_tl, tree, sym_hmax_pt, sym_hmax_cap, sym_divVmax, max_kr,
                     type_mask, search_mode, radius_policy, j_reach_scale,
-                    growth_fac, min_kr, pp, cell, ti_now, &tables,
+                    growth_fac, min_kr, pp, num_particles, cell, ti_now, &tables,
                     d_inline + (size_t)aa * (size_t)inline_cap, inline_cap, d_hdr, keep_all_raw);
                 if(team.team_rank() == 0) {
                     d_counts[aa] = (cnt > 0) ? cnt : 0;
@@ -1772,8 +1826,8 @@ int mode_b_gpu_coop_walk_to_host_cands_device(const ModeBDeviceQuery *queries_ho
                         const int64_t tot = pos + (int64_t)c;
                         d_ro_raw[n_queries] = (tot <= (int64_t)INT_MAX) ? (int)tot : INT_MAX;
                         d_hdr[4] = (tot <= (int64_t)INT_MAX) ? (int)tot : INT_MAX;
-                        if(tot > (int64_t)kMaxHostCands && d_hdr[3] == 0) {
-                            Kokkos::atomic_store(&d_hdr[3], kModeBHdrDeclinedPreDrift);
+                        if(tot > (int64_t)kMaxHostCands) {
+                            Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrDeclinedPreDrift);
                         }
                     }
                 }
@@ -1794,7 +1848,7 @@ int mode_b_gpu_coop_walk_to_host_cands_device(const ModeBDeviceQuery *queries_ho
             out_off.clear();
             return 0;
         }
-        const int h_err = pool.h_hdr[3];
+        const int h_err = mode_b_hdr_status_code(pool.h_hdr[3]);
         const int total_cands = pool.h_hdr[4];
         if(h_err == 2) {
             gizmo_fatal_hard_exit_reviewed(7792, "mode_b_gpu_coop_walk_to_host_cands_device: malformed tree anomaly",
@@ -1861,10 +1915,10 @@ int mode_b_gpu_coop_walk_to_host_cands_device(const ModeBDeviceQuery *queries_ho
                         team, s_leaf, s_acc, s_starts, s_meta, kTeamSize, d_q[aa], sn, ns,
                         d_local_tl, n_local_tl, tree, sym_hmax_pt, sym_hmax_cap, sym_divVmax, max_kr,
                         type_mask, search_mode, radius_policy, j_reach_scale,
-                        growth_fac, min_kr, pp, cell, ti_now, &tables,
+                        growth_fac, min_kr, pp, num_particles, cell, ti_now, &tables,
                         d_leaves + raw_lo, cnt, d_hdr, keep_all_raw);
                     if(team.team_rank() == 0 && rcnt != cnt) {
-                        Kokkos::atomic_store(&d_hdr[3], 2);
+                        Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed);
                     }
                 }
             });
@@ -1885,7 +1939,7 @@ int mode_b_gpu_coop_walk_to_host_cands_device(const ModeBDeviceQuery *queries_ho
             out_off.clear(); out_cands.clear();
             return 0;
         }
-        if(pool.h_hdr[3] == 2) {
+        if(mode_b_hdr_status_code(pool.h_hdr[3]) == kModeBHdrMalformed) {
             gizmo_fatal_hard_exit_reviewed(7792, "mode_b_gpu_coop_walk_to_host_cands_device: refill mismatch or malformed tree",
                                            __FILE__, __LINE__, __FUNCTION__);
         }
@@ -1914,22 +1968,16 @@ bool mode_b_gpu_filter_drift_finish_device(ModeBDeviceFilteredLease &lease, bool
     if(needed_raw_out) { *needed_raw_out = 0; }
     if(!lease.active) {return eval_ok;}
     auto &pool = g_modeb_filter_pool;
+    if(!pool.in_use || lease.owner_cookie != &pool || lease.owner_token == 0ULL ||
+       lease.owner_token != pool.lease_token || lease.d_hdr != pool.d_hdr ||
+       lease.h_hdr != pool.h_hdr) {
+        gizmo_fatal_hard_exit_reviewed(7792, "Mode B finish received a stale or foreign lease",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
     const size_t raw_cap = (lease.raw_cap > 0u) ? lease.raw_cap : lease.n_raw;
     const bool is_fused_eval = lease.fused_eval;
     const bool is_coop_walk = lease.from_device_walk;
     const int *h_hdr = lease.h_hdr;
-    lease.active = false;
-    lease.d_off = nullptr;
-    lease.d_cands = nullptr;
-    lease.d_hdr = nullptr;
-    lease.h_hdr = nullptr;
-    lease.n_raw = 0;
-    lease.raw_cap = 0;
-    lease.cands_cap = 0;
-    lease.n_queries = 0;
-    lease.fused_eval = false;
-    lease.from_device_walk = false;
-    pool.in_use = 0;
 
     if(!eval_ok || !h_hdr) {
         pool.stale_bits_dirty = true;
@@ -1944,10 +1992,26 @@ bool mode_b_gpu_filter_drift_finish_device(ModeBDeviceFilteredLease &lease, bool
     const int h_n_stale   = h_hdr[0];
     const int h_n_out     = h_hdr[1];
     const int h_outside   = h_hdr[2];
-    const int h_oob       = h_hdr[3];
+    const int h_oob       = mode_b_hdr_status_code(h_hdr[3]);
     const int h_total_raw = h_hdr[4];
     if(hdr_status_out) { *hdr_status_out = h_oob; }
     if(needed_raw_out) { *needed_raw_out = (h_total_raw > 0) ? (size_t)h_total_raw : 0u; }
+
+    /* The caller completed header DMA; snapshot it before releasing this borrow. */
+    lease.active = false;
+    lease.d_off = nullptr;
+    lease.d_cands = nullptr;
+    lease.d_hdr = nullptr;
+    lease.h_hdr = nullptr;
+    lease.n_raw = 0;
+    lease.raw_cap = 0;
+    lease.cands_cap = 0;
+    lease.n_queries = 0;
+    lease.fused_eval = false;
+    lease.from_device_walk = false;
+    lease.owner_cookie = nullptr;
+    lease.owner_token = 0;
+    pool.in_use = 0;
 
     /* Clean pre-drift decline (e.g. device-walk raw capacity exceeded or LDS stack overflow):
      * strictly verified zero drifted particles and zero outside-extent flags, so particle
@@ -2048,6 +2112,12 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host, int n_q
     if(!queries_host || !raw_row_off_host || !raw_leaves_host || n_queries <= 0 ||
        n_raw < min_raw || n_raw > (256ULL * 1024ULL * 1024ULL / 16ULL) ||
        !gizmo_particle_storage_is_device_resident() || gizmo_gpu_default_space_is_host()) return 0;
+    for(size_t k = 0; k < n_raw; ++k) {
+        if(raw_leaves_host[k] < 0 || raw_leaves_host[k] >= NumPart) {
+            out_row_off.clear(); out_cands.clear();
+            return 0;
+        }
+    }
     auto &pool = g_modeb_filter_pool;
     if(pool.closed || pool.in_use) return 0;
     GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -19508,7 +19578,7 @@ KOKKOS_INLINE_FUNCTION int mode_b_oneway_export_walk_query(
 
     while(no >= 0) {
         if(no >= tree.particle_slots && no < tree.node_base) {
-            Kokkos::atomic_store(&d_hdr[3], 2);
+            Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed);
             return -1;
         }
         if(no < tree.particle_slots) {
@@ -19516,13 +19586,13 @@ KOKKOS_INLINE_FUNCTION int mode_b_oneway_export_walk_query(
         } else if(no < tree.pseudo_start) {
             const int kn = no - tree.node_base;
             if(kn < 0 || kn >= tree.node_capacity) {
-                Kokkos::atomic_store(&d_hdr[3], 2);
+                Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed);
                 return -1;
             }
             const int leaf = (kn < leafmap.span) ? leafmap.leaf_of_node[kn] : -1;
             if(leaf >= 0) {
                 if(leaf >= leafmap.n_topleaves) {
-                    Kokkos::atomic_store(&d_hdr[3], 2);
+                    Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed);
                     return -1;
                 }
                 if(leafmap.domain_task[leaf] == this_task) {
@@ -19532,7 +19602,7 @@ KOKKOS_INLINE_FUNCTION int mode_b_oneway_export_walk_query(
             } else {
                 /* P1-6 bounds guard: non-leaf node in top-tree export walk must be an internal top-level node. */
                 if(kn >= leafmap.span || !(tree.node_bitflags[kn] & (1u << BITFLAG_INTERNAL_TOPLEVEL))) {
-                    Kokkos::atomic_store(&d_hdr[3], 2);
+                    Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed);
                     return -1;
                 }
             }
@@ -19546,7 +19616,7 @@ KOKKOS_INLINE_FUNCTION int mode_b_oneway_export_walk_query(
                     }
                     const double dl = TREE_NODE_WIDENING_DELTA((double)tree.node_vmax[kn], last_widen_dt);
                     if(!motion_bound_widening_is_valid(dl)) {
-                        Kokkos::atomic_store(&d_hdr[3], 2);
+                        Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed);
                         return -1;
                     }
                     len_eff += dl;
@@ -19576,7 +19646,7 @@ KOKKOS_INLINE_FUNCTION int mode_b_oneway_export_walk_query(
         } else {
             const int leaf = no - tree.pseudo_start;
             if(leaf < 0 || leaf >= tree.n_topleaves || leaf >= leafmap.n_topleaves) {
-                Kokkos::atomic_store(&d_hdr[3], 2);
+                Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed);
                 return -1;
             }
             if(leafmap.domain_task[leaf] != this_task) {
@@ -19706,7 +19776,7 @@ int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
                         if(tot > (int64_t)INT_MAX) {
                             d_off[n_queries] = INT_MAX;
                             d_hdr[1] = INT_MAX;
-                            if(d_hdr[3] == 0) { Kokkos::atomic_store(&d_hdr[3], kModeBHdrDeclinedPreDrift); }
+                            Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrDeclinedPreDrift);
                         } else {
                             d_off[n_queries] = (int)tot;
                             d_hdr[1] = (int)tot;
@@ -19731,7 +19801,7 @@ int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
             out_off.clear();
             return 0;
         }
-        const int h_err = pool.h_hdr[3];
+        const int h_err = mode_b_hdr_status_code(pool.h_hdr[3]);
         const int total_exp = pool.h_hdr[1];
         if(h_err == 2) {
             gizmo_fatal_hard_exit_reviewed(7792, "mode_b_gpu_oneway_export_walk_device: malformed tree anomaly",
@@ -19783,7 +19853,7 @@ int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
                 if(cnt <= 0) { return; }
                 const int fcnt = mode_b_oneway_export_walk_query(
                     d_q[mi], tree, leafmap, this_task, d_exp_leaves + lo, cnt, d_hdr);
-                if(fcnt != cnt) { Kokkos::atomic_store(&d_hdr[3], 2); }
+                if(fcnt != cnt) { Kokkos::atomic_fetch_or(&d_hdr[3], kModeBHdrMalformed); }
             });
 
         out_leaves.resize((size_t)total_exp);
@@ -19802,7 +19872,7 @@ int mode_b_gpu_oneway_export_walk_device(const ModeBDeviceQuery *queries_host,
             out_off.clear(); out_leaves.clear();
             return 0;
         }
-        if(pool.h_hdr[3] == 2) {
+        if(mode_b_hdr_status_code(pool.h_hdr[3]) == kModeBHdrMalformed) {
             gizmo_fatal_hard_exit_reviewed(7792, "mode_b_gpu_oneway_export_walk_device: fill mismatch or malformed tree",
                                            __FILE__, __LINE__, __FUNCTION__);
         }
