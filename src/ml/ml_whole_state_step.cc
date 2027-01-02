@@ -8343,10 +8343,12 @@ static void ws_l1_before_find_timesteps(double dt_disp)
     g_wss.l1_ro_dti_dom = GET_INTEGERTIME_FROM_TIMEBIN(b_dom);
     g_wss.l1_ro_ti_next_coarse = ti_next_coarse;
 
-    /* Snapshot pre-find_timesteps cohort state (O(N_cohort)) for deep-gravity capture base rollout. */
+    /* Snapshot pre-find_timesteps cohort state (O(N_cohort)) ONLY when Neural Potential is
+     * already published & valid (needed for Regime-2 L1 capture rollout), and charge full walltime. */
     g_wss.l1_cap_t0_snap.clear();
 #if ML_ANY_GRAVITY_ACTIVE
-    if(any_cap_cand && !g_wss.macro_active) {
+    if(any_cap_cand && !g_wss.macro_active && pot_ready_all) {
+        const double t_snap0 = MPI_Wtime();
         const size_t n_ro = g_wss.l1_ro_idx.size();
         int snap_ok_loc = 1;
         try {
@@ -8385,6 +8387,9 @@ static void ws_l1_before_find_timesteps(double dt_disp)
         int snap_ok_all = 0;
         MPI_Allreduce(&snap_ok_loc, &snap_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
         if(!snap_ok_all) {g_wss.l1_cap_t0_snap.clear();}
+        const double dt_snap = MPI_Wtime() - t_snap0;
+        g_wss.wall_l1_capture_s += dt_snap;
+        g_wss.wall_capture_s    += dt_snap;
     }
 #endif
 
@@ -11616,6 +11621,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
         }
         g_wss.parity_checked_steps++;
         if(g_wss.parity_checked_steps <= 3 || (g_wss.parity_checked_steps % 10) == 0) {
+            const double t_par0 = MPI_Wtime();
             long long mis_loc = 0;
             long long sample_loc[4] = {-1, -1, -1, -1}; /* ID, Type, nat_bin, ro_bin */
 #ifdef _OPENMP
@@ -11651,6 +11657,7 @@ void ml_whole_state_after_find_timesteps_native(double dt_disp)
                     fflush(stdout);
                 }
             }
+            g_wss.wall_ro_bins_s += (MPI_Wtime() - t_par0);
         }
     }
 

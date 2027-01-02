@@ -22,6 +22,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 namespace ml_schema_dag {
@@ -2417,6 +2418,59 @@ static void sync_work_host_to_device(SchemaSlotState &sl, const SchemaOpState &o
     sl.dev_work_ready = true;
 }
 
+/* Nested team reduction reuses the stable scaled-norm algebra and the
+ * existing prepared partials. No global host reduction or extra arena slice. */
+struct SchemaNormJoin {
+    using reducer = SchemaNormJoin;
+    using value_type = ml_schema::math::SquaredNorm;
+    using result_view_type = Kokkos::View<value_type, Kokkos::AnonymousSpace, Kokkos::MemoryUnmanaged>;
+    static_assert(sizeof(value_type) % sizeof(int) == 0, "Norm shuffle payload must contain whole int-sized pieces");
+    static_assert(std::is_trivially_copyable<value_type>::value, "Norm shuffle payload must be trivially copyable");
+    value_type &value;
+    KOKKOS_INLINE_FUNCTION SchemaNormJoin(value_type &v) : value(v) {}
+    KOKKOS_INLINE_FUNCTION void init(value_type &v) const {v = value_type{};}
+    KOKKOS_INLINE_FUNCTION void join(value_type &dst, const value_type &src) const
+    {dst = ml_schema::math::squared_norm_merge(dst, src);}
+    KOKKOS_INLINE_FUNCTION value_type &reference() const {return value;}
+    KOKKOS_INLINE_FUNCTION result_view_type view() const {return result_view_type(&value);}
+    KOKKOS_INLINE_FUNCTION bool references_scalar() const {return true;}
+};
+
+struct SchemaNormTile {
+    const double *gradient;
+    ml_schema::math::SquaredNorm *partials;
+    uint64_t parameters, tiles;
+    using Team = typename Kokkos::TeamPolicy<ExecSpace>::member_type;
+    KOKKOS_INLINE_FUNCTION void operator()(const Team &team) const
+    {
+        const uint64_t l = static_cast<uint64_t>(team.league_rank());
+        const ml_schema::math::Tile tile{(l * parameters) / tiles, ((l + 1ULL) * parameters) / tiles};
+        ml_schema::math::SquaredNorm norm{};
+        if(!ml_schema::math::valid_tile(tile, parameters) || (tile.begin != tile.end && !gradient)) {
+            norm.faults |= ml_schema::math::StatsBadTile;
+        } else {
+            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, tile.begin, tile.end),
+                [&](const uint64_t p, ml_schema::math::SquaredNorm &value) {
+                    ml_schema::math::squared_norm_push(value, gradient[p]);
+                }, SchemaNormJoin(norm));
+        }
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {partials[l] = norm;});
+    }
+};
+
+/* The prepared caller validates 0 < tiles <= INT_MAX before this narrowing. */
+static Kokkos::TeamPolicy<ExecSpace> schema_norm_policy(const ExecSpace &ex, const SchemaNormTile &kernel)
+{
+    using Policy = Kokkos::TeamPolicy<ExecSpace>;
+    int team_size = 1;
+    if(kExecIsDevice) {
+        const Policy probe(ex, static_cast<int>(kernel.tiles), Kokkos::AUTO());
+        const int maximum = std::max(1, probe.team_size_max(kernel, Kokkos::ParallelForTag()));
+        while(team_size < 128 && 2 * team_size <= maximum) {team_size *= 2;}
+    }
+    return Policy(ex, static_cast<int>(kernel.tiles), team_size);
+}
+
 /* REAL GPU tiled forward + backward + SquaredNorm clip + Adam chunk on bg_exec (ZERO host numerical loops!) */
 static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int n_steps, const ExecSpace &bg_exec)
 {
@@ -2462,6 +2516,8 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
     const uint64_t n_lanes   = std::min<uint64_t>(
         std::min<uint64_t>(bk.layout.spec.training_lanes, bk.layout.spec.gradient_lanes),
         std::max<uint64_t>(1ULL, batch_rows));
+    const uint64_t g_lanes = std::min<uint64_t>(bk.layout.spec.gradient_lanes, std::max<uint64_t>(1ULL, n_params));
+    if(g_lanes == 0ULL || g_lanes > static_cast<uint64_t>(INT_MAX)) {return false;}
     const bool is_potential  = (sv.spec.head == ml_schema::Head::Potential &&
                                 sv.spec.gradient_targets > 0ULL &&
                                 sv.spec.derivative_inputs > 0ULL);
@@ -2549,6 +2605,8 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
 
     using TeamPol = Kokkos::TeamPolicy<ExecSpace>;
     using TeamMem = typename TeamPol::member_type;
+    const SchemaNormTile norm_kernel{d_pgrad, d_gnorm, n_params, g_lanes};
+    const auto norm_policy = schema_norm_policy(bg_exec, norm_kernel);
     const double batch_scale = static_cast<double>(n_train) / static_cast<double>(batch_rows);
     const uint64_t thresh_nt = (0ULL - n_train) % n_train;
 
@@ -3223,18 +3281,8 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
                 d_pgrad[p] = s;
             });
 
-        /* 3. Parallel SquaredNorm tiles + merge into d_gnorm[n_lanes] */
-        const uint64_t g_lanes = std::min<uint64_t>(bk.layout.spec.gradient_lanes, std::max<uint64_t>(1ULL, n_params));
-        Kokkos::parallel_for("ml_tr_gnorm_tile",
-            Kokkos::RangePolicy<ExecSpace>(bg_exec, 0, static_cast<int64_t>(g_lanes)),
-            KOKKOS_LAMBDA(const int64_t li) {
-                const uint64_t l = static_cast<uint64_t>(li);
-                const uint64_t b = (l * n_params) / g_lanes;
-                const uint64_t e = ((l + 1ULL) * n_params) / g_lanes;
-                ml_schema::math::SquaredNorm sn{};
-                (void)ml_schema::math::squared_norm_tile(d_pgrad, n_params, {b, e}, sn);
-                d_gnorm[l] = sn;
-            });
+        /* 3. Team-parallel stable norm tiles, using the existing prepared partials. */
+        Kokkos::parallel_for("ml_tr_gnorm_tile", norm_policy, norm_kernel);
 
         Kokkos::parallel_for("ml_tr_gnorm_merge",
             Kokkos::RangePolicy<ExecSpace>(bg_exec, 0, 1),
@@ -3251,7 +3299,8 @@ static bool train_chunk_device(SchemaSlotState &sl, const SchemaOpState &op, int
             });
 
         /* 4. GPU Optimizer step (Adam / Momentum / RMSprop) with cosine LR annealing over
-         *    train_steps_total (lr -> 0.02 * lr, hitting exact endpoint on final step) — commits ONLY if finite! */
+         *    train_steps_total (lr -> 0.02 * lr, hitting exact endpoint on final step).
+         *    Prior-stage faults suppress updates; a per-parameter post-update fault rejects the attempt. */
         const int tot_s = std::max(1, sl.train_steps_total);
         const double prog = (tot_s > 1)
                           ? std::min(1.0, static_cast<double>(sl.train_steps_done + step) / static_cast<double>(tot_s - 1))
