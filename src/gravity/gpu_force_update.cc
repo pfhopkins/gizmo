@@ -179,6 +179,7 @@ static size_t g_top_bounds_pin_cap = 0;
 static int *g_top_bounds_changed_dev = nullptr;
 static size_t g_top_bounds_changed_cap = 0;
 static int *g_top_bounds_cursor_pin = nullptr;
+enum class TopBoundsAsyncKind : unsigned char { Hmax = 0, Kick = 1 };
 static void *g_top_bounds_async_event = nullptr;
 static bool g_top_bounds_async_pending = false;
 static const char *g_top_bounds_async_label = nullptr;
@@ -186,6 +187,10 @@ static int g_top_bounds_async_count = 0;
 static bool g_top_bounds_async_remote_check = false;
 static bool g_top_bounds_async_modeb_dirty = false;
 static integertime g_top_bounds_async_remote_ti = 0;
+static TopBoundsAsyncKind g_top_bounds_async_kind = TopBoundsAsyncKind::Hmax;
+static bool top_bounds_arm_async_ex(const Kokkos::DefaultExecutionSpace &exec, const char *label, int count,
+                                    bool trim_oversize, bool check_remote_receipt, integertime remote_ti,
+                                    bool *armed_async_out, TopBoundsAsyncKind kind);
 static bool g_top_bounds_trim_deferred = false;
 static void top_bounds_trim_oversize_unfenced(void);
 static bool hmax_apply_top_bounds_stock_from_host(const DomainHmaxPacked *host, int count, integertime ti,
@@ -401,6 +406,9 @@ static bool force_kick_reserve_claims()
 
 static bool remote_tree_input_ready(int n_need = kRemoteTreeReceiptMinLimit)
 {
+    if(remote_tree_input_in_flight) {
+        gpu_top_bounds_drain_async_ex(false);
+    }
     if(remote_tree_input_in_flight || n_need <= 0 || n_need > kRemoteTreeReceiptMaxLimit) {return false;}
     if(!remote_tree_input_pin || remote_tree_input_cap < n_need) {
         const int new_cap = std::min(kRemoteTreeReceiptMaxLimit,
@@ -1030,6 +1038,7 @@ static bool force_update_tree_wave65a(const StepActiveDeviceView *previous, bool
     bool local_ok = false;
     const char *failure = "force kick device preflight failed";
     DomainNumChanged = 0;
+    gpu_top_bounds_drain_async_ex(false);
     try {
         const double start = my_second();
         GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -1685,8 +1694,19 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
                   force_kick_reserve_claims() && remote_tree_input_ready(nuniq) &&
                   gpu_force_kick_prepare_sparse_drift(sparse_tables, certified);
         const bool fused_remote = receipt && nuniq <= kRemoteTreeFusedLimit && !gizmo_gpu_default_space_is_host();
+        bool kick_range_ok = false;
+        if(receipt && certified && !gizmo_gpu_default_space_is_host() && !grav_host_tree_is_active()) {
+            kick_range_ok = true;
+            for(int k = 0; k < nuniq; k++) {
+                const int no = uniq_host[k];
+                if(no < base || no >= base + n) {kick_range_ok = false; break;}
+            }
+        }
         const ForceKickModeB publication = force_kick_modeb_prepare(nuniq, !certified, /*zero_counts=*/!fused_remote,
                                                                     in_mirror, &mirror, base);
+        const bool can_async_kick = receipt && certified && kick_range_ok &&
+                                    !gizmo_gpu_default_space_is_host() && !grav_host_tree_is_active() &&
+                                    (mode_b_host_tree_view_if_ready() == nullptr || publication.inline_nodes != nullptr);
         force_kick_hbm_high_water();
         auto *raw = reinterpret_cast<unsigned char *>(kick_send.data);
         auto *acc = reinterpret_cast<TopNodeKick *>(raw);
@@ -1782,10 +1802,26 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
                                   Kokkos::View<const char*, GIZMO_KOKKOS_DEVICE_SPACE, Raw>(
                                       reinterpret_cast<const char *>(claims), sizeof(ForceKickClaims)));
             }
-            exec.fence("gpu_force_finish_kick_fused");
-            remote_tree_input_in_flight = false;
-            if(gizmo_gpu_check_last_error("gpu_force_finish_kick_fused", nuniq) != 0) {
-                throw std::runtime_error("remote fused kick failed");
+            if(can_async_kick) {
+                remote_tree_input_in_flight = true;
+                bool armed_async = false;
+                const bool arm_ok = top_bounds_arm_async_ex(exec, "gpu_force_finish_kick_fused", nuniq,
+                                                            /*trim_oversize=*/false, /*check_remote_receipt=*/true,
+                                                            ti_now, &armed_async, TopBoundsAsyncKind::Kick);
+                if(armed_async) {
+                    g_top_bounds_async_modeb_dirty = (publication.inline_nodes != nullptr);
+                    kick_diag.stage3_gpu_calls++;
+                    kick_diag.stage3_apply_s += timediff(start, my_second());
+                    return canonical_apply_started;
+                }
+                remote_tree_input_in_flight = false;
+                if(!arm_ok) {throw std::runtime_error("remote fused kick failed");}
+            } else {
+                exec.fence("gpu_force_finish_kick_fused");
+                remote_tree_input_in_flight = false;
+                if(gizmo_gpu_check_last_error("gpu_force_finish_kick_fused", nuniq) != 0) {
+                    throw std::runtime_error("remote fused kick failed");
+                }
             }
             const auto &completed = *kick_claims_host;
             if(!completed.ready(nuniq)) {
@@ -1846,10 +1882,26 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
         } else {
             publication.copy_counts(exec, modeb_counts);
         }
-        exec.fence("gpu_force_finish_kick_apply");
-        if(receipt) {remote_tree_input_in_flight = false;}
-        if(gizmo_gpu_check_last_error("gpu_force_finish_kick_apply", nuniq) != 0) {
-            throw std::runtime_error("remote kick apply failed");
+        if(can_async_kick) {
+            remote_tree_input_in_flight = true;
+            bool armed_async = false;
+            const bool arm_ok = top_bounds_arm_async_ex(exec, "gpu_force_finish_kick_apply", nuniq,
+                                                        /*trim_oversize=*/false, /*check_remote_receipt=*/true,
+                                                        ti_now, &armed_async, TopBoundsAsyncKind::Kick);
+            if(armed_async) {
+                g_top_bounds_async_modeb_dirty = (publication.inline_nodes != nullptr);
+                kick_diag.stage3_gpu_calls++;
+                kick_diag.stage3_apply_s += timediff(start, my_second());
+                return canonical_apply_started;
+            }
+            remote_tree_input_in_flight = false;
+            if(!arm_ok) {throw std::runtime_error("remote kick apply failed");}
+        } else {
+            exec.fence("gpu_force_finish_kick_apply");
+            if(receipt) {remote_tree_input_in_flight = false;}
+            if(gizmo_gpu_check_last_error("gpu_force_finish_kick_apply", nuniq) != 0) {
+                throw std::runtime_error("remote kick apply failed");
+            }
         }
         if(receipt) {
             const auto &completed = *kick_claims_host;
@@ -4847,12 +4899,14 @@ void gpu_top_bounds_drain_async_ex(bool already_fenced)
     const bool check_remote = g_top_bounds_async_remote_check;
     const bool modeb_dirty = g_top_bounds_async_modeb_dirty;
     const integertime remote_ti = g_top_bounds_async_remote_ti;
+    const TopBoundsAsyncKind async_kind = g_top_bounds_async_kind;
     __atomic_store_n(&g_top_bounds_async_pending, false, __ATOMIC_RELEASE);
     g_top_bounds_async_label = nullptr;
     g_top_bounds_async_count = 0;
     g_top_bounds_async_remote_check = false;
     g_top_bounds_async_modeb_dirty = false;
     g_top_bounds_async_remote_ti = 0;
+    g_top_bounds_async_kind = TopBoundsAsyncKind::Hmax;
     if(check_remote) {
         remote_tree_input_in_flight = false;
     }
@@ -4863,6 +4917,19 @@ void gpu_top_bounds_drain_async_ex(bool already_fenced)
             gizmo_request_controlled_stop(929714,
                 "gpu_top_bounds_drain_async: async top-bounds kernel reported error",
                 __FILE__, __LINE__, __FUNCTION__);
+        }
+    } else if(check_remote && async_kind == TopBoundsAsyncKind::Kick) {
+        /* Async certified remote kick receipt check: never reinterpret kick input as hmax records. */
+        const bool ok = (kick_claims_host != nullptr) && kick_claims_host->ready(cnt) && !kick_claims_host->drift_failed;
+        if(!ok) {
+            mode_b_host_tree_invalidate();
+            if(gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(929703,
+                    "gpu_top_bounds_drain_async: async remote kick receipt invalid",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+        } else if(modeb_dirty) {
+            mode_b_host_tree_note_bound_change();
         }
     } else if(check_remote && remote_hmax_receipt_pin) {
         const auto done = *remote_hmax_receipt_pin;
@@ -4914,7 +4981,8 @@ static bool top_bounds_is_oversize(void)
 
 static bool top_bounds_arm_async_ex(const Kokkos::DefaultExecutionSpace &exec, const char *label, int count,
                                     bool trim_oversize, bool check_remote_receipt, integertime remote_ti,
-                                    bool *armed_async_out = nullptr)
+                                    bool *armed_async_out = nullptr,
+                                    TopBoundsAsyncKind kind = TopBoundsAsyncKind::Hmax)
 {
     if(armed_async_out) {*armed_async_out = false;}
     if(gizmo_gpu_check_launch_error(label, count)) {
@@ -4928,6 +4996,7 @@ static bool top_bounds_arm_async_ex(const Kokkos::DefaultExecutionSpace &exec, c
         g_top_bounds_async_count = count;
         g_top_bounds_async_remote_check = check_remote_receipt;
         g_top_bounds_async_remote_ti = check_remote_receipt ? remote_ti : 0;
+        g_top_bounds_async_kind = kind;
         __atomic_store_n(&g_top_bounds_async_pending, true, __ATOMIC_RELEASE);
         if(top_bounds_is_oversize()) {g_top_bounds_trim_deferred = true;}
         mode_b_host_tree_note_bound_change();

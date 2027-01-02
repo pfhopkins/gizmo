@@ -3489,6 +3489,7 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
     using DevBlocks = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     const Kokkos::DefaultExecutionSpace wake_exec;
     const bool small_wake_fused = (blocks_count <= 32 && !gizmo_gpu_default_space_is_host());
+    const bool mid_wake_sort = (!small_wake_fused && blocks_count <= 4096 && !gizmo_gpu_default_space_is_host());
     try {
         Kokkos::deep_copy(wake_exec,
             Kokkos::View<char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
@@ -3517,6 +3518,57 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
                         }
                     });
             }
+        } else if(mid_wake_sort) {
+            /* Stream-ordered 1-WG queue snapshot + LDS bitonic sort + pending zero (32 < blocks_count <= 4096,
+             * <= 16 KiB LDS). Replaces Kokkos::sort (BinSort scalar min/max fences) and clear_pending
+             * without changing queue semantics or relying on dirty.blk[] outside the queue. */
+#ifdef KOKKOS_ENABLE_HIP
+            using SortTeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>;
+#else
+            using SortTeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+#endif
+            using SortTeamMember = SortTeamPolicy::member_type;
+            using SortScratch = Kokkos::View<int *, SortTeamMember::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            int sort_n = 1;
+            while(sort_n < blocks_count) {sort_n <<= 1;}
+            auto sort_fn = KOKKOS_LAMBDA(const SortTeamMember &team) {
+                SortScratch s_blk(team.team_scratch(0), sort_n);
+                const int tid = team.team_rank();
+                const int tsz = team.team_size();
+                for(int i = tid; i < sort_n; i += tsz) {
+                    s_blk(i) = (i < blocks_count) ? dirty.queue[i + 2] : INT_MAX;
+                }
+                team.team_barrier();
+                for(int k = 2; k <= sort_n; k <<= 1) {
+                    for(int j = k >> 1; j > 0; j >>= 1) {
+                        for(int i = tid; i < sort_n; i += tsz) {
+                            const int ixj = i ^ j;
+                            if(ixj > i) {
+                                const bool ascending = ((i & k) == 0);
+                                const int a = s_blk(i);
+                                const int b = s_blk(ixj);
+                                if((ascending && a > b) || (!ascending && a < b)) {
+                                    s_blk(i) = b;
+                                    s_blk(ixj) = a;
+                                }
+                            }
+                        }
+                        team.team_barrier();
+                    }
+                }
+                for(int i = tid; i < blocks_count; i += tsz) {
+                    blocks[i] = s_blk(i);
+                    pending[i] = 0;
+                }
+            };
+            const size_t sort_shmem = SortScratch::shmem_size(sort_n);
+            SortTeamPolicy probe_sort(wake_exec, 1, Kokkos::AUTO);
+            probe_sort.set_scratch_size(0, Kokkos::PerTeam(sort_shmem));
+            const int max_sort_ts = probe_sort.team_size_max(sort_fn, Kokkos::ParallelForTag());
+            const int sort_ts = std::max(1, std::min(64, max_sort_ts > 0 ? max_sort_ts : 1));
+            SortTeamPolicy sort_pol(wake_exec, 1, sort_ts);
+            sort_pol.set_scratch_size(0, Kokkos::PerTeam(sort_shmem));
+            Kokkos::parallel_for("step_snapshot_sort_wake_blocks_mid", sort_pol, sort_fn);
         } else {
             Kokkos::parallel_for("step_snapshot_wake_blocks", Kokkos::RangePolicy<>(wake_exec, 0, blocks_count), KOKKOS_LAMBDA(int k) {
                 blocks[k] = dirty.queue[k + 2];
@@ -3691,7 +3743,9 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
 #else
             using WakePolicy = Kokkos::RangePolicy<>;
 #endif
-            Kokkos::parallel_for("step_wake_clear_pending", Kokkos::RangePolicy<>(wake_exec, 0, blocks_count), KOKKOS_LAMBDA(int k) {pending[k] = 0;});
+            if(!mid_wake_sort) {
+                Kokkos::parallel_for("step_wake_clear_pending", Kokkos::RangePolicy<>(wake_exec, 0, blocks_count), KOKKOS_LAMBDA(int k) {pending[k] = 0;});
+            }
             Kokkos::parallel_for("step_wake_commit", WakePolicy(0, lanes), KOKKOS_LAMBDA(int lane) {
                 const int k = lane >> WAKEUP_DIRTY_BLOCK_SHIFT;
                 const int block = blocks[k];
