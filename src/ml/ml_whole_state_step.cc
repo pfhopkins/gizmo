@@ -4724,7 +4724,7 @@ static void ws_harvest_due_capture_slots(void)
                 const long long min_rows = (cls_pop > 0LL)
                                          ? std::max(64LL, std::min(base_min, cls_pop / 2LL))
                                          : base_min;
-                const int n_steps_train  = 512;
+                const int n_steps_train  = is_top ? 1024 : 512;
                 if(allow_freeze && need_train &&
                    (g_wss.captured_rows_submitted[op][k] - g_wss.last_freeze_rows[op][k]) >= min_rows &&
                    !ml_schema_dag::slot_has_pending_work(g_wss.op_id[op], sl)) {
@@ -10016,9 +10016,9 @@ void ml_whole_state_step_register(void)
         spec.learning_rate         = 0.004;
         spec.weight_decay          = 0.0;
         spec.grad_clip_norm        = 10.0;
-        /* Use wide Huber transition (delta=4.0) so squared-error gradients actively suppress
-         * worst-case max-error outliers (gate k=3 <= 0.25/0.08) instead of clipping to L1. */
-        spec.huber_delta           = 4.0;
+        /* Use wide Huber transition (delta=20.0) so squared-error gradients actively suppress
+         * the 1-2% large-displacement tail (gate k=1 RMS <= 0.04, k=3 max <= 0.25/0.08). */
+        spec.huber_delta           = 20.0;
         /* Enable per-stratum componentwise certification (tol_med > 0 && tol_p95 <= 0) with exact
          * physical asinh_s decoding so every output independently enforces RMS/bias/max. */
         spec.gate_tol_med          = 0.04;

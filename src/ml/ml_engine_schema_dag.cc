@@ -3682,9 +3682,18 @@ static bool validate_holdout_device(SchemaSlotState &sl, const SchemaOpState &op
                                 double yt_p = tgt[o] * g.scale;
                                 if(g.asinh_s > 0.0) {
                                     const double zp = (yp_p > 8.0) ? 8.0 : ((yp_p < -8.0) ? -8.0 : yp_p);
-                                    const double zt = (yt_p > 8.0) ? 8.0 : ((yt_p < -8.0) ? -8.0 : yt_p);
                                     yp_p = g.asinh_s * ::sinh(zp);
-                                    yt_p = g.asinh_s * ::sinh(zt);
+                                    /* Do NOT clamp native target z: compare predicted value against true
+                                     * unclipped target so representational saturation fails truthfully. */
+                                    if(!(yt_p == yt_p) || ::fabs(yt_p) > 700.0) {
+                                        Kokkos::atomic_exchange(&d_rcpt->nonfinite, 1u);
+                                        continue;
+                                    }
+                                    yt_p = g.asinh_s * ::sinh(yt_p);
+                                    if(!(yt_p == yt_p) || ::fabs(yt_p) > 1.0e100) {
+                                        Kokkos::atomic_exchange(&d_rcpt->nonfinite, 1u);
+                                        continue;
+                                    }
                                 } else if(g.asinh_s < 0.0 && g.level_in_col >= 0) {
                                     /* Scale-free compressed log-ratio decode (flr = -g.asinh_s):
                                      * dlog = 0.01 * sinh(clamp(z, -8.1, 8.1)); d = (lvl0 + flr) * expm1(clamp(dlog, -16, 16)) */
