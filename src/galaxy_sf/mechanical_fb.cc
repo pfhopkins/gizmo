@@ -403,7 +403,6 @@ void verify_and_assign_local_mechfb_integrals(void)
         if(any_wakeup) {NeedToWakeupParticles_local = 1;}
         if(n_kicked > 0) {
             gizmo_motion_bound_raise(touched_ptr, n_kicked);
-            ghost_s2_note_gas_vel_mutated_host(touched_ptr, n_kicked);
         }
     }
     return;

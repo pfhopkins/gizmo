@@ -1006,7 +1006,9 @@ static int raise_chain_motion_bound(int i, int stop_at_bounded)
 
 void gravity_note_motion_bound(const int *idx, int n)
 {
-    if(n <= 0 || !idx || !Father || !Nodes || !Extnodes) {return;}
+    if(n <= 0 || !idx) {return;}
+    ghost_s2_note_gas_vel_mutated_host(idx, n);
+    if(!Father || !Nodes || !Extnodes) {return;}
     if(gpu_gravity_tree_host_aos_stale() && gpu_raise_tree_motion_bounds_from_host(idx, n)) {return;}
     if(!gpu_gravity_tree_ensure_host_aos("gravity_note_motion_bound")) {return;}
     pending_topnodes_ensure();

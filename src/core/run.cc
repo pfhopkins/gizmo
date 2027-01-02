@@ -878,7 +878,6 @@ void run(void)
                     gpu_finish_first_halfstep_kick(bounds_batch_drained || flush_drained);
                     bounds_batch_drained = true;
                     gizmo_motion_bound_raise(woken, count);
-                    ghost_s2_note_kicked_host(woken, count);
                     gravity_note_radius_growth_rates(woken, count);
                 }
             }

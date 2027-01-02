@@ -5946,13 +5946,10 @@ static int s2_note_kicked_host_impl(const int *ids_host, int count)
     auto &c = g_s2_cert;
     if(!c.active || !ids_host || count <= 0) {return c.active ? 1 : 0;}
     static constexpr int kMaxHostKickMerge = 16384;
-    if(count > kMaxHostKickMerge) {
-        c.active = false;
-        return 0;
-    }
-    if(c.cap_host_kick_ids < count) {
+    const int alloc_n = (count < kMaxHostKickMerge) ? count : kMaxHostKickMerge;
+    if(c.cap_host_kick_ids < alloc_n) {
         int new_cap = (c.cap_host_kick_ids > 0) ? c.cap_host_kick_ids : 256;
-        while(new_cap < count) {new_cap *= 2;}
+        while(new_cap < alloc_n) {new_cap *= 2;}
         if(new_cap > kMaxHostKickMerge) {new_cap = kMaxHostKickMerge;}
         const size_t bytes = (size_t)new_cap * sizeof(int);
         if(!gizmo_device_has_room(bytes, 0.5)) {
@@ -5971,11 +5968,15 @@ static int s2_note_kicked_host_impl(const int *ids_host, int count)
         c.d_host_kick_ids = nb;
         c.cap_host_kick_ids = new_cap;
     }
-    if(!gizmo_gpu_copy_to_device_staged(c.d_host_kick_ids, ids_host, (size_t)count * sizeof(int))) {
-        c.active = false;
-        return 0;
+    for(int off = 0; off < count; off += kMaxHostKickMerge) {
+        const int chunk = (count - off > kMaxHostKickMerge) ? kMaxHostKickMerge : (count - off);
+        if(!gizmo_gpu_copy_to_device_staged(c.d_host_kick_ids, ids_host + off, (size_t)chunk * sizeof(int))) {
+            c.active = false;
+            return 0;
+        }
+        if(!gpu_s2_cert_note_kicked_device(c.d_host_kick_ids, chunk)) {return 0;}
     }
-    return gpu_s2_cert_note_kicked_device(c.d_host_kick_ids, count);
+    return c.active ? 1 : 0;
 }
 
 int gpu_s2_cert_note_kicked_host(const int *ids_host, int count)

@@ -9433,9 +9433,9 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
 namespace {
 struct GhostS2Halo {
     static constexpr double kAlpha = 0.35;
-    static constexpr int    kMaxRankRecvCap = 8192;
-    static constexpr int    kMaxRankSendCap = 8192;
-    static constexpr int    kMaxRankQueryCap = 4096;
+    static constexpr int    kMaxRankRecvCap = 32768;
+    static constexpr int    kMaxRankSendCap = 32768;
+    static constexpr int    kMaxRankQueryCap = 8192;
     static constexpr int    kS2TagBase = 27800;
 
     int valid = 0;
@@ -9460,10 +9460,33 @@ struct GhostS2Halo {
 
     long long builds = 0, hits = 0, bypasses = 0, skin_viols = 0, cap_rejects = 0;
     long long inv_id_epoch = 0, inv_gas_elig = 0, inv_nlocal = 0, inv_ngas = 0, inv_layout = 0, inv_other = 0;
+    long long inv_sink = 0, inv_pm = 0, inv_sfr = 0, inv_ms = 0, inv_peer = 0, inv_dom = 0, inv_reason_oth = 0;
+    long long hit_bytes = 0;
+    int logged_bin_census = 0;
     double hit_s = 0.0, build_s = 0.0;
     int disabled_until_domain = 0;
 
+    void print_diag(void) const {
+        if(ThisTask != 0) {return;}
+        printf("..gi_corridor_s2 (rank0 cum): builds=%lld hits=%lld bypasses=%lld skin_viols=%lld cap_rej=%lld b_halo=%d n_gh=%d hit_s=%.3f build_s=%.3f hit_MB=%.1f | meta_inv[id=%lld elig=%lld nloc=%lld ngas=%lld lay=%lld oth=%lld] | inv[sink=%lld pm=%lld sfr=%lld ms=%lld peer=%lld dom=%lld oth=%lld]\n",
+               builds, hits, bypasses, skin_viols, cap_rejects, b_halo, num_ghosts, hit_s, build_s,
+               (double)hit_bytes / (1024.0 * 1024.0),
+               inv_id_epoch, inv_gas_elig, inv_nlocal, inv_ngas, inv_layout, inv_other,
+               inv_sink, inv_pm, inv_sfr, inv_ms, inv_peer, inv_dom, inv_reason_oth);
+    }
+
     void invalidate_local(const char *reason) {
+        if(valid && reason) {
+            if(strcmp(reason, "sink_swk_gas_mutated") == 0 || strcmp(reason, "sink_swk_oom") == 0
+               || strcmp(reason, "sink_swk_noctx") == 0) {inv_sink++;}
+            else if(strcmp(reason, "pm_long_range_kick") == 0) {inv_pm++;}
+            else if(strcmp(reason, "sfr_collect_gas") == 0) {inv_sfr++;}
+            else if(strcmp(reason, "merge_split") == 0) {inv_ms++;}
+            else if(strcmp(reason, "peer_sync") == 0) {inv_peer++;}
+            else if(strcmp(reason, "domain_Decomposition") == 0
+                    || strcmp(reason, "domain_Decomposition_light") == 0) {inv_dom++;}
+            else {inv_reason_oth++;}
+        }
         valid = 0;
         gpu_s2_cert_invalidate();
         if(reason && (strcmp(reason, "domain_Decomposition") == 0
@@ -9707,16 +9730,16 @@ struct GhostS2Halo {
         }
         hits++;
         const double dt = MPI_Wtime() - t0;
+        const long long bytes_now = (long long)num_ghosts * (long long)import_rec->bytes;
         hit_s += dt;
+        hit_bytes += bytes_now;
         g_gx_corridor_diag.payload_mpi += dt;
         g_gx_corridor_diag.forward_s += dt;
         g_gx_corridor_diag.caller_calls[0]++;
         g_gx_corridor_diag.caller_s[0] += dt;
-        g_gx_corridor_diag.caller_bytes[0] += (long long)num_ghosts * (long long)import_rec->bytes;
+        g_gx_corridor_diag.caller_bytes[0] += bytes_now;
         if(ThisTask == 0 && (hits == 1 || (hits % 250 == 0))) {
-            printf("..gi_corridor_s2 (rank0 cum): builds=%lld hits=%lld bypasses=%lld skin_viols=%lld cap_rej=%lld b_halo=%d n_gh=%d hit_s=%.3f build_s=%.3f | meta_inv[id=%lld elig=%lld nloc=%lld ngas=%lld lay=%lld oth=%lld]\n",
-                   builds, hits, bypasses, skin_viols, cap_rejects, b_halo, num_ghosts, hit_s, build_s,
-                   inv_id_epoch, inv_gas_elig, inv_nlocal, inv_ngas, inv_layout, inv_other);
+            print_diag();
         }
     }
 };
@@ -9769,6 +9792,11 @@ static int ghost_s2_preflight_vote_state(double safety_factor, int local_eligibl
         /* Valid bypass-without-destroy (e.g. hibin > B_halo). */
         return 1;
     }
+    if(local_eligible_gas > 0 && h.num_ghosts > 8192
+       && (long long)h.num_ghosts > 16LL * (long long)local_eligible_gas) {
+        /* Valid bypass-without-destroy: avoid shipping >16x active halo on tiny-N step. */
+        return 1;
+    }
     if(drift_ok) {
         if(certified_send_out) {*certified_send_out = 1;}
         return 0;
@@ -9803,7 +9831,7 @@ static bool ghost_s2_try_build_and_import(double safety_factor, const ghost_comp
     /* Fold local anti-churn / disabled + readiness state into one MPI_MAX over per-rank
      * cumulative TimeBinCountGas so all ranks uniformly pick the largest b_target whose
      * max-rank query count fits the halo budget on Build #1 (zero extra collective). */
-    constexpr long long kMaxRankBuildQueryCap = 1024;
+    constexpr long long kMaxRankBuildQueryCap = 8192;
     long long loc_max[TIMEBINS + 2], glob_max[TIMEBINS + 2];
     long long run_q = 0;
     for(int b = 0; b < TIMEBINS; ++b) {
@@ -9829,6 +9857,19 @@ static bool ghost_s2_try_build_and_import(double safety_factor, const ghost_comp
     for(int b = 0; b <= b_max_cand; ++b) {
         if(glob_max[b] <= kMaxRankBuildQueryCap) {b_target = b;}
         else {break;}
+    }
+    if(!h.logged_bin_census && ThisTask == 0) {
+        h.logged_bin_census = 1;
+        printf("..gi_corridor_s2_bins (max-rank cum): active_hi=%d occ_hi=%d b_max_cand=%d b_target=%d cap=%lld",
+               All.HighestActiveTimeBin, All.HighestOccupiedTimeBin, b_max_cand, b_target, kMaxRankBuildQueryCap);
+        int shown = 0;
+        for(int b = 0; b <= All.HighestOccupiedTimeBin && shown < 10; ++b) {
+            if(glob_max[b] > 0) {
+                printf(" b%d=%lld", b, glob_max[b]);
+                shown++;
+            }
+        }
+        printf("\n");
     }
     if(b_target < All.HighestActiveTimeBin) {return false;}
 
@@ -9870,6 +9911,9 @@ static bool ghost_s2_try_build_and_import(double safety_factor, const ghost_comp
         h.invalidate_local("capture_declined");
     }
     h.build_s += MPI_Wtime() - build_t0;
+    if(ThisTask == 0 && (h.builds == 1 || (h.builds % 50 == 0) || h.cap_rejects == 1)) {
+        h.print_diag();
+    }
     return true; /* live ghosts for step T0 are already installed regardless of capture! */
 #endif
 }

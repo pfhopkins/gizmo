@@ -429,7 +429,6 @@ void RadFBRPSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
                                           const AccumData& accum)
 {
     radfb_rp_log_n_touched   += accum.n_touched;
-    if(accum.n_touched > 0) {ghost_s2_invalidate("radfb_rp");}
     radfb_rp_log_mom_coupled += accum.mom_coupled;
     radfb_rp_log_sum_v_kick  += accum.sum_v_kick;
     radfb_rp_log_sum_taufac  += accum.sum_taufac;
@@ -708,7 +707,6 @@ static void radfb_rp_write_momwinds_log(const double glob_pre[4], int ran_runner
     if (ran_runner) {
         double loc_post[4] = {radfb_rp_log_n_touched, radfb_rp_log_mom_coupled,
                               radfb_rp_log_sum_v_kick, radfb_rp_log_sum_taufac};
-        if(loc_post[0] > 0.0) {ghost_s2_invalidate("radfb_rp");}
         MPI_Reduce(loc_post, glob_post, 4, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     }
     if (ThisTask != 0) {return;}
