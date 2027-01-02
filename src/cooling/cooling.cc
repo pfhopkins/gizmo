@@ -8884,7 +8884,7 @@ int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct trans
                 }
             }
             const int n_int_now = (n_exp_now >= 0 && n_exp_now <= n_act) ? (n_act - n_exp_now) : -1;
-            if(n_int_now > 0) {
+            if(n_int_now >= 0) {
                 const int *d_send_slots = nullptr;
                 char *d_send_buf = nullptr;
                 int tot_send = 0;
@@ -8931,13 +8931,15 @@ int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct trans
                     (void)ghost_refresh_stride_plan_begin_async(async_next_class, async_rb, /*local_aborted=*/0);
                     /* When n_exp_now == 0, every active row is interior (contiguous 0..n_act),
                      * so pass orig_rows = nullptr to skip indirection entirely. */
-                    const int *int_rows_ptr = (n_exp_now > 0) ? g_tsub_inplace_int_rows : nullptr;
-                    launch_cr_slice("transport_substep_inplace_kick_cr_bin_int",
-                                    "transport_substep_inplace_kick_cr_sink_int",
-                                    n_int_now, int_rows_ptr);
+                    if(n_int_now > 0) {
+                        const int *int_rows_ptr = (n_exp_now > 0) ? g_tsub_inplace_int_rows : nullptr;
+                        launch_cr_slice("transport_substep_inplace_kick_cr_bin_int",
+                                        "transport_substep_inplace_kick_cr_sink_int",
+                                        n_int_now, int_rows_ptr);
+                        (void)transport_substep_check_launch_error_unfenced("transport_substep_inplace_kick_int", n_int_now);
+                        transport_substep_async_note_pending();
+                    }
                     ghost_refresh_stride_plan_progress_async();
-                    (void)transport_substep_check_launch_error_unfenced("transport_substep_inplace_kick_int", n_int_now);
-                    transport_substep_async_note_pending();
                     return 1;
                 }
             }
@@ -14085,6 +14087,11 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             double total_wait_s = 0.;
             double enq_s = 0.;
             bool events_ok = false;
+            const bool need_halo_fence = (tot_send > 0)
+                || ghost_plan_device_recv_any_in_use()
+                || (g_kick_host_dyn_h2d_inflight != 0)
+                || use_dual_stream;
+            bool did_halo_fence = false;
             try {
                 if(sample) {events_ok = g_tsub_kick_split.begin(exec);}
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
@@ -14146,19 +14153,22 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     if(tot_send > 0) {
                         (void)ghost_refresh_stride_plan_async_stage_send_enqueue_on_exec(exec, overlap_c_max, wire_rb);
                     }
-                    transport_substep_kick_hbm_copy_warn_async(&exec);
-                    const double halo_fence_t0 = my_second();
-                    exec.fence(g_tsub_kick_halo_fence_lbl);
-                    const double halo_fence_t1 = my_second();
+                    if(need_halo_fence) {
+                        transport_substep_kick_hbm_copy_warn_async(&exec);
+                        const double halo_fence_t0 = my_second();
+                        exec.fence(g_tsub_kick_halo_fence_lbl);
+                        did_halo_fence = true;
+                        const double halo_fence_t1 = my_second();
 #if GIZMO_TSUB_KICK_DUAL_STREAM
-                    if(use_dual_stream) {g_kick_dual.hi_inflight = false; g_kick_dual.hi_needs_host_fence = false;}
+                        if(use_dual_stream) {g_kick_dual.hi_inflight = false; g_kick_dual.hi_needs_host_fence = false;}
 #endif
-                    halo_fence_s = timediff(halo_fence_t0, halo_fence_t1);
-                    if(causal_sample) {
-                        enq_s = timediff(halo_enq_t0, halo_fence_t0);
-                        total_wait_s = timediff(halo_enq_t0, halo_fence_t1);
+                        halo_fence_s = timediff(halo_fence_t0, halo_fence_t1);
+                        if(causal_sample) {
+                            enq_s = timediff(halo_enq_t0, halo_fence_t0);
+                            total_wait_s = timediff(halo_enq_t0, halo_fence_t1);
+                        }
+                        g_tsub_kick_ov_halo_fence_s += halo_fence_s;
                     }
-                    g_tsub_kick_ov_halo_fence_s += halo_fence_s;
                     g_tsub_kick_ov_calls++;
                 }
             } catch(...) {
@@ -14167,7 +14177,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             g_kick_hbm_dirty = 1;
             g_kick_last_n_act = n_act;
             if(ov_err) {
-                try { exec.fence(g_tsub_kick_err_recover_lbl); }
+                try { exec.fence(g_tsub_kick_err_recover_lbl); did_halo_fence = true; }
                 catch(...) {
                     gizmo_fatal_hard_exit_reviewed(90009003,
                         "transport_substep_kick_hbm_run: overlap halo recovery fence failed",
@@ -14182,13 +14192,14 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 #else
             constexpr bool i2_still_active = false;
 #endif
-            if(!i2_still_active) {g_kick_host_dyn_h2d_inflight = 0;}
-            const int flux_err = i2_still_active ? hydro_substep_dev_cache_check_deferred_error()
-                                                 : hydro_substep_dev_cache_note_stream_fenced();
+            if(did_halo_fence && !i2_still_active) {g_kick_host_dyn_h2d_inflight = 0;}
+            const int flux_err = (!did_halo_fence || i2_still_active)
+                ? hydro_substep_dev_cache_check_deferred_error()
+                : hydro_substep_dev_cache_note_stream_fenced();
             const int dev_err = (!ov_err && flux_err == 0)
                 ? gizmo_gpu_check_last_error("transport_substep_kick_halo_kernel", n_exp_now, -1) : flux_err;
             const int warn_ok = (!ov_err && dev_err == 0)
-                ? transport_substep_kick_hbm_check_warn_fenced() : 0;
+                ? (did_halo_fence ? transport_substep_kick_hbm_check_warn_fenced() : 1) : 0;
             if(ov_err || dev_err != 0 || !warn_ok) {
                 g_tsub_kick_split.int_pending = false;
                 if(ov_err && dev_err == 0 && gizmo_controlled_stop_local_reason() == NULL) {
@@ -14197,7 +14208,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                         __FILE__, __LINE__, __FUNCTION__);
                 }
                 (void)ghost_refresh_stride_plan_begin_async(overlap_c_max, wire_rb, /*local_aborted=*/1);
-                transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
+                transport_substep_kick_hbm_device_release(/*already_fenced=*/did_halo_fence ? 1 : 0);
                 return 1;
             }
             /* Receives are already posted and the wire buffer is now ready. */

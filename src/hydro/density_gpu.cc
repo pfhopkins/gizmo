@@ -7669,6 +7669,9 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
     g_level_device.ghosts = ghosts;
     g_level_device.ghost_base = ghost_base;
     if(grow_rows) {
+        if(g_substep_dev_offsets || g_substep_dev_active) {
+            try {Kokkos::DefaultExecutionSpace().fence("tsub_sorted_grow");} catch(...) {}
+        }
         if(g_substep_dev_offsets) {gizmo_gpu_free_device_unfenced(g_substep_dev_offsets);}
         if(g_substep_dev_active) {gizmo_gpu_free_device_unfenced(g_substep_dev_active);}
         g_substep_dev_offsets = (int64_t *)gizmo_gpu_alloc_device(offset_bytes, "tsub_dev_offsets");
@@ -7986,6 +7989,9 @@ bool transport_level_gpu_sort_rows(const int *class_counts, int classes, int *ho
             if(new_offsets) {gizmo_gpu_free_device_unfenced(new_offsets);}
             return false;
         }
+        if(g_substep_dev_offsets || g_substep_dev_active) {
+            try {Kokkos::DefaultExecutionSpace().fence("tsub_sorted_grow");} catch(...) {}
+        }
         if(g_substep_dev_offsets) {gizmo_gpu_free_device_unfenced(g_substep_dev_offsets);}
         if(g_substep_dev_active) {gizmo_gpu_free_device_unfenced(g_substep_dev_active);}
         g_substep_dev_offsets = new_offsets;
@@ -8155,7 +8161,6 @@ bool transport_level_gpu_sort_rows(const int *class_counts, int classes, int *ho
                 exec.fence("tsub_level_publish_sorted_ends");
                 if(gizmo_gpu_check_last_error("tsub_level_publish_sorted_ends", rows)) {return false;}
             } else {
-                exec.fence("tsub_level_publish_sorted_dev");
                 if(gizmo_gpu_check_last_error("tsub_level_publish_sorted_dev", rows)) {return false;}
             }
         }

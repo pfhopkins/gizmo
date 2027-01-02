@@ -3968,7 +3968,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                && !hydro_substep_default_space_is_host()
                && gizmo_particle_storage_device_reads_in_place()
                && gizmo_mpi_gpu_direct_enabled()
-               && g_substep_geom_active && g_substep_geom != nullptr && n_rows_now > 0
+               && g_substep_geom_active && g_substep_geom != nullptr && (n_rows_now > 0 || transport_sub > 0)
                && transport_subcycle_prefix_pairs(n_rows_now) <= g_substep_geom_pairs
                /* First-compact pack snapshots ghost gradients ahead of hydro_evaluate_gpu(),
                 * so keep round 0 / FIRST mode synchronous until the gradient refresh has unpacked. */

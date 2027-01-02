@@ -8297,7 +8297,6 @@ int ghost_refresh_stride_plan_build_device(const uint64_t *d_tagged_strides, uin
                                 for(int q = tid; q < nr; q += team.team_size()) {dst_r[q] = src_r[q];}
                             }
                         });
-                    exec.fence("gx_stride_dev_build_fence");
                     if(gizmo_gpu_check_last_error("gx_stride_dev_build", tot_s + tot_r, 0)) {local_ok = 0;}
                 } catch(...) {
                     (void)gx_stride_fence_device_safe(fenced);
