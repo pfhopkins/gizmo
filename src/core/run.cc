@@ -1728,8 +1728,10 @@ void calculate_non_standard_physics(void)
 #if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING)
     cooling_parent_routine(); // top-level cooling and chemistry subroutine //
 #ifdef TRANSPORT_SUBCYCLE
-    /* Overlap deferred transport-subcycle wakeup MPI_Waitall with in-flight GPU cooling
-     * (cooling never reads/writes P[].wakeup or WakeupDirty) before cooling_poll_device waits. */
+    /* Overlap deferred transport-subcycle wakeup MPI_Waitall with in-flight GPU cooling.
+     * Note: cool_sc_scatter rewrites whole P[]/CellP[] records incl. P[].wakeup; safe because
+     * gpu_domain_apply_home_wakeups is ordered after it on the default stream and the host
+     * path's wait_host_ready(FG_TIMEBIN) covers its FG_COLD_ALL write event. */
     ghost_writeback_finish_wakeup_prezeroed_gpu_async();
 #endif
     /* Keep adjacent to cooling_parent_routine(): async cool_sc_scatter drains inside this poll.
