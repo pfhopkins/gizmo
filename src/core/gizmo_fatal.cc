@@ -6,6 +6,9 @@
 
 #include <mpi.h>
 #include <signal.h>
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include <ucontext.h>
+#endif
 #include <unistd.h>
 #include <string.h>
 #include <stdlib.h>
@@ -72,8 +75,7 @@ static void as_append_hex(char *buf, int cap, int *pos, unsigned long v)
 
 static void gizmo_fatal_signal_handler(int sig, siginfo_t *info, void *ucontext)
 {
-    (void)ucontext;
-    char buf[192];
+    char buf[256];
     int pos = 0;
     as_append_str(buf, (int)sizeof(buf), &pos, "GIZMO FATAL signal=");
     as_append_int(buf, (int)sizeof(buf), &pos, (long)sig);
@@ -88,6 +90,23 @@ static void gizmo_fatal_signal_handler(int sig, siginfo_t *info, void *ucontext)
         as_append_hex(buf, (int)sizeof(buf), &pos, (unsigned long)info->si_addr);
         as_append_str(buf, (int)sizeof(buf), &pos, " code=");
         as_append_int(buf, (int)sizeof(buf), &pos, (long)info->si_code);
+#if defined(__linux__) && defined(__x86_64__)
+        if(ucontext) {
+            const ucontext_t *uc = (const ucontext_t *)ucontext;
+            as_append_str(buf, (int)sizeof(buf), &pos, " rip=");
+            as_append_hex(buf, (int)sizeof(buf), &pos, (unsigned long)uc->uc_mcontext.gregs[REG_RIP]);
+        }
+#elif defined(__linux__) && defined(__aarch64__)
+        if(ucontext) {
+            const ucontext_t *uc = (const ucontext_t *)ucontext;
+            as_append_str(buf, (int)sizeof(buf), &pos, " pc=");
+            as_append_hex(buf, (int)sizeof(buf), &pos, (unsigned long)uc->uc_mcontext.pc);
+        }
+#else
+        (void)ucontext;
+#endif
+    } else {
+        (void)ucontext;
     }
     as_append_str(buf, (int)sizeof(buf), &pos, " -- no cleanup, immediate _exit\n");
     ssize_t w = write(2, buf, (size_t)pos);
