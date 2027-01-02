@@ -1705,8 +1705,11 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
         const ForceKickModeB publication = force_kick_modeb_prepare(nuniq, !certified, /*zero_counts=*/!fused_remote,
                                                                     in_mirror, &mirror, base);
         const bool can_async_kick = receipt && certified && kick_range_ok &&
-                                    !gizmo_gpu_default_space_is_host() && !grav_host_tree_is_active() &&
-                                    (mode_b_host_tree_view_if_ready() == nullptr || publication.inline_nodes != nullptr);
+                                    !gizmo_gpu_default_space_is_host() &&
+                                    !gizmo_gpu_memory_is_host_coherent() &&
+                                    grav_host_tree_view_if_ready() == nullptr &&
+                                    !grav_host_tree_is_active() &&
+                                    mode_b_host_tree_view_if_ready() == nullptr;
         force_kick_hbm_high_water();
         auto *raw = reinterpret_cast<unsigned char *>(kick_send.data);
         auto *acc = reinterpret_cast<TopNodeKick *>(raw);
@@ -1809,7 +1812,8 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
                                                             /*trim_oversize=*/false, /*check_remote_receipt=*/true,
                                                             ti_now, &armed_async, TopBoundsAsyncKind::Kick);
                 if(armed_async) {
-                    g_top_bounds_async_modeb_dirty = (publication.inline_nodes != nullptr);
+                    g_top_bounds_async_modeb_dirty = false;
+                    trim.drained = false;
                     kick_diag.stage3_gpu_calls++;
                     kick_diag.stage3_apply_s += timediff(start, my_second());
                     return canonical_apply_started;
@@ -1889,7 +1893,8 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
                                                         /*trim_oversize=*/false, /*check_remote_receipt=*/true,
                                                         ti_now, &armed_async, TopBoundsAsyncKind::Kick);
             if(armed_async) {
-                g_top_bounds_async_modeb_dirty = (publication.inline_nodes != nullptr);
+                g_top_bounds_async_modeb_dirty = false;
+                trim.drained = false;
                 kick_diag.stage3_gpu_calls++;
                 kick_diag.stage3_apply_s += timediff(start, my_second());
                 return canonical_apply_started;
@@ -4985,6 +4990,9 @@ static bool top_bounds_arm_async_ex(const Kokkos::DefaultExecutionSpace &exec, c
                                     TopBoundsAsyncKind kind = TopBoundsAsyncKind::Hmax)
 {
     if(armed_async_out) {*armed_async_out = false;}
+    if(__atomic_load_n(&g_top_bounds_async_pending, __ATOMIC_ACQUIRE)) {
+        gpu_top_bounds_drain_async_ex(false);
+    }
     if(gizmo_gpu_check_launch_error(label, count)) {
         exec.fence("top_bounds_async_err");
         if(trim_oversize) {top_bounds_trim_oversize_unfenced();}

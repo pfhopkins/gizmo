@@ -3523,7 +3523,7 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
              * <= 16 KiB LDS). Replaces Kokkos::sort (BinSort scalar min/max fences) and clear_pending
              * without changing queue semantics or relying on dirty.blk[] outside the queue. */
 #ifdef KOKKOS_ENABLE_HIP
-            using SortTeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>;
+            using SortTeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 1>>;
 #else
             using SortTeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
 #endif
@@ -3565,7 +3565,7 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
             SortTeamPolicy probe_sort(wake_exec, 1, Kokkos::AUTO);
             probe_sort.set_scratch_size(0, Kokkos::PerTeam(sort_shmem));
             const int max_sort_ts = probe_sort.team_size_max(sort_fn, Kokkos::ParallelForTag());
-            const int sort_ts = std::max(1, std::min(64, max_sort_ts > 0 ? max_sort_ts : 1));
+            const int sort_ts = std::max(1, std::min(256, max_sort_ts > 0 ? max_sort_ts : 1));
             SortTeamPolicy sort_pol(wake_exec, 1, sort_ts);
             sort_pol.set_scratch_size(0, Kokkos::PerTeam(sort_shmem));
             Kokkos::parallel_for("step_snapshot_sort_wake_blocks_mid", sort_pol, sort_fn);
