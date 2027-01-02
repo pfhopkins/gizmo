@@ -5946,6 +5946,11 @@ static int s2_note_kicked_host_impl(const int *ids_host, int count)
     auto &c = g_s2_cert;
     if(!c.active || !ids_host || count <= 0) {return c.active ? 1 : 0;}
     static constexpr int kMaxHostKickMerge = 16384;
+    static constexpr int kMaxHostKickChunks = 4; /* up to 65536 host IDs before deactivating S2 */
+    if(count > kMaxHostKickMerge * kMaxHostKickChunks) {
+        c.active = false;
+        return 0;
+    }
     const int alloc_n = (count < kMaxHostKickMerge) ? count : kMaxHostKickMerge;
     if(c.cap_host_kick_ids < alloc_n) {
         int new_cap = (c.cap_host_kick_ids > 0) ? c.cap_host_kick_ids : 256;

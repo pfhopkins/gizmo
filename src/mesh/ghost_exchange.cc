@@ -9462,6 +9462,7 @@ struct GhostS2Halo {
     long long inv_id_epoch = 0, inv_gas_elig = 0, inv_nlocal = 0, inv_ngas = 0, inv_layout = 0, inv_other = 0;
     long long inv_sink = 0, inv_pm = 0, inv_sfr = 0, inv_ms = 0, inv_peer = 0, inv_dom = 0, inv_reason_oth = 0;
     long long hit_bytes = 0;
+    long long last_logged_cap_rejects = 0;
     int logged_bin_census = 0;
     double hit_s = 0.0, build_s = 0.0;
     int disabled_until_domain = 0;
@@ -9776,10 +9777,13 @@ static int ghost_s2_preflight_vote_state(double safety_factor, int local_eligibl
         return 2;
     }
     const bool hibin_bypass = (All.HighestActiveTimeBin > h.b_halo);
+    const bool tiny_n_bypass = (local_eligible_gas > 0 && h.num_ghosts > 8192
+                                && (long long)h.num_ghosts > 16LL * (long long)local_eligible_gas);
+    const bool bypass_drift = hibin_bypass || tiny_n_bypass;
     int violated = 1, all_contained = 0, drift_ok = 0;
     if(!gpu_s2_check_active_and_certify_send(device_gas_ids, local_eligible_gas, All.Ti_Current,
                                              &violated, &all_contained,
-                                             hibin_bypass ? nullptr : &drift_ok)) {
+                                             bypass_drift ? nullptr : &drift_ok)) {
         h.invalidate_local("check_failed");
         return 2;
     }
@@ -9788,8 +9792,8 @@ static int ghost_s2_preflight_vote_state(double safety_factor, int local_eligibl
         h.invalidate_local("skin_violated");
         return 2;
     }
-    if(hibin_bypass || !all_contained) {
-        /* Valid bypass-without-destroy (e.g. hibin > B_halo). */
+    if(bypass_drift || !all_contained) {
+        /* Valid bypass-without-destroy (e.g. hibin > B_halo or >16x tiny-N halo). */
         return 1;
     }
     if(local_eligible_gas > 0 && h.num_ghosts > 8192
@@ -9911,7 +9915,9 @@ static bool ghost_s2_try_build_and_import(double safety_factor, const ghost_comp
         h.invalidate_local("capture_declined");
     }
     h.build_s += MPI_Wtime() - build_t0;
-    if(ThisTask == 0 && (h.builds == 1 || (h.builds % 50 == 0) || h.cap_rejects == 1)) {
+    const bool new_cap_rej = (h.cap_rejects > h.last_logged_cap_rejects);
+    if(ThisTask == 0 && (h.builds == 1 || (h.builds % 50 == 0) || new_cap_rej)) {
+        h.last_logged_cap_rejects = h.cap_rejects;
         h.print_diag();
     }
     return true; /* live ghosts for step T0 are already installed regardless of capture! */
