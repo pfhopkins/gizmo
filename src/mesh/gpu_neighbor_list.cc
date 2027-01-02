@@ -160,9 +160,20 @@ struct ModeBFilterPool {
     int               in_use = 0;
     int               closed = 0;
     unsigned long long lease_token = 0; /* persists across buffer frees/growth */
+    unsigned char *input_frame = nullptr; size_t input_frame_cap = 0;
+    const int *borrowed_hdr = nullptr; /* exact header view for the active lease */
 };
 
 static ModeBFilterPool g_modeb_filter_pool;
+
+/* Nonowning input slices. Both legacy arrays and the optional frame belong to
+ * g_modeb_filter_pool; this view has no allocation/release policy of its own. */
+struct ModeBInputView {
+    const ModeBDeviceQuery *q;
+    const int *peer_nl;
+    const int *peer_nn;
+    int *hdr;
+};
 
 static void mode_b_filter_pool_free_unfenced(void)
 {
@@ -184,6 +195,8 @@ static void mode_b_filter_pool_free_unfenced(void)
     if(p.out)        {gizmo_gpu_free_device_unfenced(p.out);        p.out = nullptr;        p.out_cap = 0;}
     if(p.stale_bits) {gizmo_gpu_free_device_unfenced(p.stale_bits); p.stale_bits = nullptr; p.stale_bits_cap = 0;}
     p.stale_bits_dirty = false;
+    if(p.input_frame) {gizmo_gpu_free_device_unfenced(p.input_frame); p.input_frame = nullptr; p.input_frame_cap = 0;}
+    p.borrowed_hdr = nullptr;
     if(p.d_hdr)      {gizmo_gpu_free_device_unfenced(p.d_hdr);      p.d_hdr = nullptr;}
     if(p.h_hdr)      {gizmo_gpu_free_pinned_host(p.h_hdr);          p.h_hdr = nullptr;}
     if(p.h_pin)      {gizmo_gpu_free_pinned_host(p.h_pin);          p.h_pin = nullptr;      p.h_pin_cap = 0;}
@@ -198,7 +211,7 @@ static int mode_b_filter_pool_trim_if_idle(void)
     if(p.in_use) {return 0;}
     const bool has_dev = (p.q || p.ro || p.ro_raw || p.inline_leaves || p.peer_nl || p.peer_nn ||
                           p.exp_q || p.exp_cnt || p.exp_off || p.exp_leaves ||
-                          p.leaves || p.out || p.stale_bits || p.d_hdr);
+                          p.leaves || p.out || p.stale_bits || p.d_hdr || p.input_frame);
     const bool has_pin = (p.h_hdr != nullptr || p.h_pin != nullptr);
     const bool has_host = (has_pin || p.stale_h.capacity() > 0 || p.drifted.capacity() > 0 || p.hc.capacity() > 0);
     if(!has_dev && !has_host) {return 0;}
@@ -216,7 +229,7 @@ static void mode_b_filter_pool_release(void)
     p.closed = 1;
     if(p.q || p.ro || p.ro_raw || p.inline_leaves || p.peer_nl || p.peer_nn ||
        p.exp_q || p.exp_cnt || p.exp_off || p.exp_leaves ||
-       p.leaves || p.out || p.stale_bits || p.d_hdr || p.h_hdr || p.h_pin) {
+       p.leaves || p.out || p.stale_bits || p.d_hdr || p.input_frame || p.h_hdr || p.h_pin) {
         try { Kokkos::DefaultExecutionSpace().fence("modeb_filter_pool_release"); } catch(...) {}
     }
     mode_b_filter_pool_free_unfenced();
@@ -301,6 +314,69 @@ static bool mode_b_pool_grow_measured(T *&ptr, size_t &cap, size_t need, const c
     } catch(...) {
         return false;
     }
+}
+
+/* Optional one-copy input frame for the cooperative fused path. Reserve all
+ * backing before any input DMA; fall back to legacy arrays on a clean miss.
+ * Caller holds the same filter-pool borrow through terminal completion. */
+[[maybe_unused]] static bool mode_b_input_frame_enqueue(
+    ModeBFilterPool &pool, const Kokkos::DefaultExecutionSpace &exec,
+    const ModeBDeviceQuery *queries, int n_queries,
+    const int *peer_nodes, const int *peer_counts, ModeBInputView &view)
+{
+    constexpr size_t limit = ModeBFilterPool::kRetainPinCapBytes;
+    if(!pool.in_use || !queries || n_queries <= 0 ||
+       ((peer_nodes != nullptr) != (peer_counts != nullptr))) {return false;}
+    const size_t nq = (size_t)n_queries;
+    const bool peer = peer_nodes != nullptr;
+    if(nq > limit / sizeof(ModeBDeviceQuery)) {return false;}
+    const size_t qb = nq * sizeof(ModeBDeviceQuery);
+    if(peer && (NODELISTLENGTH <= 0 ||
+       nq > limit / sizeof(int) / (size_t)NODELISTLENGTH)) {return false;}
+    const size_t nb = peer ? nq * (size_t)NODELISTLENGTH * sizeof(int) : 0u;
+    const size_t cb = peer ? nq * sizeof(int) : 0u;
+    const size_t qo = mode_b_align256((size_t)kModeBHdrWords * sizeof(int));
+    const size_t no = mode_b_align256(qo + qb);
+    const size_t co = mode_b_align256(no + nb);
+    const size_t bytes = peer ? co + cb : qo + qb;
+    if(bytes > limit) {return false;} /* bounded additions above cannot overflow */
+
+    auto *hp = static_cast<unsigned char *>(mode_b_filter_pool_acquire_pinned_pooled(pool, bytes));
+    if(!hp) {return false;}
+    if(!pool.input_frame || pool.input_frame_cap < bytes) {
+        const size_t doubled = pool.input_frame_cap * 2u;
+        const size_t want = std::min(limit, std::max(bytes, doubled));
+        if(!ngl_optional_device_fits_no_trim(ngl_alloc_rounded_bytes(want), 0.5)) {return false;}
+        NglScopedDevFree fresh;
+        fresh.ptr = gizmo_gpu_alloc_device(want, "modeb_input_frame");
+        if(!fresh.ptr) {return false;}
+        if(pool.input_frame) {
+            exec.fence("modeb_input_frame_grow");
+            gizmo_gpu_free_device_unfenced(pool.input_frame);
+        }
+        pool.input_frame = static_cast<unsigned char *>(fresh.release());
+        pool.input_frame_cap = want;
+    }
+    /* Zero only the header and alignment gaps, not retained high-water storage. */
+    memset(hp, 0, qo);
+    memcpy(hp + qo, queries, qb);
+    if(peer) {
+        memset(hp + qo + qb, 0, no - (qo + qb));
+        memcpy(hp + no, peer_nodes, nb);
+        memset(hp + no + nb, 0, co - (no + nb));
+        memcpy(hp + co, peer_counts, cb);
+    }
+    using Mem = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    using Dev = GIZMO_KOKKOS_DEVICE_SPACE;
+    using Pin = GIZMO_KOKKOS_PINNED_HOST_SPACE;
+    Kokkos::deep_copy(exec, Kokkos::View<unsigned char*, Dev, Mem>(pool.input_frame, bytes),
+                      Kokkos::View<const unsigned char*, Pin, Mem>(hp, bytes));
+    view = ModeBInputView{
+        reinterpret_cast<const ModeBDeviceQuery *>(pool.input_frame + qo),
+        peer ? reinterpret_cast<const int *>(pool.input_frame + no) : nullptr,
+        peer ? reinterpret_cast<const int *>(pool.input_frame + co) : nullptr,
+        reinterpret_cast<int *>(pool.input_frame)};
+    return true;
 }
 
 /* Shared preflight + grow helper for g_modeb_filter_pool (P2-2).
@@ -540,6 +616,7 @@ static void mode_b_record_mbf_stats(bool is_fused, bool is_fused_eval, bool had_
 static int mode_b_gpu_filter_drift_core_enqueue_device(
     ModeBFilterPool &pool,
     const Kokkos::DefaultExecutionSpace &exec,
+    const ModeBInputView &input,
     struct particle_data *pp,
     struct gas_cell_data *cell,
     integertime ti_now,
@@ -565,11 +642,11 @@ static int mode_b_gpu_filter_drift_core_enqueue_device(
     int *d_counts = pool.counts;
     int *d_ro_mut = pool.ro;
     const int *d_ro_in = from_device_walk ? pool.ro_raw : pool.ro;
-    const ModeBDeviceQuery *d_q = pool.q;
+    const ModeBDeviceQuery *d_q = input.q;
     const int *d_leaves = pool.leaves;
     uint32_t *d_stale_bits = pool.stale_bits;
     int *d_out = pool.out;
-    int *d_hdr = pool.d_hdr;
+    int *d_hdr = input.hdr;
 
     const double growth_fac = kernel_radius_drift_max_growth_factor();
     const double min_kr = All.MinKernelRadius;
@@ -763,7 +840,8 @@ static int mode_b_gpu_filter_drift_core_enqueue_device(
 
     lease_out.d_off            = pool.ro;
     lease_out.d_cands          = pool.out;
-    lease_out.d_hdr            = pool.d_hdr;
+    pool.borrowed_hdr         = input.hdr;
+    lease_out.d_hdr            = input.hdr;
     lease_out.h_hdr            = pool.h_hdr;
     lease_out.n_raw            = raw_cap;
     lease_out.raw_cap          = raw_cap;
@@ -898,8 +976,9 @@ int mode_b_gpu_filter_drift_enqueue_device(const ModeBDeviceQuery *queries_host,
         Kokkos::deep_copy(exec, DI(pool.d_hdr, (size_t)kModeBHdrWords), HPi(pool.h_hdr, (size_t)kModeBHdrWords));
         pool.stale_bits_dirty = true;
 
+        const ModeBInputView input{pool.q, nullptr, nullptr, pool.d_hdr};
         if(!mode_b_gpu_filter_drift_core_enqueue_device(
-               pool, exec, pp, cell, ti_now, bitmap_slots, n_queries, n_raw,
+               pool, exec, input, pp, cell, ti_now, bitmap_slots, n_queries, n_raw,
                type_mask, search_mode, radius_policy, j_reach_scale,
                /*from_device_walk=*/false, drift_in_flight, lease_out)) {
             return 0;
@@ -1393,41 +1472,50 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
         borrow_guard.held = true;
 
         const Exec exec;
-        DQ q_dev(pool.q, nq);
-        const size_t q_bytes   = nq * sizeof(ModeBDeviceQuery);
-        const size_t pnl_bytes = want_pnl * sizeof(int);
-        const size_t pnn_bytes = want_pnn * sizeof(int);
-        size_t h2d_bytes = mode_b_align256(q_bytes);
-        const size_t off_pnl = h2d_bytes;
-        if(has_peer_nl) { h2d_bytes = mode_b_align256(h2d_bytes + pnl_bytes); }
-        const size_t off_pnn = h2d_bytes;
-        if(has_peer_nl) { h2d_bytes = mode_b_align256(h2d_bytes + pnn_bytes); }
-        void *pin_buf = mode_b_filter_pool_acquire_pinned_pooled(pool, h2d_bytes);
-        if(pin_buf) {
-            auto *hp = static_cast<unsigned char *>(pin_buf);
-            memcpy(hp, queries_host, q_bytes);
-            Kokkos::deep_copy(exec, q_dev, HPQ(reinterpret_cast<const ModeBDeviceQuery *>(hp), nq));
-            if(has_peer_nl) {
-                memcpy(hp + off_pnl, peer_nodelist_flat, pnl_bytes);
-                memcpy(hp + off_pnn, peer_nnodes, pnn_bytes);
-                Kokkos::deep_copy(exec, DI(pool.peer_nl, want_pnl),
-                                  HPi(reinterpret_cast<const int *>(hp + off_pnl), want_pnl));
-                Kokkos::deep_copy(exec, DI(pool.peer_nn, want_pnn),
-                                  HPi(reinterpret_cast<const int *>(hp + off_pnn), want_pnn));
+        ModeBInputView input{pool.q, has_peer_nl ? pool.peer_nl : nullptr,
+                             has_peer_nl ? pool.peer_nn : nullptr, pool.d_hdr};
+        const bool packed_input = mode_b_input_frame_enqueue(
+            pool, exec, queries_host, n_queries, peer_nodelist_flat, peer_nnodes, input);
+        if(!packed_input) {
+            DQ q_dev(pool.q, nq);
+            const size_t q_bytes   = nq * sizeof(ModeBDeviceQuery);
+            const size_t pnl_bytes = want_pnl * sizeof(int);
+            const size_t pnn_bytes = want_pnn * sizeof(int);
+            size_t h2d_bytes = mode_b_align256(q_bytes);
+            const size_t off_pnl = h2d_bytes;
+            if(has_peer_nl) { h2d_bytes = mode_b_align256(h2d_bytes + pnl_bytes); }
+            const size_t off_pnn = h2d_bytes;
+            if(has_peer_nl) { h2d_bytes = mode_b_align256(h2d_bytes + pnn_bytes); }
+            void *pin_buf = mode_b_filter_pool_acquire_pinned_pooled(pool, h2d_bytes);
+            if(pin_buf) {
+                auto *hp = static_cast<unsigned char *>(pin_buf);
+                memcpy(hp, queries_host, q_bytes);
+                Kokkos::deep_copy(exec, q_dev, HPQ(reinterpret_cast<const ModeBDeviceQuery *>(hp), nq));
+                if(has_peer_nl) {
+                    memcpy(hp + off_pnl, peer_nodelist_flat, pnl_bytes);
+                    memcpy(hp + off_pnn, peer_nnodes, pnn_bytes);
+                    Kokkos::deep_copy(exec, DI(pool.peer_nl, want_pnl),
+                                      HPi(reinterpret_cast<const int *>(hp + off_pnl), want_pnl));
+                    Kokkos::deep_copy(exec, DI(pool.peer_nn, want_pnn),
+                                      HPi(reinterpret_cast<const int *>(hp + off_pnn), want_pnn));
+                }
+            } else {
+                Kokkos::deep_copy(exec, q_dev, HQ(queries_host, nq));
+                if(has_peer_nl) {
+                    Kokkos::deep_copy(exec, DI(pool.peer_nl, want_pnl), HI(peer_nodelist_flat, want_pnl));
+                    Kokkos::deep_copy(exec, DI(pool.peer_nn, want_pnn), HI(peer_nnodes, want_pnn));
+                }
             }
-        } else {
-            Kokkos::deep_copy(exec, q_dev, HQ(queries_host, nq));
-            if(has_peer_nl) {
-                Kokkos::deep_copy(exec, DI(pool.peer_nl, want_pnl), HI(peer_nodelist_flat, want_pnl));
-                Kokkos::deep_copy(exec, DI(pool.peer_nn, want_pnn), HI(peer_nnodes, want_pnn));
-            }
+
         }
 
         if(pool.stale_bits_dirty) {
             Kokkos::deep_copy(exec, DU32(pool.stale_bits, pool.stale_bits_cap), (uint32_t)0u);
         }
         pool.h_hdr[0] = 0; pool.h_hdr[1] = 0; pool.h_hdr[2] = 0; pool.h_hdr[3] = 0; pool.h_hdr[4] = 0;
-        Kokkos::deep_copy(exec, DI(pool.d_hdr, (size_t)kModeBHdrWords), HPi(pool.h_hdr, (size_t)kModeBHdrWords));
+        if(!packed_input) {
+            Kokkos::deep_copy(exec, DI(pool.d_hdr, (size_t)kModeBHdrWords), HPi(pool.h_hdr, (size_t)kModeBHdrWords));
+        }
         pool.stale_bits_dirty = true;
 
         const double growth_fac = kernel_radius_drift_max_growth_factor();
@@ -1449,9 +1537,9 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
         int sym_hmax_cap = 0;
         const MyGravFloat *sym_divVmax = nullptr;
 
-        const ModeBDeviceQuery *d_q = pool.q;
-        const int *d_pnl = has_peer_nl ? pool.peer_nl : nullptr;
-        const int *d_pnn = has_peer_nl ? pool.peer_nn : nullptr;
+        const ModeBDeviceQuery *d_q = input.q;
+        const int *d_pnl = input.peer_nl;
+        const int *d_pnn = input.peer_nn;
         int *d_counts = pool.counts;
         int *d_inline = pool.inline_leaves;
         int *d_ro_raw = pool.ro_raw;
@@ -1459,7 +1547,7 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
         unsigned char *d_keep = pool.keep;
         uint32_t *d_stale_bits = pool.stale_bits;
         int *d_out = pool.out;
-        int *d_hdr = pool.d_hdr;
+        int *d_hdr = input.hdr;
 
 #if defined(KOKKOS_ENABLE_HIP)
         using WalkPol = Kokkos::TeamPolicy<Exec, Kokkos::LaunchBounds<64, 2>>;
@@ -1583,7 +1671,7 @@ int mode_b_gpu_coop_tree_walk_enqueue_device(const ModeBDeviceQuery *queries_hos
 
         /* Flow directly into the shared async-drift + post-drift exact re-check + O(N+total_raw) compaction core. */
         if(!mode_b_gpu_filter_drift_core_enqueue_device(
-               pool, exec, pp, cell, ti_now, bitmap_slots, n_queries, call_raw_cap,
+               pool, exec, input, pp, cell, ti_now, bitmap_slots, n_queries, call_raw_cap,
                type_mask, search_mode, radius_policy, j_reach_scale,
                /*from_device_walk=*/true, drift_in_flight, lease_out)) {
             return 0;
@@ -1969,7 +2057,7 @@ bool mode_b_gpu_filter_drift_finish_device(ModeBDeviceFilteredLease &lease, bool
     if(!lease.active) {return eval_ok;}
     auto &pool = g_modeb_filter_pool;
     if(!pool.in_use || lease.owner_cookie != &pool || lease.owner_token == 0ULL ||
-       lease.owner_token != pool.lease_token || lease.d_hdr != pool.d_hdr ||
+       lease.owner_token != pool.lease_token || lease.d_hdr != pool.borrowed_hdr ||
        lease.h_hdr != pool.h_hdr) {
         gizmo_fatal_hard_exit_reviewed(7792, "Mode B finish received a stale or foreign lease",
                                        __FILE__, __LINE__, __FUNCTION__);
@@ -2011,6 +2099,7 @@ bool mode_b_gpu_filter_drift_finish_device(ModeBDeviceFilteredLease &lease, bool
     lease.from_device_walk = false;
     lease.owner_cookie = nullptr;
     lease.owner_token = 0;
+    pool.borrowed_hdr = nullptr;
     pool.in_use = 0;
 
     /* Clean pre-drift decline (e.g. device-walk raw capacity exceeded or LDS stack overflow):
@@ -19331,6 +19420,8 @@ static int  gx_top_leaf_map_given_up = 0;   /* refused or discarded for the curr
 static int *gx_top_local_nodes       = NULL;
 static int  gx_top_local_nodes_cap   = 0;
 static int  gx_top_local_nodes_n     = 0;
+static int *gx_top_local_pin         = nullptr;
+static int  gx_top_local_pin_cap     = 0;
 static long     gx_top_part_tree_gen = -1;
 static uint64_t gx_top_part_dni_seq  = 0;
 static uint64_t gx_top_part_dtask_seq = 0;
@@ -19339,15 +19430,17 @@ static int      gx_top_part_task     = -1;
 
 void gx_top_leaf_map_release(void)
 {
-    if(gx_top_leaf_map || gx_top_local_nodes) {
+    if(gx_top_leaf_map || gx_top_local_nodes || gx_top_local_pin) {
         Kokkos::fence("gx_top_leaf_map_release");
         if(gx_top_leaf_map)    { gizmo_gpu_free_device_unfenced(gx_top_leaf_map); }
         if(gx_top_local_nodes) { gizmo_gpu_free_device_unfenced(gx_top_local_nodes); }
+        if(gx_top_local_pin)   { gizmo_gpu_free_pinned_host(gx_top_local_pin); }
     }
     gx_top_leaf_map = NULL; gx_top_leaf_map_cap = 0; gx_top_leaf_map_span = 0; gx_top_leaf_map_built = 0;
     gx_top_leaf_map_tree_gen = -1;
     gx_top_leaf_map_dni_seq = 0;
     gx_top_local_nodes = NULL; gx_top_local_nodes_cap = 0; gx_top_local_nodes_n = 0;
+    gx_top_local_pin = nullptr; gx_top_local_pin_cap = 0;
     gx_top_part_tree_gen = -1; gx_top_part_dni_seq = 0; gx_top_part_dtask_seq = 0;
     gx_top_part_n_leaves = 0; gx_top_part_task = -1;
 }
@@ -19489,9 +19582,12 @@ static bool gx_top_leaf_partition_acquire(const struct GxDeviceTreeView *tree,
                                           const int **local_nodes_out,
                                           int *n_local_out)
 {
+    /* The two callers retain this same pool borrow until a default-stream
+     * completion. It protects pinned upload source reuse between acquisitions. */
     *leafmap_out = GxTopLeafMapView{};
     *local_nodes_out = nullptr; *n_local_out = 0;
 
+    if(!g_modeb_filter_pool.in_use) {return false;}
     uint64_t cur_dni_seq = 0, cur_dtask_seq = 0;
     struct GxTopLeafMapView lm{};
     if(!gx_top_leaf_map_acquire_current(tree, &lm, &cur_dni_seq, &cur_dtask_seq)) {
@@ -19504,18 +19600,40 @@ static bool gx_top_leaf_partition_acquire(const struct GxDeviceTreeView *tree,
     if(gx_top_part_tree_gen != gen || gx_top_part_dni_seq != cur_dni_seq ||
        gx_top_part_dtask_seq != cur_dtask_seq || gx_top_part_n_leaves != n_leaves ||
        gx_top_part_task != ThisTask) {
+        gx_top_part_tree_gen = -1; /* publish only after successful enqueue */
         std::vector<int> local_h;
+        const int tbase = tree->node_base;
+        const uint64_t owner_epoch = gpu_peano_walk_domain_task_epoch();
         try {
-            local_h.reserve((size_t)(n_leaves / std::max(1, NTask) + 32));
+            if(DomainStartList && DomainEndList && All.DomainSegmentsPerRank > 0) {
+                /* Existing producer-owned API used by LET/SRM: sorted complete
+                 * owned leaf ordinals from current rank segments, not a new owner map. */
+                const int count = domain_collect_owned_topleaves(nullptr, 0);
+                if(count < 0 || count > n_leaves) {return false;}
+                local_h.resize((size_t)count);
+                if(count > 0 && domain_collect_owned_topleaves(local_h.data(), count) != count) {return false;}
+                int previous_leaf = -1;
+                for(int &leaf_or_node : local_h) {
+                    const int leaf = leaf_or_node;
+                    if(leaf <= previous_leaf || leaf < 0 || leaf >= n_leaves || DomainTask[leaf] != ThisTask) {return false;}
+                    previous_leaf = leaf;
+                    const int nd = DomainNodeIndex[leaf];
+                    if(nd < tbase || nd - tbase >= span) {return false;}
+                    leaf_or_node = nd;
+                }
+            } else {
+                /* Preserve exact full-scan fallback when rank segments are absent. */
+                local_h.reserve((size_t)(n_leaves / std::max(1, NTask) + 32));
+                for(int l = 0; l < n_leaves; ++l) {
+                    const int nd = DomainNodeIndex[l];
+                    if(nd < tbase || nd - tbase >= span) {return false;}
+                    if(DomainTask[l] == ThisTask) {local_h.push_back(nd);}
+                }
+            }
         } catch(...) {
             return false;
         }
-        const int tbase = tree->node_base;
-        for(int l = 0; l < n_leaves; ++l) {
-            const int nd = DomainNodeIndex[l];
-            if(nd < tbase || nd - tbase >= span) { return false; }
-            if(DomainTask[l] == ThisTask) { local_h.push_back(nd); }
-        }
+        if(gpu_peano_walk_domain_task_epoch() != owner_epoch) {return false;}
         const int nl = (int)local_h.size();
         if(nl > gx_top_local_nodes_cap) {
             if(gx_top_local_nodes) {
@@ -19533,9 +19651,30 @@ static bool gx_top_leaf_partition_acquire(const struct GxDeviceTreeView *tree,
         using UV   = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
         const Exec exec;
         if(nl > 0) {
-            Kokkos::deep_copy(exec, Kokkos::View<int*, Dev, UV>(gx_top_local_nodes, (size_t)nl),
-                              Kokkos::View<const int*, Kokkos::HostSpace, UV>(local_h.data(), (size_t)nl));
-            exec.fence("gx_top_leaf_partition_upload");
+            if(!gx_top_local_pin || gx_top_local_pin_cap < nl) {
+                const int ncap = std::max(nl, 64);
+                auto *fresh = static_cast<int *>(gizmo_gpu_alloc_pinned_host((size_t)ncap * sizeof(int), "gx_top_local_pin"));
+                if(fresh) {
+                    if(gx_top_local_pin) {
+                        exec.fence("gx_top_local_pin_grow");
+                        gizmo_gpu_free_pinned_host(gx_top_local_pin);
+                    }
+                    gx_top_local_pin = fresh;
+                    gx_top_local_pin_cap = ncap;
+                }
+            }
+            if(gx_top_local_pin && gx_top_local_pin_cap >= nl) {
+                memcpy(gx_top_local_pin, local_h.data(), (size_t)nl * sizeof(int));
+                using Pin = GIZMO_KOKKOS_PINNED_HOST_SPACE;
+                Kokkos::deep_copy(exec, Kokkos::View<int*, Dev, UV>(gx_top_local_nodes, (size_t)nl),
+                                  Kokkos::View<const int*, Pin, UV>(gx_top_local_pin, (size_t)nl));
+                /* Stream-ready; retained source lives through caller completion.
+                 * Do not fence merely because this tree/domain key changed. */
+            } else {
+                Kokkos::deep_copy(exec, Kokkos::View<int*, Dev, UV>(gx_top_local_nodes, (size_t)nl),
+                                  Kokkos::View<const int*, Kokkos::HostSpace, UV>(local_h.data(), (size_t)nl));
+                exec.fence("gx_top_leaf_partition_upload"); /* pageable fallback owns a local vector */
+            }
         }
         gx_top_local_nodes_n  = nl;
         gx_top_part_tree_gen  = gen;
