@@ -805,10 +805,14 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
 
     const double t_pub = my_second();
     const bool mirror_pub = gpu_gravity_tree_host_aos_stale() && NTask > 1 && NTopnodes > 1;
+    const double t_pmpi = my_second();
     const int pseudo_status = force_exchange_pseudodata_complete(mirror_pub);
+    const double pub_pmpi_s = timediff(t_pmpi, my_second());
     int fail_loc[2] = {(let_ref_rc < 0 || pseudo_status != 0) ? 1 : 0, (let_ref_rc == 0) ? 1 : 0};
     int fail_any[2] = {0, 0};
+    const double t_allr = my_second();
     MPI_Allreduce(fail_loc, fail_any, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    const double pub_allr_s = timediff(t_allr, my_second());
     if((fail_any[0] || fail_any[1]) && mirror_pub && gpu_pseudo_publication_drain()) {endrun(90000073);}
     if(fail_any[0]) {
         endrun(90000072);
@@ -825,7 +829,9 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     }
 
     int pseudo_ok = 1;
+    double pub_res_s = 0.0;
     if(NTask > 1 && NTopnodes > 1) {
+        const double t_res = my_second();
         long root_count = -1;
         if(gpu_scatter_pseudo_to_soa() != 0) {endrun(90000074); pseudo_ok = 0;}
         if(pseudo_ok) {
@@ -842,6 +848,7 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
                 if(status != 0) {endrun(status == 2 ? 90000064 : 90000076); pseudo_ok = 0;}
             }
         }
+        pub_res_s = timediff(t_res, my_second());
         if(!pseudo_ok && mirror_pub && gpu_pseudo_publication_drain()) {endrun(90000073);}
         if(pseudo_ok) {
             const bool root_in_mirror = gpu_gravity_tree_host_aos_stale();
@@ -881,9 +888,11 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
     host_walk_shadow_invalidate();
     source_reach_map_invalidate();
     source_reach_map_build(pseudo_ok);
+    const double t_mb = my_second();
     if(gpu_gravity_tree_slabs_are_raw_ipc() && !gizmo_controlled_stop_local_reason()) {
         mode_b_host_tree_ensure_for_host_fallback();
     }
+    const double pub_mb_s = timediff(t_mb, my_second());
     /* OTH-03: host view / AoS lease is taken by each host reader before its OpenMP region. */
     TimeOfLastTreeConstruction = All.Time;
     g_gpu_publication_ti = All.Ti_Current;
@@ -898,8 +907,8 @@ static int force_tree_try_refit_device(int npart, struct unbind_data *mp)
         static double refit_cum_s = 0.0;
         refit_count++;
         refit_cum_s += tot_s;
-        printf(" ..Tree refit (rank0, s): len %.3f mom_hmax %.3f let %.3f pub %.3f total %.3f (cum %lld=%.2fs) | mode=%s bloat[mean=%.3f top=%.2f max=%.2f] consec=%d\n",
-               len_s, mom_s, let_s, pub_s, tot_s, refit_count, refit_cum_s,
+        printf(" ..Tree refit (rank0, s): len %.3f mom_hmax %.3f let %.3f pub %.3f [pmpi=%.3f allr=%.3f res=%.3f mb=%.3f] total %.3f (cum %lld=%.2fs) | mode=%s bloat[mean=%.3f top=%.2f max=%.2f] consec=%d\n",
+               len_s, mom_s, let_s, pub_s, pub_pmpi_s, pub_allr_s, pub_res_s, pub_mb_s, tot_s, refit_count, refit_cum_s,
                need_fresh_let ? "fresh_let" : "direct", bloat_max[0], bloat_max[2], bloat_max[3], g_consecutive_tree_refits);
         fflush(stdout);
     }

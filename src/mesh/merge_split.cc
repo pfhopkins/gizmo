@@ -2302,9 +2302,10 @@ struct TreeRearrangeBatch {
             }
         }
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-        /* Defer MFV death notification until ZcRearrangeSummary finality is known:
-         * if zc_out succeeds, mark shortfall-patch dirty without wiping direct LET refresh. */
+        /* Scope MFV dead-cell removal per slot & parent (matching non-MFV branch).
+         * zc_out failure still falls back to global let_note_particle_slots_rearranged(). */
         mfv_dead_removed = true;
+        let_note_particle_slot_dirty_from_father(r);
 #else
         /* Scope removal invalidation to this slot & parent; all discrete mass-transfer recipients
          * (merges, sink swallowing/accretion, wind spawning) also mark their own slot & parent dirty. */
@@ -3262,8 +3263,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     }
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                     if(n_dead_tot > 0) {
-                        if(zc_out && zc_out->ok) {let_note_particle_slots_rearranged_zc();}
-                        else {let_note_particle_slots_rearranged();}
+                        if(!(zc_out && zc_out->ok)) {let_note_particle_slots_rearranged();}
                     }
 #endif
                 } else {
@@ -3735,8 +3735,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     if(tree_batch.mfv_dead_removed) {
         tree_batch.mfv_dead_removed = false;
-        if(zc_out && zc_out->ok) {let_note_particle_slots_rearranged_zc();}
-        else {let_note_particle_slots_rearranged();}
+        if(!(zc_out && zc_out->ok)) {let_note_particle_slots_rearranged();}
     }
 #endif
     NumPart = numpart_local; N_gas = ngas_local; /* publish compacted counts once */

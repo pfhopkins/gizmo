@@ -170,7 +170,7 @@ enum TsubReuseRejection {
     TSUB_REJECT_N
 };
 struct TsubReuseDiag {
-    unsigned long long ok = 0, miss = 0, refresh_failed = 0, prune_failed = 0;
+    unsigned long long ok = 0, miss = 0, miss_wind = 0, miss_unkept = 0, refresh_failed = 0, prune_failed = 0;
     unsigned long long no_scan = 0;
     unsigned long long delta_act = 0, delta_all = 0;
     unsigned long long rejected[TSUB_REJECT_N] = {};
@@ -178,6 +178,7 @@ struct TsubReuseDiag {
     double t2_plan = 0, t2_run = 0, full_ref = 0, prune = 0, fresh = 0;
 };
 static TsubReuseDiag g_tsub_reuse_diag;
+static int g_kept_topo_invalidated_by_wind = 0;
 
 static void transport_subcycle_topo_diag_print(void)
 {
@@ -188,8 +189,10 @@ static void transport_subcycle_topo_diag_print(void)
            g_tsub_topo_diag.smooth_gpu, g_tsub_topo_diag.smooth_mpi,
            g_tsub_topo_diag.sort_rows, g_tsub_topo_diag.plan_build,
            g_tsub_topo_diag.finish, g_tsub_topo_diag.single_cls);
-    printf("..tsub_reuse split (rank0, cum s): ok=%llu miss=%llu subseq=%.3f restore=%.3f allred=%.3f t1=%.3f t2_plan=%.3f t2_run=%.3f full_ref=%.3f prune=%.3f fresh=%.3f no_scan=%llu d_act=%llu d_all=%llu\n",
-           g_tsub_reuse_diag.ok, g_tsub_reuse_diag.miss, g_tsub_reuse_diag.subseq,
+    printf("..tsub_reuse split (rank0, cum s): ok=%llu miss=%llu [wind=%llu unkept=%llu] subseq=%.3f restore=%.3f allred=%.3f t1=%.3f t2_plan=%.3f t2_run=%.3f full_ref=%.3f prune=%.3f fresh=%.3f no_scan=%llu d_act=%llu d_all=%llu\n",
+           g_tsub_reuse_diag.ok, g_tsub_reuse_diag.miss,
+           g_tsub_reuse_diag.miss_wind, g_tsub_reuse_diag.miss_unkept,
+           g_tsub_reuse_diag.subseq,
            g_tsub_reuse_diag.restore, g_tsub_reuse_diag.allred, g_tsub_reuse_diag.t1,
            g_tsub_reuse_diag.t2_plan, g_tsub_reuse_diag.t2_run,
            g_tsub_reuse_diag.full_ref, g_tsub_reuse_diag.prune, g_tsub_reuse_diag.fresh,
@@ -662,6 +665,7 @@ void transport_subcycle_invalidate_kept_topology(void)
 {
     if(!g_kept_topology.kept) {return;}
     g_kept_topology.kept = 0;
+    g_kept_topo_invalidated_by_wind = 1;
     g_kept_host_rows = {};
     g_kept_native_rows = {};
     g_substep_ghosts_compact_only = 0;
@@ -680,7 +684,14 @@ void transport_subcycle_invalidate_kept_topology(void)
  * (Mass <= 0) rows and neighbor entries in place — bit-for-bit identical to a fresh rebuild. */
 static int transport_subcycle_reuse_kept_topology(void)
 {
-    if(!g_kept_topology.kept) {g_tsub_reuse_diag.miss++; return 0;}   /* same on every rank: keeping was collective */
+    if(!g_kept_topology.kept) {
+        g_tsub_reuse_diag.miss++;
+        if(g_kept_topo_invalidated_by_wind) {g_tsub_reuse_diag.miss_wind++;}
+        else {g_tsub_reuse_diag.miss_unkept++;}
+        g_kept_topo_invalidated_by_wind = 0;
+        return 0;
+    }   /* same on every rank: keeping was collective */
+    g_kept_topo_invalidated_by_wind = 0;
     g_kept_topology.kept = 0;
     const double subseq_t0 = my_second();
     long long identity = 0, eligibility = 0;

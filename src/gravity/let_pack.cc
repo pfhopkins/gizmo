@@ -11099,14 +11099,25 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
         }
     }
 
+    unsigned int r08_sub = 0u;
+    unsigned int r20_sub = 0u;
+    auto note_r20 = [&]() {
+        if(g_let_moments_refreshed_untracked) {r20_sub |= (1u << 0);}
+        if(g_let_patch_slots_rearranged)      {r20_sub |= (1u << 1);}
+        if(g_let_direct_rearrange_overflow)   {r20_sub |= (1u << 2);}
+        if(g_let_patch_mass_overflow)         {r20_sub |= (1u << 3);}
+    };
     auto report_decline = [&](unsigned int local_mask) {
-        unsigned int global_mask = 0u;
-        MPI_Allreduce(&local_mask, &global_mask, 1, MPI_UNSIGNED, MPI_BOR, MPI_COMM_WORLD);
+        if(local_mask & (1u << 5)) {note_r20();}
+        unsigned int dbg_in[3] = {local_mask, r08_sub, r20_sub};
+        unsigned int dbg_out[3] = {0u, 0u, 0u};
+        MPI_Allreduce(dbg_in, dbg_out, 3, MPI_UNSIGNED, MPI_BOR, MPI_COMM_WORLD);
         static unsigned long long s_decline_prints = 0;
-        if(ThisTask == 0 && global_mask != 0u) {
+        if(ThisTask == 0 && dbg_out[0] != 0u) {
             ++s_decline_prints;
             if(s_decline_prints <= 10 || (s_decline_prints % 50) == 0) {
-                printf("..let_patch_shortfalls declined #%llu (reason_mask=0x%x)\n", s_decline_prints, global_mask);
+                printf("..let_patch_shortfalls declined #%llu (reason_mask=0x%x r08_sub=0x%x r20_sub=0x%x)\n",
+                       s_decline_prints, dbg_out[0], dbg_out[1], dbg_out[2]);
                 fflush(stdout);
             }
         }
@@ -11136,7 +11147,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                     int sib = -1;
                     if(eff_foreign_lazy)
                     {
-                        if(k >= (int) sf_info.size() || !sf_info[(size_t) k].valid) {local_ok = 0; decline_mask |= (1u << 3); break;}
+                        if(k >= (int) sf_info.size() || !sf_info[(size_t) k].valid) {local_ok = 0; decline_mask |= (1u << 3); r08_sub |= (1u << 0); break;}
                         fl_tag = sf_info[(size_t) k].foreign_leaf_tag;
                         sib    = sf_info[(size_t) k].sibling;
                         rid    = g_foreign_remote_ids_on_host
@@ -11145,17 +11156,18 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                     }
                     else
                     {
-                        if(!ForeignLeafTag || !Nodes) {local_ok = 0; decline_mask |= (1u << 3); break;}
+                        if(!ForeignLeafTag || !Nodes) {local_ok = 0; decline_mask |= (1u << 3); r08_sub |= (1u << 0); break;}
                         fl_tag = ForeignLeafTag[foff];
                         sib    = Nodes[no].u.d.sibling;
                         rid    = (foff < (int) g_foreign_remote_id.size()) ? g_foreign_remote_id[(size_t) foff] : INT_MIN;
                     }
-                    if(fl_tag != LET_LEAF_TAG_TRUNCATED_AGGREGATE) {local_ok = 0; decline_mask |= (1u << 3); break;}
+                    if(fl_tag != LET_LEAF_TAG_TRUNCATED_AGGREGATE) {local_ok = 0; decline_mask |= (1u << 3); r08_sub |= (1u << 1); break;}
                     const int sender = let_foreign_sender_rank(no);
-                    if(sender < 0 || sender >= NTask || sender == ThisTask || rid == INT_MIN) {local_ok = 0; decline_mask |= (1u << 3); break;}
+                    if(sender < 0 || sender >= NTask || sender == ThisTask) {local_ok = 0; decline_mask |= (1u << 3); r08_sub |= (1u << 2); break;}
+                    if(rid == INT_MIN) {local_ok = 0; decline_mask |= (1u << 3); r08_sub |= (1u << 3); break;}
                     /* rid belongs to the sender's tree arena; the owning rank validates its upper bound
                      * against its own MaxNodes when fulfilling the request below. */
-                    if(rid >= 0 && rid < All.TreeNodeIndexBase) {local_ok = 0; decline_mask |= (1u << 3); break;}
+                    if(rid >= 0 && rid < All.TreeNodeIndexBase) {local_ok = 0; decline_mask |= (1u << 3); r08_sub |= (1u << 4); break;}
                     shortfall_exit_to[no] = sib;
                     struct LETPatchRequest req = {no, rid, 0, 0};
                     req_by_sender[(size_t) sender].push_back(req);
