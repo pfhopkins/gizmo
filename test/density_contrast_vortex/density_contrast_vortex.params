@@ -39,4 +39,4 @@ Softening_Type2                    0
 Softening_Type3                    0
 Softening_Type4                    0
 Softening_Type5                    0
-TimeLimitCPU                       240
+TimeLimitCPU                       3600
