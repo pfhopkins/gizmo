@@ -2432,8 +2432,6 @@ struct SchemaNormJoin {
     KOKKOS_INLINE_FUNCTION void join(value_type &dst, const value_type &src) const
     {dst = ml_schema::math::squared_norm_merge(dst, src);}
     KOKKOS_INLINE_FUNCTION value_type &reference() const {return value;}
-    KOKKOS_INLINE_FUNCTION result_view_type view() const {return result_view_type(&value);}
-    KOKKOS_INLINE_FUNCTION bool references_scalar() const {return true;}
 };
 
 struct SchemaNormTile {
@@ -2458,7 +2456,7 @@ struct SchemaNormTile {
     }
 };
 
-/* The prepared caller validates 0 < tiles <= INT_MAX before this narrowing. */
+/* train_chunk_device validates 0 < tiles <= INT_MAX before this narrowing. */
 static Kokkos::TeamPolicy<ExecSpace> schema_norm_policy(const ExecSpace &ex, const SchemaNormTile &kernel)
 {
     using Policy = Kokkos::TeamPolicy<ExecSpace>;
