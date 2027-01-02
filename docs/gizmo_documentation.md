@@ -144,7 +144,7 @@
     + [Running Tests with pytest](#tests-pytest)
     + [Test Problem Descriptions](#tests-descriptions)
     + [Equilibrium and Steady-State Tests](#tests-eqm)
-        + [Soundwaves](#tests-eqm-soundwave), ['Square Test'](#tests-eqm-square), [Gresho Vortex](#tests-eqm-gresho), [Keplerian Disks](#tests-eqm-keplerian)
+        + [Soundwaves](#tests-eqm-soundwave), ['Square Test'](#tests-eqm-square), [Gresho Vortex](#tests-eqm-gresho), [Density-Contrast Low-Mach Vortex](#tests-eqm-density-contrast-vortex), [Keplerian Disks](#tests-eqm-keplerian)
     + [Shock and Non-Linear Jump Tests](#tests-shocks)
         + [Sod Shock Tube](#tests-shocks-sod), [Interacting Blastwaves](#tests-shocks-woodward), [Sedov Explosions](#tests-shocks-sedov), [Noh Implosion](#tests-shocks-noh)
     + [Fluid Mixing Tests](#tests-mixing)
@@ -5518,6 +5518,19 @@ This problem is highly sensitive to the slope-limiters used at this resolution (
 Note that the IC file here is simple particles on concentric rings around the center, which is not actually the most accurate setup because the shear immediately distorts these (a spiral pattern or glass gives better results). It is not a useable IC if you want to run GIZMO in, say, fixed regular-mesh mode -- we therefore provide the alternative `gresho_ics_grid.hdf5` file which puts the ICs on a regular grid. This allows you to compare to the methods listed as "MFV-E" for example in the GIZMO methods paper.
 
 ​    
+<a name="tests-eqm-density-contrast-vortex"></a>
+### Density-Contrast Low-Mach Vortex
+
+
+This is a two-dimensional periodic Mach $\approx 0.05$ Taylor-Green vortex on $[0, 1)^2$ with a smooth entropy/density contrast $\rho(x, y) = 1 + 0.7 \sin(2\pi x)\sin(2\pi y) \in [0.3, 1.7]$ at nearly uniform pressure $P(x, y) = 1/\gamma + \frac{1}{4} v_0^2 [\cos(4\pi x) + \cos(4\pi y)]$ ($v_0 = 0.05$, $\gamma = 1.4$), initialized on a deterministic amorphous 2D glass. Because the sound speed varies by a factor of $\sim 2.4$ across equal-volume cells, the problem naturally populates three discrete adaptive timestep bins ($\Delta t$, $2\Delta t$, $4\Delta t$) without forcing a timestep split.
+
+The test compares `Config.sh` (default MFV) and `Config_mfv_closed.sh` (dual-moment closed MFV with `HYDRO_FIX_MESH_MOTION=8`, `HYDRO_STENCIL_LIMITER_SIGNED_GATE`, `HYDRO_QUADRATIC_VELOCITY_GRADIENT`, and `HYDRO_TIMEBIN_CONSISTENT_EXCHANGE`) at $t = 0.5$ against an on-the-fly 2D compressible Euler pseudospectral RK4 reference solution, checking velocity and density $L_1$ accuracy, active multi-bin adaptive timestepping, particle spacing (no pairing), total volume conservation, and energy/momentum conservation.
+
+Initial conditions: generated automatically by `make_density_contrast_vortex_ics.py` (`density_contrast_vortex_ics.hdf5`).
+
+Parameterfile: "density_contrast_vortex.params" (pytest: `test/density_contrast_vortex`, run with `pytest test/density_contrast_vortex`)
+
+
 <a name="tests-eqm-keplerian"></a>
 ### Keplerian Disks 
 
